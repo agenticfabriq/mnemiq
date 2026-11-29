@@ -341,6 +341,7 @@ def test_deep_mode_stops_at_the_first_run_the_source_does_not_answer(tmp_path):
     assert source.runs == 1
     _is_the_outage(answer)
     assert answer.candidates_executed == 0
+    assert answer.candidate_fates == ("source_unavailable",), answer.candidate_fates
 
 
 def test_deep_mode_fails_the_turn_when_the_source_goes_down_after_a_candidate_ran(tmp_path):
@@ -349,6 +350,7 @@ def test_deep_mode_fails_the_turn_when_the_source_goes_down_after_a_candidate_ra
     assert len(generator.calls) == 2, generator.calls
     _is_the_outage(answer)
     assert answer.candidates_executed == 1
+    assert answer.candidate_fates == ("ran", "source_unavailable"), answer.candidate_fates
 
 
 def test_deep_mode_stops_on_a_drop_the_source_would_answer_next_time(tmp_path):
@@ -356,6 +358,7 @@ def test_deep_mode_stops_on_a_drop_the_source_would_answer_next_time(tmp_path):
     answer, generator = _ask(source, candidates=5)
     _is_the_outage(answer)
     assert answer.candidates_executed == 0
+    assert answer.candidate_fates == ("source_unavailable",), answer.candidate_fates
     assert len(generator.calls) == 1
     assert source.runs == 1
 
@@ -465,6 +468,7 @@ def test_deep_mode_ends_the_turn_on_a_cancel_after_a_candidate_ran(tmp_path):
     answer, generator = _ask(source, candidates=5)
     _is_the_cancel(answer)
     assert answer.candidates_executed == 1
+    assert answer.candidate_fates == ("ran", "cancelled"), answer.candidate_fates
     assert source.runs == 2 and len(generator.calls) == 2
 
 
@@ -523,6 +527,7 @@ def test_deep_mode_does_not_run_a_stopped_statement_again_either(tmp_path, messa
     _is_the_outage(answer)
     assert source.runs == 1
     assert answer.candidates_executed == 0
+    assert answer.candidate_fates == ("source_unavailable",), answer.candidate_fates  # read as the outage, above
 
 
 # -- the driver's words never outweigh its type (Codex's fifth review of #179) ------------------

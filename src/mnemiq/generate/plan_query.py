@@ -30,6 +30,9 @@ class Deferred:
     # What the caller should do next. `reason` is prose for a human; this is for a machine
     # (register M6).
     code: DeferralReason = DeferralReason.UNANSWERABLE
+    # The refusal's own code where refusals ended it (`RefusalCode` value): INVALID_QUERY says only that no valid
+    # query came of the attempts, and this says which check refused the last one (EXPLAIN, an unknown column...).
+    refusal: str | None = None
 
 
 Outcome = Approved | Deferred
@@ -398,6 +401,7 @@ def plan_query(
     return Deferred(
         reason=f"Could not produce a valid query after {max_attempts} attempts. {reason}",
         code=DeferralReason.INVALID_QUERY,
+        refusal=last.code.value if last else None,
     )
 
 
@@ -415,6 +419,7 @@ def deferral_of_refusal(verdict: Refusal, carries_source_words: bool = False) ->
                 else "Answering this would require access you do not have."
             ),
             code=DeferralReason.AUTHORIZATION,
+            refusal=verdict.code.value,
         )
     if not verdict.repairable:
         return _not_our_sql(verdict, carries_source_words)
@@ -438,4 +443,5 @@ def _not_our_sql(verdict, carries_source_words: bool) -> Deferred:
         reason=(without_subject if without_subject and carries_source_words
                 else verdict.message),
         code=code,
+        refusal=verdict.code.value,
     )

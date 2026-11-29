@@ -446,6 +446,7 @@ def test_reduced_set_unanimity_is_survival_bias_and_defers():
     assert ans.deferred is True
     assert "2 of 3" in ans.answer
     assert ans.candidates_executed == 2
+    assert ans.candidate_fates == ("unanswerable", "ran", "ran"), "the agreement gate's decline keeps the fates"
 
 
 def test_without_min_agreement_fragmentation_still_answers():
@@ -469,6 +470,7 @@ def test_a_vote_the_verifier_blocks_keeps_its_record():
     ans = _answer(agent)
     assert ans.deferred and ans.verify_layer == "judge"
     assert ans.candidates_executed == 5 and ans.agreement == 0.6
+    assert ans.candidate_fates == ("ran",) * 5
 
 
 class _FailsOnCall(FakeGenerator):
@@ -511,6 +513,7 @@ def test_the_window_failures_keep_how_many_had_run_too(failure):
     ans = _answer(agent)
     assert ans.failed and ans.model_error == getattr(client, failure).kind
     assert ans.candidates_executed == 1
+    assert ans.candidate_fates == ("ran",)
 
 
 def test_one_model_error_raised_in_two_turns_carries_neither_turns_count_into_the_other():
@@ -543,6 +546,37 @@ def test_a_model_failure_in_a_one_candidate_mode_records_no_vote():
     assert ans.failed and ans.candidates_executed is None
 
 
+def test_each_candidate_s_fate_is_recorded_in_order():
+    """Why a vote came up short: each candidate in the order written, as ran, as the model declining to write one
+    (unanswerable), or as refused, with the check that refused it (invalid_query and the refusal's own code)."""
+    agent = _vote_agent([_sql("count(*)"), '{"sql": null, "reason": "cannot"}',
+                         '{"sql": "SELECT missing AS n FROM claim", "reason": "ok"}'], 3)
+    ans = _answer(agent)
+    assert ans.candidates_executed == 1
+    assert ans.candidate_fates[:2] == ("ran", "unanswerable")
+    assert ans.candidate_fates[2].startswith("invalid_query:") and ans.candidate_fates[2] != "invalid_query:", ans
+    assert len(ans.candidate_fates) == 3
+
+
+def test_a_candidate_that_fails_while_running_is_recorded_as_failed():
+    class _RefusesSum(_VotingAdapter):
+        def execute_arrow(self, sql, timeout_s=None):
+            if "SUM" in sql.upper():
+                raise ExecutionError("The source rejected this query.", source_detail="boom")
+            return super().execute_arrow(sql, timeout_s=timeout_s)
+
+    agent = _vote_agent([_sql("count(*)"), _sql("sum(n)"), _sql("count(*)")], 3)
+    agent.adapter = _RefusesSum()
+    assert _answer(agent).candidate_fates == ("ran", "failed", "ran")
+
+
+def test_a_model_failure_keeps_the_fates_so_far_and_a_single_mode_records_none():
+    agent = _vote_agent([], 3)
+    agent.generator = _FailsOnCall([_sql("count(*)")], 2)
+    assert _answer(agent).candidate_fates == ("ran",)
+    assert _answer(_agent(['{"sql": "SELECT n FROM claim"}'])).candidate_fates is None
+
+
 def test_a_vote_where_no_candidate_ran_says_none_ran():
     """With every candidate declining, the vote falls back to the single repairing path. Its answer says 0 of them ran,
     not nothing: nothing is what a one-candidate mode reports, so a sweep row, the audit record and the answer on the
@@ -551,6 +585,7 @@ def test_a_vote_where_no_candidate_ran_says_none_ran():
     ans = _answer(agent)
     assert ans.candidates_executed == 0
     assert ans.agreement is None, "no cluster to take a share of"
+    assert ans.candidate_fates == ("unanswerable",) * 3, "each candidate declined; the fallback is not a candidate"
 
 
 def test_the_single_path_reports_no_candidate_count():

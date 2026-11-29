@@ -450,6 +450,7 @@ def test_deep_mode_does_not_outvote_the_guard():
     assert answer.candidates_executed == 3, (
         "three produced a table; the adapter must reach `execute`"
     )
+    assert sorted(answer.candidate_fates) == ["ran"] * 3 + ["undefined_term"] * 2, answer.candidate_fates
     assert "disagreed" not in answer.answer, (
         "selective answering would defer this as DISAGREEMENT -- true of the candidate set and "
         "false of the question, and pointing the caller at a repair that cannot work"
