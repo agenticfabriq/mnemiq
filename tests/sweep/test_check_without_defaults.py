@@ -11,7 +11,8 @@ from mnemiq.sweep.config import SweepConfigError, fingerprint, fingerprint_body,
 from mnemiq.sweep.plan import render
 
 from .conftest import (
-    CONFIG_BUILD, STUB_WINDOW, one_model, out, start_that_differs, starter_folder, tiny_deployment, write_config,
+    CONFIG_BUILD, STUB_WINDOW, answers_file, one_model, out, start_that_differs, starter_folder, tiny_deployment,
+    write_config,
 )
 
 NO_DEFAULTS = {"strategy": "check", "check_defaults": False}
@@ -78,3 +79,21 @@ def test_a_check_without_defaults_runs_reports_and_refuses_to_propose(tmp_path, 
 
     assert main(["sweep", "starter", "--config", str(cfg_path), "--model", "m", "--dataset", "the tiny set"]) == 1
     assert "check_defaults" in capsys.readouterr().err
+
+
+def test_without_defaults_a_control_is_still_compared_with_the_start(tmp_path, stub_model, capsys):
+    # A control is read against the start whatever check mode runs, so the report says no arm is compared with it,
+    # never that nothing is.
+    model = stub_model(gold=True)
+    cfg_path = write_config(tmp_path, deployment=tiny_deployment(tmp_path, model), search=NO_DEFAULTS,
+                            start=start_that_differs(tmp_path), models=one_model(model),
+                            control=[{"name": "current", "answers": str(answers_file(tmp_path, gold_for=2))}])
+    assert main(["sweep", "run", "--config", str(cfg_path)]) == 0
+    capsys.readouterr()
+    assert main(["sweep", "report", "--config", str(cfg_path)]) == 0
+    said = capsys.readouterr().out
+    assert "| control: current |" in said
+    assert "no defaults arm ran, so no arm is compared with the start" in said
+    assert "nothing here is compared" not in said
+    plan = render(load_config(cfg_path))
+    assert "no defaults arm runs, so no arm is compared with it" in plan

@@ -456,8 +456,8 @@ def _table(cfg: SweepConfig, model: str, mode: str, round: str, records: list[di
             kept = ("yes" if _kept(cfg, record, start) else "no") if arm else "-"
         lines.append(_line(_cells(record, repeats, kept=kept, one_sided=screen)))
     if round == "check" and not cfg.search.check_defaults:
-        lines += ["", "Check mode without defaults ([search] check_defaults = false): no defaults arm ran, so nothing "
-                      "here is compared with the start."]
+        lines += ["", "Check mode without defaults ([search] check_defaults = false): no defaults arm ran, so no arm "
+                      "is compared with the start."]
     return "\n".join(lines)
 
 
