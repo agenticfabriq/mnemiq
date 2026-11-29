@@ -209,3 +209,20 @@ def test_repair_hints_on_moves_the_profile_version(monkeypatch):
         monkeypatch.delenv(name)
     on = profile_version(_settings(writer_temperature=0.0, mode_settings={"instant": {"repair_hints": True}}), "duckdb")
     assert on != VERSION_ON_MAIN
+
+
+def test_short_vote_decline_keeps_every_profile_version(monkeypatch):
+    """`decline` is what deep mode did before the setting existed, so a profile that says so keeps its version."""
+    for name in [n for n in os.environ if n.startswith("MNEMIQ_")]:
+        monkeypatch.delenv(name)
+    said = profile_version(_settings(writer_temperature=0.0, mode_settings={"deep": {"short_vote": "decline"}}),
+                           "duckdb")
+    assert said == profile_version(_settings(writer_temperature=0.0), "duckdb") == VERSION_ON_MAIN
+
+
+@pytest.mark.parametrize("value", ["fallback", "reask"])
+def test_another_short_vote_moves_the_profile_version(monkeypatch, value):
+    for name in [n for n in os.environ if n.startswith("MNEMIQ_")]:
+        monkeypatch.delenv(name)
+    moved = profile_version(_settings(writer_temperature=0.0, mode_settings={"deep": {"short_vote": value}}), "duckdb")
+    assert moved != VERSION_ON_MAIN

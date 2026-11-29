@@ -90,6 +90,11 @@ STRATEGIES = ("direct", "decompose", "skeleton")
 # a mode field, so no profile version hashes it, as none hashes `seed_offset`.
 REPEAT_TEMPERATURE_FLOOR: float = 0.7
 
+# What a vote with fewer candidates run than written does where `min_agreement` would decline it: decline (as the
+# gate always has), answer from the single repairing path instead ("fallback"), or first ask each candidate the model
+# declined to write once more ("reask"). docs/settings.md, "Several candidates".
+SHORT_VOTES = ("decline", "fallback", "reask")
+
 
 @dataclass(frozen=True)
 class ResultPreview:
@@ -309,6 +314,7 @@ class Agent:
         empty_retries: int = 0,
         retry_answered_empties: bool = False,
         repair_hints: bool = False,
+        short_vote: str = "decline",
     ) -> None:
         self.generator = generator
         self.plan_attempts = plan_attempts
@@ -322,6 +328,14 @@ class Agent:
             raise ValueError(f"an agent with {candidates} candidates never repairs one from a refusal, so "
                              "repair_hints would change nothing; leave it out")
         self.repair_hints = repair_hints
+        if short_vote not in SHORT_VOTES:
+            raise ValueError(f"short_vote is {short_vote!r}; it is one of {', '.join(SHORT_VOTES)}")
+        if short_vote != "decline" and candidates <= 1:
+            # As `modes_for` refuses it: with one candidate there is no vote to come up short, so a profile setting
+            # it would score as "no effect".
+            raise ValueError(f"an agent with {candidates} candidate has no vote, so short_vote {short_vote!r} would "
+                             "change nothing; leave it out")
+        self.short_vote = short_vote
         # Defaults to the shipped limit, not to none: a construction site that forgets it still declines what no
         # stage would read alike (M147).
         self.max_question_chars = max_question_chars

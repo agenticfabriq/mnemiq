@@ -222,6 +222,7 @@ Each mode's own values. A profile changes them in its mode section; without a pr
 | `empty_retries` | `0` | `0` | `0` | Repair from feedback | Writer calls an empty result may buy, the writer told it was empty and why. Refused on a mode with several candidates. |
 | `retry_answered_empties` | `false` | `false` | `false` | Repair from feedback | Also retries an empty result whose every filter value was found. Needs `empty_retries` above 0. |
 | `repair_hints` | `false` | `false` | `false` | Repair from feedback | Refusals and declined empty results name the likely fix: a date unit written as another SQL dialect writes it, a query sent again unchanged, a value found in another column. Refused on a mode with several candidates. |
+| `short_vote` | `"decline"` | `"decline"` | `"decline"` | Several candidates | What a vote does when some candidates did not run and `min_agreement` would decline it: `decline` (the gate's decline), `fallback` or `reask` ([Several candidates](#several-candidates)). Refused on a mode with one candidate. |
 
 ## Deployment settings
 
