@@ -84,15 +84,17 @@ STRATEGIES = ("direct", "decompose", "skeleton")
 # The least temperature sent to a candidate whose strategy's prompt an earlier candidate already
 # sent, which only a mode set to more than len(STRATEGIES) candidates has (deep's fourth and fifth
 # of five): at a writer temperature of 0 it would return that candidate's SQL again, and the
-# agreement gate would count the copy. Every other candidate, every mode with one candidate, and
-# the fallback to the single path are sent the writer's temperature as set. 0.7 is the server
+# agreement gate would count the copy. A candidate asked again (`short_vote = "reask"`) is sent it
+# too, for the same reason. Every other candidate, every mode with one candidate, and the fallback
+# to the single path are sent the writer's temperature as set. 0.7 is the server
 # default that `writer_temperature`'s description names for Qwen2.5. Engine code, not a setting or
 # a mode field, so no profile version hashes it, as none hashes `seed_offset`.
 REPEAT_TEMPERATURE_FLOOR: float = 0.7
 
-# What a vote with fewer candidates run than written does where `min_agreement` would decline it: decline (as the
-# gate always has), answer from the single repairing path instead ("fallback"), or first ask each candidate the model
-# declined to write once more ("reask"). docs/settings.md, "Several candidates".
+# What deep mode does about a vote with fewer candidates run than written. "decline" leaves it to `min_agreement`, which
+# declines it, as the gate always has; "fallback" answers it from the single repairing path where the gate would decline
+# it; "reask" first asks each candidate the model declined to write once more, with or without a gate, then votes.
+# docs/settings.md, "Several candidates".
 SHORT_VOTES = ("decline", "fallback", "reask")
 
 
@@ -198,6 +200,8 @@ class AgentAnswer:
     # (the source rejected it while it ran); "source_unavailable" or "cancelled" (which end the vote); or the
     # planner's decline as its code, with the refusing check's code after a colon where refusals ended it
     # ("unanswerable" is the model declining to write one, "invalid_query:explain_failed" the database's plan check).
+    # Under `short_vote = "reask"` each candidate asked again follows, its fate after a "reask:" prefix, so a vote of N
+    # may record up to 2N.
     candidate_fates: tuple[str, ...] | None = None
     # The rows were verified and stand, and the prose call that should have put them into a sentence failed. Not
     # `failed`: the answer is the rows. Flagged so a prose model that is down never reads as prose switched off.

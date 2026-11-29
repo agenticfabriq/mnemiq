@@ -137,19 +137,20 @@ them by their result. `min_agreement` is the share of candidates that must retur
 some candidates fail to run, the question is declined as disagreement rather than answered with a pick. When
 `writer_temperature` is set below 0.7, a candidate whose strategy an earlier candidate already used, which only a mode
 set to more than three candidates has (deep's fourth and fifth of five), is sent 0.7, so it samples instead of
-repeating that candidate's answer, and the agreement gate counts no copies. Every other candidate, every mode with one
-candidate, and the fallback to the single path are sent the temperature as set. When no
+repeating that candidate's answer, and the agreement gate counts no copies. A candidate asked again under `short_vote =
+"reask"` is sent 0.7 too. Every other candidate, every mode with one candidate, and the fallback to the single path are
+sent the temperature as set. When no
 candidate runs at all, deep mode falls back to the single path with its repairs, and that answer has no agreement
 behind it. When the candidates do not already agree, the `judge`, a model call, picks among their distinct results;
 without it, the most common result is taken. Both need more than one candidate.
 
-`short_vote` says what a vote does when some of its candidates did not run, which `min_agreement` declines. `decline`,
-every mode's value, keeps that decline. `fallback` answers from the single path with its repairs instead, as when no
+`short_vote` says what a vote does about candidates that did not run. `decline`, every mode's value, leaves such a vote
+to `min_agreement`, which declines it. `fallback` answers from the single path with its repairs instead, as when no
 candidate runs; a vote every candidate ran in is still declined when it splits. Without `min_agreement` a short vote is
 answered by the vote, and `fallback` changes nothing. `reask` first asks each candidate the model declined to write
-once more, with its own strategy, a seed of its own and at least 0.7, then votes as `decline` does; a candidate a check
-refused or the source failed is not asked again, no candidate is asked again once `budget_s` has passed, and none after
-a candidate found an undefined term. Each candidate's fate is recorded in order, a re-ask's after a `reask:` prefix.
+once more, with its own strategy, a seed of its own and at least 0.7, then votes as `decline` does, with or without
+`min_agreement`; a candidate a check refused or the source failed is not asked again, no candidate is asked again once
+`budget_s` has passed, and none once a first-pass candidate found an undefined term. Each candidate's fate is recorded in order, a re-ask's after a `reask:` prefix.
 
 ### Checking the result
 
@@ -230,7 +231,7 @@ Each mode's own values. A profile changes them in its mode section; without a pr
 | `empty_retries` | `0` | `0` | `0` | Repair from feedback | Writer calls an empty result may buy, the writer told it was empty and why. Refused on a mode with several candidates. |
 | `retry_answered_empties` | `false` | `false` | `false` | Repair from feedback | Also retries an empty result whose every filter value was found. Needs `empty_retries` above 0. |
 | `repair_hints` | `false` | `false` | `false` | Repair from feedback | Refusals and declined empty results name the likely fix: a date unit written as another SQL dialect writes it, a query sent again unchanged, a value found in another column. Refused on a mode with several candidates. |
-| `short_vote` | `"decline"` | `"decline"` | `"decline"` | Several candidates | What a vote does when some candidates did not run and `min_agreement` would decline it: `decline` (the gate's decline), `fallback` or `reask` ([Several candidates](#several-candidates)). Refused on a mode with one candidate. |
+| `short_vote` | `"decline"` | `"decline"` | `"decline"` | Several candidates | What a vote does about candidates that did not run: `decline` (left to `min_agreement`), `fallback` (the single path answers where the gate would decline) or `reask` (each candidate the model declined is asked once more, with or without a gate) ([Several candidates](#several-candidates)). Refused on a mode with one candidate. |
 
 ## Deployment settings
 

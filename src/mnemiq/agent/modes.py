@@ -32,8 +32,8 @@ class Mode:
     retry_answered_empties: bool = False
     # Refusals and declined empty results name the likely fix (docs/settings.md); on the single path only.
     repair_hints: bool = False
-    # What a vote with fewer candidates run than written does at the agreement gate (`SHORT_VOTES`, docs/settings.md);
-    # read only where candidates vote.
+    # What a vote with fewer candidates run than written does (`SHORT_VOTES`, docs/settings.md); read only where
+    # candidates vote.
     short_vote: str = "decline"
 
 
