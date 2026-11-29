@@ -146,7 +146,10 @@ without it, the most common result is taken. Both need more than one candidate.
 `short_vote` says what a vote does when some of its candidates did not run, which `min_agreement` declines. `decline`,
 every mode's value, keeps that decline. `fallback` answers from the single path with its repairs instead, as when no
 candidate runs; a vote every candidate ran in is still declined when it splits. Without `min_agreement` a short vote is
-answered by the vote, and `fallback` changes nothing.
+answered by the vote, and `fallback` changes nothing. `reask` first asks each candidate the model declined to write
+once more, with its own strategy, a seed of its own and at least 0.7, then votes as `decline` does; a candidate a check
+refused or the source failed is not asked again, no candidate is asked again once `budget_s` has passed, and none after
+a candidate found an undefined term. Each candidate's fate is recorded in order, a re-ask's after a `reask:` prefix.
 
 ### Checking the result
 

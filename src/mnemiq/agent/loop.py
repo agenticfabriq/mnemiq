@@ -706,9 +706,10 @@ class Agent:
 
     def _candidate(self, packet: ContextPacket, snapshot: Snapshot, grants: GrantSet, emit: Emit | None, *,
                    index: int, strategy: str, seed: int, floor: float | None, held: dict, executed: list,
-                   fates: list) -> AgentAnswer | Deferred | None:
+                   fates: list, prefix: str = "") -> AgentAnswer | Deferred | None:
         """One candidate of the vote: written with `strategy` at seed offset `seed` and temperature floor `floor`,
-        decided, and run. Its fate goes on `fates`, and it and its table on `executed` when it ran. Returns the turn's
+        decided, and run. Its fate goes on `fates` after `prefix`, and it and its table on `executed` when it ran.
+        Returns the turn's
         end when the source did not answer or cancelled the statement, the candidate's deferral when it found an
         undefined term, and None otherwise."""
         with (step(emit, Stage.CANDIDATE, index=index, of=self.candidates), seed_offset(seed),
@@ -728,7 +729,7 @@ class Agent:
                 guard_fanout=self.guard_fanout,
             )
             if getattr(outcome, "code", None) is DeferralReason.SOURCE_UNAVAILABLE:
-                fates.append("source_unavailable")
+                fates.append(prefix + "source_unavailable")
                 # The source did not answer this candidate's proof, so it would not answer the
                 # next one's either: stop here, before another model call and before the
                 # single path's fallback, which would ask the same source again (Codex's
@@ -750,7 +751,7 @@ class Agent:
                 # candidates outvote two that spoke would restore the exact failure the guard
                 # exists for, and deep mode is where it would land, because deep mode is what
                 # a caller reaches for on the hard questions.
-                fates.append(_fate_of(outcome))
+                fates.append(prefix + _fate_of(outcome))
                 return outcome if getattr(outcome, "code", None) == DeferralReason.UNDEFINED_TERM else None
             try:
                 table = self._execute(outcome, grants, packet)
@@ -759,7 +760,7 @@ class Agent:
                 # candidate's run, so it would not answer the next candidate's, and dropping it
                 # would ask every later candidate and then the single path.
                 logger.warning("the source did not answer while a query ran: %s", exc.full_text)
-                fates.append("source_unavailable")
+                fates.append(prefix + "source_unavailable")
                 return AgentAnswer(answer=exc.message, failed=True,
                                    reason_code=DeferralReason.SOURCE_UNAVAILABLE,
                                    candidates_executed=len(executed), candidate_fates=tuple(fates),
@@ -768,12 +769,12 @@ class Agent:
                 # A later candidate, or the single path's fallback, could write the stopped
                 # statement again: the turn ends on the cancel, as the single path does.
                 logger.warning("the source cancelled a query while it ran: %s", exc.full_text)
-                fates.append("cancelled")
+                fates.append(prefix + "cancelled")
                 return AgentAnswer(answer=exc.message, failed=True,
                                    reason_code=DeferralReason.EXECUTION_FAILED,
                                    candidates_executed=len(executed), candidate_fates=tuple(fates),
                                    narrowed=_narrowed_of(executed))
-        fates.append("ran" if table is not None else "failed")
+        fates.append(prefix + ("ran" if table is not None else "failed"))
         if table is not None:
             executed.append((self._confirmed(outcome, table, snapshot, held), table))
         return None
@@ -810,6 +811,26 @@ class Agent:
                 return ended
             if ended is not None:
                 undefined = ended
+
+        if undefined is None and self.short_vote == "reask":
+            # Each candidate the model declined to write is asked once more, after the first pass and before
+            # anything that reads it: its own strategy, a seed past every first-pass candidate's (N + k), and at
+            # least the repeat floor, since at temperature 0 the same prompt declines again. A candidate a check
+            # refused or the source failed is not asked again. A re-ask meets the source, a cancel or an undefined
+            # term as a first-pass candidate does, and none is asked once the turn's budget has run out. Not after
+            # an undefined term in the first pass: that finding settles the question.
+            declined = [i for i, fate in enumerate(fates) if fate == DeferralReason.UNANSWERABLE.value]
+            for k, i in enumerate(declined):
+                if deadline.expired:
+                    break
+                ended = self._candidate(packet, snapshot, grants, emit, index=i + 1,
+                                        strategy=STRATEGIES[i % len(STRATEGIES)], seed=self.candidates + k,
+                                        floor=REPEAT_TEMPERATURE_FLOOR, held=held, executed=executed, fates=fates,
+                                        prefix="reask:")
+                if isinstance(ended, AgentAnswer):
+                    return ended
+                if ended is not None:
+                    undefined = ended
 
         if undefined is not None:
             # Before the vote and before the fallback: one candidate that could not ground a term

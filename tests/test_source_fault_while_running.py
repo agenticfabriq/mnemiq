@@ -617,3 +617,36 @@ def test_a_drop_quoting_interrupt_ends_the_turn_and_is_not_run_again(
     _is_the_outage(answer)
     assert source.runs == 1, "the statement ran again after the source dropped it"
     assert len(generator.calls) == 1, generator.calls
+
+
+# -- a candidate asked again (`short_vote = "reask"`) meets the same faults as any other -------------------------
+
+def _ask_again(adapter):
+    """Three candidates, the second declined by the model and asked once more: the re-ask is the third run. Each
+    statement differs, since the same statement twice in a turn runs once."""
+    generator = FakeGenerator([_REPLIES[0], '{"sql": null, "reason": "cannot"}', _REPLIES[1], _REPLIES[2]])
+    agent = Agent(generator=generator, synthesizer=FakeSynthesizer("x"), adapter=adapter,
+                  cache=TwoTierCache(L1Cache()), candidates=3, min_agreement=0.6, short_vote="reask")
+    packet = ContextPacket(question="which claims?", grant_fingerprint=_GRANTS.fingerprint,
+                           enrichment_version="v1",
+                           cards=[RetrievedCard(object_id="claim", card="TABLE claim", score=1.0)])
+    snapshot = Snapshot(version="v1", source_id="s", created_at="2026-10-21T00:00:00Z",
+                        columns=[Column(id="claim.id", object_id="claim", name="id")])
+    return agent.answer(packet, snapshot, _GRANTS, _IDENTITY), generator
+
+
+def test_a_re_ask_the_source_does_not_answer_fails_the_turn(tmp_path):
+    source = _DropsAtRun(_duckdb(tmp_path), at=3)
+    answer, generator = _ask_again(source)
+    _is_the_outage(answer)
+    assert answer.candidates_executed == 2
+    assert answer.candidate_fates == ("ran", "unanswerable", "ran", "reask:source_unavailable")
+    assert len(generator.calls) == 4, "nothing after the re-ask, the single path included"
+
+
+def test_a_re_ask_cancelled_while_it_runs_ends_the_turn(tmp_path):
+    source = _CancelledAtRun(_duckdb(tmp_path), at=3)
+    answer, generator = _ask_again(source)
+    _is_the_cancel(answer)
+    assert answer.candidate_fates == ("ran", "unanswerable", "ran", "reask:cancelled")
+    assert source.runs == 3 and len(generator.calls) == 4

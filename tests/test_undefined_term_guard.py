@@ -840,3 +840,68 @@ def test_every_site_that_participates_in_the_guard_passes_its_half():
         "as on while guarding nothing: " + "; ".join(missing)
     )
 
+
+
+def _ask_reasking(replies):
+    """Deep mode's gate with `short_vote = "reask"`, over a scripted writer: each reply is a proposal, None for the
+    model declining to write one."""
+    import pyarrow as pa
+
+    from mnemiq.agent.budget import Budget
+    from mnemiq.agent.loop import Agent
+    from mnemiq.agent.synthesize import FakeSynthesizer
+    from mnemiq.authz.grants import GrantSet
+    from mnemiq.cache.store import L1Cache, TwoTierCache
+    from mnemiq.contract import Column, IdentityContext, Snapshot
+    from mnemiq.semantic.retrieval import ContextPacket, RetrievedCard
+
+    class _Scripted:
+        def __init__(self):
+            self.calls = 0
+
+        def propose(self, packet, feedback=None, strategy=None):
+            self.calls += 1
+            return replies[self.calls - 1] if self.calls <= len(replies) else SqlProposal(sql=None, reason="none")
+
+    class _Adapter:
+        dialect = "duckdb"
+
+        def execute(self, sql):
+            return []
+
+        def execute_arrow(self, sql, timeout_s=30):
+            return pa.table({"n": [1]})
+
+    generator = _Scripted()
+    agent = Agent(generator=generator, synthesizer=FakeSynthesizer(), adapter=_Adapter(),
+                  cache=TwoTierCache(L1Cache()), budget=Budget(wall_clock_s=5.0, max_attempts=1), candidates=3,
+                  min_agreement=0.6, guard_undefined_terms=True, short_vote="reask")
+    packet = ContextPacket(question="What is the lifetime value of our average customer?",
+                           cards=[RetrievedCard(object_id="claim", card="TABLE claim", score=1.0)],
+                           grant_fingerprint="f", enrichment_version="v1", definitions=_defs())
+    snapshot = Snapshot(version="v1", source_id="fs_payments", created_at="t",
+                        columns=[Column(id="claim.n", object_id="claim", name="n")])
+    answer = agent.answer(packet, snapshot, GrantSet(frozenset({"claim"})),
+                          IdentityContext(tenant_id="t", principal_id="u", roles=["analyst"]))
+    return answer, generator
+
+
+_DECLARES = SqlProposal(sql="SELECT 1", reason="", assumed_terms=["lifetime value"])
+_CONFIDENT = SqlProposal(sql="SELECT 1", reason="", assumed_terms=[])
+_DECLINES = SqlProposal(sql=None, reason="cannot")
+
+
+def test_an_undefined_term_in_the_first_pass_asks_no_candidate_again():
+    """The finding settles the question, so a candidate the model declined is not asked again."""
+    answer, generator = _ask_reasking([_DECLARES, _DECLINES, _CONFIDENT, _CONFIDENT])
+    assert answer.deferred and answer.reason_code == DeferralReason.UNDEFINED_TERM
+    assert generator.calls == 3
+    assert not any(fate.startswith("reask:") for fate in answer.candidate_fates)
+
+
+def test_an_undefined_term_found_by_a_re_ask_ends_the_turn_as_in_the_first_pass():
+    answer, generator = _ask_reasking([_CONFIDENT, _DECLINES, _CONFIDENT, _DECLARES])
+    assert answer.deferred and answer.reason_code == DeferralReason.UNDEFINED_TERM
+    assert "lifetime value" in answer.answer
+    assert generator.calls == 4
+    assert answer.candidate_fates[-1] == "reask:undefined_term"
