@@ -145,7 +145,7 @@ def test_the_doc_names_exactly_what_a_resumed_sweep_may_change(tmp_path, stub_mo
     # turn, and those that leave the fingerprint as it was are the ones the doc must name.
     cfg = load_config(write_config(tmp_path, model=stub_model))
     tried = {"strategy": "grid", "screen_alpha": 0.1, "budget_hours": 3.0, "budget_dollars": 5.0,
-             "seconds_per_question": 9.0}
+             "seconds_per_question": 9.0, "check_defaults": False}
     assert set(tried) == set(Search.model_fields)
     unchanged = {name for name, value in tried.items()
                  if fingerprint(cfg.model_copy(update={"search": cfg.search.model_copy(update={name: value})}))

@@ -1146,6 +1146,10 @@ def propose(cfg: SweepConfig, chosen: str | None = None) -> dict:
     It holds the out folder's lock, as a run does, so a proposal made while the sweep runs, or beside another
     proposal, is refused at once and changes nothing.
     """
+    if not cfg.search.check_defaults:
+        raise SweepConfigError("[search] check_defaults = false ran no defaults arm, and check mode proposes by "
+                               "comparing the start with it: read the starts' rows with a reader of your own, or "
+                               "run check mode with the defaults arm")
     out = Path(cfg.sweep.out)
     if not out.is_dir():
         _finished(cfg)  # refuses: no sweep has run in that folder

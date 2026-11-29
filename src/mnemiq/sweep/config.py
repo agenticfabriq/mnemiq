@@ -292,6 +292,8 @@ class Search(_Section):
     budget_hours: _Positive | None = None
     budget_dollars: _Positive | None = None
     seconds_per_question: _Positive | None = None
+    # Check mode's defaults arm; off, only each model's start runs, for a comparison of starts read by its own reader.
+    check_defaults: bool = True
 
 
 # How check mode reads its two arms' wrong and made-up answers against the bounds: run k of the start against run k of
@@ -444,6 +446,10 @@ class SweepConfig(BaseModel):
         names = [control.name for control in self.control]
         if len(set(names)) != len(names):
             raise ValueError("[[control]] names one control twice")
+        if not self.search.check_defaults and self.search.strategy != "check":
+            raise ValueError(f"[search] check_defaults = false leaves out check mode's defaults arm, and strategy "
+                             f"{self.search.strategy!r} runs none: use it with [search] strategy = \"check\", or "
+                             "leave it out")
         if self.propose.harm == "worst" and self.search.strategy != "check":
             raise ValueError('[propose] harm = "worst" reads check mode\'s start and defaults, each at its highest '
                              f"count over its runs, and strategy {self.search.strategy!r} compares no such pair: use "
@@ -821,10 +827,13 @@ def _answering_settings(settings: Settings) -> dict:
 
 def fingerprint_body(cfg: SweepConfig) -> dict:
     """What `fingerprint` hashes. A key a config gained with starters and build tables (`[start] starter`, a model's
-    own `starter`, `[models.<name>.build]`) enters only when set, and `[propose] harm` only when it is "worst", so a
-    config that names none of them fingerprints as it did before them."""
+    own `starter`, `[models.<name>.build]`) enters only when set, `[propose] harm` only when it is "worst", and
+    `[search] check_defaults` only when it is false, so a config that names none of them fingerprints as it did before
+    them."""
     config = cfg.model_dump(mode="json")
     config["search"] = {key: value for key, value in config["search"].items() if key not in _PLANNING}
+    if config["search"]["check_defaults"]:
+        del config["search"]["check_defaults"]
     del config["control"]
     if config["propose"]["harm"] == "per_run":
         del config["propose"]["harm"]

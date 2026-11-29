@@ -430,7 +430,10 @@ def render(cfg: SweepConfig, *, tokens: dict[str, tuple[float, float]] | None = 
 
     lines += ["", f"What the search can show (exact McNemar test, Holm's correction at alpha {cfg.propose.alpha:g})"]
     reasons = {key: _nothing_compared(est, key) for key in est.rounds if key not in est.detectable}
-    if check:
+    if check and not cfg.search.check_defaults:
+        lines.append("  check mode without defaults ([search] check_defaults = false): each start alone, no defaults "
+                     "arm runs, so nothing is compared with it and nothing can be proposed")
+    elif check:
         lines.append("  check mode: the start against the engine's defaults, for harm; no search, so no gain to detect")
     elif not est.detectable and len(set(reasons.values())) == 1:
         lines.append(f"  nothing is compared with the start: {next(iter(reasons.values()))}")

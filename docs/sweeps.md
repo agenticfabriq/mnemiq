@@ -265,9 +265,11 @@ and one it refuses (a judge on a mode with one candidate, say) is skipped and li
   cannot cover, says so, and exits 3.
 - `seconds_per_question`: an estimate of one question's time. `plan` reckons its hours from it, and the hour budget
   uses it until the sweep has measured its own pace.
+- `check_defaults` (default `true`): whether check mode runs its defaults arm ([check mode](#check-mode)). Allowed
+  only with `strategy = "check"`.
 
 `budget_hours`, `budget_dollars` and `seconds_per_question` change no answer, so a sweep can be resumed after
-changing them. Changing `strategy` or `screen_alpha` needs a new sweep, in another out folder.
+changing them. Changing `strategy`, `screen_alpha` or `check_defaults` needs a new sweep, in another out folder.
 
 ### `[propose]`
 
@@ -376,6 +378,11 @@ defaults otherwise; and nothing unless both arms are valid in every run. Use it 
 search, as `plan` says, or to check a profile you already run. `[space]` plays no part in it. Its start must differ
 from the engine's defaults in each mode it runs: with no start profile, or one that sets nothing in a mode, the two
 arms would be the same profile, and the config is refused.
+
+With `[search] check_defaults = false` the defaults arm does not run: each model's start runs alone on every question,
+and its start may be the engine's defaults. Use it to measure several starts side by side, one model entry each, and
+read their rows with a reader of your own. `plan` and `report` say that no defaults arm runs, and `propose` and
+`mnemiq sweep starter` refuse the sweep, since both decide by comparing the start with that arm.
 
 `[propose] harm` says how the two arms' counts are compared, in each mode the sweep runs:
 
