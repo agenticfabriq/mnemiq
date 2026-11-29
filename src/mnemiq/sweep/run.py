@@ -395,7 +395,7 @@ def _ask(runtime: Runtime, case: EvaluationCase, mode: str, arm: Arm, identity: 
     }
 
 
-VOTE_FIELDS = ("candidates_executed", "agreement", "judge_engaged", "judge_override", "judge_fell_back")
+VOTE_FIELDS = ("candidates_executed", "agreement", "judge_engaged", "judge_override", "judge_fell_back", "candidate_fates")
 
 
 def _replay(cfg: SweepConfig, arm: Arm, folder: Path,

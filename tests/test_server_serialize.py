@@ -133,6 +133,11 @@ _WITHHELD: dict[str, str] = {
     # its own, not a side effect of measuring.
     "model_error": "engine diagnostics; the client-facing half is `failed` with `reason_code` "
                    "model_unavailable, and the provider's own words are in `answer`",
+    # Why each of a vote's candidates did or did not run, so a deep-mode sweep can say why its votes come up short.
+    # A client is told how many ran by `candidates_executed`, which ships; the per-candidate codes (a refusing check's
+    # own code among them) are a measurement aid, and shipping them is a wire decision of its own.
+    "candidate_fates": "engine diagnostics, read by sweeps and evals; the client-facing half is "
+                       "`candidates_executed`, which ships",
 }
 
 

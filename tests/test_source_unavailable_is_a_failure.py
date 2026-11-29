@@ -96,6 +96,7 @@ def test_deep_mode_stops_at_the_first_unanswered_proof(tmp_path):
     assert len(generator.calls) == 1, generator.calls
     _is_the_outage(answer)
     assert answer.candidates_executed == 0
+    assert answer.candidate_fates == ("source_unavailable",), answer.candidate_fates
 
 
 def test_deep_mode_fails_the_turn_when_the_source_goes_down_after_a_candidate_ran(tmp_path):
@@ -108,3 +109,4 @@ def test_deep_mode_fails_the_turn_when_the_source_goes_down_after_a_candidate_ra
     assert len(generator.calls) == 2, generator.calls
     _is_the_outage(answer)
     assert answer.candidates_executed == 1
+    assert answer.candidate_fates == ("ran", "source_unavailable"), answer.candidate_fates

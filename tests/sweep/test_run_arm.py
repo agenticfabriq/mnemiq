@@ -487,13 +487,15 @@ def test_a_deep_row_records_what_the_vote_did(tmp_path, stub_model):
         assert row["candidates_executed"] == 5 and row["agreement"] == 1.0, row  # every candidate wrote the gold
         # A clear vote is not put to the judge; the engine then records no override and no fallback.
         assert row["judge_engaged"] is False and row["judge_override"] is False and row["judge_fell_back"] is None
+        assert row["candidate_fates"] == ["ran"] * 5, row
 
 
 def test_a_one_candidate_row_records_no_vote(tmp_path, stub_model):
     cfg, arm = one_arm(tmp_path, stub_model(gold=True), modes=["instant"])
     assert run_arm(cfg, arm, tuning(cfg), arm_folder(cfg, arm, 1)) == "complete"
     rows = read_rows(cfg, arm)
-    assert rows and all(r["agreement"] is None and r["judge_engaged"] is None for r in rows)
+    assert rows and all(r["agreement"] is None and r["judge_engaged"] is None and r["candidate_fates"] is None
+                        for r in rows)
 
 
 def test_a_deep_row_records_a_split_vote(tmp_path, stub_model):

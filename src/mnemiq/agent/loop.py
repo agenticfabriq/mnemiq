@@ -189,6 +189,11 @@ class AgentAnswer:
     # a candidate that deferred, or that ran and hit an ExecutionError, is dropped by _execute and
     # never counted. The looser "how many of N ran" left that ambiguous at the definition site.
     candidates_executed: int | None = None
+    # Each candidate's fate, in the order written, where a mode writes several (None otherwise): "ran"; "failed"
+    # (the source rejected it while it ran); "source_unavailable" or "cancelled" (which end the vote); or the
+    # planner's decline as its code, with the refusing check's code after a colon where refusals ended it
+    # ("unanswerable" is the model declining to write one, "invalid_query:explain_failed" the database's plan check).
+    candidate_fates: tuple[str, ...] | None = None
     # The rows were verified and stand, and the prose call that should have put them into a sentence failed. Not
     # `failed`: the answer is the rows. Flagged so a prose model that is down never reads as prose switched off.
     prose_failed: bool = False
@@ -247,6 +252,14 @@ def _carry_access(exc: BaseException, narrowed) -> None:
         setattr(exc, _ACCESS, narrowed)
     except Exception:  # noqa: BLE001 -- the record is an aid to the audit, never the failure
         pass
+
+
+def _fate_of(outcome) -> str:
+    """A candidate the planner did not approve, as its fate: the decline's code, and the refusing check's after a
+    colon where refusals ended it."""
+    code = getattr(getattr(outcome, "code", None), "value", None) or "declined"
+    refusal = getattr(outcome, "refusal", None)
+    return f"{code}:{refusal}" if refusal else code
 
 
 def _stamp(answer: AgentAnswer, verdict) -> AgentAnswer:
@@ -380,13 +393,15 @@ class Agent:
         # run, and a one-candidate turn reports none. Held here, not on the exception, which a writer or client may
         # raise again in another turn (Codex's review).
         executed: list | None = None
+        fates: list | None = None
         try:
             if self.candidates <= 1:
                 return self._answer_single(packet, snapshot, grants, identity, deadline, emit)
-            executed = []
-            return self._answer_consistent(packet, snapshot, grants, identity, deadline, emit, executed)
+            executed, fates = [], []
+            return self._answer_consistent(packet, snapshot, grants, identity, deadline, emit, executed, fates)
         except ModelUnavailable as exc:
             ran = None if executed is None else len(executed)
+            fated = None if fates is None else tuple(fates)
             # Symmetry with the source-outage path: something happened TO us, so it is a
             # stated failure the caller can act on, never a deferral and never a traceback
             # out of the transport. `failed` is what keeps it out of the deferral rate (M6).
@@ -407,7 +422,7 @@ class Agent:
                     reason_code=DeferralReason.MODEL_UNAVAILABLE,
                     model_error=exc.kind,
                     narrowed=getattr(exc, _ACCESS, None),
-                    candidates_executed=ran,
+                    candidates_executed=ran, candidate_fates=fated,
                 )
             if isinstance(exc, ContextTooLong):
                 # Refused rather than cut: the same configuration problem, told the same way.
@@ -424,7 +439,7 @@ class Agent:
                     reason_code=DeferralReason.MODEL_UNAVAILABLE,
                     model_error=exc.kind,
                     narrowed=getattr(exc, _ACCESS, None),
-                    candidates_executed=ran,
+                    candidates_executed=ran, candidate_fates=fated,
                 )
             return AgentAnswer(
                 answer=(
@@ -436,7 +451,7 @@ class Agent:
                 reason_code=DeferralReason.MODEL_UNAVAILABLE,
                 model_error=exc.kind,
                 narrowed=getattr(exc, _ACCESS, None),
-                candidates_executed=ran,
+                candidates_executed=ran, candidate_fates=fated,
             )
 
     def _answer_single(
@@ -684,9 +699,10 @@ class Agent:
         deadline,
         emit: Emit | None,
         executed: list,
+        fates: list,
     ) -> AgentAnswer:
-        """The vote. Its candidates run into `executed`, the turn's own list, which `answer` reads if a model
-        failure ends the vote; it is only ever appended to here."""
+        """The vote. Its candidates run into `executed` and each one's fate into `fates`, the turn's own lists,
+        which `answer` reads if a model failure ends the vote; both are only ever appended to here."""
         # Generate N candidates across engineered strategies and let execution vote. Each is
         # decided independently; a refusal or deferral just drops that candidate -- EXCEPT an
         # undefined-term deferral, which is a finding about the question rather than about the
@@ -717,6 +733,7 @@ class Agent:
                     guard_fanout=self.guard_fanout,
                 )
                 if getattr(outcome, "code", None) is DeferralReason.SOURCE_UNAVAILABLE:
+                    fates.append("source_unavailable")
                     # The source did not answer this candidate's proof, so it would not answer the
                     # next one's either: stop here, before another model call and before the
                     # single path's fallback, which would ask the same source again (Codex's
@@ -726,7 +743,7 @@ class Agent:
                     # a deferral after all.
                     return AgentAnswer(answer=outcome.reason, failed=True,
                                        reason_code=outcome.code,
-                                       candidates_executed=len(executed),
+                                       candidates_executed=len(executed), candidate_fates=tuple(fates),
                                        narrowed=_narrowed_of(executed))
                 if not isinstance(outcome, Approved):
                     # M35: an UNDEFINED_TERM deferral is a finding about the QUESTION, not a
@@ -740,6 +757,7 @@ class Agent:
                     # a caller reaches for on the hard questions.
                     if getattr(outcome, "code", None) == DeferralReason.UNDEFINED_TERM:
                         undefined = outcome
+                    fates.append(_fate_of(outcome))
                     continue
                 try:
                     table = self._execute(outcome, grants, packet)
@@ -748,18 +766,21 @@ class Agent:
                     # candidate's run, so it would not answer the next candidate's, and dropping it
                     # would ask every later candidate and then the single path.
                     logger.warning("the source did not answer while a query ran: %s", exc.full_text)
+                    fates.append("source_unavailable")
                     return AgentAnswer(answer=exc.message, failed=True,
                                        reason_code=DeferralReason.SOURCE_UNAVAILABLE,
-                                       candidates_executed=len(executed),
+                                       candidates_executed=len(executed), candidate_fates=tuple(fates),
                                        narrowed=_narrowed_of(executed))
                 except QueryCancelledError as exc:
                     # A later candidate, or the single path's fallback, could write the stopped
                     # statement again: the turn ends on the cancel, as the single path does.
                     logger.warning("the source cancelled a query while it ran: %s", exc.full_text)
+                    fates.append("cancelled")
                     return AgentAnswer(answer=exc.message, failed=True,
                                        reason_code=DeferralReason.EXECUTION_FAILED,
-                                       candidates_executed=len(executed),
+                                       candidates_executed=len(executed), candidate_fates=tuple(fates),
                                        narrowed=_narrowed_of(executed))
+            fates.append("ran" if table is not None else "failed")
             if table is not None:
                 executed.append((self._confirmed(outcome, table, snapshot, held), table))
 
@@ -772,7 +793,7 @@ class Agent:
             # nothing for a deep-mode turn that spent the full budget.
             return AgentAnswer(answer=undefined.reason, deferred=True,
                                reason_code=undefined.code,
-                               candidates_executed=len(executed),
+                               candidates_executed=len(executed), candidate_fates=tuple(fates),
                                narrowed=_narrowed_of(executed))
 
         if not executed:
@@ -780,7 +801,7 @@ class Agent:
             # ran, where the single path alone says nothing: a reader of the vote (a sweep row, the audit record,
             # the answer on the wire) must tell this, the least settled vote, from a mode that never voted.
             return replace(self._answer_single(packet, snapshot, grants, identity, deadline, emit),
-                           candidates_executed=0)
+                           candidates_executed=0, candidate_fates=tuple(fates))
 
         groups = cluster([table for _, table in executed])
         views = [
@@ -808,7 +829,7 @@ class Agent:
                     deferred=True,
                     reason_code=DeferralReason.DISAGREEMENT,
                     agreement=largest / len(executed),
-                    candidates_executed=len(executed),
+                    candidates_executed=len(executed), candidate_fates=tuple(fates),
                     narrowed=_narrowed_of(executed),
                 )
 
@@ -850,7 +871,8 @@ class Agent:
             # vote (a sweep row, the audit record, the answer on the wire) sees a question never voted on.
             return replace(blocked, agreement=agreement, judge_engaged=judge_engaged,
                            judge_override=judge_override, judge_fell_back=judge_fell_back,
-                           judge_fallback_reason=judge_fallback_reason, candidates_executed=len(executed))
+                           judge_fallback_reason=judge_fallback_reason, candidates_executed=len(executed),
+                           candidate_fates=tuple(fates))
 
         base = _stamp(self._synthesize(
             packet, approved, identity, table, deadline, cached=False,
@@ -869,6 +891,7 @@ class Agent:
             judge_fell_back=judge_fell_back,
             judge_fallback_reason=judge_fallback_reason,
             candidates_executed=len(executed),
+            candidate_fates=tuple(fates),
             preview=base.preview,
             # Carried from `base`: this branch rebuilds the answer to append the agreement
             # note, and a field added to AgentAnswer is silently dropped here unless copied.
