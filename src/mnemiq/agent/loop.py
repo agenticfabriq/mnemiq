@@ -817,6 +817,13 @@ class Agent:
             return replace(self._answer_single(packet, snapshot, grants, identity, deadline, emit),
                            candidates_executed=0, candidate_fates=tuple(fates))
 
+        if self.short_vote == "fallback" and self.min_agreement is not None and len(executed) < self.candidates:
+            # The gate below declines a vote some candidates did not run in; under `fallback` the single repairing
+            # path answers it instead, as it does when none ran. A vote every candidate ran in, however it splits, is
+            # still the gate's. Without a gate the vote answers a short vote already, and this changes nothing.
+            return replace(self._answer_single(packet, snapshot, grants, identity, deadline, emit),
+                           candidates_executed=len(executed), candidate_fates=tuple(fates))
+
         groups = cluster([table for _, table in executed])
         views = [
             ClusterView(

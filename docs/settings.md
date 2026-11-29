@@ -143,6 +143,11 @@ candidate runs at all, deep mode falls back to the single path with its repairs,
 behind it. When the candidates do not already agree, the `judge`, a model call, picks among their distinct results;
 without it, the most common result is taken. Both need more than one candidate.
 
+`short_vote` says what a vote does when some of its candidates did not run, which `min_agreement` declines. `decline`,
+every mode's value, keeps that decline. `fallback` answers from the single path with its repairs instead, as when no
+candidate runs; a vote every candidate ran in is still declined when it splits. Without `min_agreement` a short vote is
+answered by the vote, and `fallback` changes nothing.
+
 ### Checking the result
 
 The verifier's level is set per mode by `verify`. At `sanity`, a deterministic check declines an empty or null result

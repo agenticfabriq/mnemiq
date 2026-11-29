@@ -9,7 +9,7 @@ from mnemiq.agent.synthesize import FakeSynthesizer
 from mnemiq.authz.grants import GrantSet
 from mnemiq.cache.keys import cache_key
 from mnemiq.cache.store import L1Cache, TwoTierCache, to_ipc
-from mnemiq.contract import Column, IdentityContext, Snapshot
+from mnemiq.contract import Column, DeferralReason, IdentityContext, Snapshot
 from mnemiq.execute.runner import ExecutionError
 from mnemiq.generate.generator import FakeGenerator
 from mnemiq.semantic.retrieval import ContextPacket, RetrievedCard
@@ -843,3 +843,49 @@ def test_the_floor_is_reset_when_its_block_raises():
             raise RuntimeError("a candidate's call failed")
     generator.propose(_packet())
     assert seen == [0.7, 0.0]
+
+
+# --- short_vote: what a vote some candidates did not run in does at the agreement gate ------------------------------
+
+_DECLINE = '{"sql": null, "reason": "cannot"}'
+
+
+def _gated(replies, candidates, short_vote):
+    agent = _vote_agent(replies, candidates)
+    agent.min_agreement, agent.short_vote = 0.6, short_vote
+    return agent
+
+
+def test_a_short_vote_falls_back_to_the_single_path_under_fallback():
+    """Two of three ran, so the gate would decline; under `fallback` the single repairing path answers instead, as it
+    does when none ran, and the answer still says how many ran and why the rest did not."""
+    agent = _gated([_sql("count(*)"), _DECLINE, _sql("count(*)"), _sql("sum(n)")], 3, "fallback")
+    ans = _answer(agent)
+    assert not ans.deferred and not ans.failed
+    assert "SUM" in ans.trace.target_sql.upper(), "the single path's statement answers, not the vote's"
+    assert ans.candidates_executed == 2 and ans.candidate_fates == ("ran", "unanswerable", "ran")
+    assert ans.agreement is None, "no vote decided it"
+    assert len(agent.generator.calls) == 4
+
+
+def test_the_same_short_vote_is_declined_under_decline():
+    agent = _gated([_sql("count(*)"), _DECLINE, _sql("count(*)"), _sql("sum(n)")], 3, "decline")
+    ans = _answer(agent)
+    assert ans.deferred and ans.reason_code is DeferralReason.DISAGREEMENT
+    assert ans.candidates_executed == 2 and len(agent.generator.calls) == 3
+
+
+def test_a_whole_vote_that_fragments_is_declined_under_fallback_too():
+    agent = _gated([_sql("count(*)"), _sql("sum(n)"), _sql("max(n)"), _sql("count(*)")], 3, "fallback")
+    ans = _answer(agent)
+    assert ans.deferred and ans.reason_code is DeferralReason.DISAGREEMENT
+    assert ans.candidates_executed == 3 and len(agent.generator.calls) == 3
+
+
+def test_fallback_changes_nothing_without_an_agreement_gate():
+    """With `min_agreement` unset a short vote is answered by the vote already; `fallback` must not take it away."""
+    agent = _vote_agent([_sql("count(*)"), _DECLINE, _sql("count(*)"), _sql("sum(n)")], 3)
+    agent.short_vote = "fallback"
+    ans = _answer(agent)
+    assert not ans.deferred and "COUNT" in ans.trace.target_sql.upper()
+    assert ans.agreement == 1.0 and len(agent.generator.calls) == 3
