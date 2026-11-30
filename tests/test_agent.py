@@ -4,12 +4,12 @@ import pyarrow as pa
 import pytest
 
 from mnemiq.agent.budget import Budget
-from mnemiq.agent.loop import Agent
+from mnemiq.agent.loop import REPEAT_TEMPERATURE_FLOOR, Agent
 from mnemiq.agent.synthesize import FakeSynthesizer
 from mnemiq.authz.grants import GrantSet
 from mnemiq.cache.keys import cache_key
 from mnemiq.cache.store import L1Cache, TwoTierCache, to_ipc
-from mnemiq.contract import Column, IdentityContext, Snapshot
+from mnemiq.contract import Column, DeferralReason, IdentityContext, Snapshot
 from mnemiq.execute.runner import ExecutionError
 from mnemiq.generate.generator import FakeGenerator
 from mnemiq.semantic.retrieval import ContextPacket, RetrievedCard
@@ -843,3 +843,145 @@ def test_the_floor_is_reset_when_its_block_raises():
             raise RuntimeError("a candidate's call failed")
     generator.propose(_packet())
     assert seen == [0.7, 0.0]
+
+
+# --- short_vote: what a vote some candidates did not run in does at the agreement gate ------------------------------
+
+_DECLINE = '{"sql": null, "reason": "cannot"}'
+
+
+def _gated(replies, candidates, short_vote):
+    agent = _vote_agent(replies, candidates)
+    agent.min_agreement, agent.short_vote = 0.6, short_vote
+    return agent
+
+
+def test_a_short_vote_falls_back_to_the_single_path_under_fallback():
+    """Two of three ran, so the gate would decline; under `fallback` the single repairing path answers instead, as it
+    does when none ran, and the answer still says how many ran and why the rest did not."""
+    agent = _gated([_sql("count(*)"), _DECLINE, _sql("count(*)"), _sql("sum(n)")], 3, "fallback")
+    ans = _answer(agent)
+    assert not ans.deferred and not ans.failed
+    assert "SUM" in ans.trace.target_sql.upper(), "the single path's statement answers, not the vote's"
+    assert ans.candidates_executed == 2 and ans.candidate_fates == ("ran", "unanswerable", "ran")
+    assert ans.agreement is None, "no vote decided it"
+    assert len(agent.generator.calls) == 4
+
+
+def test_the_same_short_vote_is_declined_under_decline():
+    agent = _gated([_sql("count(*)"), _DECLINE, _sql("count(*)"), _sql("sum(n)")], 3, "decline")
+    ans = _answer(agent)
+    assert ans.deferred and ans.reason_code is DeferralReason.DISAGREEMENT
+    assert ans.candidates_executed == 2 and len(agent.generator.calls) == 3
+
+
+def test_a_whole_vote_that_fragments_is_declined_under_fallback_too():
+    agent = _gated([_sql("count(*)"), _sql("sum(n)"), _sql("max(n)"), _sql("count(*)")], 3, "fallback")
+    ans = _answer(agent)
+    assert ans.deferred and ans.reason_code is DeferralReason.DISAGREEMENT
+    assert ans.candidates_executed == 3 and len(agent.generator.calls) == 3
+
+
+def test_fallback_changes_nothing_without_an_agreement_gate():
+    """With `min_agreement` unset a short vote is answered by the vote already; `fallback` must not take it away."""
+    agent = _vote_agent([_sql("count(*)"), _DECLINE, _sql("count(*)"), _sql("sum(n)")], 3)
+    agent.short_vote = "fallback"
+    ans = _answer(agent)
+    assert not ans.deferred and "COUNT" in ans.trace.target_sql.upper()
+    assert ans.agreement == 1.0 and len(agent.generator.calls) == 3
+
+
+class _Recording(FakeGenerator):
+    """Records the seed offset and temperature floor each writer call was sent under."""
+
+    def __init__(self, replies):
+        super().__init__(replies)
+        self.seeds, self.floors = [], []
+
+    def propose(self, packet, feedback=None, strategy=None):
+        from mnemiq.generate.generator import _TEMPERATURE_FLOOR
+        from mnemiq.llm.client import _SEED_OFFSET
+
+        self.seeds.append(_SEED_OFFSET.get())
+        self.floors.append(_TEMPERATURE_FLOOR.get())
+        return super().propose(packet, feedback=feedback, strategy=strategy)
+
+
+def _reasking(replies, candidates, **agent):
+    built = _gated([], candidates, "reask")
+    built.generator = _Recording(replies)
+    for name, value in agent.items():
+        setattr(built, name, value)
+    return built
+
+
+def test_a_candidate_the_model_declined_is_asked_once_more_and_can_make_the_vote_whole():
+    """Its strategy again, at its own seed past the first pass's (N + k) and at least the repeat floor, since at
+    temperature 0 the same prompt declines again; once it runs, the vote is whole and the gate reads it as such."""
+    agent = _reasking([_sql("count(*)"), _DECLINE, _sql("count(*)"), _sql("count(*)")], 3)
+    ans = _answer(agent)
+    assert not ans.deferred and ans.agreement == 1.0
+    assert ans.candidates_executed == 3
+    assert ans.candidate_fates == ("ran", "unanswerable", "ran", "reask:ran")
+    assert agent.generator.strategies == ["direct", "decompose", "skeleton", "decompose"]
+    assert agent.generator.seeds == [0, 1, 2, 3]
+    assert agent.generator.floors == [None, None, None, REPEAT_TEMPERATURE_FLOOR]
+
+
+def test_re_asks_never_repeat_a_seed():
+    agent = _reasking([_sql("count(*)"), _DECLINE, _sql("count(*)"), _DECLINE, _sql("count(*)"),
+                       _sql("count(*)"), _sql("count(*)")], 5)
+    ans = _answer(agent)
+    assert ans.candidate_fates[5:] == ("reask:ran", "reask:ran")
+    assert agent.generator.seeds == [0, 1, 2, 3, 4, 5, 6]
+    assert agent.generator.floors[5:] == [REPEAT_TEMPERATURE_FLOOR] * 2
+
+
+def test_a_refused_candidate_is_not_asked_again():
+    agent = _reasking([_sql("count(*)"), '{"sql": "SELECT missing AS n FROM claim", "reason": "ok"}',
+                       _sql("count(*)"), _sql("count(*)")], 3)
+    ans = _answer(agent)
+    assert ans.deferred and ans.reason_code is DeferralReason.DISAGREEMENT
+    assert len(agent.generator.calls) == 3 and len(ans.candidate_fates) == 3
+
+
+def test_a_re_ask_declined_again_leaves_the_vote_short_and_declined():
+    agent = _reasking([_sql("count(*)"), _DECLINE, _sql("count(*)"), _DECLINE], 3)
+    ans = _answer(agent)
+    assert ans.deferred and ans.reason_code is DeferralReason.DISAGREEMENT
+    assert ans.candidates_executed == 2
+    assert ans.candidate_fates == ("ran", "unanswerable", "ran", "reask:unanswerable")
+
+
+def test_a_vote_where_none_ran_re_asks_before_it_falls_back():
+    agent = _reasking([_DECLINE] * 3 + [_sql("count(*)")] * 3, 3)
+    ans = _answer(agent)
+    assert not ans.deferred and ans.candidates_executed == 3 and ans.agreement == 1.0
+    assert ans.candidate_fates == ("unanswerable",) * 3 + ("reask:ran",) * 3
+    fallback = _reasking([_DECLINE] * 6 + [_sql("sum(n)")], 3)
+    ans = _answer(fallback)
+    assert not ans.deferred and "SUM" in ans.trace.target_sql.upper(), "the single path answers once all declined"
+    assert ans.candidates_executed == 0 and len(fallback.generator.calls) == 7
+
+
+def test_an_expired_turn_asks_no_candidate_again():
+    agent = _reasking([_sql("count(*)"), _DECLINE, _sql("count(*)"), _sql("count(*)")], 3,
+                      budget=Budget(wall_clock_s=0.0))
+    ans = _answer(agent)
+    assert len(agent.generator.calls) == 3
+    assert ans.candidate_fates == ("ran", "unanswerable", "ran")
+    assert ans.deferred and ans.reason_code is DeferralReason.DISAGREEMENT
+
+
+def test_a_model_failure_in_a_re_ask_keeps_the_fates_so_far():
+    agent = _reasking([], 3)
+    agent.generator = _FailsOnCall([_sql("count(*)"), _DECLINE, _sql("count(*)")], 4)
+    ans = _answer(agent)
+    assert ans.failed and ans.model_error == "connect"
+    assert ans.candidates_executed == 2 and ans.candidate_fates == ("ran", "unanswerable", "ran")
+
+
+def test_decline_asks_no_candidate_again():
+    agent = _gated([_sql("count(*)"), _DECLINE, _sql("count(*)"), _sql("count(*)")], 3, "decline")
+    _answer(agent)
+    assert len(agent.generator.calls) == 3

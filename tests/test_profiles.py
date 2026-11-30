@@ -307,3 +307,20 @@ def test_repair_hints_is_refused_where_candidates_vote():
     it would score as "no effect"."""
     with pytest.raises(ValueError, match="deep sets repair_hints, which a mode with several candidates never uses"):
         modes_for(Settings(mode_settings={"deep": {"repair_hints": True}}))
+
+
+def test_short_vote_is_set_per_mode(tmp_path):
+    profiles, _ = _load(tmp_path, _one('[profiles.only.deep]\nshort_vote = "fallback"'))
+    modes = modes_for(profiles["only"].settings)
+    assert (modes["deep"].short_vote, modes["thinking"].short_vote) == ("fallback", "decline")
+
+
+@pytest.mark.parametrize("mode", ["instant", "thinking"])
+def test_short_vote_is_refused_on_a_mode_with_one_candidate(mode):
+    with pytest.raises(ValueError, match=f"{mode} sets short_vote, which only a mode with several candidates reads"):
+        modes_for(Settings(mode_settings={mode: {"short_vote": "reask"}}))
+
+
+def test_an_unknown_short_vote_is_refused():
+    with pytest.raises(ValueError, match="Input should be 'decline', 'fallback' or 'reask'"):
+        Settings(mode_settings={"deep": {"short_vote": "retry"}})

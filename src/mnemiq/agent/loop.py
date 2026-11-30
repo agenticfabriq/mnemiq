@@ -84,11 +84,18 @@ STRATEGIES = ("direct", "decompose", "skeleton")
 # The least temperature sent to a candidate whose strategy's prompt an earlier candidate already
 # sent, which only a mode set to more than len(STRATEGIES) candidates has (deep's fourth and fifth
 # of five): at a writer temperature of 0 it would return that candidate's SQL again, and the
-# agreement gate would count the copy. Every other candidate, every mode with one candidate, and
-# the fallback to the single path are sent the writer's temperature as set. 0.7 is the server
+# agreement gate would count the copy. A candidate asked again (`short_vote = "reask"`) is sent it
+# too, for the same reason. Every other candidate, every mode with one candidate, and the fallback
+# to the single path are sent the writer's temperature as set. 0.7 is the server
 # default that `writer_temperature`'s description names for Qwen2.5. Engine code, not a setting or
 # a mode field, so no profile version hashes it, as none hashes `seed_offset`.
 REPEAT_TEMPERATURE_FLOOR: float = 0.7
+
+# What deep mode does about a vote with fewer candidates run than written. "decline" leaves it to `min_agreement`, which
+# declines it, as the gate always has; "fallback" answers it from the single repairing path where the gate would decline
+# it; "reask" first asks each candidate the model declined to write once more, with or without a gate, then votes.
+# docs/settings.md, "Several candidates".
+SHORT_VOTES = ("decline", "fallback", "reask")
 
 
 @dataclass(frozen=True)
@@ -193,6 +200,8 @@ class AgentAnswer:
     # (the source rejected it while it ran); "source_unavailable" or "cancelled" (which end the vote); or the
     # planner's decline as its code, with the refusing check's code after a colon where refusals ended it
     # ("unanswerable" is the model declining to write one, "invalid_query:explain_failed" the database's plan check).
+    # Under `short_vote = "reask"` each candidate asked again follows, its fate after a "reask:" prefix, so a vote of N
+    # may record up to 2N.
     candidate_fates: tuple[str, ...] | None = None
     # The rows were verified and stand, and the prose call that should have put them into a sentence failed. Not
     # `failed`: the answer is the rows. Flagged so a prose model that is down never reads as prose switched off.
@@ -309,6 +318,7 @@ class Agent:
         empty_retries: int = 0,
         retry_answered_empties: bool = False,
         repair_hints: bool = False,
+        short_vote: str = "decline",
     ) -> None:
         self.generator = generator
         self.plan_attempts = plan_attempts
@@ -322,6 +332,14 @@ class Agent:
             raise ValueError(f"an agent with {candidates} candidates never repairs one from a refusal, so "
                              "repair_hints would change nothing; leave it out")
         self.repair_hints = repair_hints
+        if short_vote not in SHORT_VOTES:
+            raise ValueError(f"short_vote is {short_vote!r}; it is one of {', '.join(SHORT_VOTES)}")
+        if short_vote != "decline" and candidates <= 1:
+            # As `modes_for` refuses it: with one candidate there is no vote to come up short, so a profile setting
+            # it would score as "no effect".
+            raise ValueError(f"an agent with {candidates} candidate has no vote, so short_vote {short_vote!r} would "
+                             "change nothing; leave it out")
+        self.short_vote = short_vote
         # Defaults to the shipped limit, not to none: a construction site that forgets it still declines what no
         # stage would read alike (M147).
         self.max_question_chars = max_question_chars
@@ -690,6 +708,81 @@ class Agent:
         self.cache.put(key, to_ipc(result.table))
         return result.table
 
+    def _candidate(self, packet: ContextPacket, snapshot: Snapshot, grants: GrantSet, emit: Emit | None, *,
+                   index: int, strategy: str, seed: int, floor: float | None, held: dict, executed: list,
+                   fates: list, prefix: str = "") -> AgentAnswer | Deferred | None:
+        """One candidate of the vote: written with `strategy` at seed offset `seed` and temperature floor `floor`,
+        decided, and run. Its fate goes on `fates` after `prefix`, and it and its table on `executed` when it ran.
+        Returns the turn's
+        end when the source did not answer or cancelled the statement, the candidate's deferral when it found an
+        undefined term, and None otherwise."""
+        with (step(emit, Stage.CANDIDATE, index=index, of=self.candidates), seed_offset(seed),
+              temperature_floor(floor)):
+            outcome = plan_query(
+                packet,
+                snapshot,
+                grants,
+                StrategyGenerator(self.generator, strategy),
+                adapter=self.adapter,
+                dialect=self.dialect,
+                target=self.dialect,
+                max_attempts=1,
+                corrector=self.corrector,
+                values=self.values,
+                guard_undefined_terms=self.guard_undefined_terms,
+                guard_fanout=self.guard_fanout,
+            )
+            if getattr(outcome, "code", None) is DeferralReason.SOURCE_UNAVAILABLE:
+                fates.append(prefix + "source_unavailable")
+                # The source did not answer this candidate's proof, so it would not answer the
+                # next one's either: stop here, before another model call and before the
+                # single path's fallback, which would ask the same source again (Codex's
+                # review of #159). A failure, not a deferral (M6), and the turn fails even
+                # when earlier candidates ran: a reduced set is never an answer here -- under
+                # `min_agreement` it is DISAGREEMENT by rule, which would count the outage as
+                # a deferral after all.
+                return AgentAnswer(answer=outcome.reason, failed=True,
+                                   reason_code=outcome.code,
+                                   candidates_executed=len(executed), candidate_fates=tuple(fates),
+                                   narrowed=_narrowed_of(executed))
+            if not isinstance(outcome, Approved):
+                # M35: an UNDEFINED_TERM deferral is a finding about the QUESTION, not a
+                # failed attempt by this candidate, so it must not be dropped and outvoted.
+                #
+                # The asymmetry is the point. A candidate declaring "lifetime value" is
+                # evidence the question names an undefined term; the others NOT declaring it
+                # is not evidence against -- they simply did not say. Letting three silent
+                # candidates outvote two that spoke would restore the exact failure the guard
+                # exists for, and deep mode is where it would land, because deep mode is what
+                # a caller reaches for on the hard questions.
+                fates.append(prefix + _fate_of(outcome))
+                return outcome if getattr(outcome, "code", None) == DeferralReason.UNDEFINED_TERM else None
+            try:
+                table = self._execute(outcome, grants, packet)
+            except SourceUnavailableError as exc:
+                # The run-time half of the stop above (M188): the source did not answer this
+                # candidate's run, so it would not answer the next candidate's, and dropping it
+                # would ask every later candidate and then the single path.
+                logger.warning("the source did not answer while a query ran: %s", exc.full_text)
+                fates.append(prefix + "source_unavailable")
+                return AgentAnswer(answer=exc.message, failed=True,
+                                   reason_code=DeferralReason.SOURCE_UNAVAILABLE,
+                                   candidates_executed=len(executed), candidate_fates=tuple(fates),
+                                   narrowed=_narrowed_of(executed))
+            except QueryCancelledError as exc:
+                # A later candidate, or the single path's fallback, could write the stopped
+                # statement again: the turn ends on the cancel, as the single path does.
+                logger.warning("the source cancelled a query while it ran: %s", exc.full_text)
+                fates.append(prefix + "cancelled")
+                return AgentAnswer(answer=exc.message, failed=True,
+                                   reason_code=DeferralReason.EXECUTION_FAILED,
+                                   candidates_executed=len(executed), candidate_fates=tuple(fates),
+                                   narrowed=_narrowed_of(executed))
+        fates.append(prefix + ("ran" if table is not None else "failed"))
+        if table is not None:
+            executed.append((self._confirmed(outcome, table, snapshot, held), table))
+        return None
+
     def _answer_consistent(
         self,
         packet: ContextPacket,
@@ -716,73 +809,32 @@ class Agent:
             # temperature_floor at least REPEAT_TEMPERATURE_FLOOR, since at temperature 0 a seed
             # changes nothing. Every other candidate is sent the writer's temperature as set.
             floor = REPEAT_TEMPERATURE_FLOOR if i >= len(STRATEGIES) else None
-            with (step(emit, Stage.CANDIDATE, index=i + 1, of=self.candidates), seed_offset(i),
-                  temperature_floor(floor)):
-                outcome = plan_query(
-                    packet,
-                    snapshot,
-                    grants,
-                    StrategyGenerator(self.generator, STRATEGIES[i % len(STRATEGIES)]),
-                    adapter=self.adapter,
-                    dialect=self.dialect,
-                    target=self.dialect,
-                    max_attempts=1,
-                    corrector=self.corrector,
-                    values=self.values,
-                    guard_undefined_terms=self.guard_undefined_terms,
-                    guard_fanout=self.guard_fanout,
-                )
-                if getattr(outcome, "code", None) is DeferralReason.SOURCE_UNAVAILABLE:
-                    fates.append("source_unavailable")
-                    # The source did not answer this candidate's proof, so it would not answer the
-                    # next one's either: stop here, before another model call and before the
-                    # single path's fallback, which would ask the same source again (Codex's
-                    # review of #159). A failure, not a deferral (M6), and the turn fails even
-                    # when earlier candidates ran: a reduced set is never an answer here -- under
-                    # `min_agreement` it is DISAGREEMENT by rule, which would count the outage as
-                    # a deferral after all.
-                    return AgentAnswer(answer=outcome.reason, failed=True,
-                                       reason_code=outcome.code,
-                                       candidates_executed=len(executed), candidate_fates=tuple(fates),
-                                       narrowed=_narrowed_of(executed))
-                if not isinstance(outcome, Approved):
-                    # M35: an UNDEFINED_TERM deferral is a finding about the QUESTION, not a
-                    # failed attempt by this candidate, so it must not be dropped and outvoted.
-                    #
-                    # The asymmetry is the point. A candidate declaring "lifetime value" is
-                    # evidence the question names an undefined term; the others NOT declaring it
-                    # is not evidence against -- they simply did not say. Letting three silent
-                    # candidates outvote two that spoke would restore the exact failure the guard
-                    # exists for, and deep mode is where it would land, because deep mode is what
-                    # a caller reaches for on the hard questions.
-                    if getattr(outcome, "code", None) == DeferralReason.UNDEFINED_TERM:
-                        undefined = outcome
-                    fates.append(_fate_of(outcome))
-                    continue
-                try:
-                    table = self._execute(outcome, grants, packet)
-                except SourceUnavailableError as exc:
-                    # The run-time half of the stop above (M188): the source did not answer this
-                    # candidate's run, so it would not answer the next candidate's, and dropping it
-                    # would ask every later candidate and then the single path.
-                    logger.warning("the source did not answer while a query ran: %s", exc.full_text)
-                    fates.append("source_unavailable")
-                    return AgentAnswer(answer=exc.message, failed=True,
-                                       reason_code=DeferralReason.SOURCE_UNAVAILABLE,
-                                       candidates_executed=len(executed), candidate_fates=tuple(fates),
-                                       narrowed=_narrowed_of(executed))
-                except QueryCancelledError as exc:
-                    # A later candidate, or the single path's fallback, could write the stopped
-                    # statement again: the turn ends on the cancel, as the single path does.
-                    logger.warning("the source cancelled a query while it ran: %s", exc.full_text)
-                    fates.append("cancelled")
-                    return AgentAnswer(answer=exc.message, failed=True,
-                                       reason_code=DeferralReason.EXECUTION_FAILED,
-                                       candidates_executed=len(executed), candidate_fates=tuple(fates),
-                                       narrowed=_narrowed_of(executed))
-            fates.append("ran" if table is not None else "failed")
-            if table is not None:
-                executed.append((self._confirmed(outcome, table, snapshot, held), table))
+            ended = self._candidate(packet, snapshot, grants, emit, index=i + 1, strategy=STRATEGIES[i % len(STRATEGIES)],
+                                    seed=i, floor=floor, held=held, executed=executed, fates=fates)
+            if isinstance(ended, AgentAnswer):
+                return ended
+            if ended is not None:
+                undefined = ended
+
+        if undefined is None and self.short_vote == "reask":
+            # Each candidate the model declined to write is asked once more, after the first pass and before
+            # anything that reads it: its own strategy, a seed past every first-pass candidate's (N + k), and at
+            # least the repeat floor, since at temperature 0 the same prompt declines again. A candidate a check
+            # refused or the source failed is not asked again. A re-ask meets the source, a cancel or an undefined
+            # term as a first-pass candidate does, and none is asked once the turn's budget has run out. Not after
+            # an undefined term in the first pass: that finding settles the question.
+            declined = [i for i, fate in enumerate(fates) if fate == DeferralReason.UNANSWERABLE.value]
+            for k, i in enumerate(declined):
+                if deadline.expired:
+                    break
+                ended = self._candidate(packet, snapshot, grants, emit, index=i + 1,
+                                        strategy=STRATEGIES[i % len(STRATEGIES)], seed=self.candidates + k,
+                                        floor=REPEAT_TEMPERATURE_FLOOR, held=held, executed=executed, fates=fates,
+                                        prefix="reask:")
+                if isinstance(ended, AgentAnswer):
+                    return ended
+                if ended is not None:
+                    undefined = ended
 
         if undefined is not None:
             # Before the vote and before the fallback: one candidate that could not ground a term
@@ -802,6 +854,13 @@ class Agent:
             # the answer on the wire) must tell this, the least settled vote, from a mode that never voted.
             return replace(self._answer_single(packet, snapshot, grants, identity, deadline, emit),
                            candidates_executed=0, candidate_fates=tuple(fates))
+
+        if self.short_vote == "fallback" and self.min_agreement is not None and len(executed) < self.candidates:
+            # The gate below declines a vote some candidates did not run in; under `fallback` the single repairing
+            # path answers it instead, as it does when none ran. A vote every candidate ran in, however it splits, is
+            # still the gate's. Without a gate the vote answers a short vote already, and this changes nothing.
+            return replace(self._answer_single(packet, snapshot, grants, identity, deadline, emit),
+                           candidates_executed=len(executed), candidate_fates=tuple(fates))
 
         groups = cluster([table for _, table in executed])
         views = [

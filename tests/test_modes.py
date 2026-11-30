@@ -96,3 +96,26 @@ def test_an_agent_with_several_candidates_refuses_repair_hints_however_it_is_bui
     with pytest.raises(ValueError, match="repair_hints"):
         Agent(generator=gen, synthesizer=syn, adapter=ad, cache=cache, candidates=5, repair_hints=True)
     assert Agent(generator=gen, synthesizer=syn, adapter=ad, cache=cache, candidates=1, repair_hints=True).repair_hints
+
+
+def test_no_mode_changes_what_a_short_vote_does():
+    assert {m.short_vote for m in MODES.values()} == {"decline"}
+
+
+def test_the_agent_receives_its_modes_short_vote():
+    gen, syn, ad, cache, corr, vals, sel = (object() for _ in range(7))
+    for value in ("decline", "fallback", "reask"):
+        agent = build_agent(dataclasses.replace(MODES["deep"], short_vote=value), generator=gen, synthesizer=syn,
+                            adapter=ad, cache=cache, corrector=corr, values=vals, selector=sel)
+        assert agent.short_vote == value
+
+
+def test_an_agent_with_one_candidate_refuses_a_short_vote_setting_however_it_is_built():
+    """`modes_for` refuses it on a one-candidate mode, and so does the agent: with no vote nothing can come up short,
+    so a profile setting it would score as "no effect"."""
+    gen, syn, ad, cache = (object() for _ in range(4))
+    with pytest.raises(ValueError, match="short_vote"):
+        Agent(generator=gen, synthesizer=syn, adapter=ad, cache=cache, candidates=1, short_vote="fallback")
+    with pytest.raises(ValueError, match="short_vote"):
+        Agent(generator=gen, synthesizer=syn, adapter=ad, cache=cache, candidates=5, short_vote="retry")
+    assert Agent(generator=gen, synthesizer=syn, adapter=ad, cache=cache, candidates=1).short_vote == "decline"
