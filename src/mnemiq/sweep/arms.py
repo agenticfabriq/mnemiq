@@ -196,7 +196,7 @@ def grid_arms(cfg: SweepConfig, kept: Mapping[tuple[str, str], Mapping[str, Iter
 
 def check_arms(cfg: SweepConfig) -> list[Arm]:
     """For each model and mode, the start and then the engine's field defaults (`profile_id` `"defaults"`), whose
-    changes undo whatever the start profile set."""
+    changes undo whatever the start profile set. With `[search] check_defaults` false, the start alone."""
     arms: list[Arm] = []
     for model in cfg.models:
         start = start_settings(cfg, model)
@@ -205,7 +205,8 @@ def check_arms(cfg: SweepConfig) -> list[Arm]:
             undo = tuple(sorted(((name, value) for name, value in defaults.items()
                                  if _mode_of(name) in (None, mode) and value != start[name]), key=lambda c: c[0]))
             arms.append(_arm(model, mode, "check", {}))
-            arms.append(Arm(model, mode, "check", undo, (mode,), "defaults", "defaults"))
+            if cfg.search.check_defaults:
+                arms.append(Arm(model, mode, "check", undo, (mode,), "defaults", "defaults"))
     return arms
 
 

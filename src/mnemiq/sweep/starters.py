@@ -875,6 +875,9 @@ def _publish(cfg: SweepConfig, model: str, dataset: str, name: str | None,
     check has passed, and held through staging, its checks and both moves."""
     from mnemiq.sweep.propose import _finished, _keys_set  # the proposal reads this module
 
+    if not cfg.search.check_defaults:
+        raise SweepConfigError("[search] check_defaults = false ran no defaults arm, and a starter is published only "
+                               "from check mode's verdict over the engine's defaults")
     sweeps = [cfg] if search is None else [cfg, search]
     for each in sweeps:
         _keys_set(each, [model])
