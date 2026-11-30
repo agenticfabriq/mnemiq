@@ -848,7 +848,7 @@ def test_an_oracle_day_form_bounding_a_time_column_half_open_is_a_bound():
             assert all(t.startswith("2024-03-0") for t, _, _, _ in read), (sql, read)
 
 
-def test_the_qcell_shape_an_oracle_day_range_with_grounded_values_answers_an_empty_result():
+def test_an_oracle_day_range_with_grounded_values_answers_an_empty_result():
     """A week on a TIMESTAMP column and a value the index holds: an empty result is a real "none"."""
     sql = ("SELECT ID FROM CLAIM WHERE STATUS = 'open' AND TS >= TO_DATE('2024-03-03', 'YYYY-MM-DD') "
            "AND TS < TO_DATE('2024-03-10', 'YYYY-MM-DD')")
