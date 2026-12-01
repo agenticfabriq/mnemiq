@@ -142,4 +142,5 @@ def test_a_denied_column_behind_a_cte_shadow_is_refused():
         dialect="duckdb", writes_enabled=True,
         policy=AccessPolicy(denied=frozenset({("claim", "secret")}), policy_schema=schema))
     assert isinstance(verdict, Refusal), verdict
-    assert verdict.code == RefusalCode.UNAUTHORIZED_COLUMN
+    # The scopes of a CTE inside the SET cannot be read, so no column is bound: refused as that.
+    assert verdict.code == RefusalCode.UNMODELLED_SOURCE

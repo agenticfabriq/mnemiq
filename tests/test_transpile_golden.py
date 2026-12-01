@@ -10,6 +10,8 @@ import sqlglot
 from sqlglot import exp
 
 from mnemiq.sql.authz_guard import check_access
+from mnemiq.sql.policy import AccessPolicy
+from mnemiq.sql.scope import known_columns
 from mnemiq.sql.guard import check_shape
 from mnemiq.sql.verdict import Refusal
 
@@ -62,7 +64,9 @@ def test_the_authorization_guard_accepts_every_real_analytic_query(tpcds_queries
     for nr, query in tpcds_queries:
         ast = check_shape(query, dialect="duckdb")
         assert not isinstance(ast, Refusal), f"q{nr} failed the shape guard"
-        refusal = check_access(ast, visible)
+        # Decided as every shipped decider decides: under the schema listed in full, so a name
+        # a subquery's own tables lack binds to the enclosing table that has it.
+        refusal = check_access(ast, visible, columns=known_columns(visible, AccessPolicy(policy_schema=visible)))
         if refusal is not None:
             rejected.append((nr, refusal.code, refusal.subject))
     assert not rejected, f"the access guard rejected authorized analytics SQL: {rejected}"

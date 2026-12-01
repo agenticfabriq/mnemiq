@@ -57,11 +57,27 @@ def test_a_duckdb_keyword_not_in_the_reserved_category_still_quotes(table: str) 
 
 
 def test_a_plain_table_name_is_left_bare() -> None:
-    # Non-reserved names must NOT be quoted: a quoted bare alias folds differently on Oracle and
-    # Postgres, so over-quoting would change identity. Here it must stay `claim`, not `"claim"`.
-    governed = _governed_sql("claim", "amount > 0", {"claim": {"id", "amount"}}, "duckdb")
+    # Non-reserved names written bare must NOT be quoted: a quoted bare alias folds differently on
+    # Oracle and Postgres, so over-quoting would change identity. Here it must stay `claim`, not
+    # `"claim"`.
+    ast = sqlglot.parse_one("SELECT id FROM claim", read="duckdb")
+    out, _ = apply_row_and_mask(ast, AccessPolicy(row_filters={"claim": "amount > 0"}),
+                                {"claim": {"id", "amount"}}, dialect="duckdb")
+    governed = out.sql(dialect="duckdb")
     assert '"claim"' not in governed, governed
     assert "claim" in governed, governed
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "oracle"])
+def test_a_name_written_quoted_stays_quoted(dialect) -> None:
+    # The other direction of the same rule: unquoted, `"O"` is `o` on Postgres and `"o"` is `O` on
+    # Oracle, another name, so the alias a reference reads keeps the quoting it was written with.
+    alias = '"O"' if dialect == "postgres" else '"o"'
+    ast = sqlglot.parse_one(f"SELECT {alias}.id FROM claim {alias}", read=dialect)
+    out, _ = apply_row_and_mask(ast, AccessPolicy(row_filters={"claim": "amount > 0"}),
+                                {"claim": {"id", "amount"}}, dialect=dialect)
+    governed = out.sql(dialect=dialect)
+    assert governed.endswith(f") {alias}") or governed.endswith(f") AS {alias}"), governed
 
 
 def test_a_dotted_reserved_name_quotes_only_the_reserved_part() -> None:

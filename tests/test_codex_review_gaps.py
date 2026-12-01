@@ -230,12 +230,12 @@ def test_a_masked_column_is_still_masked_when_the_scopes_cannot_be_resolved(monk
     assert isinstance(v, Refusal) or "NULL AS secret" in v.plan_sql
 
 
-def test_an_unresolvable_statement_that_touches_nothing_sensitive_still_runs(monkeypatch):
-    """Fail-closed on the policy, not fail-closed on everything: an unresolvable statement is
-    not itself a reason to refuse."""
+def test_an_unresolvable_statement_is_refused_whatever_it_reads(monkeypatch):
+    """A statement whose scopes cannot be read has no column bound to a table, so none can be
+    checked: it is refused, whether or not it touches anything sensitive."""
     _break_scope(monkeypatch)
     v = plan("SELECT o.id FROM outer_t o", TWO, AccessPolicy(denied={("inner_t", "secret")}))
-    assert isinstance(v, Approved), v
+    assert isinstance(v, Refusal) and v.code is RefusalCode.UNMODELLED_SOURCE, v
 
 
 # --- what the floor keeps, and what it openly does not ---------------------------

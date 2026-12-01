@@ -344,10 +344,56 @@ def kept(tree: exp.Expression, text: str, target: str) -> str:
     return text
 
 
-def rendered(sql: str, read: str, write: str) -> str:
-    """`sql`'s round trip into the target dialect, sqlglot's `transpile` with the re-reading
-    between the parse and the render, so the statement run is the statement read; a construct
-    the target cannot render raises (`UNSUPPORTED_RAISES`), and so does a rendering that loses a
-    TRY_CAST (`kept`)."""
-    tree = as_duckdb_reads(sqlglot.parse_one(sql, read=read))
-    return kept(tree, tree.sql(dialect=write, **UNSUPPORTED_RAISES), write)
+def rendered_for(tree: exp.Expression, read: str, write: str) -> str:
+    """The decided tree rendered for the engine that runs it, `write`, by that engine's own printer alone:
+    never printed in another dialect first, whose printer writes a construct that dialect lacks in another
+    shape (QUALIFY and DISTINCT ON in a subquery, a SEMI join as an EXISTS), so that a name the deciders
+    bound in one place would be read in another. A construct `write` cannot render raises
+    (`UNSUPPORTED_RAISES`), and so does a rendering that loses a TRY_CAST (`kept`).
+
+    Read and run in one dialect, the statement is printed, read back and printed again by that dialect,
+    which writes its own constructs as it reads them (DuckDB reads a CROSS APPLY it prints as a LATERAL
+    join with no ON, and writes that back as a comma); sqlglot cannot read back a LIMIT straight after
+    GROUP BY ROLLUP, CUBE or GROUPING SETS, which the row cap puts there (M137), so there the statement is
+    read back without the cap and the cap put back. Read in another dialect, the tree is rendered once,
+    straight for `write`, each data type alone first read as `read` writes it (`_types_as_written`):
+    sqlglot reads some types loosely in one dialect and exactly in its own text (BigQuery's FLOAT is
+    64-bit; read as written it is DuckDB's DOUBLE, where the parse gives REAL)."""
+    if (read or "").lower() != (write or "").lower():
+        tree = _types_as_written(tree.copy(), read)
+        text = tree.sql(dialect=write, **UNSUPPORTED_RAISES)
+        try:
+            return kept(tree, text, write)
+        except sqlglot.errors.ParseError:
+            uncapped = tree.copy()
+            uncapped.set("limit", None)
+            kept(uncapped, uncapped.sql(dialect=write, **UNSUPPORTED_RAISES), write)
+            return text
+    try:
+        again = as_duckdb_reads(sqlglot.parse_one(tree.sql(dialect=write), read=write))
+    except sqlglot.errors.ParseError:
+        limit = tree.args.get("limit")
+        uncapped = tree.copy()
+        uncapped.set("limit", None)
+        again = as_duckdb_reads(sqlglot.parse_one(uncapped.sql(dialect=write), read=write))
+        kept(again, again.sql(dialect=write, **UNSUPPORTED_RAISES), write)
+        if limit is not None:
+            again.set("limit", limit.copy())
+        return again.sql(dialect=write, **UNSUPPORTED_RAISES)
+    return kept(again, again.sql(dialect=write, **UNSUPPORTED_RAISES), write)
+
+
+def _types_as_written(tree: exp.Expression, read: str) -> exp.Expression:
+    """`tree` with each data type replaced by the one `read` reads back from its own text for it, where
+    that text reads back at all; a type alone, so no statement is restructured."""
+    for node in list(tree.find_all(exp.DataType)):
+        if isinstance(node.parent, exp.DataType):
+            continue  # read with the type around it
+        try:
+            again = exp.DataType.build(node.sql(dialect=read), dialect=read)
+        except (sqlglot.errors.SqlglotError, ValueError):
+            continue
+        if node is tree:
+            return again
+        node.replace(again)
+    return tree

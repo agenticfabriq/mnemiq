@@ -166,3 +166,17 @@ def resolve_stored(name: str, dialect: str | None) -> str:
     as typed, which refuses `id` for a stored `ID` (the register's M170 remainder).
     """
     return resolve(name, quoted=False, dialect=dialect)
+
+
+_ENGINE_NAMES = {"postgres": "PostgreSQL", "postgresql": "PostgreSQL", "oracle": "Oracle", "duckdb": "DuckDB",
+                 "mysql": "MySQL", "sqlite": "SQLite", "bigquery": "BigQuery", "snowflake": "Snowflake",
+                 "tsql": "SQL Server", "redshift": "Redshift", "clickhouse": "ClickHouse", "trino": "Trino",
+                 "presto": "Presto", "databricks": "Databricks", "spark": "Spark"}
+
+
+def engine_name(engine: str | None) -> str:
+    """An engine's name as a refusal writes it (`PostgreSQL`, not `postgres`); another engine's with a capital."""
+    name = (engine or "").lower()
+    if not name:
+        return "this engine"
+    return _ENGINE_NAMES.get(name, name[:1].upper() + name[1:])

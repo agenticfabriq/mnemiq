@@ -61,6 +61,10 @@ def test_the_alias_binds_where_the_engine_reads_it_and_nowhere_else(engine, clau
     verdict = _decide(SHAPES[clause], engine)
     if clause in READS[engine]:
         assert isinstance(verdict, Approved), (engine, clause, verdict)
+    elif clause.startswith("qualify"):
+        # QUALIFY is DuckDB's alone: elsewhere it is refused as a construct the engine lacks, before
+        # any name in it is read.
+        assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.UNMODELLED_SOURCE, (engine, clause, verdict)
     else:
         assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.UNKNOWN_COLUMN, (engine, clause, verdict)
 

@@ -253,8 +253,6 @@ def test_the_write_decider_constructs_no_row_filter_of_its_own():
 # governed table from somewhere other than a FROM clause.
 _EVERY_READ_SHAPE = [
     ("subquery_in_set", "UPDATE scratch SET amount = (SELECT max(amount) FROM claim) WHERE id = 1"),
-    ("subquery_in_values",
-     "INSERT INTO scratch (id, amount) VALUES (1, (SELECT max(amount) FROM claim))"),
     ("correlated_exists", "UPDATE scratch SET amount = 0 "
                           "WHERE EXISTS (SELECT 1 FROM claim WHERE claim.id = scratch.id)"),
     ("union_source", "INSERT INTO scratch (id, amount) "
@@ -272,8 +270,6 @@ _EVERY_READ_SHAPE = [
                      "LATERAL (SELECT amount FROM claim WHERE claim.id = s.id) c"),
     ("scalar_in_where", "DELETE FROM scratch WHERE amount > (SELECT avg(amount) FROM claim)"),
     ("returning", "DELETE FROM scratch WHERE id = 1 RETURNING (SELECT max(amount) FROM claim)"),
-    ("on_conflict_do_update", "INSERT INTO scratch (id, amount) VALUES (1, 2) "
-                              "ON CONFLICT (id) DO UPDATE SET amount = (SELECT max(amount) FROM claim)"),
     ("window_function",
      "INSERT INTO scratch (id, amount) SELECT id, row_number() OVER (ORDER BY amount) FROM claim"),
     ("join", "INSERT INTO scratch (id, amount) SELECT c.id, c.amount FROM claim c "
@@ -290,6 +286,18 @@ def test_no_write_shape_reads_a_governed_table_unfiltered(label, sql):
     assert "region = 'west'" in verdict.plan_sql, (
         f"{label}: reads `claim` with no row filter -- {verdict.plan_sql}"
     )
+
+
+# A query inside a VALUES row or an ON CONFLICT clause is read in no scope, so no column of the
+# statement is bound to a table: refused, governed or not.
+@pytest.mark.parametrize("sql", [
+    "INSERT INTO scratch (id, amount) VALUES (1, (SELECT max(amount) FROM claim))",
+    "INSERT INTO scratch (id, amount) VALUES (1, 2) "
+    "ON CONFLICT (id) DO UPDATE SET amount = (SELECT max(amount) FROM claim)",
+])
+def test_a_write_reading_through_a_query_no_scope_holds_is_refused(sql):
+    verdict = _write(sql)
+    assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.UNMODELLED_SOURCE, verdict
 
 
 @pytest.mark.parametrize("existing_where", ["id = 1 OR id = 2", "id = 1 OR 1 = 1"])

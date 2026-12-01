@@ -32,7 +32,7 @@ from mnemiq.sql.qualify import expand_tables, object_key
 from mnemiq.sql.lineage import lineage_for
 from mnemiq.sql.scope import (base_tables, check_policy_target, fields_as_members, known_columns,
                               scope_resolved)
-from mnemiq.sql.reading import UNSUPPORTED_RAISES, as_duckdb_reads, kept, rendered, unprintable
+from mnemiq.sql.reading import rendered_for, unprintable
 from mnemiq.sql.rls import (apply_row_and_mask, as_written, check_filter_targets, unplaceable_policy,
                             with_filters_held)
 from mnemiq.sql.values_check import check_values, ground_values
@@ -43,40 +43,15 @@ from mnemiq.sql.verdict import Approved, Refusal, RefusalCode, Verdict
 logger = logging.getLogger(__name__)
 
 
-def _render_target(tree: exp.Expression, plan_sql: str, dialect: str, target: str,
-                   *, policys: bool = False) -> str | Refusal:
-    """`plan_sql` in the target's dialect, through the row-cap fallback where sqlglot needs it.
-    One path for the executed statement and the one a caller is shown (M51), so the two agree
-    whenever the policy changed nothing. A plan the target's generator cannot print is a refusal
-    (`unprintable`), the policy's where `policys`, since the statement as asked printed."""
+def _render_target(tree: exp.Expression, dialect: str, target: str, *, policys: bool = False) -> str | Refusal:
+    """The decided tree rendered for the target by its own printer alone (`rendered_for`): one path for the
+    executed statement and the one a caller is shown (M51), so the two agree whenever the policy changed nothing. A
+    tree the target's printer cannot render is a refusal (`unprintable`), the policy's where `policys`,
+    since the statement as asked rendered."""
     try:
-        try:
-            return rendered(plan_sql, dialect, target)
-        except sqlglot.errors.ParseError:
-            return _transpile_under_the_cap(tree, dialect, target)
+        return rendered_for(tree, dialect, target)
     except (ValueError, sqlglot.errors.SqlglotError) as exc:
         return unprintable(target, exc, policys=policys, tree=tree)
-
-
-def _transpile_under_the_cap(shaped: exp.Expression, dialect: str, target: str) -> str:
-    """The plan's round trip to the target with the row cap taken off, and the cap put back after.
-
-    sqlglot 30.12 cannot parse a LIMIT straight after `GROUP BY ROLLUP`, `CUBE`, `GROUPING SETS` or `WITH
-    ROLLUP`, and the cap is what puts one there, so re-reading the capped plan raised out of `decide` (M137).
-    The round trip itself is still wanted: it normalizes dialect types (BigQuery's FLOAT is 64-bit and re-reads
-    as DuckDB's DOUBLE, where the tree rendered straight to DuckDB says REAL and loses precision). So the plan is
-    re-read without its LIMIT, which sqlglot can parse, and the LIMIT goes back onto the re-read tree.
-    """
-    limit = shaped.args.get("limit")
-    uncapped = shaped.copy()
-    uncapped.set("limit", None)
-    reread = as_duckdb_reads(sqlglot.parse_one(uncapped.sql(dialect=dialect), read=dialect))
-    # The lost-TRY_CAST check re-reads the rendered text, so it runs on the uncapped render: the capped
-    # one is the text sqlglot cannot parse, which is why this fallback exists (the review gate on round 68).
-    kept(reread, reread.sql(dialect=target, **UNSUPPORTED_RAISES), target)
-    if limit is not None:
-        reread.set("limit", limit.copy())
-    return reread.sql(dialect=target, **UNSUPPORTED_RAISES)
 
 
 def _without_computed(locatable, computed_columns) -> tuple[tuple[str, str], ...] | None:
@@ -130,9 +105,11 @@ def decide(
     # M88: `visible` is the schema, and the shape check was guessing about the same names at
     # the same moment -- is a bare `claim_amount` the column or the whole row? Handing it the
     # map two lines before `check_access` gets it turns three findings' worth of fail-closed
-    # false refusals into a question with an answer.
+    # false refusals into a question with an answer. Every column a table holds, the policy's
+    # schema with the grant's (`known_columns`), not the grant's alone: a name two tables hold is
+    # the engine's ambiguity whether or not this caller may read both.
     shaped = check_shape(sql, dialect=dialect, max_rows=max_rows, executes_as=target,
-                         columns=visible)
+                         columns=known_columns(visible, policy))
     if isinstance(shaped, Refusal):
         return shaped
     # M165: `c.secret.status` reads a field of `secret`, and every check below reads columns, so
@@ -335,9 +312,10 @@ def decide(
     expand_tables(asked, registry or {})
 
     # The statement as asked first, then the governed plan: a rewrite the target cannot print where
-    # the statement prints is the policy's refusal, not the model's.
+    # the statement prints is the policy's refusal, not the model's. Each is rendered for the target
+    # from its tree; the plan in the dialect it was read in is what a caller is shown, never run.
     asked_plan = asked.sql(dialect=dialect)
-    asked_sql = _render_target(asked, asked_plan, dialect, target)
+    asked_sql = _render_target(asked, dialect, target)
     if isinstance(asked_sql, Refusal):
         return asked_sql
     # Each row filter printed as its operator wrote it, never from its parse (M222): held out of the
@@ -348,7 +326,7 @@ def decide(
         return unprintable(target, exc, policys=True, tree=shaped)
     plan_sql = held.sql(dialect=dialect)
     target_sql = (asked_sql if asked_plan == plan_sql
-                  else _render_target(held, plan_sql, dialect, target, policys=True))
+                  else _render_target(held, dialect, target, policys=True))
     if isinstance(target_sql, Refusal):
         return target_sql
     try:

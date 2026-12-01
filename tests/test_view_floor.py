@@ -342,3 +342,20 @@ def test_but_a_cte_named_after_a_filtered_table_still_refuses():
                    view("WITH customer AS (SELECT film_id AS a FROM film) SELECT a FROM customer"),
                    FILTERED)
     assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.UNGOVERNED_VIEW
+
+
+@pytest.mark.parametrize("body", [
+    # PostgreSQL's own text of a view joins in parentheses, one pair per join
+    "SELECT f.film_id AS a, g.title AS b FROM ((film f JOIN film g ON f.film_id = g.film_id) "
+    "JOIN film h ON h.film_id = f.film_id)",
+    "SELECT f.film_id AS a, g.title AS b FROM (((film f JOIN film g ON f.film_id = g.film_id) "
+    "JOIN film h ON h.film_id = f.film_id) JOIN film k ON k.film_id = f.film_id)",
+])
+def test_a_view_body_s_parenthesised_joins_are_read_for_their_tables(body):
+    """The floor lists the tables a body names and rewrites nothing, so a view whose joins its
+    source prints in parentheses is answered under a filter on a table it does not read, and refused
+    under one on a table it does."""
+    assert isinstance(plan("SELECT a FROM v", view(body), FILTERED), Approved)
+    reads_customer = body.replace("JOIN film h", "JOIN customer h").replace("h.film_id", "h.customer_id")
+    refused = plan("SELECT a FROM v", view(reads_customer), FILTERED)
+    assert isinstance(refused, Refusal) and refused.code is RefusalCode.UNGOVERNED_VIEW, refused

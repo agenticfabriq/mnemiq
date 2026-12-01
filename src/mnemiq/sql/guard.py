@@ -8,7 +8,7 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.tokens import TokenType
 
-from mnemiq.sql.identifiers import resolve_name
+from mnemiq.sql.identifiers import engine_name, resolve_identifier, resolve_name
 from mnemiq.sql.qualify import object_key
 from mnemiq.sql.reading import as_duckdb_reads, dotted_map_keys, unprintable
 from mnemiq.sql.verdict import Refusal, RefusalCode
@@ -98,12 +98,15 @@ def check_shape(
     unnamed = unnamed_read(ast, executes_as or dialect)
     if unnamed is not None:
         return unnamed
+    lacked = lacked_by_the_engine(ast, dialect, executes_as or dialect) or a_table_clause_not_literal(ast, dialect)
+    if lacked is not None:
+        return lacked
     misgrouped = misgrouped_set_chain(ast, executes_as or dialect)
     if misgrouped is not None:
         return misgrouped
     if _has_projection_star(ast, executes_as or dialect, columns) \
-            or _projects_a_row(ast, columns) \
-            or _uses_a_row_outside_the_projection(ast, columns):
+            or _projects_a_row(ast, columns, executes_as or dialect) \
+            or _uses_a_row_outside_the_projection(ast, columns, executes_as or dialect):
         return Refusal(
             code=RefusalCode.SELECT_STAR,
             message=(
@@ -128,7 +131,7 @@ def check_shape(
     # reference is one that grant checking can rule on.
     # Read before qualifying, which rebuilds columns without their source positions.
     null_order_written = _first_key_writes_null_order(ast, sql, dialect)
-    _qualify_schema_resolved(ast, columns)
+    _qualify_schema_resolved(ast, columns, executes_as or dialect)
     shaped = _with_limit(ast, max_rows, executes_as or dialect)
     if not isinstance(shaped, Refusal):
         shaped.meta["null_order_written"] = null_order_written
@@ -860,6 +863,109 @@ def unnamed_read(ast: exp.Expression, engine: str, write: bool = False) -> Refus
     return None
 
 
+# Each construct, the engines that have it, and how to write it elsewhere. Elsewhere a dialect's printer
+# writes it in another shape: QUALIFY and DISTINCT ON move the query into a subquery, CONNECT BY into a
+# recursive CTE, a SEMI or ANTI join's right side into an EXISTS. The statement checked is the statement
+# run, so each is refused where the dialect it is read in or the engine that runs it lacks it (an
+# allow-list: an engine not named has none of them).
+_NATIVE = (
+    ("QUALIFY", frozenset({"duckdb"}),
+     "compute the window in a subquery and filter on it in the outer query's WHERE"),
+    ("DISTINCT ON", frozenset({"duckdb", "postgres", "postgresql"}),
+     "number the rows with ROW_NUMBER() OVER (PARTITION BY ... ORDER BY ...) in a subquery and keep "
+     "row 1 in the outer query's WHERE"),
+    ("CONNECT BY", frozenset({"oracle"}), "write the hierarchy as a WITH RECURSIVE query"),
+    ("SEMI or ANTI join", frozenset({"duckdb"}),
+     "write it as WHERE EXISTS (SELECT 1 FROM ... WHERE ...) or WHERE NOT EXISTS (...)"),
+)
+
+
+def _uses(ast: exp.Expression, construct: str) -> bool:
+    if construct == "QUALIFY":
+        return ast.find(exp.Qualify) is not None
+    if construct == "DISTINCT ON":
+        return any(distinct.args.get("on") is not None for distinct in ast.find_all(exp.Distinct))
+    if construct == "CONNECT BY":
+        return ast.find(exp.Connect) is not None
+    return any((join.args.get("kind") or "").upper() in ("SEMI", "ANTI") for join in ast.find_all(exp.Join))
+
+
+def lacked_by_the_engine(ast: exp.Expression, *engines: str | None) -> Refusal | None:
+    """A construct one of `engines` does not have (`_NATIVE`), refused with how to write it there; and
+    on DuckDB, which has SEMI and ANTI joins, one written with a side (`LEFT SEMI`, `RIGHT ANTI`), which
+    is not DuckDB's syntax. The deciders ask it of the dialect the statement is read in and of the engine
+    that runs it: a construct either lacks is one that dialect's printer writes in another shape."""
+    for engine in dict.fromkeys(engines):
+        name = (engine or "").lower()
+        shown = engine_name(engine)
+        for construct, native, advice in _NATIVE:
+            if name not in native and _uses(ast, construct):
+                article = "A " if construct.startswith("SEMI") else ""
+                return Refusal(
+                    code=RefusalCode.UNMODELLED_SOURCE,
+                    message=f"{article}{construct} is not supported on {shown}; {advice}.",
+                    subject=construct,
+                )
+        if name == "duckdb" and any((join.args.get("kind") or "").upper() in ("SEMI", "ANTI")
+                                    and join.args.get("side") for join in ast.find_all(exp.Join)):
+            return Refusal(
+                code=RefusalCode.UNMODELLED_SOURCE,
+                message=("A LEFT or RIGHT SEMI or ANTI join is not supported on DuckDB; write it as SEMI JOIN "
+                         "or ANTI JOIN with the table to keep on the left, or as WHERE EXISTS / WHERE NOT EXISTS."),
+                subject="SEMI or ANTI join",
+            )
+    return None
+
+
+# The clauses written on a table reference whose values the engine evaluates, by sqlglot's argument
+# name, and on a query (`sample`, DuckDB's USING SAMPLE and Oracle's SAMPLE as sqlglot places them).
+_TABLE_CLAUSES = {"sample": "TABLESAMPLE or SAMPLE", "version": "AS OF", "system_time": "FOR SYSTEM_TIME",
+                  "when": "AT or BEFORE", "changes": "CHANGES", "rows_from": "ROWS FROM"}
+# What such a clause may hold: literals, a sign or parentheses around them, and the clause's own node;
+# a keyword only as a sample's method (`BERNOULLI`).
+_CLAUSE_LITERALS = (exp.Literal, exp.Neg, exp.Paren, exp.Null, exp.Boolean, exp.TableSample, exp.Version,
+                    exp.HistoricalData)
+
+
+def _a_clause_literal(node: exp.Expression) -> bool:
+    return isinstance(node, _CLAUSE_LITERALS) or (isinstance(node, exp.Var) and node.arg_key == "method"
+                                                  and isinstance(node.parent, exp.TableSample))
+
+
+def a_table_clause_not_literal(ast: exp.Expression, dialect: str | None = None) -> Refusal | None:
+    """A clause on a table reference -- TABLESAMPLE or SAMPLE and its seed, a time-travel AS OF or AT,
+    CHANGES, ROWS FROM -- that holds anything but literals, refused; and a PARTITION or SUBPARTITION
+    clause, whose partition name no grant or policy covers. Inside such a clause no source of the FROM
+    is seen (`scope._sight`): PostgreSQL reads a name there from the enclosing query (measured on 16),
+    and DuckDB and Oracle take only a constant, so a literal is all it is read for. The refusal quotes the
+    value as `dialect`, the statement's own, writes it."""
+    for node in ast.find_all(exp.Table, exp.Subquery, exp.Select):
+        if isinstance(node, exp.Table) and node.args.get("partition") is not None:
+            return Refusal(
+                code=RefusalCode.UNMODELLED_SOURCE,
+                message=(f"A PARTITION or SUBPARTITION clause on {node.name or 'a table'} is not supported: "
+                         "the partition it names is no column and no grant or policy covers it. Read the "
+                         "table without it, filtering its rows in WHERE."),
+                subject="PARTITION",
+            )
+        for key, label in _TABLE_CLAUSES.items():
+            value = node.args.get(key)
+            if not isinstance(value, (exp.Expression, list)):
+                continue
+            for part in (value if isinstance(value, list) else [value]):
+                other = next((inner for inner in part.walk() if not _a_clause_literal(inner)), None)
+                if other is not None:
+                    article = "An" if label[0] in "AEIOU" else "A"
+                    return Refusal(
+                        code=RefusalCode.UNMODELLED_SOURCE,
+                        message=(f"{article} {label} clause takes only literal values here, and "
+                                 f"`{other.sql(dialect=dialect)}` is not one. Write it with numbers or strings, "
+                                 "or leave the clause out."),
+                        subject=label,
+                    )
+    return None
+
+
 def _projection_is_read(node: exp.Expression, write: bool) -> bool:
     """Whether some check reads this star or bare COLUMNS: `COUNT(*)`; the projection of an
     EXISTS, unless an INTERSECT or EXCEPT on the way compares the values (`EXISTS (SELECT *
@@ -981,21 +1087,25 @@ def _is_star(projection: exp.Expression) -> bool:
 
 
 def _names_a_source(select: exp.Select, projection: exp.Expression,
-                    columns: dict[str, set[str]] | None = None) -> exp.Expression | None:
+                    columns: dict[str, set[str]] | None = None,
+                    dialect: str | None = None) -> exp.Expression | None:
     """The SOURCE this projection references as a whole row, or None if it references none.
 
     Keyed on naming a SOURCE, which is what separates it from the legitimate use -- `UNNEST(tags)`
     over a list column names a COLUMN, expands ROWS, and returns one column. And on the reference
     being BARE, since a qualified one names a column even where the column shares its table's name.
     The source name is folded because DuckDB folds: `SELECT CLAIM FROM claim` returns the struct.
+    Folded, two sources can answer to one name (`"O"` and `o`), and then the base table among them
+    is the answer, the stricter reading (`_stricter`).
     """
-    sources = {name.lower(): source for name, source in _sources(select).items()}
+    entries = _from_entries(select)
     for column in projection.find_all(exp.Column):
         if column.table:
             continue  # qualified: it names a column
-        source = _binds_to_a_row(column, columns)
-        if source is not None and column.name.lower() in sources:
-            return sources[column.name.lower()]
+        source = _binds_to_a_row(column, columns, dialect)
+        named = _folded_matches(entries, column.name)
+        if source is not None and named:
+            return _stricter(named)
     return None
 
 
@@ -1036,7 +1146,7 @@ def _every_bare_reference_is_aggregated(select: exp.Select, projection: exp.Expr
     declines to walk is one whose inner star nobody examines; there, anything short of certainty is
     a reason to keep walking.
     """
-    sources = {name.lower() for name in _sources(select)}
+    sources = {entry.alias_or_name.lower() for entry in _from_entries(select)}
     bare = [
         column for column in projection.find_all(exp.Column)
         if not column.table and column.name.lower() in sources
@@ -1061,7 +1171,8 @@ def _past_distinct(node: exp.Expression | None) -> exp.Expression | None:
 
 
 def _projects_a_row(ast: exp.Expression,
-                    columns: dict[str, set[str]] | None = None) -> bool:
+                    columns: dict[str, set[str]] | None = None,
+                    dialect: str | None = None) -> bool:
     """Is a whole ROW projected as a value, anywhere in the statement?
 
     A third spelling of the same expansion, containing no star at all. DuckDB resolves a bare
@@ -1090,7 +1201,7 @@ def _projects_a_row(ast: exp.Expression,
     """
     for select in ast.find_all(exp.Select):
         for projection in select.expressions:
-            source = _names_a_source(select, projection, columns)
+            source = _names_a_source(select, projection, columns, dialect)
             if source is None or isinstance(source, exp.Subquery):
                 continue
             if _every_bare_reference_is_aggregated(select, projection,
@@ -1103,7 +1214,8 @@ def _projects_a_row(ast: exp.Expression,
 
 
 def _resolve_bare(column: exp.Column,
-                  columns: dict[str, set[str]] | None) -> tuple[str, exp.Expression | None]:
+                  columns: dict[str, set[str]] | None,
+                  dialect: str | None = None) -> tuple[str, exp.Expression | None]:
     """What a bare name binds to: ``("column", source | None)``, ``("row", source)`` or ``("", None)``.
 
     **One resolver, two callers.** `_binds_to_a_row` asks whether to refuse and `_schema_qualifier`
@@ -1123,6 +1235,13 @@ def _resolve_bare(column: exp.Column,
       snapshot claims -- both answer "row", which refuses. Leaving an ambiguous one bare put the
       M90 leak back verbatim: measured, a snapshot claiming the name on two tables that do not have
       it returned the whole struct with a denied column in it.
+
+    Every source of the scope counts, each once: two that fold to one name (`other "id" JOIN claim
+    ID`) are two holders, not one, and a bare name both hold is the engine's ambiguity, refused
+    here as a row, never qualified with one of them. And the qualifier written must name the holder
+    alone as the engine reads names (`_entry_name`): where another source goes by the holder's name
+    too (`"SECRET"` beside `secret` on DuckDB, which folds quoted names), the qualified reference
+    would be ambiguous where the bare one was not, so it is refused rather than rewritten.
     """
     lookup = (
         {key.lower(): {name.lower() for name in names} for key, names in columns.items()}
@@ -1136,22 +1255,26 @@ def _resolve_bare(column: exp.Column,
     scope = column.parent
     while scope is not None:
         if isinstance(scope, exp.Select):
-            sources = {key.lower(): source for key, source in _sources(scope).items()}
+            entries = _from_entries(scope)
             holders = [
-                source for source in sources.values()
+                source for source in entries
                 if isinstance(source, exp.Table)
                 and source.name.lower() not in cte_names
                 and name in lookup.get(object_key(source).lower(), frozenset())
             ]
-            if name in sources:
-                return ("column", holders[0]) if len(holders) == 1 else ("row", sources[name])
+            named = _folded_matches(entries, column.name)
+            if named:
+                if len(holders) == 1 and _named_once(holders[0], entries, dialect):
+                    return "column", holders[0]
+                return "row", _stricter(named)
             if holders:
                 return "column", None  # an ordinary column; no collision to arbitrate
         scope = scope.parent
     return "", None
 
 
-def _schema_qualifier(column: exp.Column, columns: dict[str, set[str]] | None) -> str | None:
+def _schema_qualifier(column: exp.Column, columns: dict[str, set[str]] | None,
+                      dialect: str | None = None) -> str | None:
     """The source to qualify this bare name with, when the SCHEMA is what resolved it to a column.
 
     **Register M90.** Letting the schema decide "column or row" (M88) put a stale snapshot in the
@@ -1180,7 +1303,7 @@ def _schema_qualifier(column: exp.Column, columns: dict[str, set[str]] | None) -
     """
     if column.table:
         return None
-    kind, source = _resolve_bare(column, columns)
+    kind, source = _resolve_bare(column, columns, dialect)
     return _qualifier_of(source) if kind == "column" and source is not None else None
 
 
@@ -1191,7 +1314,8 @@ def _qualifier_of(source: exp.Table) -> str:
     return identifier.sql(dialect="duckdb") if isinstance(identifier, exp.Identifier) else str(identifier)
 
 
-def _qualify_schema_resolved(ast: exp.Expression, columns: dict[str, set[str]] | None) -> None:
+def _qualify_schema_resolved(ast: exp.Expression, columns: dict[str, set[str]] | None,
+                             dialect: str | None = None) -> None:
     """Qualify the bare PROJECTION names the schema resolved to a column, in place.
 
     **Projections only, and the narrowing is the finding.** Four versions of an exemption for
@@ -1215,29 +1339,31 @@ def _qualify_schema_resolved(ast: exp.Expression, columns: dict[str, set[str]] |
     """
     for select in ast.find_all(exp.Select):
         for projection in select.expressions:
-            _qualify_in(projection, columns)
+            _qualify_in(projection, columns, dialect)
 
 
-def _qualify_in(node: exp.Expression, columns: dict[str, set[str]] | None) -> None:
+def _qualify_in(node: exp.Expression, columns: dict[str, set[str]] | None,
+                dialect: str | None = None) -> None:
     for column in node.find_all(exp.Column):
-        qualifier = _schema_qualifier(column, columns)
+        qualifier = _schema_qualifier(column, columns, dialect)
         if qualifier:
             # Parsed rather than constructed, so a quoted qualifier stays quoted.
             column.set("table", sqlglot.parse_one(qualifier, read="duckdb", into=exp.Identifier))
 
 def _binds_to_a_row(column: exp.Column,
-                    columns: dict[str, set[str]] | None) -> exp.Expression | None:
+                    columns: dict[str, set[str]] | None,
+                    dialect: str | None = None) -> exp.Expression | None:
     """The source this bare name binds to as a WHOLE ROW, or None if it is a column.
 
     The refusing half of `_resolve_bare`, which carries the scope rules and the measurements
     behind them.
     """
-    kind, source = _resolve_bare(column, columns)
+    kind, source = _resolve_bare(column, columns, dialect)
     return source if kind == "row" else None
 
 
 def _uses_a_row_outside_the_projection(
-    ast: exp.Expression, columns: dict[str, set[str]] | None = None
+    ast: exp.Expression, columns: dict[str, set[str]] | None = None, dialect: str | None = None
 ) -> bool:
     """Is a whole-row reference used anywhere but the projection?
 
@@ -1271,7 +1397,7 @@ def _uses_a_row_outside_the_projection(
             # row and then a second function WHICH row is how two answers to one question get
             # into a file; this returns the source it bound to, or None for a column, a list-typed
             # name like `tags[1]`, or a name that resolves nowhere.
-            source = _binds_to_a_row(column, columns)
+            source = _binds_to_a_row(column, columns, dialect)
             if source is None:
                 continue
             # A DERIVED TABLE is bounded by its own projection, and the star walk decides whether
@@ -1280,7 +1406,15 @@ def _uses_a_row_outside_the_projection(
             # explicit and legitimate. A CTE reference is an `exp.Table` and gets no exemption, for
             # the reason `_projects_a_row` already gives: resolving CTE scopes a second way here is
             # a worse price than refusing a rarely-written shape.
+            #
+            # So a derived table's row is read through its projection here too, wherever it is
+            # used: in a WHERE, an ON, an ORDER BY, a CAST or a comparison, `(SELECT * FROM claim)
+            # note` is every column of claim, refused as the star in it is; a projection of named
+            # columns is checked column by column in its own scope. A CTE it reads is taken for a
+            # base table here, which refuses more, never less.
             if isinstance(source, exp.Subquery):
+                if _star_reaches_base(source.this, {}, {}, columns, frozenset(), dialect):
+                    return True
                 continue
             # M84: `sum` of a struct is a type error, so nothing escapes either way; M85: a
             # `DISTINCT` between the column and the aggregate changes neither. This is the
@@ -1302,17 +1436,77 @@ def _in_projection(column: exp.Expression, select: exp.Select) -> bool:
     return False
 
 
-def _sources(select: exp.Select) -> dict[str, exp.Expression]:
-    """Everything the SELECT reads from, keyed by the name a star could be qualified with."""
+def _from_entries(select: exp.Select) -> list[exp.Expression]:
+    """Every source the SELECT reads from, in FROM order, each once: a list, never a map keyed by
+    name, since two sources can be written alike and a map keeps one of them.
+
+    A parenthesised join is read as every table of it, at any depth (`_group_items`), as each
+    engine reads `SELECT *` over one: every item's columns (measured on PostgreSQL 16, DuckDB 1.5
+    and Oracle Free 23)."""
     found: list[exp.Expression] = []
     # sqlglot spells this arg "from" in older versions and "from_" from v30 on. Reading the
     # wrong key silently yields no sources -- which would make every star look safe.
     from_ = select.args.get("from") or select.args.get("from_")
     if from_ is not None:
-        found.append(from_.this)
+        found.extend(_group_items(from_.this))
     for join in select.args.get("joins") or []:
-        found.append(join.this)
-    return {source.alias_or_name: source for source in found}
+        found.extend(_group_items(join.this))
+    return found
+
+
+def _group_items(node: exp.Expression) -> list[exp.Expression]:
+    """The FROM items `node` stands for. sqlglot reads a parenthesised join, `((SELECT ...) o JOIN
+    r ON ...)`, as a subquery with no alias around its first item, `o`, which carries the join's
+    other items as its own `joins`; a join nested in one nests the same way. So parentheses with
+    no alias around anything but a query are read through, and an item's own joins are items too.
+    An aliased join (`(...) g`) is one item, `g`, whose columns are every item's (`_a_group`)."""
+    if (isinstance(node, exp.Subquery) and not node.alias
+            and not isinstance(node.this, (exp.Select, exp.SetOperation))):
+        found = _group_items(node.this)
+    else:
+        found = [node]
+    for join in node.args.get("joins") or ():
+        found.extend(_group_items(join.this))
+    return found
+
+
+def _a_group(node: exp.Expression) -> bool:
+    """Whether `node`, read for its columns, is FROM items rather than a query: a join (an item
+    carrying joins, where a SELECT's own joins are its FROM's), a table, or parentheses around
+    either."""
+    if isinstance(node, (exp.Select, exp.SetOperation)):
+        return False
+    return bool(node.args.get("joins")) or isinstance(node, exp.Table) or (
+        isinstance(node, exp.Subquery) and not node.alias
+        and not isinstance(node.this, (exp.Select, exp.SetOperation)))
+
+
+def _entry_name(entry: exp.Expression, dialect: str | None) -> str | None:
+    """The name a FROM item is read by, as the engine resolves it (`identifiers`): its alias as
+    written, quoted or not, else a table's own name; None for an item with neither. On PostgreSQL
+    `"O"` and `o` are two names, on Oracle `"o"` and `O`, and on DuckDB each pair is one."""
+    alias = entry.args.get("alias")
+    if alias is not None and alias.this is not None:
+        return resolve_identifier(alias, dialect)
+    return resolve_identifier(entry.this, dialect) if isinstance(entry, exp.Table) else None
+
+
+def _named_once(entry: exp.Expression, entries: list[exp.Expression], dialect: str | None) -> bool:
+    """Whether no other source of `entries` goes by `entry`'s name, so a qualifier naming it reads it."""
+    name = _entry_name(entry, dialect)
+    return name is not None and sum(_entry_name(other, dialect) == name for other in entries) == 1
+
+
+def _folded_matches(entries: list[exp.Expression], name: str) -> list[exp.Expression]:
+    """The sources a bare `name` may stand for as a whole row, every letter folded: the wider
+    reading, which only ever finds more rows to refuse."""
+    return [entry for entry in entries if entry.alias_or_name and entry.alias_or_name.lower() == name.lower()]
+
+
+def _stricter(named: list[exp.Expression]) -> exp.Expression:
+    """Of several sources one name may stand for, a base table's, whose row nothing bounds, before
+    a derived table's."""
+    return next((entry for entry in named if not isinstance(entry, exp.Subquery)), named[0])
 
 
 # A CTE name resolves to its body AND to the scope that body was written in -- never to the
@@ -1436,6 +1630,13 @@ def _star_reaches_base(node: exp.Expression, ctes: Scope, memo: dict[int, bool],
     if id(node) in memo:
         return memo[id(node)]
 
+    if _a_group(node):
+        # FROM items rather than a query, a join or a table read for its columns (an aliased
+        # parenthesised join, `(...) g`): every item's, each read as a FROM item is.
+        answer = any(_source_reaches_base(item, ctes, memo, columns, stack, dialect)
+                     for item in _group_items(node))
+        memo[id(node)] = answer
+        return answer
     selects = _output_selects(node)
     answer = True  # cannot be read -> cannot be vouched for
     if selects:
@@ -1479,34 +1680,44 @@ def _expands_a_base_table(select: exp.Select, star: exp.Expression, ctes: Scope,
     `SELECT * FROM (SELECT * FROM claim) t` came back with the same values, masks and denials
     alike passing through untouched because neither `check_cls` nor `referenced_masked` sees an
     `exp.Column` for a star.
+
+    A qualifier binds the source the engine reads it as (`_entry_name`): a quoted alias as
+    written, an unquoted one folded as the engine folds it, so on PostgreSQL `O.*` over `(SELECT
+    ...) "O" JOIN claim o` expands claim. Where two sources go by its name the engine refuses the
+    star as ambiguous (DuckDB, Oracle; PostgreSQL refuses the statement), and so does this. A
+    qualifier naming no source is read over every source, as a star with none.
     """
-    sources = _sources(select)
-    if not sources:
+    entries = _from_entries(select)
+    if not entries:
         return True  # a star over sources we cannot see is not a star we can vouch for
 
-    qualifier = star.table if isinstance(star, exp.Column) else None
-    candidates = (
-        [sources[qualifier]] if qualifier and qualifier in sources else list(sources.values())
-    )
+    table = star.args.get("table") if isinstance(star, exp.Column) else None
+    qualifier = resolve_identifier(table, dialect) if table is not None else None
+    named = [entry for entry in entries if qualifier is not None and _entry_name(entry, dialect) == qualifier]
+    if len(named) > 1 or (qualifier is not None and not named):
+        return True  # two sources go by the qualifier, or none of this FROM does: refused
+    return any(_source_reaches_base(source, ctes, memo, columns, stack, dialect)
+               for source in named or entries)
 
-    for source in candidates:
-        if isinstance(source, exp.Subquery):
-            if _star_reaches_base(source.this, ctes, memo, columns, stack, dialect):
-                return True
-            continue  # derived table whose projection really is explicit
-        # A CTE reference is always a BARE name. Matching on `source.name` alone let a
-        # schema-qualified base table be vouched for by an unrelated CTE that merely shares it:
-        # `WITH claim AS (SELECT id FROM policy) SELECT * FROM main.claim` resolves to the CTE
-        # here and to the base table in the database, which returned every column of `claim`.
-        if isinstance(source, exp.Table) and not source.db and not source.catalog \
-                and resolve_name(source, dialect) in ctes:
-            body, body_scope = ctes[resolve_name(source, dialect)]
-            # `body_scope`, not `ctes`: the body is interpreted where it was written
-            if _star_reaches_base(body, body_scope, memo, columns, stack, dialect):
-                return True
-            continue  # a CTE: same
-        return True
-    return False
+
+def _source_reaches_base(source: exp.Expression, ctes: Scope, memo: dict[int, bool],
+                         columns: dict[str, set[str]] | None,
+                         stack: frozenset[int], dialect: str) -> bool:
+    """Whether a FROM item's columns reach a base table's unbounded set: a derived table's and a
+    CTE's by their own projection, anything else's always."""
+    if isinstance(source, exp.Subquery):
+        # a derived table whose projection really is explicit answers False
+        return _star_reaches_base(source.this, ctes, memo, columns, stack, dialect)
+    # A CTE reference is always a BARE name. Matching on `source.name` alone let a
+    # schema-qualified base table be vouched for by an unrelated CTE that merely shares it:
+    # `WITH claim AS (SELECT id FROM policy) SELECT * FROM main.claim` resolves to the CTE
+    # here and to the base table in the database, which returned every column of `claim`.
+    if isinstance(source, exp.Table) and not source.db and not source.catalog \
+            and resolve_name(source, dialect) in ctes:
+        body, body_scope = ctes[resolve_name(source, dialect)]
+        # `body_scope`, not `ctes`: the body is interpreted where it was written
+        return _star_reaches_base(body, body_scope, memo, columns, stack, dialect)
+    return True
 
 
 def _skipped_row_source(select: exp.Select, projection: exp.Expression,
@@ -1524,12 +1735,12 @@ def _skipped_row_source(select: exp.Select, projection: exp.Expression,
     derived table unwalked -- the shape one addend over from the one this exemption is pinned not
     to open.
     """
-    sources = {name.lower(): source for name, source in _sources(select).items()}
+    entries = _from_entries(select)
     named = [
-        sources[column.name.lower()]
+        entry
         for column in projection.find_all(exp.Column)
-        if not column.table and _binds_to_a_row(column, columns) is not None
-        and column.name.lower() in sources
+        if not column.table and _binds_to_a_row(column, columns, dialect) is not None
+        for entry in _folded_matches(entries, column.name)
     ]
     if not named:
         return None

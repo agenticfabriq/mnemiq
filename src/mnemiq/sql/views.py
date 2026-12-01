@@ -38,6 +38,32 @@ def body_of(view: ViewDefinition) -> exp.Expression | None:
     return parsed if isinstance(parsed, exp.Query) else None
 
 
+# The parenthesised joins a statement may not use, named so the refusal can say what to write instead.
+JOIN_STARTING_WITH_A_TABLE = "parenthesised join that starts with a table"
+ALIASED_JOIN = "parenthesised join with an alias of its own"
+
+
+def unsupported_join(statement: exp.Expression) -> str | None:
+    """A parenthesised join a statement may not use, or None. Asked of the statement a caller
+    sends, never of a stored view's body, whose tables the view check only lists.
+
+    One that starts with a table, `(claim r JOIN other o ON ...)` in parentheses of any depth (an
+    UPDATE's own target joins are no parentheses, and the write path decides them): the row and
+    mask rewrite replaces that table, and the join's other items go with it, so it is refused rather
+    than rewritten without its joins (PostgreSQL, DuckDB and Oracle accept it, measured). And one
+    with an alias of its own, `((SELECT ...) o JOIN t ON ...) g`, which PostgreSQL and DuckDB read as
+    one source holding every table's columns (Oracle refuses the alias, measured on 23): this engine
+    does not read a name through `g` table by table. Without the parentheses, or the alias, every
+    table of the join is read."""
+    for table in statement.find_all(exp.Table):
+        if table.args.get("joins") and isinstance(table.parent, exp.Subquery):
+            return JOIN_STARTING_WITH_A_TABLE
+    for subquery in statement.find_all(exp.Subquery):
+        if subquery.alias and isinstance(subquery.this, exp.Query) and _a_join(subquery.this):
+            return ALIASED_JOIN
+    return None
+
+
 def unrecognised_source(body: exp.Expression) -> str | None:
     """The name of a source shape this engine does not model, or None if all are plain.
 
@@ -96,6 +122,16 @@ def unrecognised_source(body: exp.Expression) -> str | None:
             continue
         return type(source).__name__
     return None
+
+
+def _a_join(node: exp.Expression) -> bool:
+    """Whether `node` is a parenthesised join: sqlglot reads one as its first item carrying the
+    others as `joins`, inside any parentheses with no alias. A query's own joins are its FROM's."""
+    if isinstance(node, (exp.Select, exp.SetOperation)):
+        return False
+    if node.args.get("joins"):
+        return True
+    return isinstance(node, exp.Subquery) and not node.alias and _a_join(node.this)
 
 
 def spellings(names: set[str], fold=str.lower) -> set[str]:

@@ -67,7 +67,7 @@ def test_transpiling_targets_the_source_dialect():
 def test_a_capped_rollup_reaches_the_target_dialect_instead_of_crashing():
     # M137: sqlglot parses `GROUP BY ... WITH ROLLUP` and the row cap appends `LIMIT 1000`, but sqlglot cannot
     # parse its own `... WITH ROLLUP LIMIT 1000` back, so re-reading the capped plan raised out of `decide`.
-    # The plan is re-read without its cap and the cap put back (`_transpile_under_the_cap`).
+    # The rendering is read back without its cap and the cap put back (`reading.rendered_for`).
     verdict = decide(
         "SELECT claim_identifier, COUNT(claim_open_date) AS n FROM claim GROUP BY claim_identifier WITH ROLLUP",
         VISIBLE, target="mysql",
@@ -77,10 +77,10 @@ def test_a_capped_rollup_reaches_the_target_dialect_instead_of_crashing():
 
 
 def test_a_parseable_plan_still_reaches_the_target_through_the_dialect_round_trip():
-    # The round trip normalizes dialect types: BigQuery's FLOAT is 64-bit, and the plan text re-read as BigQuery
-    # becomes DuckDB's DOUBLE. Rendering the tree straight to DuckDB gives REAL, which loses precision at
-    # 16777217 and still passes EXPLAIN. So the target is never rendered straight from the tree, not even in
-    # M137's fallback, which re-reads the plan without its cap instead.
+    # A data type is read as the reading dialect writes it: BigQuery's FLOAT is 64-bit, and its text read as
+    # BigQuery is DuckDB's DOUBLE. The parse alone gives REAL, which loses precision at 16777217 and still passes
+    # EXPLAIN. So each data type is read back from the reading dialect's text before the statement is rendered
+    # for the target (`reading.rendered_for`), in M137's fallback too.
     verdict = decide("SELECT CAST(a AS FLOAT) AS x FROM t", {"t": {"a"}}, dialect="bigquery", target="duckdb")
     assert isinstance(verdict, Approved)
     assert "CAST(a AS DOUBLE)" in verdict.target_sql
@@ -88,8 +88,8 @@ def test_a_parseable_plan_still_reaches_the_target_through_the_dialect_round_tri
 
 def test_a_capped_grouping_set_keeps_the_dialect_round_trip_and_its_precision():
     # sqlglot 30.12 cannot parse a LIMIT straight after ROLLUP, CUBE or GROUPING SETS, and the cap puts it there.
-    # Rendering that plan straight from the tree skips the round trip's type normalization: BigQuery's 64-bit
-    # FLOAT becomes DuckDB's REAL, and 16777217 comes back as 16777216 after EXPLAIN has passed.
+    # The rendering keeps the data types as the reading dialect writes them there too: BigQuery's 64-bit FLOAT
+    # as DuckDB's REAL would bring 16777217 back as 16777216 after EXPLAIN has passed.
     import duckdb
 
     verdict = decide(
