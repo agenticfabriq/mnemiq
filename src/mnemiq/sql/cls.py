@@ -36,10 +36,10 @@ def check_cls(ast: exp.Expression, policy: AccessPolicy,
     # resolve columns against every base table the query references (not just visible ones)
     tables = base_tables(ast, dialect)
     referenced = {object_key(t) for t in tables}
+    named: set[int] = set()  # columns bound to a CTE's or derived table's own named projection
     resolved = column_tables(ast, dialect,
-                             columns if columns is not None else known_columns(None, policy))
-    local = {cte.alias_or_name for cte in ast.find_all(exp.CTE)}
-    aliased = local | {s.alias_or_name for s in ast.find_all(exp.Subquery) if s.alias_or_name}
+                             columns if columns is not None else known_columns(None, policy),
+                             named=named)
 
     # A JOIN KEY is not an `exp.Column`, and it reads the column all the same. Measured with
     # `denied={("claim","ssn")}`: `ON c.ssn = p.ssn` was refused and both `USING (ssn)` and
@@ -86,7 +86,7 @@ def check_cls(ast: exp.Expression, policy: AccessPolicy,
                         )
 
     for column in ast.find_all(exp.Column):
-        cands = candidate_tables(column, resolved, referenced, aliased)
+        cands = candidate_tables(column, resolved, referenced, named)
         name = column.name
         if any(policy.denies(t, name) for t in cands):
             return Refusal(

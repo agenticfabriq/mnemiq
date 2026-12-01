@@ -16,8 +16,8 @@ from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.qualify import expand_tables, names_one_object, object_key
 from mnemiq.sql.reading import as_duckdb_reads, dotted_map_keys, is_lambda_parameter, map_struct
 from mnemiq.sql.reserved_words import bare_table_reserved, reserved
-from mnemiq.sql.scope import (KnownColumns, base_tables, column_tables, cte_references,
-                              known_columns, scope_resolved)
+from mnemiq.sql.scope import (AMBIGUOUS_SOURCE, INVISIBLE_SOURCE, UNBOUND_SOURCE, KnownColumns, base_tables,
+                              column_tables, cte_references, known_columns, scope_resolved)
 from mnemiq.sql.verdict import Refusal, RefusalCode
 
 logger = logging.getLogger(__name__)
@@ -2677,18 +2677,28 @@ def _raising_refusal(node: exp.Expression, table: str, engine: str) -> Refusal:
     )
 
 
-def _spelled_name(name: str, engine: str | None) -> exp.Identifier:
+def _spelled_name(name: str | exp.Identifier, engine: str | None) -> exp.Identifier:
     """`name` as an identifier the engine reads back as that name: quoted where the engine
-    reserves the bare word (`null`, `true`, `false`, ...), else left as sqlglot spells it.
+    reserves the bare word (`null`, `true`, `false`, ...), else as written.
 
     Forced quoting only where the word is reserved: a bare reserved word is no name to the
     engine, so the governed query will not parse (M233); but quoting a NON-reserved bare
     identifier folds differently on Oracle and Postgres, which would change the identity the
-    outer query's references resolve to, so those stay bare."""
-    ident = exp.to_identifier(name)
-    if bare_table_reserved(name, engine):
+    outer query's references resolve to, so those stay bare. An identifier written quoted stays
+    quoted, for the same reason the other way: on PostgreSQL `"O"` unquoted is `o`, another name,
+    and on Oracle `"o"` unquoted is `O`."""
+    ident = name.copy() if isinstance(name, exp.Identifier) else exp.to_identifier(name)
+    if not ident.args.get("quoted") and bare_table_reserved(ident.name, engine):
         ident.set("quoted", True)
     return ident
+
+
+def _known_as(table: exp.Table) -> exp.Identifier | str:
+    """The identifier a table reference is known by in its query, its alias or else its own name,
+    as written, quoting kept."""
+    alias = table.args.get("alias")
+    identifier = alias.this if alias is not None and alias.this is not None else table.this
+    return identifier if isinstance(identifier, exp.Identifier) else table.alias_or_name
 
 
 def _spelled_table(table: str, engine: str | None) -> exp.Table:
@@ -2702,7 +2712,7 @@ def _spelled_table(table: str, engine: str | None) -> exp.Table:
 
 
 def _derived_table(
-    table: str, alias: str, cols: set[str], masked_cols: set[str], filt: exp.Expression | None,
+    table: str, alias: str | exp.Identifier, cols: set[str], masked_cols: set[str], filt: exp.Expression | None,
     fence: bool = False, engine: str | None = None,
 ) -> exp.Subquery:
     """(SELECT <cols, masked->NULL AS c> FROM table [WHERE filt [AND ROWNUM > 0]]) AS alias.
@@ -2917,15 +2927,22 @@ def apply_row_and_mask(
     # columns beside the policy's, since a table the schema does not list takes any name, and
     # the policy's alone let `wide` take `secret` first and dropped claim's mask as another
     # table's (the review gate).
-    owners = column_tables(ast, executes_as or dialect, known_columns(visible, policy))
+    #
+    # And only where the binding was made in the column's own scope (`bound_here`): a name bound a scope
+    # out, where which source the engine reads depends on what each position of a FROM can see,
+    # keeps every table masking that name masked, so a binding of that walk that differs from the
+    # engine's never leaves the table the engine reads unmasked.
+    own: set[int] = set()
+    owners = column_tables(ast, executes_as or dialect, known_columns(visible, policy), bound_here=own)
     referenced_masked: set[str] = set()
     for column in ast.find_all(exp.Column):
         owner = None if owners is None else owners.get(id(column))
         for tbl, cols in masked_by_table.items():
             if column.name.lower() not in cols:
                 continue
-            if owner is None or owner.lower() == tbl:
-                referenced_masked.add(tbl)
+            if (owner is None or owner in (AMBIGUOUS_SOURCE, UNBOUND_SOURCE, INVISIBLE_SOURCE)
+                    or owner.lower() == tbl or id(column) not in own):
+                referenced_masked.add(tbl)  # a qualifier two sources go by: either may be read
 
     # Resolved before the loop mutates the tree: `replace` invalidates the scope it was read from.
     for table_node in base_tables(ast, executes_as or dialect):
@@ -2965,7 +2982,7 @@ def apply_row_and_mask(
             if bound is not None:
                 return bound, []
         derived = _derived_table(
-            name, table_node.alias_or_name, visible[name],
+            name, _known_as(table_node), visible[name],
             # `.lower()`: this dict is keyed folded and `name` is the QUERY's spelling.
             # Missing it left `needs_mask` correctly true while the column set handed to
             # the projection was EMPTY, so the masked column was emitted as its real

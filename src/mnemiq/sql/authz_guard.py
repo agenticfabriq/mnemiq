@@ -7,9 +7,10 @@ from sqlglot import exp
 from sqlglot.dialects.dialect import Dialect
 
 from mnemiq.sql.functions import FunctionInventory, Unanswered, UnreadableCalls, called_names
-from mnemiq.sql.identifiers import resolve, resolve_exactly, resolve_identifier, resolve_stored, rules_for
+from mnemiq.sql.identifiers import engine_name, resolve, resolve_exactly, resolve_identifier, resolve_stored, rules_for
 from mnemiq.sql.qualify import engine_key, engine_parts, object_key, stored_key, stored_parts
-from mnemiq.sql.scope import GENERATED_NAME, KnownColumns, base_tables, candidate_tables, column_tables
+from mnemiq.sql.scope import (AMBIGUOUS_SOURCE, GENERATED_NAME, INVISIBLE_SOURCE, UNBOUND_SOURCE, KnownColumns,
+                              base_tables, candidate_tables, column_tables, write_clause_tables, write_from_items)
 from mnemiq.sql.verdict import Refusal, RefusalCode
 
 
@@ -24,11 +25,20 @@ def check_unmodelled_source(ast: exp.Expression) -> Refusal | None:
     this, and it was applied to view bodies and to the audit record but not to the statement the
     decider approves. Same rule, one level out: what the engine cannot model, it does not approve.
     """
-    from mnemiq.sql.views import unrecognised_source
+    from mnemiq.sql.views import ALIASED_JOIN, unrecognised_source, unsupported_join
 
-    shape = unrecognised_source(ast)
+    join = unsupported_join(ast)
+    shape = join or unrecognised_source(ast)
     if shape is None:
         return None
+    if join is not None:
+        return Refusal(
+            code=RefusalCode.UNMODELLED_SOURCE,
+            message=(f"A {shape} is not supported. Write the join without the parentheses"
+                     + (" and the alias" if shape == ALIASED_JOIN else "")
+                     + ", qualifying each column with its own table's alias."),
+            subject=shape,
+        )
     return Refusal(
         code=RefusalCode.UNMODELLED_SOURCE,
         message=(
@@ -38,6 +48,18 @@ def check_unmodelled_source(ast: exp.Expression) -> Refusal | None:
         ),
         subject=shape.lower(),
     )
+
+
+def _query_in_insert_clause(ast: exp.Expression) -> str | None:
+    """The clause of an INSERT that holds a query in its VALUES list or its ON CONFLICT, or None."""
+    if not isinstance(ast, exp.Insert):
+        return None
+    if isinstance(ast.expression, exp.Values) and ast.expression.find(exp.Query) is not None:
+        return "VALUES list"
+    conflict = ast.args.get("conflict")
+    if conflict is not None and conflict.find(exp.Query) is not None:
+        return "ON CONFLICT clause"
+    return None
 
 
 def _pseudo_column(ast: exp.Expression, dialect: str | None) -> Refusal | None:
@@ -360,7 +382,35 @@ def _unmeasured_name(ast: exp.Expression, dialect: str | None) -> Refusal | None
                              "Write the name quoted, as it is stored."),
                     subject=part.name,
                 )
+    # Every other name the same way: an alias, a qualifier, a column's or an output's name. Each is
+    # matched to a source or a column by how the engine reads it, and a match that approves needs
+    # the engine's own reading, which these characters do not have unquoted.
+    for part in ast.find_all(exp.Identifier):
+        if part.name and resolve_exactly(part.name, quoted=bool(part.quoted), dialect=dialect) is None:
+            return Refusal(
+                code=RefusalCode.UNKNOWN_COLUMN,
+                message=(f"How {part.sql(dialect=dialect)} reads unquoted here is not known. "
+                         "Write the name quoted."),
+                subject=part.name,
+            )
     return None
+
+
+def _what_each_place_sees(dialect: str | None) -> str:
+    """What this engine reads each place of a FROM as seeing, checked for the engine that runs the
+    statement (`scope._sight`), for the refusal of a name read where a table of that FROM cannot be
+    seen. An ON is read as seeing the tables since the last comma on every engine, which is narrower
+    than DuckDB's own reading."""
+    engine = (dialect or "").lower()
+    if engine == "duckdb":
+        return ("Checked for DuckDB, a join's ON is read as seeing only the tables joined up to it since the "
+                "last comma, a LATERAL or a subquery in a FROM only the tables before it, and a SEMI or ANTI "
+                "join's right side only in that join's own ON.")
+    named = engine_name(engine)
+    lateral = "a LATERAL or an APPLY" if engine == "oracle" else "a LATERAL"
+    return (f"Checked for {named}, a join's ON is read as seeing only the tables joined up to it since the "
+            f"last comma, {lateral} only the tables before it, and a subquery in a FROM that is not "
+            "LATERAL none of them.")
 
 
 def _as_listed(key: str, dialect: str | None) -> str | None:
@@ -430,6 +480,44 @@ def check_access(ast: exp.Expression, visible: dict[str, set[str]],
     if pseudo is not None:
         return pseudo
 
+    if resolved is None and ast.find(exp.Select) is not None:
+        # Which table each column reads cannot be told (a VALUES list inside a set operation is one
+        # shape), so no column can be checked against its table: refused, never read by name alone.
+        # A write with no query in it has no scope to read: its one target is every column's table,
+        # and `decide_write` holds it to one target. A source shape this engine does not model is
+        # named where it is the cause.
+        shape = check_unmodelled_source(ast)
+        if shape is not None:
+            return shape
+        if write_from_items(ast):
+            return Refusal(
+                code=RefusalCode.UNMODELLED_SOURCE,
+                message=("An UPDATE ... FROM or a DELETE ... USING that also holds a query (a subquery, or a "
+                         "LATERAL or a subquery in that FROM or USING) is not supported here: this engine cannot "
+                         "tell which table each of its columns reads. Join the tables in the FROM or USING and "
+                         "compare their columns in the write's own WHERE, or leave the FROM or USING out and read "
+                         "those tables in a subquery."),
+                subject="FROM",
+            )
+        place = _query_in_insert_clause(ast)
+        if place is not None:
+            return Refusal(
+                code=RefusalCode.UNMODELLED_SOURCE,
+                message=(f"A query inside an INSERT's {place} is not supported, so this engine cannot tell "
+                         "which tables it reads. "
+                         + ("Write the INSERT as INSERT ... SELECT, reading the tables in that SELECT."
+                            if place == "VALUES list" else
+                            "Set the column from a value or from the row being inserted (excluded) instead.")),
+                subject=place,
+            )
+        return Refusal(
+            code=RefusalCode.UNMODELLED_SOURCE,
+            message=("This engine cannot tell which table each column of this statement reads, so it "
+                     "cannot check them. A VALUES list inside a UNION, INTERSECT or EXCEPT is one cause: "
+                     "write it with SELECTs over tables and subqueries instead."),
+            subject=None,
+        )
+
     if not alias_to_table:
         return None  # a query over CTEs alone; their sources were checked above
 
@@ -454,8 +542,7 @@ def check_access(ast: exp.Expression, visible: dict[str, set[str]],
             return resolve_identifier(identifier, dialect) or text
         return text
 
-    referenced = set(alias_to_table.values())
-    known_columns = as_engine({c for t in referenced for c in visible[t]})
+    # Every column is held to the table it binds to (`column_tables`, `write_clause_tables`).
 
     # A JOIN KEY is not an `exp.Column`, and it reads the column all the same (M103 closed the
     # denied and masked key in `check_cls`); a key HIDDEN from the grant was read by nothing
@@ -639,6 +726,12 @@ def check_access(ast: exp.Expression, visible: dict[str, set[str]],
             store[id(select)] = names
         return names
 
+    # A write's own clauses -- its SET, WHERE, RETURNING, ON CONFLICT -- are in no scope; each column
+    # there is bound among the write's own sources (`write_clause_tables`), as a query's is.
+    writing = isinstance(ast, (exp.Insert, exp.Update, exp.Delete))
+    written_by = (write_clause_tables(ast, dialect, columns if columns is not None else visible, named)
+                  if writing else {})
+
     for column in ast.find_all(exp.Column):
         name = written(column.this, column.name)  # the refusal keeps the spelling written
         qualifier = column.table
@@ -647,12 +740,64 @@ def check_access(ast: exp.Expression, visible: dict[str, set[str]],
         # one (Codex review, 2026-08-12). An unqualified column resolves too where its scope's
         # only source is a derived table (M181), so both spellings of a read through a star
         # meet the same table here.
-        table = resolved.get(id(column)) if resolved is not None else None
+        if writing and column.find_ancestor(exp.Select) is None:
+            table = written_by.get(id(column))
+        else:
+            table = resolved.get(id(column)) if resolved is not None else None
         if table is None and id(column) in named:
             # A named projection of its own derived source, or a CTE's or LATERAL's column-list
             # name (`WITH w(n) AS (SELECT 1) ... SELECT n FROM w`): the nodes it stands for are
             # checked in that scope, and the name says nothing about a base table here.
             continue
+        if isinstance(column.this, exp.Star) and table not in (UNBOUND_SOURCE, AMBIGUOUS_SOURCE, INVISIBLE_SOURCE):
+            if table is not None or id(column) in named or not qualifier:
+                continue  # a star over a source of its FROM: the shape check and the exposure read it
+            spelled = column.sql(dialect=dialect)
+            return Refusal(
+                code=RefusalCode.SELECT_STAR,
+                message=(f"{spelled!r} is qualified by a name no table or subquery of its own FROM goes by. "
+                         "Name the columns, qualified with a source of that FROM."),
+                subject=spelled,
+            )
+        if table == UNBOUND_SOURCE:
+            spelled = column.sql(dialect=dialect)
+            return Refusal(
+                code=RefusalCode.UNKNOWN_COLUMN,
+                message=(f"{spelled!r} is read through a `*` whose qualifier names no table or subquery of "
+                         "its own FROM, which this engine does not read. Name the columns, qualified with "
+                         "a source of that FROM."),
+                subject=spelled,
+            )
+        if table == AMBIGUOUS_SOURCE and not qualifier:
+            spelled = column.sql(dialect=dialect)
+            return Refusal(
+                code=RefusalCode.UNKNOWN_COLUMN,
+                message=(f"{spelled!r} is a column of more than one table of its FROM, which the engine "
+                         "reads as ambiguous. Qualify it with the alias of the table you mean."),
+                subject=spelled,
+            )
+        if table == AMBIGUOUS_SOURCE:
+            spelled = column.sql(dialect=dialect)
+            return Refusal(
+                code=RefusalCode.UNKNOWN_COLUMN,
+                message=(f"{spelled!r} is read through a name more than one source of the query goes by, "
+                         "one alias written twice as the engine reads names, so which source it reads "
+                         "cannot be told. Give each source an alias of its own."),
+                subject=spelled,
+            )
+        if table == INVISIBLE_SOURCE:
+            spelled = column.sql(dialect=dialect)
+            return Refusal(
+                code=RefusalCode.UNKNOWN_COLUMN,
+                message=(f"{spelled!r} is read where a table of its FROM that "
+                         + ("goes by that name" if qualifier else "has that column")
+                         + f" cannot be seen. {_what_each_place_sees(dialect)} "
+                         + ("Read it where that table can be seen, or join the table before the place that reads it."
+                            if qualifier else
+                            "Qualify it with the alias of a table that place can see, or join the table before "
+                            "the place that reads it.")),
+                subject=spelled,
+            )
         if table == GENERATED_NAME:
             return Refusal(
                 code=RefusalCode.UNKNOWN_COLUMN,
@@ -670,17 +815,65 @@ def check_access(ast: exp.Expression, visible: dict[str, set[str]],
                     subject=column.name,
                 )
         elif qualifier:
-            if resolved is None:
-                # Unreadable scopes: fall back to the rule for an unqualified column rather
-                # than to the flat map that was the defect. Same guarantee, no worse.
-                if name not in known_columns and name not in aliases_of(column):
-                    return _unknown_column(column.name)
-            # Else the qualifier names a CTE or a subquery alias whose own projection names the
-            # column, checked in that scope.
-        elif name not in known_columns and name not in aliases_of(column):
+            # Bound to no source, in its own scope or outward as the engine binds it: refused. A
+            # column bound to a CTE's or subquery's own named projection is in `named`, above. Where
+            # the statement reads through a source this engine does not model (a VALUES list joined to
+            # a table), that source is named as the cause.
+            unmodelled = check_unmodelled_source(ast)
+            if unmodelled is not None:
+                return unmodelled
+            spelled = column.sql(dialect=dialect)
+            return Refusal(
+                code=RefusalCode.UNKNOWN_COLUMN,
+                message=(f"{spelled!r} names no table or subquery this engine can bind it to. Qualify it "
+                         "with the alias of a table or subquery the query reads, as written in its FROM."),
+                subject=spelled,
+            )
+        elif _left_out_by_star(column):
+            # An EXCLUDE item names a column the star leaves out, and reads none; a RENAME item no
+            # source of its star has renames nothing (DuckDB ignores it, measured), and reads none.
+            continue
+        elif name not in aliases_of(column):
+            # Bound to no source as the engine binds a bare name, and no alias of its own SELECT:
+            # refused, naming a source this engine does not model where the statement reads through one,
+            # and saying why where it sits in a subquery in a FROM, which reads no table beside it off
+            # DuckDB.
+            unmodelled = check_unmodelled_source(ast)
+            if unmodelled is not None:
+                return unmodelled
+            if (dialect or "").lower() != "duckdb" and _in_a_derived_table(column) and any(
+                    name in as_engine(visible.get(table, ())) for table in set(alias_to_table.values())):
+                engine = engine_name(dialect)
+                return Refusal(
+                    code=RefusalCode.UNKNOWN_COLUMN,
+                    message=(f"{column.name!r} is not a column of the tables its subquery in a FROM reads, and "
+                             f"on {engine} a subquery in a FROM that is not LATERAL reads no other table of its "
+                             "query. Read it from a table of that subquery's own FROM, or write the subquery as "
+                             "LATERAL."),
+                    subject=column.name,
+                )
             return _unknown_column(column.name)
 
     return None
+
+
+def _in_a_derived_table(column: exp.Column) -> bool:
+    """Whether the column sits inside a subquery that is an item of a FROM, not a LATERAL's."""
+    node = column.parent
+    while node is not None:
+        if isinstance(node, exp.Subquery) and isinstance(node.parent, (exp.From, exp.Join)):
+            return True
+        node = node.parent
+    return False
+
+
+def _left_out_by_star(column: exp.Column) -> bool:
+    """Whether the column is an item of a star's EXCLUDE, or of its RENAME (one the binder bound
+    to no source: none of the star's sources has it)."""
+    node, star = column, column.find_ancestor(exp.Star)
+    while star is not None and node.parent is not star:
+        node = node.parent
+    return star is not None and node.arg_key in ("except_", "rename")
 
 
 
@@ -917,9 +1110,8 @@ def check_opaque_columns(ast: exp.Expression, opaque, dialect: str | None = None
     schema.complete = getattr(columns, "complete", frozenset())
     for table, name in opaque:
         schema.setdefault(table, set()).add(name)
-    resolved = column_tables(ast, dialect, schema)
-    local = {cte.alias_or_name for cte in ast.find_all(exp.CTE)}
-    aliased = local | {s.alias_or_name for s in ast.find_all(exp.Subquery) if s.alias_or_name}
+    named: set[int] = set()  # columns bound to a CTE's or derived table's own named projection
+    resolved = column_tables(ast, dialect, schema, named=named)
 
     def refuse(name: str, why: str, repair: str) -> Refusal:
         return Refusal(
@@ -960,7 +1152,7 @@ def check_opaque_columns(ast: exp.Expression, opaque, dialect: str | None = None
         name = column.name.lower()
         # A qualifier names the table directly; without one, any table in scope could own it,
         # and an opaque column anywhere in scope is one this statement may be reading.
-        owners = candidate_tables(column, resolved, referenced, aliased)
+        owners = candidate_tables(column, resolved, referenced, named)
         for table in owners:
             if (table.lower(), name) in opaque:
                 return refuse(name, "reading it", "Answer without that column.")

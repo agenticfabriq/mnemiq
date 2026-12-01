@@ -91,6 +91,7 @@ def test_every_resolver_gets_the_SAME_answer():
     from mnemiq.sql.guard import check_shape
     from mnemiq.sql.policy import AccessPolicy
     from mnemiq.sql.scope import column_tables
+    from mnemiq.sql.verdict import RefusalCode
 
     denied = AccessPolicy(denied={("claim", "ssn")})
     sql = 'WITH "claim" AS (SELECT id FROM policy) SELECT claim.ssn FROM claim'
@@ -107,8 +108,11 @@ def test_every_resolver_gets_the_SAME_answer():
         assert ("claim" in attributed) is engine_reads_the_table, f"{engine}: column_tables"
         assert refused_col is engine_reads_the_table, f"{engine}: check_cls disagrees"
 
-        # and the table guard agrees with all three
-        assert (check_access(ast, {"policy": {"id"}}, engine) is not None) is engine_reads_the_table
+        # and the table guard agrees with all three: the table, ungranted, where the engine reads
+        # it; where it reads the CTE, which has no `ssn`, a column bound to no source
+        refused = check_access(ast, {"policy": {"id"}}, engine)
+        assert refused is not None
+        assert (refused.code is RefusalCode.UNKNOWN_COLUMN) is (not engine_reads_the_table), (engine, refused)
 
 
 def test_the_WRITE_path_resolves_reads_the_same_way_the_read_path_does():

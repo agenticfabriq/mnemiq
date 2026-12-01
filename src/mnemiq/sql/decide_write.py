@@ -20,12 +20,12 @@ from mnemiq.sql.functions import (
     opaque_columns,
 )
 from mnemiq.sql.cls import check_cls
-from mnemiq.sql.guard import (bound_by_position, live_columns_for_bare_words, misgrouped_set_chain,
-                               niladic_names, unnamed_read)
+from mnemiq.sql.guard import (a_table_clause_not_literal, bound_by_position, lacked_by_the_engine,
+                               live_columns_for_bare_words, misgrouped_set_chain, niladic_names, unnamed_read)
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.prove import prove_governed
 from mnemiq.sql.qualify import expand_tables, object_key
-from mnemiq.sql.reading import as_duckdb_reads, dotted_map_keys, rendered, unprintable
+from mnemiq.sql.reading import as_duckdb_reads, dotted_map_keys, rendered_for, unprintable
 from mnemiq.sql.scope import base_tables, check_policy_target, fields_as_members, known_columns
 from mnemiq.sql.rls import (apply_row_filters_to_write, as_written, check_filter_targets,
                             unplaceable_policy, with_filters_held)
@@ -304,6 +304,9 @@ def check_write_shape(sql: str, dialect: str = "duckdb", executes_as: str | None
     unnamed = unnamed_read(ast, executes_as or dialect, write=True)
     if unnamed is not None:
         return unnamed
+    lacked = lacked_by_the_engine(ast, dialect, executes_as or dialect) or a_table_clause_not_literal(ast, dialect)
+    if lacked is not None:
+        return lacked
     for part in ast.iter_expressions():
         if part is ast.this:
             continue  # the target: an INSERT's alias column list names the columns written
@@ -522,9 +525,11 @@ def decide_write(
 
     # The write as asked first, then the governed one: a rewrite the target cannot print where the
     # write prints is the policy's refusal, not the model's (Codex's forty-seventh review of #160).
+    # Each rendered for the target from its tree (`rendered_for`); the plan in the dialect it was read in
+    # is what a caller is shown, never run.
     asked_plan = asked.sql(dialect=dialect)
     try:
-        asked_sql = rendered(asked_plan, dialect, target)
+        asked_sql = rendered_for(asked, dialect, target)
     except (ValueError, sqlglot.errors.SqlglotError) as exc:
         return unprintable(target, exc, policys=False, tree=asked)
     try:
@@ -533,7 +538,7 @@ def decide_write(
         # of the decider (Codex's ninth review of #193).
         held, written = with_filters_held(shaped, registry, dialect=dialect)
         plan_sql = held.sql(dialect=dialect)
-        target_sql = asked_sql if asked_plan == plan_sql else rendered(plan_sql, dialect, target)
+        target_sql = asked_sql if asked_plan == plan_sql else rendered_for(held, dialect, target)
         plan_sql, target_sql = as_written(plan_sql, written, dialect), as_written(target_sql, written, target)
     except (ValueError, sqlglot.errors.SqlglotError) as exc:
         return unprintable(target, exc, policys=True, tree=shaped)

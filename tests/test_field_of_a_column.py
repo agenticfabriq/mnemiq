@@ -147,7 +147,10 @@ def test_on_oracle_a_reference_not_led_by_a_source_is_left_as_written(sql):
     tree = sqlglot.parse_one(sql, read="oracle")
     fields_as_members(tree, "oracle")
     assert tree.find(exp.Dot) is None, tree
-    assert isinstance(decide(sql, HIDDEN, dialect="oracle", target="oracle"), Approved)
+    # Left as written, its qualifier names no source of the query, so the column is bound to none
+    # and refused (Oracle refuses the field reading, ORA-00904; a sequence is no column).
+    verdict = decide(sql, HIDDEN, dialect="oracle", target="oracle")
+    assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.UNKNOWN_COLUMN, verdict
 
 
 def test_a_qualifier_naming_nothing_here_is_an_unknown_column_not_skipped():
@@ -365,8 +368,9 @@ def _through(projection):
 def test_a_star_exposing_no_nearer_column_leaves_the_outer_source_read(con, projection):
     sql = _through(projection)
     assert con.execute(sql).fetchall() == [("other-status",)]  # the premise
-    # No policy: a RENAME of `secret` names the column, which a deny would refuse on its own.
-    verdict = decide(sql, SCOPES, dialect="duckdb", target="duckdb")
+    # No deny: a RENAME of `secret` names the column, which a deny would refuse on its own. The
+    # schema is listed in full, as every shipped decider lists it: `plain` has no `amount`.
+    verdict = decide(sql, SCOPES, dialect="duckdb", target="duckdb", policy=AccessPolicy(policy_schema=SCOPES))
     assert isinstance(verdict, Approved), (projection, verdict)
     assert con.execute(verdict.target_sql).fetchall() == [("other-status",)]
 

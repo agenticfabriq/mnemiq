@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import threading
+from typing import NamedTuple
 
 from sqlglot import exp
 from sqlglot.errors import OptimizeError
@@ -689,7 +690,11 @@ def fields_as_members(ast: exp.Expression, dialect: str | None = None,
                             if not isinstance(a.parent, exp.CTE))]
              if isinstance(node, exp.Identifier) and node.name}
     upsert = every | {resolve("excluded", quoted=False, dialect=dialect)}
-    targets = {t.alias_or_name for t in [*_target_reads(ast), *_written_targets(ast)]}
+    # A write's FROM and USING items are sources too: sqlglot scopes an UPDATE's joined FROM as a
+    # query over the group whose first item is no source of it, so `w.id` in `FROM wide w JOIN
+    # other o ON w.id = o.id` read as a field of a column `w`.
+    targets = {t.alias_or_name for t in [*_target_reads(ast), *_written_targets(ast),
+                                         *(item for head in _write_from_heads(ast) for item in _chain_items(head))]}
     if isinstance(ast, exp.Merge):
         targets |= {node.alias_or_name for node in (ast.this, ast.args.get("using")) if node}
     targets = resolved(targets)
@@ -710,12 +715,14 @@ def fields_as_members(ast: exp.Expression, dialect: str | None = None,
                 star = exp.Star()  # COLUMNS(...) picks by pattern: read as everything (M169)
             if star is not None:
                 # `t.*` is t's columns; `*` and a `t` naming nothing are every source's (M169).
+                listed = _selected(source)
+
                 def named(qualifier) -> list[str]:
-                    return [name for name in source.selected_sources
+                    return [name for name in listed
                             if not qualifier or resolved({name}) == resolved({qualifier})]
 
-                picked = named(getattr(select, "table", None)) or list(source.selected_sources)
-                exposed = {name: columns_of(source.selected_sources[name][1]) for name in picked}
+                picked = named(getattr(select, "table", None)) or list(listed)
+                exposed = {name: columns_of(listed[name][1]) for name in picked}
                 # An EXCLUDE or RENAME item applies to the source its qualifier names, else to
                 # every source (measured: `EXCLUDE (c.secret) FROM claim c, claim k` keeps
                 # k.secret, `EXCLUDE (secret)` drops both). REPLACE keeps every name.
@@ -746,7 +753,9 @@ def fields_as_members(ast: exp.Expression, dialect: str | None = None,
     if root is not None and not _unscoped_ctes(ast, root):
         scopes = list(root.traverse())
         try:
-            selected = {id(scope): resolved(scope.selected_sources) for scope in scopes}
+            # Every source of each FROM, a SEMI or ANTI join's right side too (`_from_items`): a
+            # qualifier naming one is the source's, whichever place may see it.
+            selected = {id(scope): resolved(_from_items(scope)) for scope in scopes}
             # sqlglot 30.17+ gives an UPDATE/DELETE a parent scope that `root.traverse()` does not
             # yield, so a write's subquery chains up to it; include those parents so the chain walk
             # below does not KeyError. Their sources are the write's, already carried in `targets`,
@@ -754,7 +763,7 @@ def fields_as_members(ast: exp.Expression, dialect: str | None = None,
             for scope in scopes:
                 parent = scope.parent
                 while parent is not None and id(parent) not in selected:
-                    selected[id(parent)] = resolved(parent.selected_sources)
+                    selected[id(parent)] = resolved(_from_items(parent))
                     parent = parent.parent
         except OptimizeError:
             # Two sources of one scope go by one name, which DuckDB runs (`FROM claim, claim`), so
@@ -829,7 +838,7 @@ def _nearer_column(column: exp.Column, chain, levels, targets, columns_of, diale
             return None  # names no source: a field of a column, rewritten as one
         nearer = chain  # a write's target, outside every scope `build_scope` models
     for scope in nearer:
-        for _, source in scope.selected_sources.values():
+        for _, source in _from_items(scope).values():
             if name in columns_of(source):
                 from mnemiq.sql.verdict import Refusal, RefusalCode
 
@@ -977,15 +986,71 @@ def _names_item(item: exp.Expression, name: str, dialect: str | None) -> bool:
     return resolve_identifier(identifier, dialect) == name
 
 
-def _item_sources(item: exp.Expression, picked: list[str], dialect: str | None) -> list[str]:
+def _item_sources(item: exp.Expression, picked: list[str], dialect: str | None, scope) -> list[str]:
     """The picked sources an EXCLUDE, RENAME or REPLACE item applies to: its qualifier's, else
     every one (measured for EXCLUDE: `EXCLUDE (c.secret) FROM claim c, claim k` keeps k.secret)."""
     qualifier = (resolve_identifier(item.args.get("table"), dialect)
                  if isinstance(item, exp.Column) else None)
     if not qualifier:
         return picked
-    return [source for source in picked
-            if resolve(source, quoted=False, dialect=dialect) == qualifier]
+    return [source for source in picked if _named_by(scope, source, qualifier, dialect)]
+
+
+def _source_name(scope, source: str, dialect: str | None) -> str | None:
+    """The name the source `source` of `scope`'s FROM (`_from_items`) is read by, as the engine
+    resolves it: its alias as written, quoted or not, else its table's own name; None for a derived
+    table with no alias. sqlglot keys a scope's sources by the text written and drops the quoting,
+    and the same text quoted and unquoted is two names on PostgreSQL and Oracle, so the key alone
+    cannot say."""
+    node = _from_items(scope)[source][0]
+    if not isinstance(node, exp.Table):
+        # A derived table's node is its query; its alias is on the nearest subquery around it.
+        while node.args.get("alias") is None and isinstance(node.parent, exp.Subquery):
+            node = node.parent
+    pivots = node.args.get("pivots") or []
+    alias = pivots[-1].args.get("alias") if pivots else node.args.get("alias")
+    if alias is not None and alias.this is not None:
+        return resolve_identifier(alias, dialect)
+    return resolve_identifier(node.this, dialect) if isinstance(node, exp.Table) else None
+
+
+def _named_by(scope, source: str, qualifier: str | None, dialect: str | None) -> bool:
+    """Whether `qualifier`, resolved, names the selected source `source` of `scope`: by the source's
+    own name exactly (`_source_name`), so on PostgreSQL `o` names `claim o` and not `other "O"`,
+    and on DuckDB, which folds quoted names, both."""
+    return qualifier is not None and _source_name(scope, source, dialect) == qualifier
+
+
+def shared_names(scope, dialect: str | None) -> set[str]:
+    """The names two or more sources of `scope` go by, as the engine resolves names: one alias
+    written twice (`"O"` and `o` on DuckDB and Oracle, `"o"` and `O` on PostgreSQL). A qualifier
+    naming one is ambiguous: DuckDB and Oracle refuse the reference, PostgreSQL the statement
+    (measured on DuckDB 1.5, Oracle Free 23 and PostgreSQL 16)."""
+    counts: dict[str, int] = {}
+    nodes = {id(node): node for node in [*scope.tables, *scope.derived_tables, *scope.udtfs]}
+    for node in nodes.values():
+        alias = node.args.get("alias")
+        name = resolve_identifier(alias if alias is not None and alias.this is not None
+                                  else (node.this if isinstance(node, exp.Table) else None), dialect)
+        if name is not None:
+            counts[name] = counts.get(name, 0) + 1
+    return {name for name, count in counts.items() if count > 1}
+
+
+# The owner `column_tables` reports for a column read through a qualifier more than one source of
+# its scope goes by (`shared_names`), or through a star so qualified: no table, a refusal.
+# `check_access` refuses it outright, and `candidate_tables` reads it as every referenced table.
+AMBIGUOUS_SOURCE = "\0ambiguous-source"
+# The owner `column_tables` reports for a column read through a star whose qualifier names no source
+# of the star's own scope: no table, a refusal, read by every check as `AMBIGUOUS_SOURCE` is.
+UNBOUND_SOURCE = "\0unbound-source"
+
+
+# The owner `column_tables` reports for a name read where a source of its FROM that holds the bare
+# name, or goes by its qualifier, cannot be seen (`_sight`): no table, a refusal. Every engine
+# measured binds such a name past that source, to an enclosing query, so which column it reads
+# there is the engine's choice, not the source's.
+INVISIBLE_SOURCE = "\0invisible-source"
 
 
 # The owner `column_tables` reports for a column the engine named itself, a duplicate output
@@ -1082,7 +1147,7 @@ def _in_from_order(scope) -> list[str]:
         visit(select.args["from_"].this)
     for join in select.args.get("joins") or ():
         visit(join.this)
-    sources = scope.selected_sources
+    sources = _selected(scope)
     placed = [source for source in dict.fromkeys(order) if source in sources]
     return placed + [source for source in sources if source not in placed]
 
@@ -1155,10 +1220,11 @@ def _exposure(scope, name: str, column: exp.Column, columns, dialect: str | None
             for projection in branch.expression.selects:
                 if _star_of(projection) is not None:
                     first = next((object_key(source)
-                                  for _, source in branch.selected_sources.values()
+                                  for _, source in _selected(branch).values()
                                   if isinstance(source, exp.Table)), None)
                     return ("first", first) if first else _NAMED
         return _exposure(_set_op_scopes(scope)[0], name, column, columns, dialect, seen)
+    selected = _selected(scope)
     for position, projection in enumerate(scope.expression.selects):
         star = _star_of(projection)
         if position < renamed:
@@ -1178,7 +1244,15 @@ def _exposure(scope, name: str, column: exp.Column, columns, dialect: str | None
         qualifier = (resolve_identifier(projection.args.get("table"), dialect)
                      if isinstance(projection, exp.Column) else None)
         picked = [source for source in _in_from_order(scope)
-                  if not qualifier or resolve(source, quoted=False, dialect=dialect) == qualifier]
+                  if not qualifier or _named_by(scope, source, qualifier, dialect)]
+        if qualifier and not picked:
+            # A star whose qualifier names no source of its scope (`LATERAL (SELECT o.*)` over an
+            # outer `o`): refused rather than read as exposing nothing.
+            return ("table", UNBOUND_SOURCE)
+        if qualifier and len(picked) > 1:
+            # One alias written twice (`shared_names`): the engine refuses the star as ambiguous,
+            # and a name read through it is refused here.
+            return ("table", AMBIGUOUS_SOURCE)
         if any(item.alias and resolve(item.alias, quoted=False, dialect=dialect) == name
                for item in star.args.get("replace") or ()):
             # `* REPLACE (id AS secret)`: the name holds the expression's nodes, every source's
@@ -1193,9 +1267,9 @@ def _exposure(scope, name: str, column: exp.Column, columns, dialect: str | None
             earlier = unlisted or listed_without
             excluded = any(_names_item(item, name, dialect)
                            for item in star.args.get("except_") or ()
-                           if source in _item_sources(item, picked, dialect))
+                           if source in _item_sources(item, picked, dialect, scope))
             renames = [item for item in star.args.get("rename") or ()
-                       if source in _item_sources(item.this, picked, dialect)]
+                       if source in _item_sources(item.this, picked, dialect, scope)]
             if any(resolve(item.alias, quoted=False, dialect=dialect) == name for item in renames):
                 # `RENAME (secret AS s2)`: `s2` is the column node `secret`, checked; after an
                 # earlier holder of the name, that holder's (measured: `* RENAME (t.region AS doc)
@@ -1203,7 +1277,7 @@ def _exposure(scope, name: str, column: exp.Column, columns, dialect: str | None
                 return ("first", earlier) if earlier else _NAMED
             if excluded or any(_names_item(item.this, name, dialect) for item in renames):
                 continue  # dropped, or moved away from this source
-            node, inner = scope.selected_sources[source]
+            node, inner = selected[source]
             if isinstance(inner, exp.Table) or (
                     isinstance(node, exp.Table) and _is_base_read(node, scope, dialect)):
                 key = object_key(inner if isinstance(inner, exp.Table) else node)
@@ -1236,10 +1310,20 @@ def _exposure(scope, name: str, column: exp.Column, columns, dialect: str | None
     return None
 
 
-def _scope_names(scope, dialect: str | None):
+class _Names(NamedTuple):
+    local: dict        # a base table's name (resolved) -> its key
+    by_alias: dict     # every other source's name (resolved) -> the source
+    bases: dict        # sqlglot's key for each base table read -> its key, every one
+    others: list       # every other source, each once
+    shared: set        # the names two or more sources go by (`shared_names`)
+
+
+def _scope_names(scope, dialect: str | None) -> _Names:
     """What a scope's qualifiers resolve to: `local`, the base tables it reads, by the alias's
     resolved spelling; `by_alias`, every other source it selects from (a CTE's or derived
-    table's scope, a table function), the same way."""
+    table's scope, a table function), the same way. A name two sources go by keeps one of them
+    in those maps, so a qualifier is held to `shared` first, and a bare name reads `bases` and
+    `others`, which keep every source."""
     # Built from `_is_base_read`, not from `sources` alone: a reference sqlglot bound to a
     # same-named CTE that the ENGINE would not shadow is a base table, and reading `sources`
     # here left it unattributed -- so `check_cls` treated a denied column's qualifier as a CTE
@@ -1247,12 +1331,12 @@ def _scope_names(scope, dialect: str | None):
     # Keyed by what the alias RESOLVES to, and looked up the same way (M166): `C.secret FROM
     # claim c` is `c.secret` to every engine (quoted `"C"` too, on Oracle), and matched as
     # written it named nothing, which read as a derived table's alias and went unchecked.
-    local = {
-        resolve_identifier(table.args.get("alias") or table.this, dialect): object_key(table)
-        for table in scope.tables
-        if _is_base_read(table, scope, dialect)
-    }
-    by_alias = {}
+    local, bases = {}, {}
+    for table in scope.tables:
+        if _is_base_read(table, scope, dialect):
+            local[resolve_identifier(table.args.get("alias") or table.this, dialect)] = object_key(table)
+            bases[table.alias_or_name] = object_key(table)
+    by_alias, others = {}, []
     for node in [*scope.tables, *scope.derived_tables, *scope.udtfs]:
         alias = resolve_identifier(
             node.args.get("alias") or (node.this if isinstance(node, exp.Table) else None),
@@ -1264,9 +1348,12 @@ def _scope_names(scope, dialect: str | None):
             # #167: a false refusal from a CTE body, and `SELECT secret FROM (SELECT *, 'SAFE'
             # AS secret FROM claim)` reading claim's secret, which the aliased twin refused).
             alias = ""
-        if alias is not None and alias not in local:
+        if alias is None or (isinstance(node, exp.Table) and node.alias_or_name in bases):
+            continue
+        others.append(scope.sources.get(node.alias_or_name))
+        if alias not in local:
             by_alias[alias] = scope.sources.get(node.alias_or_name)
-    return local, by_alias
+    return _Names(local, by_alias, bases, others, shared_names(scope, dialect))
 
 
 def _column_list(scope, dialect: str | None) -> tuple[str, ...] | None:
@@ -1351,10 +1438,13 @@ def _projected_names(scope, columns, dialect: str | None, seen: frozenset[int]) 
             return None  # a pattern that is no regular expression picks an unknown subset
         qualifier = (resolve_identifier(projection.args.get("table"), dialect)
                      if isinstance(projection, exp.Column) else None)
-        picked = [source for source in scope.selected_sources
-                  if not qualifier or resolve(source, quoted=False, dialect=dialect) == qualifier]
+        sources = _selected(scope)
+        picked = [source for source in sources
+                  if not qualifier or _named_by(scope, source, qualifier, dialect)]
+        if qualifier and not picked:
+            return None  # a star whose qualifier names no source of its scope: the names are not known
         for source in picked:
-            node, inner = scope.selected_sources[source]
+            node, inner = sources[source]
             if isinstance(inner, exp.Table) or (
                     isinstance(node, exp.Table) and _is_base_read(node, scope, dialect)):
                 key = object_key(inner if isinstance(inner, exp.Table) else node)
@@ -1372,69 +1462,400 @@ def _projected_names(scope, columns, dialect: str | None, seen: frozenset[int]) 
             dropped = {resolve_identifier(item.this if isinstance(item, exp.Column) else item,
                                           dialect)
                        for item in star.args.get("except_") or ()
-                       if source in _item_sources(item, picked, dialect)}
+                       if source in _item_sources(item, picked, dialect, scope)}
             renamed = {resolve(item.this.name, quoted=False, dialect=dialect):
                        resolve(item.alias, quoted=False, dialect=dialect)
                        for item in star.args.get("rename") or ()
-                       if source in _item_sources(item.this, picked, dialect)}
+                       if source in _item_sources(item.this, picked, dialect, scope)}
             names.extend(renamed.get(n, n) for n in exposed if n not in dropped)
     return names
 
 
-def _bound_outward_bare(scope, column: exp.Column, columns, dialect: str | None):
-    """Where the engine binds a bare name no source of its own scope exposes: the nearest
-    enclosing scope with a source that has it (`SELECT (SELECT secret FROM (SELECT id FROM
-    claim) d) FROM other d` reads other's secret; the review gate on #167)."""
-    ancestor = scope.parent
-    while ancestor is not None:
-        local, by_alias = _scope_names(ancestor, dialect)
-        fallback = None
-        for key in local.values():
-            if _schema_lists(columns, key, column, dialect):
-                return ("table", key)
-            # As under a star: a table the schema lists in full and lacking the name does not
-            # have it; one listed from the grant alone, or not listed, may, and falls closed.
-            if columns is None or key not in columns or key not in getattr(columns, "complete", ()):
-                fallback = fallback or key
-        for source in by_alias.values():
-            found = _exposed(source, column, columns, dialect)
-            if found is not None:
-                return found
-        if fallback is not None:
-            return ("first", fallback)
-        ancestor = ancestor.parent
+def _is_group(node: exp.Expression) -> bool:
+    """A parenthesised join group: an alias-less Subquery around the group's first item, which
+    carries the group's joins (as `_in_from_order` reads it)."""
+    return isinstance(node, exp.Subquery) and not node.alias and isinstance(node.this, (exp.Table, exp.Subquery))
+
+
+def _comma(join: exp.Join) -> bool:
+    """A join written as a comma: sqlglot keeps no kind, side, method, ON or USING for it. A JOIN
+    with no condition, and Oracle's APPLY, read the same way: a narrower sight, never a wider one."""
+    return not any(join.args.get(arg) for arg in ("on", "using", "kind", "side", "method"))
+
+
+def _chain_items(head: exp.Expression, joins=()) -> list[exp.Expression]:
+    """The items of a FROM chain in order, a parenthesised group's items in its place."""
+    items: list[exp.Expression] = []
+    for node in [head, *(join.this for join in [*(head.args.get("joins") or ()), *joins])]:
+        items.extend(_chain_items(node.this) if _is_group(node) else [node])
+    return items
+
+
+def _semi_or_anti(join: exp.Join) -> bool:
+    return (join.args.get("kind") or "").upper() in ("SEMI", "ANTI")
+
+
+class _Sight(NamedTuple):
+    """What each position of a FROM sees of it (`_sight`), by the sources' keys."""
+    on: dict[int, frozenset[str]]       # id(join) -> what its ON (or USING) sees
+    inside: dict[int, frozenset[str]]   # id(item) -> what the inside of a FROM item sees
+    hidden: frozenset[str]              # every SEMI or ANTI join's right side
+    hidden_items: frozenset[int]        # the same, by node
+    keys: frozenset[str]                # every item placed
+
+
+def _sight(head: exp.Expression | None, joins=(), dialect: str | None = None) -> _Sight:
+    """What each position of a FROM sees of it, by the sources' keys (sqlglot's `alias_or_name`), as
+    measured on PostgreSQL 16, DuckDB 1.5 and Oracle Free 23. `on[id(join)]`: what its ON sees, the
+    items joined up to and including its own since the last comma (DuckDB also sees past the comma,
+    the other two do not, so the narrower reading). `inside[id(item)]`: what the inside of a FROM
+    item sees. A LATERAL's, an APPLY's, a table function's arguments' and, on DuckDB, a derived
+    table's: every item before it, past commas too. A derived table's on PostgreSQL and Oracle, and
+    a plain table's own clauses (a TABLESAMPLE argument) on all three: none of them, the name read
+    from the enclosing query instead. A parenthesised group's items see the group's alone, which is
+    narrower than any engine's reading. A SEMI or ANTI join's right side, a parenthesised group
+    there whole, is seen in that join's own ON and USING and nowhere else (measured on DuckDB, the
+    one engine of the three with the join): every later position, and every position outside the
+    FROM, passes over it (`hidden`). A position in neither map sees the whole FROM but `hidden`. A
+    sight narrower than the engine's costs a refusal; a wider one would bind a name to a source the
+    engine passes over, to the enclosing query."""
+    on_seen: dict[int, frozenset[str]] = {}
+    inside_seen: dict[int, frozenset[str]] = {}
+    hidden: set[str] = set()
+    hidden_items: set[int] = set()
+    beside = (dialect or "").lower() == "duckdb"  # a derived table sees the items before it
+
+    def place(item: exp.Expression, before: list[str]) -> list[exp.Expression]:
+        if _is_group(item):
+            return chain(item.this, ())
+        blind = (isinstance(item, exp.Table) and isinstance(item.this, exp.Identifier)) or (
+            isinstance(item, exp.Subquery) and not beside)
+        inside_seen[id(item)] = frozenset() if blind else frozenset(k for k in before if k not in hidden)
+        return [item]
+
+    def chain(first: exp.Expression, more) -> list[exp.Expression]:
+        placed = place(first, [])
+        group = list(placed)
+        for join in [*(first.args.get("joins") or ()), *more]:
+            if _comma(join):
+                group = []
+            items = place(join.this, [item.alias_or_name for item in placed])
+            placed += items
+            group += items
+            if join.args.get("on") is not None or join.args.get("using"):
+                # Its own right side included (hidden only below); an earlier SEMI or ANTI join's not.
+                on_seen[id(join)] = frozenset(item.alias_or_name for item in group
+                                              if item.alias_or_name not in hidden)
+            if _semi_or_anti(join):
+                hidden.update(item.alias_or_name for item in items)
+                hidden_items.update(id(item) for item in items)
+        return placed
+
+    placed = chain(head, joins) if head is not None else []
+    return _Sight(on_seen, inside_seen, frozenset(hidden), frozenset(hidden_items),
+                  frozenset(item.alias_or_name for item in placed))
+
+
+def _sight_of(query: exp.Expression, dialect: str | None = None) -> _Sight:
+    """`_sight` of a SELECT's FROM; nothing narrowed for any other query."""
+    from_ = query.args.get("from_") if isinstance(query, exp.Select) else None
+    return _sight(from_.this if isinstance(from_, exp.From) else None, query.args.get("joins") or (), dialect)
+
+
+def _narrowed(node: exp.Expression, stop: exp.Expression, sight: _Sight) -> frozenset[str] | None:
+    """The keys of `stop`'s FROM that `node`, inside `stop`, sees from an ON or from inside a FROM
+    item (`_sight`); None where it sits in neither."""
+    child = node
+    while child is not None and child is not stop:
+        if id(child) in sight.inside:
+            return sight.inside[id(child)]
+        parent = child.parent
+        if isinstance(parent, exp.Join) and child.arg_key in ("on", "using") and id(parent) in sight.on:
+            return sight.on[id(parent)]
+        child = parent
     return None
+
+
+def _seen_from(node: exp.Expression, stop: exp.Expression, sight: _Sight) -> frozenset[str] | None:
+    """The keys of `stop`'s FROM that `node`, inside `stop`, sees (`_sight`); None for all of them.
+    Elsewhere than an ON or a FROM item's inside, every key but a SEMI or ANTI join's right side."""
+    narrowed = _narrowed(node, stop, sight)
+    if narrowed is not None:
+        return narrowed
+    return sight.keys - sight.hidden if sight.hidden else None
+
+
+def _from_items(scope) -> dict:
+    """Every source of a scope's FROM, by sqlglot's key -> (node, source), as `selected_sources` maps
+    them and with what it leaves out: a SEMI or ANTI join's right side, which is no source of the
+    scope's output and which every position but that join's own ON and USING still passes over
+    (`_sight`), so each decision of what a position does not see reads this. Two sources under one
+    key raise, as `selected_sources` does."""
+    items: dict = {}
+    for name, node in scope.references:
+        if name in items:
+            raise OptimizeError(f"Alias already used: {name}")
+        if name in scope.sources:
+            items[name] = (node, scope.sources[name])
+    return items
+
+
+def _selected(scope) -> dict:
+    """The sources a scope's output reads, as `selected_sources` maps them, less every SEMI or ANTI
+    join's right side (`_sight`): a parenthesised group or a derived table there too, which sqlglot
+    keeps (measured on DuckDB: `*` lists the left side alone)."""
+    hidden = _sight_of(scope.expression).hidden if hasattr(scope, "expression") else frozenset()
+    return {key: value for key, value in scope.selected_sources.items() if key not in hidden}
+
+
+def _holds(key: str, source, column: exp.Column, columns, bases: dict, dialect: str | None) -> bool:
+    """Whether the source `key` of a scope may hold the bare name: a base table that lists it, or is
+    not listed in full; another source that exposes it at all."""
+    table = bases.get(key)
+    if table is not None:
+        return (_schema_lists(columns, table, column, dialect) or columns is None or table not in columns
+                or table not in getattr(columns, "complete", ()))
+    return _exposed(source, column, columns, dialect) is not None
+
+
+def _unseen_holder(scope, seen, column: exp.Column, columns, bases: dict, dialect: str | None,
+                   came_from=None) -> bool:
+    """Whether a source of `scope` that `seen` leaves out holds the bare name (`_holds`). The source
+    the walk comes from is no holder: a LATERAL's or derived table's own output is never what a name
+    inside it reads."""
+    if seen is None:
+        return False
+    return any(_holds(key, source, column, columns, bases, dialect)
+               for key, (_, source) in _from_items(scope).items()
+               if key not in seen and source is not came_from)
+
+
+def _unseen_qualifier(scope, seen, qualifier: str, dialect: str | None) -> bool:
+    """Whether a source of `scope` that `seen` leaves out goes by the qualifier."""
+    return seen is not None and any(_named_by(scope, key, qualifier, dialect)
+                                    for key in _from_items(scope) if key not in seen)
 
 
 def _bound_outward(scope, qualifier: str, column: exp.Column, columns, dialect: str | None):
     """Where the engine binds a qualifier its own scope names but whose source exposes nothing
-    under the column's name: the nearest enclosing scope naming it (M182). sqlglot lists such a
+    under the column's name, or that no source of its own scope goes by: the nearest enclosing scope
+    naming it, among the scopes the engine reads names from (`_scopes_read`). sqlglot lists such a
     column in no enclosing scope, since the qualifier IS a source of its own, so the walk up is
     made here: `SELECT (SELECT d.secret FROM (SELECT id FROM claim) d) FROM other d` reads
-    other's secret on DuckDB (measured), and read as unbound it reached no check."""
-    ancestor = scope.parent
-    while ancestor is not None:
-        local, by_alias = _scope_names(ancestor, dialect)
+    other's secret on DuckDB (measured), and read as unbound it reached no check. At each scope only
+    the sources the inner scope sees from where it sits count (`_sight`): one it does not see that
+    goes by the qualifier, the LATERAL the walk comes from among them, is `INVISIBLE_SOURCE`."""
+    for came_from, ancestor, seen in _scopes_read(scope, dialect):
+        if not isinstance(ancestor.expression, exp.Query):
+            return None  # a write's own scope: its target is bound by `_target_reads`, below
+        local, by_alias, _, _, shared = _scope_names(ancestor, dialect)
+        if qualifier in shared:
+            return ("table", AMBIGUOUS_SOURCE)
+        if _unseen_qualifier(ancestor, seen, qualifier, dialect):
+            return ("table", INVISIBLE_SOURCE)  # the engine passes it over, outward: refused here
         if qualifier in local:
             return ("table", local[qualifier])
-        if qualifier in by_alias:
+        if qualifier in by_alias and by_alias[qualifier] is not came_from:
             found = _exposed(by_alias[qualifier], column, columns, dialect)
             if found is not None:
                 return found
-        ancestor = ancestor.parent
     return None
+
+
+def _bound_outward_listed(scope, column: exp.Column, columns, dialect: str | None):
+    """Where the engine binds a bare name no source of its own scope has: the nearest scope it reads
+    names from (`_scopes_read`) with a table whose schema lists the name, or another source that
+    exposes it, surely (`("first", ...)` is no sure answer); two tables there that list it are the
+    engine's ambiguity. A table there listed from the grant alone and lacking the name may hide it,
+    and takes it, fail-closed. Only the sources the inner scope sees from where it sits count
+    (`_sight`), and one it does not see that may hold the name is `INVISIBLE_SOURCE`, the source
+    the walk comes from excepted. None where no scope the engine reads has it."""
+    for came_from, ancestor, seen in _scopes_read(scope, dialect):
+        if isinstance(ancestor.expression, (exp.Update, exp.Delete)):
+            # A query in an UPDATE's or a DELETE's own clauses reads the write's sources: its target and
+            # the items of its FROM or USING that its place sees, bound as the write's own clauses are
+            # (`_WriteSources`), so a name the target holds is the target's column, and checked there.
+            return _WriteSources(ancestor.expression, dialect, columns).bind(column, came_from.expression)
+        if not isinstance(ancestor.expression, exp.Query):
+            return None  # an INSERT's own scope: its SELECT does not read the target
+        names = _scope_names(ancestor, dialect)
+        if _unseen_holder(ancestor, seen, column, columns, names.bases, dialect, came_from):
+            # The engine passes it over, outward: refused here. Past this, no source the inner
+            # scope does not see may hold the name, so the sources below are the seen ones.
+            return ("table", INVISIBLE_SOURCE)
+        holders = [key for key in names.bases.values() if _schema_lists(columns, key, column, dialect)]
+        if holders:
+            return ("table", holders[0] if len(holders) == 1 else AMBIGUOUS_SOURCE)
+        for source in names.others:
+            if source is came_from:
+                continue
+            found = _exposed(source, column, columns, dialect)
+            if found is not None and found[0] != "first":
+                return found
+        uncertain = next((key for key in names.bases.values()
+                          if columns is None or key not in columns
+                          or key not in getattr(columns, "complete", ())), None)
+        if uncertain is not None:
+            return ("first", uncertain)
+    return None
+
+
+def _scopes_read(scope, dialect: str | None):
+    """The enclosing scopes the engine reads a scope's names from, nearest first, each with the scope
+    the walk came from and the keys of the enclosing FROM that the scope sees from where it sits
+    (`_sight`; None for all of them): outward while the scope correlates (`_correlates`), through a
+    LATERAL's own scope to the query around it."""
+    current = scope
+    while current is not None and _correlates(current, dialect):
+        while current.is_set_operation and current.parent is not None:
+            current = current.parent
+        ancestor = current.parent
+        while ancestor is not None and isinstance(ancestor.expression, exp.Lateral):
+            current, ancestor = ancestor, ancestor.parent
+        if ancestor is None:
+            return
+        query = ancestor.expression
+        yield current, ancestor, _seen_from(current.expression, query, _sight_of(query, dialect))
+        current = ancestor
+
+
+def _renamed_by_star(column: exp.Column) -> exp.Star | None:
+    """The star whose RENAME lists this column, the old name of a column of the star's sources."""
+    node, star = column, column.find_ancestor(exp.Star)
+    while star is not None and node.parent is not star:
+        node = node.parent
+    return star if star is not None and node.arg_key == "rename" else None
+
+
+def _star_item_binding(scope, star: exp.Star, column: exp.Column, bases: dict, columns, dialect: str | None):
+    """The column a star's RENAME item names: of the qualified star's one source, or of every source
+    of an unqualified star; two holding it is refused as ambiguous, since each is read."""
+    holder = star.parent if isinstance(star.parent, exp.Column) and star.parent.table else None
+    qualifier = resolve_identifier(holder.args.get("table"), dialect) if holder is not None else None
+    hits = []
+    sources = _selected(scope)
+    for source in sources:
+        if qualifier is not None and not _named_by(scope, source, qualifier, dialect):
+            continue
+        key = bases.get(source)
+        if key is not None:
+            if _schema_lists(columns, key, column, dialect) or columns is None or key not in columns \
+                    or key not in getattr(columns, "complete", ()):
+                hits.append(("table", key))
+            continue
+        found = _exposed(sources[source][1], column, columns, dialect)
+        if found is not None:
+            hits.append(found)
+    if len(hits) > 1:
+        return ("table", AMBIGUOUS_SOURCE)
+    return hits[0] if hits else None
+
+
+def _merged_key(select: exp.Expression, column: exp.Column, dialect: str | None, holders,
+                exposers=()) -> str | None:
+    """The source a bare name is read from where joins of `select` merge it, or None where the engine reads
+    the name as ambiguous. `holders` and `exposers` are the names (aliases, or a table's own name) of the
+    scope's sources that hold the name: the base tables, and the derived sources that expose it. The answer
+    is the name of a base table among `holders`, the first of the merged column's, which the caller maps to
+    its table.
+
+    A join with a USING key of that name, or a NATURAL join whose inputs (the items joined up to it since
+    the last comma, and its own) both have it, merges a holder on each side into one column; a NATURAL join
+    merges only the names both of its inputs have, and an input with two holders of the name is the
+    engine's ambiguity. Two columns of the name left after the merges are ambiguous on PostgreSQL (measured
+    on 16). DuckDB reads the one merged column before a holder outside its join, and refuses two merged
+    columns as ambiguous (measured on DuckDB 1.5: `SELECT doc FROM v, t JOIN t AS c USING (doc)` reads the
+    merged column; with a second merged column, or beside a NATURAL join whose inputs do not both have the
+    name, the name is refused as ambiguous)."""
+    name = resolve_identifier(column.this, dialect)
+    bases = list(holders)
+    holders = [*bases, *exposers]
+    units: list[list[str] | None] = []  # the holders the engine reads as one column of the name
+    ambiguous = False
+
+    def place(item: exp.Expression) -> list[int]:
+        if _is_group(item):
+            return chain(item.this, ())
+        if item.alias_or_name in holders:
+            units.append([item.alias_or_name])
+            return [len(units) - 1]
+        return []
+
+    def chain(first: exp.Expression, more) -> list[int]:
+        nonlocal ambiguous
+        group = place(first)
+        every = list(group)
+        for join in [*(first.args.get("joins") or ()), *more]:
+            if _comma(join):
+                group = []
+            right = place(join.this)
+            natural = (join.args.get("method") or "").upper() == "NATURAL"
+            using = any(resolve_identifier(key if isinstance(key, exp.Identifier) else key.this, dialect) == name
+                        for key in join.args.get("using") or ())
+            left = [index for index in group if units[index] is not None]
+            if (natural or using) and left and right:
+                if len(left) > 1 or len(right) > 1:
+                    ambiguous = True  # an input with two columns of the name
+                else:
+                    units[left[0]] += units[right[0]]
+                    units[right[0]] = None
+                    right = []
+            group += right
+            every += right
+        return [index for index in every if units[index] is not None]
+
+    from_ = select.args.get("from_") if isinstance(select, exp.Select) else None
+    if isinstance(from_, exp.From):
+        chain(from_.this, select.args.get("joins") or ())
+    columns = [unit for unit in units if unit is not None]
+    if ambiguous or not columns:
+        return None
+    merged = [unit for unit in columns if len(unit) > 1]
+    if len(columns) == 1:
+        read = columns[0]
+    elif (dialect or "").lower() == "duckdb" and len(merged) == 1:
+        read = merged[0]
+    else:
+        return None
+    return next((key for key in read if key in bases), None)  # the merged column's base table
+
+
+def _correlates(scope, dialect: str | None = None) -> bool:
+    """Whether a bare or qualified name the scope's own sources do not hold is looked up in the
+    enclosing query's sources (`_scopes_read`), as measured on PostgreSQL 16, DuckDB 1.5 and
+    Oracle Free 23: yes for a subquery in an expression (a scalar subquery, EXISTS, IN), a LATERAL
+    and Oracle's APPLY (whose query sqlglot reads as a subquery too), a branch of a set operation
+    that is one of these, and on DuckDB any derived table, which DuckDB reads as a LATERAL (`FROM
+    claim c, (SELECT secret FROM wide) l` reads claim's secret there; PostgreSQL and Oracle reject
+    the name). No for everything else, where an engine may still look further out: a derived
+    table inside a subquery reads the query enclosing that subquery on all three, and a CTE body
+    inside one does on PostgreSQL and DuckDB, though neither reads the FROM beside it. A bare name
+    only such a lookup reaches is bound to nothing and refused: a retry, never a read. A qualified one
+    is bound where sqlglot relists it, in the enclosing query that has the source, among the sources
+    its place there sees (`_sight`), and is not counted as bound in its own scope (`bound_here`)."""
+    while scope is not None and scope.is_set_operation and scope.parent is not None:
+        scope = scope.parent  # a branch reads what the set operation it belongs to reads
+    if scope is None:
+        return False
+    if scope.is_subquery:
+        return True
+    return bool(scope.is_derived_table) and (dialect or "").lower() == "duckdb"
 
 
 def column_tables(ast: exp.Expression, dialect: str | None = None,
                   columns: dict[str, set[str]] | None = None,
-                  named: set[int] | None = None) -> dict[int, str] | None:
+                  named: set[int] | None = None,
+                  bound_here: set[int] | None = None) -> dict[int, str] | None:
     """`id(column node)` -> the base table its qualifier names **in that column's own scope**,
     or **None** when the scopes could not be resolved at all. `named`, when given, collects the
     ids of columns that resolve to a named projection of a derived source or a CTE's or
     LATERAL's column-list name, whose own nodes are checked in that scope: `check_access` lets
-    those by and holds every other unbound bare name to the grant's columns and the query's own
-    aliases (the review gate on #167: a CTE's list names made known statement-wide let `WITH
-    w(secret) AS (SELECT 1) SELECT secret FROM claim` read a hidden column).
+    those by and refuses every other column bound to nothing, a bare name allowed only as an alias
+    of its own SELECT where the engine reads one (the review gate on #167: a CTE's list names made
+    known statement-wide let `WITH w(secret) AS (SELECT 1) SELECT secret FROM claim` read a hidden
+    column). `bound_here`, when given, collects the ids of columns of a scope's own query bound by a
+    source of that scope, as against one bound a scope out (by the outward walk, or relisted from a
+    query inside it).
 
     None and `{}` are different answers and the difference is the finding. An empty map used to
     mean both "resolved, and no column resolves to a base table" and "the resolver failed", so
@@ -1478,9 +1899,13 @@ def column_tables(ast: exp.Expression, dialect: str | None = None,
         # The base tables the scope reads, and every other source it selects from (a CTE's or a
         # derived table's), each by its alias's resolved spelling: a qualifier naming one of the
         # latter is answered by what that source exposes under the column's name (`_exposure`).
-        local, by_alias = _scope_names(scope, dialect)
+        local, by_alias, bases, others, shared = _scope_names(scope, dialect)
+        # What each position of the scope's FROM sees of it (`_sight`): a name in a join's ON, or
+        # inside a FROM item, is bound among the sources it sees, and refused where one it does not
+        # see holds the name or goes by the qualifier.
+        sight = _sight_of(scope.expression, dialect)
         # sqlglot lists no unqualified HAVING or QUALIFY column in a scope (it reads them all as
-        # the query's own names), no ORDER BY column matching one, and of a window only its own
+        # the query's own names), no ORDER BY or DISTINCT ON column matching one, and of a window only its own
         # ORDER BY columns, where DuckDB reads an output alias for a bare ORDER BY item, or a
         # bare HAVING name outside every call, alone (measured: `HAVING secret > 0` beside `id
         # AS secret` filters by the alias, `ORDER BY secret` sorts by it) and the source column
@@ -1510,6 +1935,14 @@ def column_tables(ast: exp.Expression, dialect: str | None = None,
                     while isinstance(ordered, exp.Paren):
                         ordered = ordered.parent
                     return isinstance(ordered, exp.Ordered) and ordered.parent is clause
+                if isinstance(clause, exp.Distinct):
+                    # A DISTINCT ON item reads the alias as a bare ORDER BY item does, parentheses
+                    # aside, and the source column inside an expression (`DISTINCT ON (secret ||
+                    # '')` beside `id AS secret` deduplicates on claim's secret, measured on DuckDB).
+                    item = column.parent
+                    while isinstance(item, exp.Paren):
+                        item = item.parent
+                    return item is clause.args.get("on")
                 if isinstance(clause, exp.Having):
                     # In HAVING DuckDB reads the alias through scalar expressions, connectors,
                     # CASE and COALESCE (measured: `HAVING abs(secret) = 1`, `HAVING secret > 0
@@ -1532,8 +1965,10 @@ def column_tables(ast: exp.Expression, dialect: str | None = None,
                     return True
                 return False
 
+            distinct = scope.expression.args.get("distinct")
+            distinct_on = distinct if distinct is not None and distinct.args.get("on") is not None else None
             for clause in (scope.expression.args.get("having"), scope.expression.args.get("order"),
-                           scope.expression.args.get("qualify")):
+                           scope.expression.args.get("qualify"), distinct_on):
                 if clause is None:
                     continue
                 in_having += [
@@ -1541,6 +1976,26 @@ def column_tables(ast: exp.Expression, dialect: str | None = None,
                     if not column.table and id(column) not in listed_ids
                     and column.find_ancestor(exp.Select) is scope.expression
                     and not reads_the_alias(column, clause)]
+        if isinstance(scope.expression, exp.Select):
+            # A qualified star is no column sqlglot lists in a scope; its qualifier is bound here, in
+            # the star's own FROM by the engine's names, wherever the scope's own query reads it (a
+            # projection, `COUNT(c.*)`), and a star whose qualifier names none of it is left unbound,
+            # which `check_access` refuses (a star does not read outward). What a star reads is the
+            # star rules' to decide (`guard.unnamed_read`, the projection check).
+            for star in scope.expression.find_all(exp.Column):
+                if not (isinstance(star.this, exp.Star) and star.table
+                        and star.find_ancestor(exp.Select) is scope.expression):
+                    continue
+                qualifier = resolve_identifier(star.args.get("table"), dialect)
+                if qualifier in shared:
+                    out[id(star)] = AMBIGUOUS_SOURCE
+                elif _unseen_qualifier(scope, _seen_from(star, scope.expression, sight), qualifier, dialect):
+                    out[id(star)] = INVISIBLE_SOURCE  # a SEMI or ANTI join's right side: no source of the star
+                elif qualifier in local:
+                    out[id(star)] = local[qualifier]
+                elif qualifier in by_alias and named is not None:
+                    named.add(id(star))
+                settled.add(id(star))
         for column in [*getattr(scope, "columns", ()), *in_having]:
             # Bound once, in the nearest scope that names the qualifier, as every engine binds it
             # (`traverse` yields a scope after the scopes inside it). sqlglot lists a subquery's
@@ -1556,16 +2011,39 @@ def column_tables(ast: exp.Expression, dialect: str | None = None,
                 # reads it as a qualified one would, so both spellings resolve the same way:
                 # `SELECT secret FROM (SELECT *, 'NAMED' AS secret FROM claim) d` reads the
                 # star's column first, as `d.secret` does (the ui lane's replay of #167). With
-                # a base table among the sources the old rule stands: the grant's columns and
-                # the statement's own aliases, in `check_access`.
+                # a base table among the sources, the table that holds it as the schema lists it
+                # (below); a name bound to nothing is refused by `check_access` unless it is an
+                # alias of its own SELECT where the engine reads one.
                 if column.find_ancestor(exp.Select, exp.SetOperation) is not scope.expression:
                     # sqlglot lists an inner scope's external columns in the enclosing scope too
                     # (a RENAME item's column inside a derived table's star among them); a bare
                     # column is bound in the scope whose SELECT holds it, walking outward from
                     # there, not where it is relisted.
                     continue
+                renamed = _renamed_by_star(column)
+                if renamed is not None:
+                    found = _star_item_binding(scope, renamed, column, bases, columns, dialect)
+                    if found is not None:
+                        settled.add(id(column))
+                        if bound_here is not None:
+                            bound_here.add(id(column))
+                        if found is not _NAMED:
+                            out[id(column)] = found[1]
+                        elif named is not None:
+                            named.add(id(column))
+                    continue
+                seen = _seen_from(column, scope.expression, sight)
+                if _unseen_holder(scope, seen, column, columns, bases, dialect):
+                    # A source this position does not see holds the name (a table joined after the
+                    # ON, one to the LATERAL's right): the engine passes it over, outward, which this
+                    # does not follow. Refused.
+                    out[id(column)] = INVISIBLE_SOURCE
+                    settled.add(id(column))
+                    continue
+                # Past this, no source the position does not see may hold the name: those it sees
+                # are the only holders below.
                 fallback = None
-                if local:
+                if bases:
                     # A base table listed with the name binds it, in every scope: the engine
                     # binds a source column before the query's own alias of the same name in
                     # the SELECT list, WHERE and GROUP BY, so `SELECT id AS secret, secret FROM
@@ -1580,40 +2058,66 @@ def column_tables(ast: exp.Expression, dialect: str | None = None,
                     # once none exposes the name (the review gate: bound outward instead,
                     # `SELECT (SELECT secret FROM claim c CROSS JOIN (SELECT id AS x FROM wide)
                     # d LIMIT 1) FROM other o` read claim's secret through other's grant). Over
-                    # base tables alone, a name the grant lacks keeps `check_access`'s reading,
-                    # the grant's columns and the query's own aliases: refusing every lateral
-                    # alias for a caller deciding from the grant alone is a cost taken only
-                    # beside a derived source. The deciding paths that pass the policy decide
-                    # under its complete schema; the enrichment examples' validation passes
-                    # every column of the snapshot and no policy. The residual over base tables
-                    # alone from the grant alone is recorded in the internal register.
-                    listed_with = []
-                    for source in scope.selected_sources:
-                        if source in by_alias:
-                            continue
-                        key = local.get(resolve(source, quoted=False, dialect=dialect))
+                    # base tables alone, a name no table lists is bound outward where the engine
+                    # reads names outward (`_bound_outward_listed`), or to nothing, which
+                    # `check_access` allows only as the query's own alias. The deciding paths that
+                    # pass the policy decide under its complete schema; the enrichment examples'
+                    # validation passes every column of the snapshot and no policy. Deciding from
+                    # the grant alone, a table may hide a name it does not list, and such a name
+                    # is refused unless it is an alias.
+                    listed_with, holders = [], []
+                    for source in _from_items(scope):
+                        if seen is not None and source not in seen:
+                            continue  # unseen, and no holder of the name (above)
+                        key = bases.get(source)  # each base table, by sqlglot's own key for it
                         if key is None:
                             continue
                         if _schema_lists(columns, key, column, dialect):
                             listed_with.append(key)
-                        elif by_alias and (columns is None or key not in columns
+                            holders.append(source)
+                        elif others and (columns is None or key not in columns
                                            or key not in getattr(columns, "complete", ())):
                             fallback = fallback or key
                     if len(listed_with) == 1:
                         out[id(column)] = listed_with[0]
                         settled.add(id(column))
+                        if bound_here is not None:
+                            bound_here.add(id(column))
                         continue
                     if listed_with:
                         # Two base tables listed with the name: the engine refuses the reference
-                        # as ambiguous and reads neither, and a binding here would be a guess
-                        # (eval's mask attribution keeps such a reference unmeasured).
+                        # as ambiguous and reads neither. So does this, over every column the tables
+                        # hold, hidden ones too: unless the name is a key a USING or NATURAL join of
+                        # its FROM merges into the one column the engine reads (`_merged_key`), read as
+                        # the column of that merged column's first base table here; every table's key is
+                        # held to the grant and the policy by the join-key rules.
+                        exposers = [key for key, (_, source) in _from_items(scope).items()
+                                    if key not in bases and (seen is None or key in seen)
+                                    and _exposed(source, column, columns, dialect) is not None]
+                        merged = _merged_key(scope.expression, column, dialect, holders, exposers)
+                        out[id(column)] = (listed_with[holders.index(merged)] if merged in holders
+                                           else AMBIGUOUS_SOURCE)
+                        settled.add(id(column))
+                        if bound_here is not None:
+                            bound_here.add(id(column))
                         continue
-                    if not by_alias:
-                        # Over base tables alone and listed with the name nowhere: the flat rule,
-                        # not the outward walk, whose grant-only fallback refused `SELECT (SELECT
-                        # id AS k FROM wide GROUP BY k LIMIT 1) FROM claim` from the grant alone
-                        # (the review gate). A scope with no source at all binds outward below,
-                        # as the engine does.
+                    if not others:
+                        # Over base tables alone and listed with the name nowhere. Where every
+                        # table of the scope is listed in full the name is none of theirs, and the
+                        # engine reads it a scope out where it reads names outward, from a source
+                        # that has it: bound there (`_bound_outward_listed`). Otherwise, or where no
+                        # such source has it, it is bound to nothing, and `check_access` allows it
+                        # only as the query's own alias (`SELECT (SELECT id AS k FROM wide GROUP BY
+                        # k LIMIT 1) FROM claim`). A scope with no source at all binds outward
+                        # below, as the engine does.
+                        if all(key in getattr(columns, "complete", ()) for key in bases.values()):
+                            found = _bound_outward_listed(scope, column, columns, dialect)
+                            if found is not None:
+                                settled.add(id(column))
+                                if found is not _NAMED:
+                                    out[id(column)] = found[1]
+                                elif named is not None:
+                                    named.add(id(column))
                         continue
                 # A bare name in ORDER BY or HAVING that is the query's own alias never reaches
                 # here: sqlglot resolves it to the alias before listing the scope's columns, as
@@ -1625,7 +2129,7 @@ def column_tables(ast: exp.Expression, dialect: str | None = None,
                 # several derived sources the engine binds the bare name to the one that exposes
                 # it (measured; two exposing it is its own error), read here in FROM order
                 # (Codex's fourth review of #167: a second source had switched this binding off).
-                found = next((hit for source in by_alias.values()
+                found = next((hit for source in others
                               if (hit := _exposed(source, column, columns, dialect)) is not None),
                              None)
                 if found is None and fallback is not None:
@@ -1642,8 +2146,10 @@ def column_tables(ast: exp.Expression, dialect: str | None = None,
                     # paths pass (`visible_schema` alone marks no table complete; a `decide`
                     # with no policy reads from the grant alone, the review gate).
                     found = ("first", fallback)
+                if found is not None and bound_here is not None:
+                    bound_here.add(id(column))
                 if found is None:
-                    found = _bound_outward_bare(scope, column, columns, dialect)
+                    found = _bound_outward_listed(scope, column, columns, dialect)
                 if found is None:
                     continue
                 settled.add(id(column))
@@ -1652,16 +2158,52 @@ def column_tables(ast: exp.Expression, dialect: str | None = None,
                 elif named is not None:
                     named.add(id(column))
                 continue
+            if qualifier in shared:
+                # One alias written twice (`shared_names`): the engine refuses the reference as
+                # ambiguous, and so does `check_access`.
+                out[id(column)] = AMBIGUOUS_SOURCE
+                settled.add(id(column))
+                continue
+            if _unseen_qualifier(scope, _seen_from(column, scope.expression, sight), qualifier, dialect):
+                # The qualifier names a source this position does not see (a table joined after the
+                # ON, one to the LATERAL's right): the engine reads it a scope out, which this does
+                # not follow. Refused.
+                out[id(column)] = INVISIBLE_SOURCE
+                settled.add(id(column))
+                continue
+            # A column of this scope's own query, as against one sqlglot relists here from a query inside it
+            # (a derived table's, on PostgreSQL and Oracle bound here a scope out of its own): only the
+            # former is bound in its own scope (`bound_here`).
+            own_query = column.find_ancestor(exp.Select, exp.SetOperation) is scope.expression
             table = local.get(qualifier)
             if table is not None:
                 out[id(column)] = table
                 settled.add(id(column))
+                if bound_here is not None and own_query:
+                    bound_here.add(id(column))
             elif qualifier in by_alias:
                 found = _exposed(by_alias[qualifier], column, columns, dialect)
+                if found is not None and bound_here is not None and own_query:
+                    bound_here.add(id(column))
                 if found is None:
                     found = _bound_outward(scope, qualifier, column, columns, dialect)
                 if found is None:
-                    continue  # no scope exposes it: the engine would refuse the reference
+                    continue  # no scope exposes it: unbound, and `check_access` refuses it
+                settled.add(id(column))
+                if found is not _NAMED:
+                    out[id(column)] = found[1]
+                elif named is not None:
+                    named.add(id(column))
+            elif column.find_ancestor(exp.Select, exp.SetOperation) is scope.expression:
+                # No source of its own scope goes by the qualifier as the engine reads it, so the
+                # engine reads it a scope out, from the nearest source that does: `SELECT (SELECT
+                # O.secret FROM other "O") FROM claim o` reads claim's on PostgreSQL, where `O` is
+                # `o` (measured). sqlglot sorts a column into its scope by the text written, so
+                # the walk is made here, by the engine's names; a qualifier no scope names is left
+                # unbound, and `check_access` refuses it.
+                found = _bound_outward(scope, qualifier, column, columns, dialect)
+                if found is None:
+                    continue
                 settled.add(id(column))
                 if found is not _NAMED:
                     out[id(column)] = found[1]
@@ -1683,8 +2225,156 @@ def column_tables(ast: exp.Expression, dialect: str | None = None,
     return out
 
 
+def _write_from_heads(ast: exp.Expression) -> list[exp.Expression]:
+    """The first item of each FROM chain a write reads besides its target: an UPDATE's FROM, each
+    item of a DELETE's USING (the joins hang on it, as a parenthesised group's do)."""
+    if isinstance(ast, exp.Update):
+        from_ = ast.args.get("from_")
+        return [from_.this] if isinstance(from_, exp.From) else []
+    if isinstance(ast, exp.Delete):
+        return list(ast.args.get("using") or [])
+    return []
+
+
+def write_from_items(ast: exp.Expression) -> list[exp.Expression]:
+    """The items an UPDATE's FROM or a DELETE's USING reads, a parenthesised group's items in its place."""
+    return [item for head in _write_from_heads(ast) for item in _chain_items(head)]
+
+
+class _WriteSources:
+    """The sources an UPDATE's or a DELETE's own clauses read, and the binding of a name among them: its
+    target, the tables it joins (a multi-target DELETE names its targets apart, as tables of this FROM),
+    the items of an UPDATE's FROM and a DELETE's USING. A join's ON there sees the items joined up to it
+    since the last comma, never the target (measured: `UPDATE sink ... FROM wide w JOIN wide x ON
+    sink.secret = ...` is an error on PostgreSQL, DuckDB and Oracle alike), as a query's ON does
+    (`_sight`). A SEMI or ANTI join's right side there is seen in its own ON alone: the write's own
+    clauses pass over it (measured on DuckDB: `UPDATE sink SET note = o.note FROM wide w SEMI JOIN other o
+    ON ...` cannot bind `o`)."""
+
+    def __init__(self, ast: exp.Expression, dialect: str | None, columns) -> None:
+        self.ast, self.dialect, self.columns = ast, dialect, columns
+        self.items: list[exp.Expression] = []
+        this = ast.this.this if isinstance(ast.this, exp.Schema) else ast.this
+        if isinstance(this, exp.Expression):
+            self._add(this)
+        heads = _write_from_heads(ast)
+        for node in heads:
+            self._add(node)
+        sights = [_sight(head, dialect=dialect) for head in heads]
+        self.sight = _Sight({k: v for one in sights for k, v in one.on.items()},
+                            {k: v for one in sights for k, v in one.inside.items()},
+                            frozenset().union(*(one.hidden for one in sights)),
+                            frozenset().union(*(one.hidden_items for one in sights)),
+                            frozenset().union(*(one.keys for one in sights)))
+        self.joined = [item for head in heads for item in _chain_items(head)]
+        self.complete = getattr(columns, "complete", ())
+
+    def _add(self, node: exp.Expression) -> None:
+        if isinstance(node, exp.Subquery) and not node.alias \
+                and not isinstance(node.this, (exp.Select, exp.SetOperation)):
+            self._add(node.this)  # parentheses around a join: each of its items
+        elif all(node is not item for item in self.items):
+            self.items.append(node)
+        for join in node.args.get("joins") or ():
+            self._add(join.this)
+
+    def _name_of(self, item: exp.Expression) -> str | None:
+        alias = item.args.get("alias")
+        if alias is not None and alias.this is not None:
+            return resolve_identifier(alias, self.dialect)
+        return resolve_identifier(item.this, self.dialect) if isinstance(item, exp.Table) else None
+
+    def _holds(self, item: exp.Expression, column: exp.Column) -> str | None:
+        """'table' where a table lists the name, 'maybe' where it may hide it, 'named' where a derived
+        source projects it, else None."""
+        if isinstance(item, exp.Table):
+            key = object_key(item)
+            if _schema_lists(self.columns, key, column, self.dialect):
+                return "table"
+            return ("maybe" if self.columns is None or key not in self.columns or key not in self.complete
+                    else None)
+        query = item.this if isinstance(item, exp.Subquery) else None
+        if isinstance(query, exp.Select):
+            name = resolve_identifier(column.this, self.dialect)
+            if any(_star_of(p) is not None for p in query.selects):
+                return "maybe"  # a star's names are not read here: refused as unbound below
+            return "named" if any(_projection_name(p, self.dialect) == name for p in query.selects) else None
+        return None
+
+    def bind(self, column: exp.Column, position: exp.Expression):
+        """Where the write's sources bind `column` read at `position` (the column itself, or the query it
+        sits in): `("table", key)`, `("table", AMBIGUOUS_SOURCE)` where two sources go by the qualifier
+        or hold the bare name, `("table", INVISIBLE_SOURCE)` where a source the position does not see
+        does, `_NAMED` for a derived source's own named projection, None where nothing binds it. A table
+        listed from the grant alone may hide any name, and takes a name no source lists, fail-closed."""
+        qualifier = resolve_identifier(column.args.get("table"), self.dialect)
+        pool = self.items
+        seen = _narrowed(position, self.ast, self.sight)
+        if seen is not None or self.sight.hidden_items:
+            pool = ([item for item in self.joined if item.alias_or_name in seen] if seen is not None
+                    else [item for item in self.items if id(item) not in self.sight.hidden_items])
+            unseen = [item for item in self.items if all(item is not other for other in pool)]
+            if (any(self._name_of(item) == qualifier for item in unseen) if qualifier
+                    else any(self._holds(item, column) is not None for item in unseen)):
+                return ("table", INVISIBLE_SOURCE)  # a source the position does not see has it: refused
+        if qualifier:
+            matches = [item for item in pool if self._name_of(item) == qualifier]
+            if len(matches) > 1:
+                return ("table", AMBIGUOUS_SOURCE)
+            if matches and isinstance(matches[0], exp.Table):
+                return ("table", object_key(matches[0]))
+            if matches and self._holds(matches[0], column) == "named":
+                return _NAMED
+            return None
+        found = [(item, kind) for item in pool if (kind := self._holds(item, column)) in ("table", "named")]
+        if len(found) > 1:
+            return ("table", AMBIGUOUS_SOURCE)
+        if found:
+            return ("table", object_key(found[0][0])) if found[0][1] == "table" else _NAMED
+        maybe = next((item for item in pool if self._holds(item, column) == "maybe"
+                      and isinstance(item, exp.Table)), None)
+        return ("table", object_key(maybe)) if maybe is not None else None
+
+
+def write_clause_tables(ast: exp.Expression, dialect: str | None, columns,
+                        named: set[int] | None = None) -> dict[int, str]:
+    """`id(column)` -> the table a write's own clause reads it from, for every column of a write
+    outside any query: its SET, WHERE, RETURNING and ON CONFLICT. `build_scope` models no write's own
+    clauses, so they are bound here, by the name the engine reads each by, among the write's sources
+    (`_WriteSources`). A SET item's left side, and `excluded` in an ON CONFLICT, are the target's. A
+    qualified column binds to the one source its qualifier names, a bare name to the one source that
+    holds it, as listed in full; one two sources hold, or one a qualifier two sources go by, is
+    `AMBIGUOUS_SOURCE`; a column of a derived source's own named projection is added to `named`; a
+    column bound to nothing is left out, which `check_access` refuses."""
+    if not isinstance(ast, (exp.Insert, exp.Update, exp.Delete)):
+        return {}
+    targets = [*_written_targets(ast), *_target_reads(ast)]
+    sources = _WriteSources(ast, dialect, columns)
+    target = targets[0] if targets else None
+    excluded = resolve("excluded", quoted=False, dialect=dialect)
+    out: dict[int, str] = {}
+    for column in ast.find_all(exp.Column):
+        if column.find_ancestor(exp.Select) is not None or isinstance(column.this, exp.Star):
+            continue
+        assigned = isinstance(column.parent, exp.EQ) and column.arg_key == "this" and (
+            column.parent.parent is ast or isinstance(column.parent.parent, exp.OnConflict))
+        qualifier = resolve_identifier(column.args.get("table"), dialect)
+        if target is not None and ((assigned and not qualifier) or (
+                qualifier == excluded and column.find_ancestor(exp.OnConflict) is not None)):
+            out[id(column)] = object_key(target)  # an unqualified SET item is the target's column
+            continue
+        found = sources.bind(column, column)
+        if found is _NAMED:
+            if named is not None:
+                named.add(id(column))
+        elif found is not None:
+            out[id(column)] = found[1]
+    return out
+
+
 def candidate_tables(
-    column: exp.Column, resolved: dict[int, str] | None, referenced: set[str], aliased: set[str]
+    column: exp.Column, resolved: dict[int, str] | None, referenced: set[str],
+    named: set[int] | frozenset[int] = frozenset(),
 ) -> set[str]:
     """The base table(s) a column could belong to.
 
@@ -1708,8 +2398,11 @@ def candidate_tables(
         # not an argument for permission.
         return referenced
     table = resolved.get(id(column))
+    if table in (AMBIGUOUS_SOURCE, UNBOUND_SOURCE, INVISIBLE_SOURCE):
+        return referenced  # a qualifier two sources go by, a star's that names none, one unseen: any may be read
     if table is not None:
         return {table}
-    # A qualifier naming a CTE or derived table owns no base column -- but only when we are
-    # sure that is what it is. Otherwise fall back to every table.
-    return set() if column.table in aliased else referenced
+    # A column bound to a CTE's or derived table's own named projection owns no base column: its
+    # nodes are checked in that scope. Known from the scoped binding (`column_tables`'s `named`),
+    # never from the qualifier's text; anything else is every referenced table, fail-closed.
+    return set() if id(column) in named else referenced

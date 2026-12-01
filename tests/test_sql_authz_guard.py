@@ -704,29 +704,19 @@ def test_a_policy_is_not_placed_where_a_cte_is_named_after_a_governed_table():
     v = decide(_CTE_NAMED_LIKE_THE_TABLE, {"claim": {"id", "amount"}}, dialect="duckdb",
                target="duckdb", policy=_filtered())
     assert isinstance(v, Refusal) and v.code == RefusalCode.UNMODELLED_SOURCE, v
-    # `claim` from `unplaceable_policy`; where sqlglot represents the VALUES branch as a source
-    # (30.13 on), the source rule refuses first, naming `values`.
-    assert v.subject == ("values" if _values_branch_is_a_source() else "claim"), v
+    # The VALUES branch's read is in no scope, so no column of the statement is bound: refused
+    # before any policy is placed (named `values` where the source rule reads it as a source).
+    assert v.subject == ("values" if _values_branch_is_a_source() else None), v
 
 
-def test_without_a_policy_the_same_read_answers_correctly():
-    """The control, executed: nothing is rewritten, so the answer is the true one."""
-    import duckdb
-
+def test_without_a_policy_the_same_read_is_refused_as_unreadable():
+    """Without a policy too: the read inside the VALUES branch is in no scope, so no column of the
+    statement is bound to a table, and it is refused rather than read by name alone."""
     from mnemiq.sql.decide import decide
 
-    con = duckdb.connect()
-    con.execute("CREATE TABLE claim (id INT, amount INT); INSERT INTO claim VALUES (1, 20), (2, 30)")
     v = decide(_CTE_NAMED_LIKE_THE_TABLE, {"claim": {"id", "amount"}}, dialect="duckdb",
                target="duckdb")
-    if _values_branch_is_a_source():
-        # From sqlglot 30.13 the VALUES branch is a source and the source rule refuses the shape
-        # outright -- an over-refusal, repairable, and not a misplaced policy.
-        assert isinstance(v, Refusal) and v.code == RefusalCode.UNMODELLED_SOURCE, v
-        assert v.subject == "values", v
-        return
-    assert not isinstance(v, Refusal), v
-    assert sorted(r[0] for r in con.execute(v.plan_sql).fetchall()) == [1, 30]
+    assert isinstance(v, Refusal) and v.code == RefusalCode.UNMODELLED_SOURCE, v
 
 
 def test_a_write_does_not_place_a_policy_where_a_cte_is_named_after_a_governed_table():
