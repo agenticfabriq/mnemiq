@@ -609,7 +609,12 @@ def called_names(ast: exp.Expression, *dialects: str) -> frozenset[str]:
         except Exception:
             continue
         rendered = True
-        found.update(m.lower() for m in _CALLED.findall(text))
+        found |= called_in(text)
     if not rendered:
         raise UnreadableCalls(type(ast).__name__)
     return frozenset(found)
+
+
+def called_in(text: str) -> frozenset[str]:
+    """Every function name `text`, a statement as the source is handed it, calls (`called_names`)."""
+    return frozenset(m.lower() for m in _CALLED.findall(text))

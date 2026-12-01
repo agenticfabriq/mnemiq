@@ -905,13 +905,18 @@ def _known_function_names() -> frozenset[str]:
     return frozenset(names)
 
 
-_KNOWN_FUNCTIONS = _known_function_names()
+# Builtins sqlglot parses as no node of its own and its printers write for a call it models: AGE, which the PostgreSQL
+# printer writes for date_diff by month or year, a builtin of PostgreSQL and DuckDB over its arguments alone (measured on
+# PostgreSQL 16 and DuckDB 1.5; Oracle has none, and refuses the statement itself).
+_PRINTED_BUILTINS = frozenset({"AGE"})
+_KNOWN_FUNCTIONS = _known_function_names() | _PRINTED_BUILTINS
 
 
 def check_unmodelled_calls(
     ast: exp.Expression,
     inventory: FunctionInventory | None = None,
     *dialects: str,
+    called: frozenset[str] | None = None,
 ) -> Refusal | None:
     """Refuse a call this engine cannot model, because it cannot say what such a call reads.
 
@@ -979,6 +984,9 @@ def check_unmodelled_calls(
     default: that would refuse every call-bearing query on the adapters that cannot answer. The
     older Oracle exposure is filed as deployment preconditions M66 and M71, which
     `adapters/oracle.py` documents at length.
+
+    `called`, where given, is what the statement calls as the source is handed it (`functions.called_in`), read in
+    place of `called_names`' printing of `ast`: the statement as rendered, decided again.
     """
     for call in ast.find_all(exp.Anonymous):
         name = str(call.this)
@@ -1022,7 +1030,7 @@ def check_unmodelled_calls(
         return _cannot_resolve(inventory)
 
     try:
-        called = called_names(ast, *dialects)
+        called = called if called is not None else called_names(ast, *dialects)
     except UnreadableCalls:
         # Cannot enumerate, so cannot clear. The same verdict as shadowing, and for the same
         # reason -- an empty set read as "no calls" would clear all of them -- but its own

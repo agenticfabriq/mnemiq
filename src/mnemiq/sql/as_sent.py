@@ -1,0 +1,319 @@
+"""The statement as sent: rendered for the engine that runs it, read back in that engine's dialect, and decided again.
+
+The deciders approve a statement only where:
+- the statement as rendered for its engine (`read_back`), without its row cap and before any policy is applied, read
+  in the engine's dialect, is approved by the same checks with the same grant, policy and schema, and reads no table
+  and no column the statement as written does not read (`sent_as_decided`); a rendering that does not read back is
+  refused. PostgreSQL's rendering of a one-parameter list_filter, a subquery over the list, is read back as that
+  list_filter (`list_filters_read_back`) and held to the lambda rules as the statement as written was;
+- in the text that runs, the policy's rewrite rendered for the engine, every read of a table the rewrite narrowed is
+  the rewrite's own derived table over it, or the write's own target (`outside_the_rewrite`): a read the rendering
+  adds is refused, whatever else in the statement reads the same table.
+"""
+from __future__ import annotations
+
+import re
+from dataclasses import replace
+from typing import NamedTuple
+
+import sqlglot
+from sqlglot import exp
+
+from mnemiq.sql.identifiers import engine_name, resolve_identifier
+from mnemiq.sql.qualify import names_one_object, object_key
+from mnemiq.sql.reading import rendered_for
+from mnemiq.sql.rls import _PLACEHOLDER
+from mnemiq.sql.scope import base_tables, column_tables, write_clause_tables
+from mnemiq.sql.verdict import Refusal, RefusalCode
+
+_UNREAD = (RefusalCode.PARSE_ERROR, RefusalCode.NOT_A_SINGLE_STATEMENT)
+
+
+class SourceFacts(NamedTuple):
+    """What the checks of the statement as written read from the source: the live columns of its tables where a word
+    needed them, the names it calls, the source's function inventory for them and the columns it computes on read.
+    The decision of the statement as rendered reads them again rather than asking the source again; it asks again
+    for the function inventory only where the rendering calls a name the source was not asked about, and for the
+    live columns only where none were read."""
+
+    live: dict | None
+    called: frozenset[str] | None
+    functions: object
+    computed_columns: object
+
+    def inventory_for(self, called: frozenset[str] | None):
+        """The function inventory asked about `called`, where it answers for them; else None (ask again)."""
+        if self.called is None or (called is not None and called <= self.called):
+            return self.functions
+        return None
+
+
+def read_back(tree: exp.Expression, dialect: str, engine: str) -> str:
+    """`tree` rendered for `engine` as the deciders render what runs (`rendered_for`), without the row cap: a count,
+    which reads nothing, and which sqlglot cannot read back after GROUP BY ROLLUP, CUBE or GROUPING SETS. Raises as
+    `rendered_for` raises."""
+    if isinstance(tree, exp.Query) and tree.args.get("limit") is not None:
+        tree = tree.copy()
+        tree.set("limit", None)
+    return rendered_for(tree, dialect, engine)
+
+
+def reader_for(engine: str | None):
+    """How the statement as rendered for `engine` is read back before it is decided again: PostgreSQL's rendering of
+    a list_filter as that list_filter (`list_filters_read_back`); every other rendering as parsed."""
+    return list_filters_read_back if (engine or "").lower() in ("postgres", "postgresql") else None
+
+
+def as_rendered(refusal: Refusal, engine: str | None) -> Refusal:
+    """The refusal of the statement as rendered for `engine`, decided again, as the statement's own."""
+    if refusal.code in _UNREAD:
+        return not_read_back(engine)
+    return replace(refusal, message=f"The statement as rendered for {engine_name(engine)} is refused: "
+                                    f"{refusal.message}")
+
+
+def not_read_back(engine: str | None) -> Refusal:
+    return Refusal(code=RefusalCode.UNMODELLED_CALL,
+                   message=(f"The statement as rendered for {engine_name(engine)} cannot be read back to be checked; "
+                            "write it with plainer calls."),
+                   subject=None)
+
+
+def written_elsewhere(decided: str | None, sent: str | None, engine: str | None) -> Refusal | None:
+    """The refusal of a write whose rendering, decided again, writes another table than the write as written."""
+    if decided == sent:
+        return None
+    return Refusal(code=RefusalCode.AMBIGUOUS_WRITE_TARGET,
+                   message=(f"The statement as rendered for {engine_name(engine)} writes `{sent}`, where the statement "
+                            f"as written writes `{decided}`. Write the statement another way."),
+                   subject=sent)
+
+
+def bound_reads(ast: exp.Expression, engine: str | None, columns) -> frozenset | None:
+    """What `ast` reads as `engine` binds it: (table, None) for each base table read, and (table, column) for each
+    column a base table supplies, the column by the engine's identity (`*` for a star over the table); a USING key or
+    a NATURAL join's columns from every base table read; (None, `*`) for a projection's bare star. A column bound to
+    a derived table's or a CTE's own projection is read where that projection is. None where the scopes cannot be
+    read. `columns` is the schema the deciders bind with (`known_columns`)."""
+    resolved = column_tables(ast, engine, columns)
+    if resolved is None and ast.find(exp.Select) is not None:
+        return None
+    writing = isinstance(ast, (exp.Insert, exp.Update, exp.Delete))
+    written_by = write_clause_tables(ast, engine, columns) if writing else {}
+    tables = {object_key(table) for table in base_tables(ast, engine)}
+    reads: set[tuple[str | None, str | None]] = {(table, None) for table in tables}
+    for column in ast.find_all(exp.Column):
+        if writing and column.find_ancestor(exp.Select) is None:
+            table = written_by.get(id(column))
+        else:
+            table = resolved.get(id(column)) if resolved is not None else None
+        if not isinstance(table, str) or table.startswith("\0"):
+            continue
+        reads.add((table, "*" if isinstance(column.this, exp.Star) else resolve_identifier(column.this, engine)))
+    for join in ast.find_all(exp.Join):
+        keys = {resolve_identifier(key, engine) if isinstance(key, exp.Identifier) else str(key)
+                for key in join.args.get("using") or ()}
+        if (join.args.get("method") or "").upper() == "NATURAL":
+            keys.add("*")
+        reads |= {(table, key) for table in tables for key in keys}
+    if any(isinstance(star.parent, exp.Select) for star in ast.find_all(exp.Star)):
+        reads.add((None, "*"))
+    return frozenset(reads)
+
+
+def sent_as_decided(decided: frozenset, sent: frozenset, engine: str | None, policy, narrowed,
+                    written: str | None = None) -> Refusal | None:
+    """The refusal of the statement as rendered for `engine` where it reads what the statement as written does not
+    (`sent` beyond `decided`, as `bound_reads` lists them), or reads a table with a row filter or a masked column of
+    a table the policy's rewrite of the statement as written did not narrow (`narrowed`, the objects it narrowed, by
+    name: each read of a narrowed table in the text that runs is asked about by `outside_the_rewrite`). A write's own
+    target, `written`, is held to the policy as the write decider holds it (an INSERT's target is not filtered; an
+    UPDATE's or a DELETE's is, by conjunction; a masked column of it is not written), not here."""
+    shown = engine_name(engine)
+    for table, column in sorted(sent - decided, key=_order):
+        return Refusal(code=RefusalCode.UNMODELLED_CALL,
+                       message=(f"The statement as rendered for {shown} reads {_named(table, column)}, which the "
+                                "statement as written does not read. Write the statement so that it names what it "
+                                "reads itself."),
+                       subject=_named(table, column).strip("`"))
+    covered = [one.object for one in narrowed]
+    for table, column in sorted(sent, key=_order):
+        if table is None or (written is not None and names_one_object(table, [written])):
+            continue
+        protected = policy.row_filter_for(table) is not None if column is None else policy.masks(table, column)
+        if protected and not names_one_object(table, covered):
+            return Refusal(code=RefusalCode.UNMODELLED_CALL,
+                           message=(f"The statement as rendered for {shown} reads {_named(table, column)}, which the "
+                                    "access policy's rewrite of the statement as written does not cover. Write the "
+                                    "statement so that it names what it reads itself."),
+                           subject=_named(table, column).strip("`"))
+    return None
+
+
+def outside_the_rewrite(text: str, engine: str | None, policy, narrowed,
+                        registry: dict[str, str] | None = None) -> Refusal | None:
+    """The refusal of `text`, the policy's rewrite of a statement rendered for `engine` (the text that runs, a row
+    filter held as its placeholder), where it reads a table the rewrite narrowed (`narrowed`) other than through the
+    rewrite's own derived table over it: one whose query reads that table alone, projects its columns by name with
+    each masked column as NULL, and is filtered by the table's row filter where it has one. A write's own target is
+    the write decider's to govern, and is not asked about. None where every such read is the rewrite's."""
+    names = {}
+    for one in narrowed:
+        names[one.object.lower()] = one.object
+        catalog, dot, rest = one.object.partition(".")
+        if dot and registry and catalog in registry:
+            names[f"{catalog}.{registry[catalog]}.{rest}".lower()] = one.object
+    if not names:
+        return None
+    try:
+        tree = sqlglot.parse_one(text, read=engine)
+    except sqlglot.errors.SqlglotError:
+        return not_read_back(engine)
+    written = _write_target(tree)
+    for table in base_tables(tree, engine):
+        governed = names.get(object_key(table).lower())
+        if governed is None or table is written or _the_rewrites(table, governed, policy):
+            continue
+        return Refusal(code=RefusalCode.UNMODELLED_CALL,
+                       message=(f"The statement as rendered for {engine_name(engine)} reads `{governed}` other than "
+                                "through the access policy's rewrite of it. Write the statement so that it names what "
+                                "it reads itself."),
+                       subject=governed)
+    return None
+
+
+def _write_target(tree: exp.Expression) -> exp.Table | None:
+    if not isinstance(tree, (exp.Insert, exp.Update, exp.Delete)):
+        return None
+    target = tree.this.this if isinstance(tree.this, exp.Schema) else tree.this
+    return target if isinstance(target, exp.Table) else None
+
+
+def _the_rewrites(table: exp.Table, governed: str, policy) -> bool:
+    """Whether `table` is read by the policy's derived table over it (`rls._derived_table`, as printed)."""
+    source = table.parent
+    select = source.parent if isinstance(source, exp.From) else None
+    if not isinstance(select, exp.Select) or not isinstance(select.parent, exp.Subquery):
+        return False
+    if any(_held(value) for key, value in table.args.items() if key not in ("this", "db", "catalog")):
+        return False
+    if any(_held(value) for key, value in select.args.items() if key not in _FILTER_CLAUSES):
+        return False
+    for projection in select.expressions:
+        if isinstance(projection, exp.Alias) and isinstance(projection.this, exp.Null):
+            continue
+        if not (isinstance(projection, exp.Column) and isinstance(projection.this, exp.Identifier)
+                and not projection.table) or policy.masks(governed, projection.name):
+            return False
+    where = select.args.get("where")
+    conjuncts = _conjuncts(where.this) if isinstance(where, exp.Where) else []
+    held = [c for c in conjuncts if isinstance(c, exp.Column) and not c.table and _PLACEHOLDER.fullmatch(c.name)]
+    if any(c not in held and not _a_fence(c) for c in conjuncts):
+        return False
+    return bool(held) or policy.row_filter_for(governed) is None
+
+
+def _conjuncts(node: exp.Expression) -> list[exp.Expression]:
+    while isinstance(node, exp.Paren):
+        node = node.this
+    if isinstance(node, exp.And):
+        return _conjuncts(node.this) + _conjuncts(node.expression)
+    return [node]
+
+
+def _a_fence(node: exp.Expression) -> bool:
+    """`ROWNUM > 0`, which the rewrite adds after a row filter on an engine whose optimizer must not reach past it."""
+    return (isinstance(node, exp.GT) and isinstance(node.this, exp.Column) and node.this.name.upper() == "ROWNUM"
+            and not node.this.table and isinstance(node.expression, exp.Literal) and node.expression.name == "0")
+
+
+def _order(pair) -> tuple[str, str]:
+    return (pair[0] or "", pair[1] or "")
+
+
+def _named(table: str | None, column: str | None) -> str:
+    if table is None:
+        return "`*`"
+    return f"`{table}`" if column is None else f"`{table}.{column}`"
+
+
+# The alias PostgreSQL's printer gives the UNNEST of a list_filter it writes as a subquery: `_t0`, `_t1`, ...
+_RENDERED_ALIAS = re.compile(r"_t\d+")
+_FILTER_CLAUSES = frozenset({"expressions", "from", "from_", "where"})
+
+
+def list_filters_read_back(tree: exp.Expression) -> exp.Expression:
+    """`tree`, read as PostgreSQL, with each subquery of the shape PostgreSQL's printer writes for a one-parameter
+    list_filter, `ARRAY(SELECT x FROM UNNEST(list) AS _tN(x) WHERE body)`, read back as `list_filter(list, x ->
+    body)`: the parameter is the name the UNNEST's alias declares, each unqualified reference to it in the body (as
+    PostgreSQL reads names) the parameter, every other name in the body a column as before. Innermost first. A
+    subquery holding anything else (another clause, column, source or alias, a reference through the alias) stays a
+    read through an UNNEST. Changed in place and returned."""
+    for node in reversed(list(tree.find_all(exp.Array))):
+        found = _list_filter_rendered(node)
+        if found is not None:
+            listed, param, body = found
+            node.replace(exp.ArrayFilter(this=listed, expression=exp.Lambda(this=body, expressions=[param])))
+    return tree
+
+
+def _held(value) -> bool:
+    return bool(value) if isinstance(value, (list, bool)) else value is not None
+
+
+def _list_filter_rendered(node: exp.Array):
+    """(list, parameter, body) where `node` is the printer's list_filter subquery, else None."""
+    if len(node.expressions) != 1 or not isinstance(node.expressions[0], exp.Select):
+        return None
+    select = node.expressions[0]
+    if any(_held(value) for key, value in select.args.items() if key not in _FILTER_CLAUSES):
+        return None
+    source = select.args.get("from_") or select.args.get("from")
+    unnest = source.this if isinstance(source, exp.From) else None
+    where = select.args.get("where")
+    if not isinstance(unnest, exp.Unnest) or not isinstance(where, exp.Where) or len(unnest.expressions) != 1:
+        return None
+    if any(_held(value) for key, value in unnest.args.items() if key not in ("expressions", "alias")):
+        return None
+    alias = unnest.args.get("alias")
+    if not (isinstance(alias, exp.TableAlias) and isinstance(alias.this, exp.Identifier) and not alias.this.quoted
+            and _RENDERED_ALIAS.fullmatch(alias.this.name) and len(alias.columns) == 1
+            and isinstance(alias.columns[0], exp.Identifier)):
+        return None
+    param = alias.columns[0]
+    declared = resolve_identifier(param, "postgres")
+    projected = select.expressions
+    if not (len(projected) == 1 and isinstance(projected[0], exp.Column) and _bare(projected[0])
+            and resolve_identifier(projected[0].this, "postgres") == declared):
+        return None
+    aliased = resolve_identifier(alias.this, "postgres")
+    body = where.this.copy()
+    for column in list(body.find_all(exp.Column)):
+        if column.table and resolve_identifier(column.args.get("table"), "postgres") == aliased:
+            return None
+        if _bare(column) and resolve_identifier(column.this, "postgres") == aliased:
+            return None
+    for column in list(body.find_all(exp.Column)):
+        if not _bare(column) or resolve_identifier(column.this, "postgres") != declared or _shadowed(column, declared):
+            continue
+        if column is body:
+            body = column.this.copy()
+        else:
+            column.replace(column.this.copy())
+    return unnest.expressions[0].copy(), param.copy(), body
+
+
+def _bare(column: exp.Column) -> bool:
+    return isinstance(column.this, exp.Identifier) and not any(
+        column.args.get(key) is not None for key in ("table", "db", "catalog"))
+
+
+def _shadowed(node: exp.Expression, declared: str | None) -> bool:
+    """Whether a lambda read back inside the body declares the name again."""
+    holder = node.find_ancestor(exp.Lambda)
+    while holder is not None:
+        if any(isinstance(p, exp.Identifier) and resolve_identifier(p, "postgres") == declared
+               for p in holder.expressions):
+            return True
+        holder = holder.find_ancestor(exp.Lambda)
+    return False

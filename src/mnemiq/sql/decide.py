@@ -6,11 +6,14 @@ from dataclasses import replace
 import sqlglot
 from sqlglot import exp
 
+from mnemiq.sql.as_sent import (SourceFacts, as_rendered, bound_reads, not_read_back, outside_the_rewrite, read_back,
+                                reader_for, sent_as_decided)
 from mnemiq.sql.deadline import bounded
 from mnemiq.contract import ViewDefinition
 from mnemiq.redact import policy_safe_detail
 from mnemiq.sql.functions import (
     UnreadableCalls,
+    called_in,
     called_names,
     inventory_from,
     opaque_columns,
@@ -25,6 +28,7 @@ from mnemiq.sql.cls import check_cls
 from mnemiq.sql.day_bounds import close_day_bounds
 from mnemiq.sql.fanout_check import KeyFacts, check_fanout
 from mnemiq.sql.guard import MAX_ROWS, check_shape, live_columns_for_bare_words, niladic_names
+from mnemiq.sql.lambdas import check_lambdas, check_rendered, check_words
 from mnemiq.sql.lint import lint
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.prove import prove_governed
@@ -71,6 +75,142 @@ def _without_computed(locatable, computed_columns) -> tuple[tuple[str, str], ...
     return (lambda: keep(locatable())) if callable(locatable) else keep(locatable)
 
 
+def _checked(shaped: exp.Expression, sql: str, visible: dict[str, set[str]], adapter, dialect: str, target: str,
+             policy: AccessPolicy, registry: dict[str, str] | None, views: dict[str, ViewDefinition] | None,
+             repair_hints: bool, *, rendered: bool = False, facts: SourceFacts | None = None) -> SourceFacts | Refusal:
+    """Every check that binds the statement's names and holds each read to the grant and the policy, in order, on
+    the tree `check_shape` returned: the first refusal, or what the checks read from the source. `decide` asks it of
+    the statement as written and of the statement as rendered for the engine (`decide_as_rendered`), where `sql` is
+    that rendering (`rendered`: the statement as asked, before the policy's rewrite and without the row cap; the text
+    that runs is read back separately, `as_sent.outside_the_rewrite`), the words the engine binds and the calls it is
+    asked for are read off it, and the source is read again only where `facts`, what the first decision read from
+    it, do not answer."""
+    # A name inside a lambda the engine binds as a column is held to the column rules below; a name the engine may
+    # bind otherwise, or a lambda the target does not run as one, is refused (`lambdas`).
+    lambdas = check_lambdas(shaped, target, known_columns(visible, policy))
+    if lambdas is not None:
+        return lambdas
+    # M165: `c.secret.status` reads a field of `secret`, and every check below reads columns, so
+    # the reference is made a field access over `secret` before any of them runs.
+    ambiguous = fields_as_members(shaped, target, known_columns(visible, policy))
+    if ambiguous is not None:
+        return ambiguous
+    # M194/M225: a bare `current_date` where a table the statement reads has a column so named reads
+    # the column through the function's node, which no check below sees. Asked of the live table too,
+    # not only the snapshot, where such a word is present (M225); a source that cannot say refuses.
+    try:
+        live = facts.live if facts is not None and facts.live else live_columns_for_bare_words(
+            shaped, policy, adapter, target, printed=sql if rendered else None)
+    except Exception as exc:  # noqa: BLE001 -- the source could not list its columns: fail closed
+        logger.warning("could not read the live columns to decide a word that reads as one (%s); refused (M225)", exc)
+        return Refusal(code=RefusalCode.AMBIGUOUS_NILADIC_NAME,
+                       message="This engine could not confirm which column a name in the query reads. Try again, "
+                               "or name the column with its table.")
+    named = niladic_names(shaped, known_columns(visible, policy), dialect, target, live=live,  # advice in the model's dialect
+                          printed=sql if rendered else None)
+    if named is not None:
+        return named
+    # M150: before any policy is applied, refuse an engine whose CTE binding the rewrite misreads.
+    unsupported = check_policy_target(shaped, policy, target)
+    if unsupported is not None:
+        return unsupported
+
+    refusal = check_access(shaped, visible, target, columns=known_columns(visible, policy),
+                           registry=registry)
+    if refusal is not None:
+        # The words only, never the verdict: a date part the writer wrote as another dialect's unit is named as one
+        # (`date_units`), where the plain refusal calls it a column no table has.
+        return (date_unit_refusal(sql, refusal, dialect) or refusal) if repair_hints else refusal
+    # A bare word the parse did not read as a column, where the engine may read one (`lambdas.check_words`).
+    unread = check_words(shaped, target, written=None if rendered else sql, dialect=dialect)
+    if unread is not None:
+        return unread
+    # M65: what `check_access` reads -- `base_tables` -- is empty for a source it cannot model,
+    # and an empty list passes. After it, so a source it already refuses keeps its refusal.
+    unmodelled = check_unmodelled_source(shaped)
+    if unmodelled is not None:
+        return unmodelled
+
+    # Beside `check_access` because it defends the same premise: that the decider sees every
+    # table the query reads. `check_access` walks `exp.Table` nodes, and a function in
+    # projection position is not one -- so an opaque call slipped past both it and the RLS
+    # rewrite (M43). This does not decide whether such a call is dangerous; it says the query
+    # cannot be decided, which is the true thing.
+    # One inventory for the whole decision. `lineage_for` reads it too, and asking twice would
+    # let the gate and the report disagree about the same source in the same statement.
+    # Asked about the names this statement calls, where per-name is sound (M101): reading a
+    # whole Oracle dictionary cost 4.8 s a decision at 107,886 synonyms. A statement whose calls
+    # cannot be read gets the whole-source answer, so the guard decides it as it always did.
+    try:
+        called = called_in(sql) if rendered else called_names(shaped, dialect, target)
+    except UnreadableCalls:
+        called = None
+    functions = (facts.inventory_for(called) if facts is not None else None) or inventory_from(adapter, called=called)
+    # Both dialects, because `called_names` renders to find what the tree does not carry, and
+    # more spellings can only over-refuse. `dialect` is what this was parsed as, `target` what
+    # will run it.
+    opaque = check_unmodelled_calls(shaped, functions, dialect, target, called=called if rendered else None)
+    if opaque is not None:
+        return opaque
+
+    # A COLUMN can be the call. A virtual column runs its stored expression on read, so
+    # `SELECT id, leaked FROM t` executes a UDF that the statement never names -- measured on
+    # Oracle, returning an SSN from an ungranted table while every check above passed it (M100).
+    # Third shape of the same thing, after `count(*)` reaching `count_star` and `id + 1`
+    # reaching a macro named `+`, and answered the same way: ask the source, do not enumerate.
+    computed_columns = facts.computed_columns if facts is not None else opaque_columns(adapter, functions)
+    computed = check_opaque_columns(shaped, computed_columns, target, columns=known_columns(visible, policy))
+    if computed is not None:
+        return computed
+
+    cls = check_cls(shaped, policy, target,  # column deny / mask-in-predicate
+                    columns=known_columns(visible, policy))
+    if cls is not None:
+        return cls
+
+    # A row filter cannot be applied through a view, so a view that reads a filtered table is
+    # declined rather than answered past. The floor, deliberately -- see `check_views` (M27).
+    ungoverned = check_views(shaped, {} if views is None else views, set(policy.row_filters),
+                             known=set(policy.policy_schema),
+                             granted=set(visible), dialect=target)
+    if ungoverned is not None:
+        return ungoverned
+    return SourceFacts(live, called, functions, computed_columns)
+
+
+def decide_as_rendered(asked: exp.Expression, dialect: str, target: str, visible: dict[str, set[str]],
+                       policy: AccessPolicy, *, adapter=None, registry: dict[str, str] | None = None,
+                       views: dict[str, ViewDefinition] | None = None, max_rows: int = MAX_ROWS,
+                       narrowed=(), facts: SourceFacts | None = None) -> Refusal | None:
+    """The statement as rendered for `target`, decided again: `asked`, the tree `decide` decided, rendered as the
+    statement that runs is rendered and read back in `target`'s dialect (`as_sent.read_back`), then held to every check
+    `decide` holds a statement to (`_checked`) with the same grant, policy and schema. Refused where that decision
+    refuses, where the rendering does not read back, or where it reads what `asked` does not read or what the policy's
+    rewrite of `asked` (`narrowed`) does not cover (`as_sent.sent_as_decided`); None where it reads what was decided.
+    `facts` are what the decision of `asked` read from the source, read again here. The decision made here renders
+    nothing again."""
+    columns = known_columns(visible, policy)
+    try:
+        text = read_back(asked, dialect, target)
+    except (ValueError, sqlglot.errors.SqlglotError) as exc:
+        return unprintable(target, exc, policys=False, tree=asked)
+    back = check_shape(text, dialect=target, max_rows=max_rows, executes_as=target, columns=columns,
+                       reread=reader_for(target))
+    if isinstance(back, Refusal):
+        return as_rendered(back, target)
+    checked = _checked(back, text, visible, adapter, target, target, policy, registry, views, repair_hints=False,
+                       rendered=True, facts=facts)
+    if isinstance(checked, Refusal):
+        return as_rendered(checked, target)
+    unplaceable = unplaceable_policy(back, policy, target)
+    if unplaceable is not None:
+        return as_rendered(unplaceable, target)
+    decided, sent = bound_reads(asked, target, columns), bound_reads(back, target, columns)
+    if decided is None or sent is None:
+        return not_read_back(target)
+    return sent_as_decided(decided, sent, target, policy, narrowed)
+
+
 @bounded
 def decide(
     sql: str,
@@ -112,86 +252,11 @@ def decide(
                          columns=known_columns(visible, policy))
     if isinstance(shaped, Refusal):
         return shaped
-    # M165: `c.secret.status` reads a field of `secret`, and every check below reads columns, so
-    # the reference is made a field access over `secret` before any of them runs.
-    ambiguous = fields_as_members(shaped, target, known_columns(visible, policy))
-    if ambiguous is not None:
-        return ambiguous
-    # M194/M225: a bare `current_date` where a table the statement reads has a column so named reads
-    # the column through the function's node, which no check below sees. Asked of the live table too,
-    # not only the snapshot, where such a word is present (M225); a source that cannot say refuses.
-    try:
-        live = live_columns_for_bare_words(shaped, policy, adapter, target)
-    except Exception as exc:  # noqa: BLE001 -- the source could not list its columns: fail closed
-        logger.warning("could not read the live columns to decide a word that reads as one (%s); refused (M225)", exc)
-        return Refusal(code=RefusalCode.AMBIGUOUS_NILADIC_NAME,
-                       message="This engine could not confirm which column a name in the query reads. Try again, "
-                               "or name the column with its table.")
-    named = niladic_names(shaped, known_columns(visible, policy), dialect, target, live=live)  # advice in the model's dialect
-    if named is not None:
-        return named
-    # M150: before any policy is applied, refuse an engine whose CTE binding the rewrite misreads.
-    unsupported = check_policy_target(shaped, policy, target)
-    if unsupported is not None:
-        return unsupported
     row_cap = shaped.meta.get("row_cap")  # read now: the rewrites below build new trees
-
-    refusal = check_access(shaped, visible, target, columns=known_columns(visible, policy),
-                           registry=registry)
-    if refusal is not None:
-        # The words only, never the verdict: a date part the writer wrote as another dialect's unit is named as one
-        # (`date_units`), where the plain refusal calls it a column no table has.
-        return (date_unit_refusal(sql, refusal, dialect) or refusal) if repair_hints else refusal
-    # M65: what `check_access` reads -- `base_tables` -- is empty for a source it cannot model,
-    # and an empty list passes. After it, so a source it already refuses keeps its refusal.
-    unmodelled = check_unmodelled_source(shaped)
-    if unmodelled is not None:
-        return unmodelled
-
-    # Beside `check_access` because it defends the same premise: that the decider sees every
-    # table the query reads. `check_access` walks `exp.Table` nodes, and a function in
-    # projection position is not one -- so an opaque call slipped past both it and the RLS
-    # rewrite (M43). This does not decide whether such a call is dangerous; it says the query
-    # cannot be decided, which is the true thing.
-    # One inventory for the whole decision. `lineage_for` reads it too, and asking twice would
-    # let the gate and the report disagree about the same source in the same statement.
-    # Asked about the names this statement calls, where per-name is sound (M101): reading a
-    # whole Oracle dictionary cost 4.8 s a decision at 107,886 synonyms. A statement whose calls
-    # cannot be read gets the whole-source answer, so the guard decides it as it always did.
-    try:
-        called = called_names(shaped, dialect, target)
-    except UnreadableCalls:
-        called = None
-    functions = inventory_from(adapter, called=called)
-    # Both dialects, because `called_names` renders to find what the tree does not carry, and
-    # more spellings can only over-refuse. `dialect` is what this was parsed as, `target` what
-    # will run it.
-    opaque = check_unmodelled_calls(shaped, functions, dialect, target)
-    if opaque is not None:
-        return opaque
-
-    # A COLUMN can be the call. A virtual column runs its stored expression on read, so
-    # `SELECT id, leaked FROM t` executes a UDF that the statement never names -- measured on
-    # Oracle, returning an SSN from an ungranted table while every check above passed it (M100).
-    # Third shape of the same thing, after `count(*)` reaching `count_star` and `id + 1`
-    # reaching a macro named `+`, and answered the same way: ask the source, do not enumerate.
-    computed_columns = opaque_columns(adapter, functions)
-    computed = check_opaque_columns(shaped, computed_columns, target, columns=known_columns(visible, policy))
-    if computed is not None:
-        return computed
-
-    cls = check_cls(shaped, policy, target,  # column deny / mask-in-predicate
-                    columns=known_columns(visible, policy))
-    if cls is not None:
-        return cls
-
-    # A row filter cannot be applied through a view, so a view that reads a filtered table is
-    # declined rather than answered past. The floor, deliberately -- see `check_views` (M27).
-    ungoverned = check_views(shaped, {} if views is None else views, set(policy.row_filters),
-                             known=set(policy.policy_schema),
-                             granted=set(visible), dialect=target)
-    if ungoverned is not None:
-        return ungoverned
+    checked = _checked(shaped, sql, visible, adapter, dialect, target, policy, registry, views, repair_hints)
+    if isinstance(checked, Refusal):
+        return checked
+    live, called, functions, computed_columns = checked
 
     violation = lint(shaped)
     if violation is not None:
@@ -306,6 +371,12 @@ def decide(
                                               executes_as=target, live=live)
         if isinstance(shaped, Refusal):
             return shaped
+    # The statement as rendered for the engine is decided again, and approved only where it reads what this
+    # decision approved (`decide_as_rendered`).
+    again = decide_as_rendered(asked, dialect, target, visible, policy, adapter=adapter, registry=registry,
+                               views=views, max_rows=max_rows, narrowed=narrowed, facts=checked)
+    if again is not None:
+        return again
 
     # Federation: 'catalog.table' -> 'catalog.schema.table' so DuckDB resolves it. No-op single-source.
     expand_tables(shaped, registry or {})
@@ -329,6 +400,16 @@ def decide(
                   else _render_target(held, dialect, target, policys=True))
     if isinstance(target_sql, Refusal):
         return target_sql
+    # The text that runs reads each table the policy narrowed through the policy's own derived table over it, every
+    # such read (`as_sent.outside_the_rewrite`).
+    outside = outside_the_rewrite(target_sql, target, policy, narrowed, registry)
+    if outside is not None:
+        return outside
+    # The printer writes some calls for the target with a lambda the statement did not hold: the statement that runs
+    # is held to the same rules as one that wrote it (`lambdas.check_rendered`).
+    rendered = check_rendered(target_sql, target, known_columns(visible, policy))
+    if rendered is not None:
+        return rendered
     try:
         plan_sql, target_sql = as_written(plan_sql, written, dialect), as_written(target_sql, written, target)
     except ValueError as exc:
