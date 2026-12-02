@@ -24,6 +24,9 @@ class SQLiteAdapter:
         # from another thread even though the connection itself is single-threaded.
         self._con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
 
+    def close(self) -> None:
+        self._con.close()
+
     def introspect(self) -> list[str]:
         rows = self._con.execute(
             "SELECT name FROM sqlite_master WHERE type = 'table' "

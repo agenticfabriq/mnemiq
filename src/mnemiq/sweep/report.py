@@ -27,10 +27,12 @@ import statistics
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
+from functools import partial
 from pathlib import Path
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 from mnemiq import redact
+from mnemiq.adapters.sqlite import SQLiteAdapter
 from mnemiq.agent.loop import AgentAnswer
 from mnemiq.contract import IdentityContext, Trace
 from mnemiq.eval.harness import CaseResult, Outcome, run_case
@@ -205,30 +207,73 @@ def _control_error_kind(result: CaseResult) -> str | None:
     return "answer" if result.gold_row_count is not None and not result.executed else "source"
 
 
+def control_runs_on(control: Control, settings, where: str) -> Literal["deployment", "sqlite"]:
+    """Where a control's SQL runs for one deployment (`where` names it): on the deployment's own adapter, or on
+    SQLite's own driver. `executor = "engine"` always takes the deployment's adapter, mnemiq's DuckDB executor for a
+    SQLite or Postgres source. `"native"`, the default, runs the SQL as the system that wrote it ran it: a SQLite source
+    on the stdlib driver, a DuckDB or Oracle source on its adapter, which is already that engine. A native control is
+    refused where there is no native executor: a Postgres source, or a deployment of several sources, which only the
+    engine's DuckDB reads together."""
+    if control.executor == "engine":
+        return "deployment"
+    specs = settings.source_specs()
+    fix = f'set executor = "engine" on the control {control.name!r} to grade it on mnemiq\'s DuckDB executor'
+    if len(specs) > 1:
+        raise SweepConfigError(f"{where} reads more than one source, which only the engine's DuckDB executor reads "
+                               f"together, so a control's SQL has no native executor there: {fix}")
+    if not specs or specs[0].kind in ("duckdb", "oracle"):  # none: opening the deployment says why
+        return "deployment"
+    if specs[0].kind == "sqlite":
+        return "sqlite"
+    raise SweepConfigError(f"{where} reads a {specs[0].kind} source, and mnemiq has no native {specs[0].kind} executor "
+                           f"for a control's SQL: {fix}")
+
+
+def _opened(open_source, settings, where: str, control: Control):
+    """`open_source()`, or a sentence naming the deployment and the control when it cannot be opened."""
+    try:
+        return open_source()
+    except Exception as exc:  # noqa: BLE001 -- an attach error can quote a DSN, so none is passed on as it is
+        said = redact.scrub_credentials(scrub_credentials(str(exc), settings))
+        raise SweepConfigError(f"{where}'s source cannot be opened to grade the control {control.name!r}: "
+                               f"{said}") from None
+
+
 def grade_control(cfg: SweepConfig, control: Control) -> list[dict]:
-    """A control's answers, read as `load_config` checked them (`control_answers`), each run on its deployment's adapter
-    and graded by `run_case`, as rows like an arm's with no mode, no version, no time and no tokens. A decline is graded
-    as a decline. The adapter is read-only whatever the deployment allows, since nothing checks a control's SQL before
-    it runs."""
+    """A control's answers, read as `load_config` checked them (`control_answers`), each graded by `run_case`, as rows
+    like an arm's with no mode, no version, no time and no tokens. A decline is graded as a decline. The control's SQL
+    runs where `control_runs_on` says, its source's own executor unless it says `executor = "engine"`; the gold runs on
+    the deployment's adapter either way. Every deployment the answers read is decided before any source is opened or
+    any answer graded, so a refusal never comes partway. Each source is opened read-only whatever the deployment
+    allows, since nothing checks a control's SQL before it runs."""
     cases = {case.id: case for case in load_questions(cfg)}
     answers = control_answers(control, cases)
     identity = _identity(cfg)
-    adapters: dict[str | None, object] = {}
+
+    def deployment_of(answer: dict) -> str | None:
+        return cases[answer["id"]].db_id if cfg.dataset.deployments is not None else None
+
+    decided: dict[str | None, tuple[object, str, str]] = {}
+    for answer in answers:
+        db_id = deployment_of(answer)
+        if db_id not in decided:
+            settings = deployment_settings(cfg, db_id)
+            where = f"the deployment for {db_id!r}" if db_id is not None else "the deployment"
+            decided[db_id] = (settings, where, control_runs_on(control, settings, where))
+    gold_adapters: dict[str | None, object] = {}
+    control_adapters: dict[str | None, object] = {}
     rows = []
     try:
         for answer in answers:
             case = cases[answer["id"]]
-            db_id = case.db_id if cfg.dataset.deployments is not None else None
-            if db_id not in adapters:
-                settings = deployment_settings(cfg, db_id)
-                try:
-                    adapters[db_id] = source_adapter(settings, read_only=True)
-                except Exception as exc:  # noqa: BLE001 -- an attach error can quote a DSN, so none is passed on as it is
-                    where = f"the deployment for {db_id!r}" if db_id is not None else "the deployment"
-                    said = redact.scrub_credentials(scrub_credentials(str(exc), settings))
-                    raise SweepConfigError(f"{where}'s source cannot be opened to grade the control {control.name!r}: "
-                                           f"{said}") from None
-            result = run_case(case, _answering(answer, identity), adapters[db_id])
+            db_id = deployment_of(answer)
+            if db_id not in gold_adapters:
+                settings, where, runs_on = decided[db_id]
+                gold_adapters[db_id] = _opened(partial(source_adapter, settings, read_only=True), settings, where,
+                                               control)
+                control_adapters[db_id] = gold_adapters[db_id] if runs_on == "deployment" else _opened(
+                    partial(SQLiteAdapter, settings.source_specs()[0].target), settings, where, control)
+            result = run_case(case, _answering(answer, identity), control_adapters[db_id], gold_adapters[db_id])
             rows.append({
                 "id": case.id, "mode": None, "outcome": str(result.outcome),
                 "made_up": not case.answerable and result.outcome == Outcome.WRONG, "sql": result.sql,
@@ -237,7 +282,8 @@ def grade_control(cfg: SweepConfig, control: Control) -> list[dict]:
                 "model_error": None, "verify_layer": None, **{name: None for name in VOTE_FIELDS},
             })
     finally:
-        for adapter in adapters.values():
+        # the control's adapter is the gold's when it runs on the deployment: close each object once
+        for adapter in {id(a): a for a in [*gold_adapters.values(), *control_adapters.values()]}.values():
             close = getattr(adapter, "close", None)
             if close is not None:
                 close()
