@@ -1,15 +1,12 @@
 from __future__ import annotations
 
 import math
-import re
 from datetime import date, datetime
 from decimal import ROUND_HALF_EVEN, ROUND_HALF_UP, Decimal
 
 import pyarrow as pa
 
 _NUMBER = (int, float, Decimal)
-# An ISO date-time spelled with a `T`, read as the same instant spelled with a space.
-_ISO_T = re.compile(r"^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})")
 
 
 def normalize(value: object) -> object:
@@ -20,13 +17,9 @@ def normalize(value: object) -> object:
         return value  # before the int check: a bool is an int in Python
     if isinstance(value, _NUMBER):
         return float(value)
-    if isinstance(value, datetime):  # before the date check: a datetime is a date
-        # With a space, as SQLite stores a date-time and as DuckDB casts one to text: a DATETIME column that DuckDB
-        # reads as a timestamp and SQLite returns as its stored text then states the same fact.
-        return value.isoformat(sep=" ")
-    if isinstance(value, date):
+    if isinstance(value, (datetime, date)):
         return value.isoformat()
-    return _ISO_T.sub(r"\1 \2", str(value).strip(), count=1)
+    return str(value).strip()
 
 
 def _cells_match(a: object, b: object, rel_tol: float) -> bool:

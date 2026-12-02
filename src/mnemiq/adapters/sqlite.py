@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+from pathlib import Path
 
 import pyarrow as pa
 
@@ -31,7 +32,9 @@ class SQLiteAdapter:
     def __init__(self, path: str) -> None:
         # mode=ro rejects every write at the driver; interrupt() is documented safe to call
         # from another thread even though the connection itself is single-threaded.
-        self._con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        # As a URI the path is quoted (`as_uri`): spliced in raw, a '#' or '?' in it ends the path early, and SQLite
+        # opens, and creates, another file without mode=ro.
+        self._con = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True)
 
     def close(self) -> None:
         self._con.close()

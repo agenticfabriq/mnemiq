@@ -198,3 +198,16 @@ def test_every_adapter_opened_for_a_control_is_closed_when_grading_fails(tmp_pat
     assert len(opened) == 1
     with pytest.raises(sqlite3.ProgrammingError):  # the control's own connection is closed
         opened[0]._con.execute("SELECT 1")
+
+
+@pytest.mark.parametrize("manifest", [None, "not json", "[{}]"])
+def test_a_native_control_whose_manifest_cannot_be_read_is_refused_in_a_sentence(tmp_path, manifest):
+    d = tiny_files(tmp_path)
+    if manifest is None:
+        d.sources.unlink()
+    else:
+        d.sources.write_text(manifest)
+    cfg = load_config(write_config(tmp_path, deployment=d,
+                                   control=_control(str(answers_file(tmp_path, gold_for=2)), None)))
+    with pytest.raises(SweepConfigError, match="cannot be opened to grade the control 'other'"):
+        grade_control(cfg, cfg.control[0])

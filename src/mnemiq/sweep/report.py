@@ -230,9 +230,12 @@ def control_runs_on(control: Control, settings, where: str) -> Literal["deployme
 
 
 def _opened(open_source, settings, where: str, control: Control):
-    """`open_source()`, or a sentence naming the deployment and the control when it cannot be opened."""
+    """`open_source()`, or a sentence naming the deployment and the control when it cannot be opened (a refusal
+    already in a sentence passes as it is)."""
     try:
         return open_source()
+    except SweepConfigError:
+        raise
     except Exception as exc:  # noqa: BLE001 -- an attach error can quote a DSN, so none is passed on as it is
         said = redact.scrub_credentials(scrub_credentials(str(exc), settings))
         raise SweepConfigError(f"{where}'s source cannot be opened to grade the control {control.name!r}: "
@@ -259,7 +262,9 @@ def grade_control(cfg: SweepConfig, control: Control) -> list[dict]:
         if db_id not in decided:
             settings = deployment_settings(cfg, db_id)
             where = f"the deployment for {db_id!r}" if db_id is not None else "the deployment"
-            decided[db_id] = (settings, where, control_runs_on(control, settings, where))
+            # reading the manifest can fail before any source opens: refused in the same sentence as a failed open
+            decided[db_id] = (settings, where, _opened(partial(control_runs_on, control, settings, where), settings,
+                                                       where, control))
     gold_adapters: dict[str | None, object] = {}
     control_adapters: dict[str | None, object] = {}
     rows = []

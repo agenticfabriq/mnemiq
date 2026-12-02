@@ -296,7 +296,8 @@ Optional, repeatable: another system's answers to the same questions, graded bes
 `executor`:
 
 - `"native"` (the default): its SQL runs on its source's own executor, as the system that wrote it ran it.
-- `"engine"`: its SQL runs on mnemiq's DuckDB executor, for SQL written for mnemiq.
+- `"engine"`: its SQL runs on the deployment's own adapter, the one the arms run on (mnemiq's DuckDB executor for
+  a SQLite or Postgres source), for SQL written for mnemiq.
 
 ## The rounds
 
@@ -422,7 +423,11 @@ The SQL is graded by the same grader as the arms, against the same gold. Where i
   with no manifest is one) or a deployment of several sources has no native executor for a control, and is refused
   before any answer is graded, saying to set `executor = "engine"`. Native SQLite grading uses the Python driver's
   SQLite library, and its version can change a result: one release rejects a query another runs.
-- **`"engine"`** runs it on mnemiq's DuckDB executor, for SQL written for mnemiq.
+- **`"engine"`** runs it on the deployment's own adapter, the one the arms run on (mnemiq's DuckDB executor for a
+  SQLite or Postgres source), for SQL written for mnemiq.
+
+One residual of native grading: DuckDB reads a column declared `DATETIME` as a timestamp, and SQLite returns its stored
+text, so a native answer that returns such a column grades wrong against a gold that returns it.
 
 **Upgrading:** a control on a Postgres source or on several sources, which graded before, now stops `mnemiq sweep
 report` until it says `executor = "engine"`. A control on a SQLite source is now graded natively, and its numbers can

@@ -62,35 +62,3 @@ def test_two_columns_sharing_a_name_keep_their_own_values():
         [pa.array([20]), pa.array([20]), pa.array([30])], names=["a", "a", "b"]
     )
     assert not results_equal(left, right)
-
-
-def test_a_timestamp_and_its_text_spellings_normalize_alike():
-    # DuckDB reads a DATETIME-declared SQLite column as a timestamp; SQLite returns its stored text (M299).
-    from datetime import date, datetime
-
-    from mnemiq.execute.resultset import normalize
-
-    assert normalize(datetime(2020, 1, 2, 3, 4, 5)) == normalize("2020-01-02 03:04:05") \
-        == normalize("2020-01-02T03:04:05") == "2020-01-02 03:04:05"
-    assert normalize(date(2020, 1, 2)) == "2020-01-02"
-    assert normalize("T-CHO") == "T-CHO" and normalize("2020-01-02") == "2020-01-02"   # no date-time: unchanged
-
-
-def test_fractional_seconds_spelled_differently_still_differ():
-    # The known residual, kept on purpose: a stored '.5' and a timestamp's '.500000' are not read as one.
-    from datetime import datetime
-
-    from mnemiq.execute.resultset import normalize
-
-    assert normalize(datetime(2020, 1, 2, 3, 4, 5, 500000)) == "2020-01-02 03:04:05.500000"
-    assert normalize("2020-01-02 03:04:05.5") != normalize(datetime(2020, 1, 2, 3, 4, 5, 500000))
-
-
-def test_deep_modes_vote_groups_a_timestamp_with_its_text():
-    # The same instant, typed a timestamp by one candidate and returned as text by another, states one fact: the
-    # vote's clustering reads cells through `normalize`, so the date-time spelling reaches it too (M299).
-    from datetime import datetime
-
-    timestamp = pa.table({"at": pa.array([datetime(2020, 1, 2, 3, 4, 5)], type=pa.timestamp("us"))})
-    text = pa.table({"at": ["2020-01-02 03:04:05"]})
-    assert cluster([timestamp, text]) == [[0, 1]]
