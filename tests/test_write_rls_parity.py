@@ -19,6 +19,7 @@ from mnemiq.sql.decide_write import decide_write
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.rls import apply_row_and_mask, as_written, with_filters_held
 from mnemiq.sql.verdict import ApprovedWrite, Refusal, RefusalCode
+from tests.pg_server import server_dsn
 
 _VISIBLE = {"claim": {"id", "amount", "region"}, "scratch": {"id", "amount"}}
 _SCHEMA = {k: set(v) for k, v in _VISIBLE.items()}
@@ -38,8 +39,8 @@ class _OkAdapter:
         return []
 
 
-def _write(sql: str, policy: AccessPolicy | None = None):
-    return decide_write(sql, _VISIBLE, _grants(), adapter=_OkAdapter(), dialect="duckdb",
+def _write(sql: str, policy: AccessPolicy | None = None, dialect: str = "duckdb"):
+    return decide_write(sql, _VISIBLE, _grants(), adapter=_OkAdapter(), dialect=dialect,
                         writes_enabled=True, policy=policy if policy is not None else _policy())
 
 
@@ -47,7 +48,8 @@ def _write(sql: str, policy: AccessPolicy | None = None):
 
 # The target of the mutation (A, B) already bound before this fix; C-G are every way a write
 # reads, and none of them did. C is the one that matters: the governed rows land in an ungoverned
-# table, where a later plain SELECT returns them forever.
+# table, where a later plain SELECT returns them forever. A and B are decided as PostgreSQL, the
+# one engine that takes an UPDATE or DELETE of a filtered table.
 _READS = [
     ("C_insert_select", "INSERT INTO scratch (id, amount) SELECT id, amount FROM claim"),
     ("D_update_subquery", "UPDATE scratch SET amount = 0 WHERE id IN (SELECT id FROM claim)"),
@@ -65,7 +67,7 @@ _TARGETS = [
 
 @pytest.mark.parametrize("label,sql", _READS + _TARGETS, ids=lambda v: v if isinstance(v, str) else "")
 def test_every_governed_table_a_write_touches_is_filtered(label, sql):
-    verdict = _write(sql)
+    verdict = _write(sql, dialect="postgres" if label in ("A_update_target", "B_delete_target") else "duckdb")
     assert isinstance(verdict, ApprovedWrite), f"{label}: {verdict}"
     assert _FILTER.split("=")[0].strip() in verdict.plan_sql, (
         f"{label}: the write reads `claim` with no row filter -- {verdict.plan_sql}"
@@ -81,10 +83,10 @@ def test_an_insert_target_is_not_filtered_because_an_insert_does_not_read_it():
 
 
 def test_the_target_is_excluded_by_identity_and_not_by_name():
-    # Same table in two positions: the inner read must be wrapped, the outer target conjoined.
+    # Same table in two positions: the inner read must be wrapped, the outer target keyed.
     # Excluding by NAME would skip both and reintroduce M31's flat-name-set bypass.
     verdict = _write("UPDATE claim SET amount = 0 "
-                     "WHERE id IN (SELECT id FROM claim WHERE amount > 5)")
+                     "WHERE id IN (SELECT id FROM claim WHERE amount > 5)", dialect="postgres")
     assert isinstance(verdict, ApprovedWrite)
     assert verdict.plan_sql.count("region = 'west'") == 2, verdict.plan_sql
 
@@ -302,16 +304,22 @@ def test_a_write_reading_through_a_query_no_scope_holds_is_refused(sql):
 
 @pytest.mark.parametrize("existing_where", ["id = 1 OR id = 2", "id = 1 OR 1 = 1"])
 @pytest.mark.parametrize("filt", ["region = 'west'", "region = 'west' OR region = 'north'"])
-def test_the_target_conjunction_binds_tighter_than_an_existing_or(existing_where, filt):
-    """`WHERE a OR b AND filt` is not `WHERE (a OR b) AND filt`. The conjunction must parenthesise
-    both sides or an OR in either half swallows the filter -- the oldest bypass in the genre."""
-    verdict = _write(f"UPDATE claim SET amount = 0 WHERE {existing_where}", _policy(filt))
+def test_the_target_filter_is_not_swallowed_by_an_existing_or(existing_where, filt):
+    """`WHERE a OR b AND filt` is not `WHERE (a OR b) AND filt`: an OR in either the statement's
+    condition or the filter must not swallow the other -- the oldest bypass in the genre. Decided
+    as PostgreSQL, and run there on the server MNEMIQ_TEST_PG_KEYS_DSN names (`tests/pg_server.py`); DuckDB
+    refuses it."""
+    verdict = _write(f"UPDATE claim SET amount = 0 WHERE {existing_where}", _policy(filt), dialect="postgres")
     assert isinstance(verdict, ApprovedWrite)
+    assert isinstance(_write(f"UPDATE claim SET amount = 0 WHERE {existing_where}", _policy(filt)), Refusal)
+    import psycopg
 
-    con = _con()
-    con.execute(verdict.target_sql)
-    touched = {r[0] for r in con.execute("SELECT id FROM claim WHERE amount = 0").fetchall()}
-    in_filter = {r[0] for r in con.execute(f"SELECT id FROM claim WHERE {filt}").fetchall()}
+    with psycopg.connect(server_dsn(), autocommit=True) as con:
+        con.execute("CREATE TEMPORARY TABLE claim (id INTEGER, amount DOUBLE PRECISION, region VARCHAR)")
+        con.execute("INSERT INTO claim VALUES (1, 10, 'west'), (2, 20, 'east'), (3, 30, 'west')")
+        con.execute(verdict.target_sql)
+        touched = {r[0] for r in con.execute("SELECT id FROM claim WHERE amount = 0").fetchall()}
+        in_filter = {r[0] for r in con.execute(f"SELECT id FROM claim WHERE {filt}").fetchall()}
     assert touched <= in_filter, f"mutated rows outside the filter: {touched - in_filter}"
 
 

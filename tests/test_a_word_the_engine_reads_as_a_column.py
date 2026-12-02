@@ -285,9 +285,9 @@ def test_the_write_path_refuses_the_same_filter():
 
 def test_a_filter_on_a_table_without_such_columns_still_runs():
     # The control for the write path: the rule refuses on the columns, not on the shape.
-    grants = GrantSet(frozenset(DUCK_SCHEMA), writable=frozenset({"plain"}), row_filters={"plain": "id > 0"})
-    verdict = decide_write("DELETE FROM plain WHERE id > 0", DUCK_SCHEMA, grants, dialect="duckdb", target="duckdb",
-                           writes_enabled=True, policy=_filtered("plain", "id > 0", DUCK_SCHEMA))
+    grants = GrantSet(frozenset(DUCK_SCHEMA), writable=frozenset({"kw"}), row_filters={"plain": "id > 0"})
+    verdict = decide_write("INSERT INTO kw (id) SELECT id FROM plain", DUCK_SCHEMA, grants, dialect="duckdb",
+                           target="duckdb", writes_enabled=True, policy=_filtered("plain", "id > 0", DUCK_SCHEMA))
     assert isinstance(verdict, ApprovedWrite), verdict
 
 
@@ -592,7 +592,7 @@ def test_a_filter_reading_its_own_table_through_a_word_is_refused(word, form):
 
 
 def test_a_write_s_alias_cannot_rebind_a_word_in_the_target_s_filter():
-    # A write's filter is conjoined to the statement, so the caller's aliases are in its scope: a target
+    # A write target's filter is held to the names the statement gives: read beside the statement, a target
     # aliased current_date would rebind the operator's `current_date` to the target's row.
     schema = {"kw": {"id", "d"}}
     grants = GrantSet(frozenset(schema), writable=frozenset(schema), row_filters={"kw": "d > current_date - INTERVAL 30 DAY"})

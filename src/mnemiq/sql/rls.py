@@ -323,9 +323,9 @@ def _lost_names(filt: str, table: str, dialect: str) -> Refusal | None:
 
 
 def _names_in(ast: exp.Expression) -> frozenset[str]:
-    """Every table and alias a statement names, lowercased: in scope for a filter conjoined to it (a
-    write's target), and counted for one placed in its own derived table (a read) too, which only
-    refuses more."""
+    """Every table and alias a statement names, lowercased: in scope for a filter placed in it (a
+    write's target, in the copy of its admitted rows), and counted for one placed in its own derived
+    table (a read) too, which only refuses more."""
     names = {table.name.lower() for table in ast.find_all(exp.Table) if table.name}
     names |= {alias.this.name.lower() for alias in ast.find_all(exp.TableAlias) if isinstance(alias.this, exp.Identifier)}
     return frozenset(names)
@@ -2967,10 +2967,9 @@ def apply_row_and_mask(
 
     `exclude` skips ONE node, by identity. It exists for the target of an UPDATE/DELETE, which is
     the single position where a derived table is not SQL -- there is nothing to mutate through
-    `UPDATE (SELECT ...) AS claim`. That target is filtered by conjunction instead, in
-    `apply_row_filters_to_write`, which selects the same rows because the target's rows ARE the
-    rows being mutated -- except on a `_FENCED` engine, where a conjunction does not order the
-    filter first and the write is refused there instead (M160). By identity and never by name: `UPDATE claim ... WHERE id IN (SELECT id FROM
+    `UPDATE (SELECT ...) AS claim`. That target is keyed to the rows its filter admits instead, in
+    `apply_row_filters_to_write`, on PostgreSQL, and such a write is refused on every other engine
+    (on Oracle since M160). By identity and never by name: `UPDATE claim ... WHERE id IN (SELECT id FROM
     claim ...)` is two nodes with one name that need opposite treatment, and matching on the name
     would skip both -- the flat-name-set bypass M31 and the view rounds each paid for once.
     """
@@ -3114,6 +3113,205 @@ def _as_written_on_oracle(derived: exp.Subquery, table_node: exp.Table) -> None:
             identifier.set("quoted", True)
 
 
+# The identity of a row by which a filtered UPDATE or DELETE is keyed to the rows its filter admits
+# (`_keyed_to_the_filtered_rows`), on the one engine that documents the copy it reads as computed apart from the
+# statement around it: PostgreSQL, where a MATERIALIZED WITH is. The row's table and its place in it, since `ctid` alone
+# repeats across the partitions of a partitioned table. Every other engine refuses such a write.
+_ROW_KEYS = {"postgres": (("tableoid", "mnemiq_row_oid"), ("ctid", "mnemiq_row_key"))}
+# The names of the filtered copy a keyed write reads and of the identities it keeps, and the parts of an UPDATE or a
+# DELETE kept in a keyed write: its table, SET, WHERE and RETURNING. Any other part (FROM, USING, a hint, ORDER BY,
+# LIMIT, a WITH) refuses it.
+_FILTERED_ROWS = "mnemiq_fence"
+_FILTERED_KEYS = "mnemiq_keys"
+_KEYED_PARTS = {exp.Update: frozenset({"this", "expressions", "where", "returning"}),
+                exp.Delete: frozenset({"this", "where", "returning"})}
+
+
+def _unkeyable(asked: exp.Expression, ast: exp.Expression, name: str, visible: dict[str, set[str]],
+               policy: AccessPolicy, live: dict | None, engine: str) -> Refusal | None:
+    """The refusal of a filtered UPDATE or DELETE that `_keyed_to_the_filtered_rows` cannot key, or None where it can
+    be keyed. `asked` is the statement as its caller wrote it, and `ast` the same statement with the policy's derived
+    tables in place, which hold the text of each filter it reads.
+
+    Refused, off `asked`: a write with no WHERE, or with a part the keyed write does not keep (one joining other tables
+    to the target with FROM or USING among them). And, as a second guard beside the binding check
+    (`_bound_past_the_copy`): a column named with its schema or catalog, a function called with its schema, a field of
+    a column or any longer dotted path. The keyed write asks its condition inside a WITH query, where the table written
+    is not in scope, so no such name reaches that table there; refusing them keeps every name the condition writes one
+    the binding check reads as the engine does. A filter is held to none of these: its text is the policy's, and is
+    never shown to the caller.
+
+    Refused, off `ast`: a table with a column named like the row identity or like the names the keyed write gives,
+    which the engine would read in their place; and a table or CTE named like the keyed write's WITH queries, by the
+    statement or by a filter it reads, which would be read as them."""
+    kept = _KEYED_PARTS[type(asked)]
+    if not isinstance(asked.args.get("where"), exp.Where):
+        return Refusal(
+            code=RefusalCode.POLICY_TARGET_UNSUPPORTED,
+            message=(f"An UPDATE or DELETE of {name!r}, which has a row filter, is accepted only with a WHERE: give "
+                     "it one that names the rows it changes. This is a limit of this deployment, not of your grants."),
+            subject=name,
+        )
+    if any(key not in kept and value is not None and value is not False for key, value in asked.args.items()):
+        return Refusal(
+            code=RefusalCode.POLICY_TARGET_UNSUPPORTED,
+            message=(f"An UPDATE or DELETE of {name!r}, which has a row filter, is accepted only with its own SET, "
+                     "WHERE and RETURNING: one that joins other tables to it (FROM, USING) or has another clause is "
+                     "refused. Read other tables in a subquery in its WHERE or SET. This is a limit of this "
+                     "deployment, not of your grants."),
+            subject=name,
+        )
+    qualified = next((c for c in asked.find_all(exp.Column) if c.args.get("db") or c.args.get("catalog")), None)
+    dotted = asked.find(exp.Dot)
+    if qualified is None and dotted is not None and isinstance(dotted.expression, exp.Func):
+        return Refusal(
+            code=RefusalCode.POLICY_TARGET_UNSUPPORTED,
+            message=(f"An UPDATE or DELETE of {name!r}, which has a row filter, names the function "
+                     f"{dotted.sql(dialect=engine)!r} with its schema: call each function by its name alone, as "
+                     f"{dotted.expression.sql(dialect=engine, normalize_functions=False)}. This is a limit of this "
+                     "deployment, not of your grants."),
+            subject=name,
+        )
+    if qualified is not None or dotted is not None:
+        spelled = (qualified or dotted).sql(dialect=engine)
+        return Refusal(
+            code=RefusalCode.POLICY_TARGET_UNSUPPORTED,
+            message=(f"An UPDATE or DELETE of {name!r}, which has a row filter, names {spelled!r} with more than its "
+                     "table: name each column by its table's name or alias alone, as amount or claim.amount, and "
+                     "not with its schema or catalog. This is a limit of this deployment, not of your grants."),
+            subject=name,
+        )
+    columns = {c.lower() for c in known_columns(visible, policy).get(name, set())}
+    columns |= {c.lower() for c in ((live or {}).get(name.lower()) or ())}
+    reserved_names = {part for pair in _ROW_KEYS[engine] for part in pair} | {_FILTERED_ROWS, _FILTERED_KEYS}
+    named = {t.name.lower() for t in ast.find_all(exp.Table)} | {c.alias.lower() for c in ast.find_all(exp.CTE)}
+    if columns & reserved_names or named & {_FILTERED_ROWS, _FILTERED_KEYS}:
+        return Refusal(
+            code=RefusalCode.POLICY_TARGET_UNSUPPORTED,
+            message=(f"An UPDATE or DELETE of {name!r}, which has a row filter, is refused on this source: a name in "
+                     "the table or the statement is one the filtered write needs for itself. This is a limit of this "
+                     "deployment, not of your grants."),
+            subject=name,
+        )
+    return None
+
+
+def _keyed_to_the_filtered_rows(where: exp.Expression, target: exp.Table, name: str, columns: set[str],
+                                policy: AccessPolicy, predicate: exp.Expression,
+                                engine: str) -> tuple[exp.Expression, tuple[exp.CTE, exp.CTE]]:
+    """A filtered UPDATE's or DELETE's WHERE, keyed to the rows its filter admits, and the two WITH queries it reads,
+    which lead the write:
+
+        WITH mnemiq_fence AS MATERIALIZED (SELECT <row identity>, <columns> FROM <table> WHERE <filter>),
+             mnemiq_keys AS MATERIALIZED (SELECT <row identity> FROM mnemiq_fence AS <target> WHERE <where>)
+        UPDATE <target> ... WHERE (SELECT COUNT(*) FROM mnemiq_keys) >= 0
+                              AND <row identity> IN (SELECT <row identity> FROM mnemiq_keys)
+
+    The statement's own WHERE is asked of the materialized copy of the rows the filter admits, under the target's own
+    name or alias, so a column named by that name or alias, or by itself, binds to the copy (a column named with its
+    schema or catalog is refused, `_unkeyable`, and each binding is checked, `_bound_past_the_copy`). The keys it
+    picks are counted in full before the write reads any row of the table, and the write then changes the rows whose
+    identity they hold. SET and RETURNING stay on the write, which reaches only those rows. The copy projects the
+    table's granted columns as the read path's derived table does (`_derived_table`), and
+    `as_sent.outside_the_rewrite` accepts its read of the table as the policy's."""
+    keys = _ROW_KEYS[engine]
+    known_as = _spelled_name(_known_as(target), engine)
+    masked = {c for t, c in policy.masked if t.lower() == name.lower()}
+    body = _derived_table(name, _FILTERED_ROWS, columns, masked, predicate, engine=engine).this
+    body.set("expressions", [exp.alias_(exp.column(system), kept) for system, kept in keys] + body.expressions)
+    copy = exp.CTE(this=body, alias=exp.TableAlias(this=exp.to_identifier(_FILTERED_ROWS)), materialized=True)
+    picked = exp.select(*[exp.column(kept, table=known_as.copy()) for _, kept in keys]).from_(
+        exp.Table(this=exp.to_identifier(_FILTERED_ROWS), alias=exp.TableAlias(this=known_as.copy()))).where(where)
+    chosen = exp.CTE(this=picked, alias=exp.TableAlias(this=exp.to_identifier(_FILTERED_KEYS)), materialized=True)
+    counted = exp.GTE(this=exp.Subquery(this=exp.select(exp.Count(this=exp.Star())).from_(_FILTERED_KEYS)),
+                      expression=exp.Literal.number(0))
+    identity = [exp.column(system, table=known_as.copy()) for system, _ in keys]
+    held = exp.select(*[exp.column(kept, table=_FILTERED_KEYS) for _, kept in keys]).from_(_FILTERED_KEYS)
+    member = exp.In(this=identity[0] if len(identity) == 1 else exp.Tuple(expressions=identity),
+                    query=exp.Subquery(this=held))
+    return exp.and_(counted, member), (copy, chosen)
+
+
+def _bound_past_the_copy(ctes: tuple[exp.CTE, exp.CTE], name: str, visible: dict[str, set[str]],
+                        policy: AccessPolicy, engine: str) -> bool:
+    """Whether a column in the keyed write's own condition binds anywhere but the copy of the admitted rows (or a table
+    the caller may read), by the guard's own reading of the query that picks the keys, standing alone with the copy
+    (`column_tables`): a column it cannot bind there reaches past it, to the table written. The copy's body and every
+    derived table's are skipped; each read of a filtered table there is the policy's own. A query whose columns cannot
+    be bound is read as reaching past it."""
+    copy, chosen = ctes
+    picked = chosen.this.copy()
+    picked.set(_with_arg(exp.Select), exp.With(expressions=[copy.copy()]))
+    named: set[int] = set()
+    bound = column_tables(picked, engine, known_columns(visible, policy), named=named)
+    if bound is None:
+        return True
+    readable = {table.lower() for table in visible}
+    for column in picked.find_all(exp.Column):
+        if id(column) in named or _in_a_source_body(column, picked):
+            continue
+        table = bound.get(id(column))
+        if (table is None or table in (AMBIGUOUS_SOURCE, UNBOUND_SOURCE, INVISIBLE_SOURCE)
+                or table.lower() == name.lower() or table.lower() not in readable):
+            return True
+    return False
+
+
+def _with_arg(kind: type[exp.Expression]) -> str:
+    """The name under which this sqlglot keeps a WITH on `kind`: `with_` on 30.x, `with` on 25.x."""
+    return "with_" if "with_" in kind.arg_types else "with"
+
+
+def _in_a_source_body(node: exp.Expression, root: exp.Expression) -> bool:
+    """Whether `node` is inside a CTE's body or a derived table under `root`."""
+    node = node.parent
+    while node is not None and node is not root:
+        if isinstance(node, exp.CTE) or (isinstance(node, exp.Subquery) and isinstance(node.parent, (exp.From,
+                                                                                                    exp.Join))):
+            return True
+        node = node.parent
+    return False
+
+
+# The parts of an INSERT that only add rows: the table and its column list, the rows (VALUES, a query, DEFAULT
+# VALUES, DuckDB's BY NAME) and what it returns of the rows it added. An allow-list: every other part, a later
+# parser's new ones included, is read as reading the table's own rows (`check_filtered_insert`).
+_ADDS_ROWS_ONLY = frozenset({"this", "expression", "default", "by_name", "returning"})
+
+
+def check_filtered_insert(ast: exp.Expression, policy: AccessPolicy, target: exp.Expression | None,
+                          engine: str | None = None) -> Refusal | None:
+    """Refuse an INSERT into a table with a row filter that reads the rows already in that table.
+
+    A plain INSERT adds rows and reads none of the table's own, and is approved. One that also updates or replaces a
+    row already there, or skips the rows it would add where a row already holds the key -- ON CONFLICT (DO UPDATE or
+    DO NOTHING), INSERT OR REPLACE, INSERT OR IGNORE, INSERT IGNORE, ON DUPLICATE KEY UPDATE, an Oracle hint such as
+    IGNORE_ROW_ON_DUPKEY_INDEX -- reads them, whichever row it names, and is refused on a row-filtered table: read off
+    the parse as any part of the INSERT outside `_ADDS_ROWS_ONLY`, or a hint anywhere in it, its query's included. An
+    UPDATE or DELETE is keyed to the rows its filter admits instead (`apply_row_filters_to_write`), where the engine
+    (`engine`) keys one, and the refusal says so only there; a table with no row filter takes every INSERT."""
+    if not isinstance(ast, exp.Insert) or not isinstance(target, exp.Table):
+        return None
+    name = object_key(target)
+    if policy.row_filter_for(name) is None:
+        return None
+    # Absent is None or False as sqlglot stores it; anything else set, an empty value included, is a part.
+    if not any(key not in _ADDS_ROWS_ONLY and value is not None and value is not False
+               for key, value in ast.args.items()) and ast.find(exp.Hint) is None:
+        return None
+    keyed = (engine or "").lower() in _ROW_KEYS
+    return Refusal(
+        code=RefusalCode.POLICY_TARGET_UNSUPPORTED,
+        message=(f"An INSERT into {name!r}, which has a row filter, is accepted only as a plain INSERT ... VALUES or "
+                 "INSERT ... SELECT: one that also updates or replaces rows already in the table, or skips the rows "
+                 "it would add where a row already holds the key (ON CONFLICT, OR REPLACE, OR IGNORE, IGNORE, ON "
+                 "DUPLICATE KEY UPDATE), or that carries a hint, is refused. "
+                 + ("Change existing rows with an UPDATE or DELETE that has its own WHERE. " if keyed else "")
+                 + "This is a limit of this deployment, not of your grants."),
+        subject=name,
+    )
+
+
 def apply_row_filters_to_write(
     ast: exp.Expression,
     policy: AccessPolicy,
@@ -3136,18 +3334,27 @@ def apply_row_filters_to_write(
     DELETE FROM claim`, and a typo raised `ParseError` out of the decider instead of refusing.
 
     So this is not a new implementation; it is the split that lets there be only one. Reads are
-    wrapped by `apply_row_and_mask` unchanged. The UPDATE/DELETE target is conjoined, because it
-    cannot be wrapped -- and it is conjoined with a predicate that went through the SAME
-    `_validate_filter`, which is what closes the validation half rather than patching its five
-    symptoms one at a time. On a `_FENCED` engine (Oracle) a filtered target is refused instead:
-    the conjunction cannot be fenced, and the statement's own WHERE can run on removed rows (M160).
+    wrapped by `apply_row_and_mask` unchanged. The UPDATE/DELETE target cannot be wrapped, so its
+    WHERE is keyed to the rows the filter admits (`_keyed_to_the_filtered_rows`), with a predicate
+    that went through the SAME `_validate_filter`, which is what closes the validation half rather
+    than patching its five symptoms one at a time. Keyed on PostgreSQL only, by its row identity
+    (`_ROW_KEYS`); every other engine, DuckDB and Oracle (`_FENCED`, M160) among them, refuses a
+    filtered UPDATE or DELETE, and so does PostgreSQL where it cannot key one (`_unkeyable`) or a
+    column of the keyed write's condition binds past the copy (`_bound_past_the_copy`).
 
-    An INSERT target is exempt and stays exempt: an INSERT does not read its target, and filtering
-    rows on the way IN is not what a row filter means.
+    An INSERT target is exempt: a plain INSERT does not read its target, and filtering rows on the
+    way IN is not what a row filter means. An INSERT that does read its target's rows is refused
+    on a row-filtered table before this runs (`check_filtered_insert`).
     """
     # `executes_as` forwarded, or the write path governs its reads with the PARSE dialect
     # while the read path uses the executing one -- two resolvers, one statement, and the
     # write half is the one that copies unfiltered rows somewhere durable.
+    #
+    # The statement as its caller wrote it, kept before the rewrite below writes the text of each filter the statement
+    # reads into it: a keyed write's naming rules hold the caller's statement, and never a filter (`_unkeyable`).
+    filtered_target = (isinstance(ast, (exp.Update, exp.Delete)) and isinstance(target, exp.Table)
+                       and policy.row_filter_for(object_key(target)) is not None)
+    asked = ast.copy() if filtered_target else None
     rewritten, narrowed = apply_row_and_mask(ast, policy, visible, dialect=dialect,
                                             exclude=target, executes_as=executes_as)
     if isinstance(rewritten, Refusal):
@@ -3181,22 +3388,34 @@ def apply_row_filters_to_write(
                                      outer=_names_in(ast), live=live)
     if bound is not None:
         return bound, []
-    if (executes_as or dialect).lower() in _FENCED:
-        # The target is filtered by conjunction, and a conjunction is not a fence: the engine may
-        # still evaluate the statement's own WHERE on rows the filter removes (M160, measured on
-        # Oracle for an UPDATE). Refused until a write shape is found that fences it. The owner's
-        # decision, 2026-10-15: reads fenced, these writes refused.
+    engine = (executes_as or dialect).lower()
+    if engine not in _ROW_KEYS:
+        # Refused on Oracle, where the engine may evaluate the statement's own WHERE on rows the filter removes
+        # (M160, measured for an UPDATE; the owner's decision, 2026-10-15: reads fenced, these writes refused), and on
+        # every engine that documents no copy of the rows computed apart from the statement (`_ROW_KEYS`).
         return Refusal(
             code=RefusalCode.POLICY_TARGET_UNSUPPORTED,
-            message=(f"An UPDATE or DELETE of {name!r}, which has a row filter, is refused on "
-                     "this source: the engine cannot be made to apply the filter before the "
-                     "statement's own conditions. This is a limit of this deployment, not of "
-                     "your grants."),
+            message=(f"An UPDATE or DELETE of {name!r}, which has a row filter, is refused: a "
+                     "filtered table's rows cannot be changed on this source. Rows can be added "
+                     "to it with a plain INSERT ... VALUES or INSERT ... SELECT. This is a limit "
+                     "of this deployment, not of your grants."),
             subject=name,
         ), []
-    existing = ast.args.get("where")
-    combined = exp.and_(existing.this, predicate) if existing is not None else predicate
-    ast.set("where", exp.Where(this=combined))
+    unkeyed = _unkeyable(asked, ast, name, visible, policy, live, engine)
+    if unkeyed is not None:
+        return unkeyed, []
+    keyed, ctes = _keyed_to_the_filtered_rows(ast.args.get("where").this, target, name, visible.get(name, set()),
+                                              policy, predicate, engine)
+    ast.set("where", exp.Where(this=keyed))
+    ast.set(_with_arg(type(ast)), exp.With(expressions=list(ctes)))
+    if _bound_past_the_copy(ctes, name, visible, policy, engine):
+        return Refusal(
+            code=RefusalCode.POLICY_TARGET_UNSUPPORTED,
+            message=(f"An UPDATE or DELETE of {name!r}, which has a row filter, is refused on this source: a column "
+                     "its WHERE names cannot be told to belong to the table's own rows. Name each column by its "
+                     "table's name or alias alone. This is a limit of this deployment, not of your grants."),
+            subject=name,
+        ), []
     # The target is EXCLUDED from the loop above -- it cannot be wrapped in a derived table -- so
     # its narrowing is recorded here or nowhere. An implementer who wires up the read path and
     # stops ships a governed DELETE narrowed from 47 rows to 3 that reports nothing: this feature's

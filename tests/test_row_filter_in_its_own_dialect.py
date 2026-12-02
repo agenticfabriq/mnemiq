@@ -110,7 +110,7 @@ def test_a_filter_on_a_table_the_statement_does_not_read_refuses_nothing():
 
 @pytest.mark.parametrize("sql", [
     "INSERT INTO scratch (id, region) SELECT id, region FROM claim",  # the filter on a read
-    "UPDATE claim SET region = 'east' WHERE id = 1",  # the filter conjoined to the target
+    "UPDATE claim SET region = 'east' WHERE id = 1",  # the filter on the target
     "DELETE FROM claim WHERE id = 1",
 ])
 def test_the_write_decider_applies_the_same_precondition(sql):
@@ -120,7 +120,9 @@ def test_the_write_decider_applies_the_same_precondition(sql):
     assert isinstance(elsewhere, Refusal) and elsewhere.code is RefusalCode.POLICY_TARGET_UNSUPPORTED, elsewhere
     itself = decide_write(sql, SCHEMA, grants, dialect="duckdb", target="duckdb",
                           policy=_filtered(DRIFTING[0]), writes_enabled=True)
-    assert getattr(itself, "code", None) is not RefusalCode.POLICY_TARGET_UNSUPPORTED, itself
+    # Decided as the engine that runs it, the precondition holds; an UPDATE or DELETE of the filtered table is
+    # refused on DuckDB for its own reason, which is not that one.
+    assert "decided as" not in getattr(itself, "message", ""), itself
 
 
 def test_with_no_engine_named_the_parse_dialect_runs_it():

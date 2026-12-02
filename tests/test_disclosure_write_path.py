@@ -25,9 +25,9 @@ def test_the_decider_still_produces_the_narrowing_for_a_governed_delete():
     ast = sqlglot.parse_one("DELETE FROM claim WHERE id > 0", read="duckdb")
     out, narrowed = apply_row_filters_to_write(
         ast, AccessPolicy(row_filters={"claim": "amount > 0"}), _VISIBLE, _target_node(ast),
-        "duckdb")
+        "postgres")
     assert narrowed == [Narrowing(object="claim", rows=True, columns=False)]
-    assert "amount > 0" in out.sql(dialect="duckdb").lower()
+    assert "amount > 0" in out.sql(dialect="postgres").lower()
 
 
 def test_WriteResult_carries_it_so_the_boundary_cannot_drop_it():

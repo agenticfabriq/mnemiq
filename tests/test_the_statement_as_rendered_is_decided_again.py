@@ -460,7 +460,7 @@ def test_a_read_the_rendering_adds_of_a_governed_table_is_refused(strings_set_as
     assert _as_rendered(verdict, engine) and "other than through the access policy's rewrite" in verdict.message, verdict
 
 
-@pytest.mark.parametrize("engine", ["duckdb", "postgres"])
+@pytest.mark.parametrize("engine", ["postgres"])  # on DuckDB an UPDATE of a filtered table is refused first
 @pytest.mark.parametrize("variant", ["rowfilter", "masked+rf"])
 def test_a_read_the_rendering_adds_of_the_written_table_is_refused(strings_set_aside, variant, engine):
     visible = {t: set(c) for t, c in SCHEMA.items()}
@@ -486,7 +486,7 @@ def test_every_read_the_statement_writes_is_governed_and_approved(sql, variant, 
     assert isinstance(verdict, Approved), verdict
 
 
-@pytest.mark.parametrize("engine", ["duckdb", "postgres"])
+@pytest.mark.parametrize("engine", ["postgres"])  # on DuckDB an UPDATE of a filtered table is refused
 def test_a_write_s_own_target_and_its_governed_reads_are_approved(engine):
     visible = {t: set(c) for t, c in SCHEMA.items()}
     verdict = decide_write("UPDATE claim SET note = (SELECT max(k.note) FROM claim k WHERE k.id = 1) WHERE id = 2",

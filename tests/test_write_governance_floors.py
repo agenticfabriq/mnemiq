@@ -407,11 +407,11 @@ _ENTITLED = "id IN (SELECT id FROM entitlement WHERE who = 'u')"
 # Each filter prints as its text, in parentheses closed on a new line (M222), which the
 # renderings below spell.
 
-# The last case is the only one that enters the conjoined-WHERE branch of
+# The last case is the only one that enters the keyed-write branch of
 # `apply_row_filters_to_write`, and reaching it needs TWO things at once: an UPDATE/DELETE root
 # AND a filter naming the write target. The first three filter `claim`, a read SOURCE, so they
 # take the derived-table branch. Two earlier versions of this comment each got half of it: the
-# first said UPDATE and DELETE exercise the conjoin by being UPDATE and DELETE (the shape alone
+# first said UPDATE and DELETE exercise the keyed write by being UPDATE and DELETE (the shape alone
 # is not enough), the second said the filter's table decides it (not enough either -- an INSERT
 # whose TARGET is filtered still takes neither branch, because `apply_row_filters_to_write`
 # returns on `not isinstance(ast, (exp.Update, exp.Delete))` before it reads the filter FOR THE
@@ -423,7 +423,7 @@ _ENTITLED = "id IN (SELECT id FROM entitlement WHERE who = 'u')"
 # `rendering` and `absent` are asserted so the two branches are told apart in both directions.
 # `"entitlement" in plan_sql` alone is satisfied by any construct naming the table, and even
 # `") AS claim"` only proves a derived table named `claim` EXISTS, not that the predicate is
-# inside it -- a rewrite that wrapped `claim` unfiltered and conjoined ITS predicate onto the
+# inside it -- a rewrite that wrapped `claim` unfiltered and added ITS predicate to the
 # target's WHERE would filter `scratch`'s rows by `claim`'s policy, the wrong table entirely, and
 # still satisfy both. Pinning the predicate's position is what distinguishes them.
 _PROVENANCE_SHAPES = [
@@ -437,15 +437,11 @@ _PROVENANCE_SHAPES = [
      {"claim": _ENTITLED}, ["claim", "scratch"], f"WHERE ({_ENTITLED}\n)) AS claim",
      f"AND ({_ENTITLED}"),
     ("update_target_filtered", "UPDATE scratch SET amount = 0 WHERE id IN (SELECT id FROM claim)",
-     # Anchored past the subquery's closing paren, so it pins the predicate onto the TARGET's
-     # WHERE rather than merely somewhere in the statement -- a strictly stronger substring, and
-     # the same KIND of position property the three cases above assert, which pin the predicate
-     # inside the derived table instead. No counterexample is claimed for it: this statement's
-     # inner select has no WHERE, and the conjoin is reached only when one already exists (`...
-     # if existing is not None else predicate`), so a predicate injected there renders as a bare
-     # `WHERE ...`. The bare form did not admit the inner conjunction an earlier version of this
-     # comment said it did.
-     {"scratch": _ENTITLED}, ["claim", "scratch"], f"FROM claim) AND ({_ENTITLED}\n)", ") AS claim"),
+     # Anchored on the filtered copy of the TARGET the keyed write reads (`FROM scratch WHERE`),
+     # so it pins the predicate onto the target's rows rather than merely somewhere in the
+     # statement -- the same KIND of position property the three cases above assert, which pin the
+     # predicate inside the derived table over `claim` instead.
+     {"scratch": _ENTITLED}, ["claim", "scratch"], f"FROM scratch WHERE ({_ENTITLED}\n))", ") AS claim"),
 ]
 
 
@@ -472,7 +468,7 @@ def test_write_provenance_does_not_disclose_the_caller_s_own_policy(label, sql, 
     )
     verdict = decide_write(sql, visible,
                            GrantSet(frozenset(visible), writable=frozenset({"scratch"})),
-                           adapter=_OkAdapter(), policy=policy, writes_enabled=True)
+                           adapter=_OkAdapter(), policy=policy, writes_enabled=True, dialect="postgres")
     assert isinstance(verdict, ApprovedWrite)
     assert verdict.tables == expected
     assert "entitlement" not in verdict.tables

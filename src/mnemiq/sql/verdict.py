@@ -65,8 +65,18 @@ class RefusalCode(StrEnum):
     AMBIGUOUS_WRITE_TARGET = "ambiguous_write_target"
     # A row or column policy, decided for an engine whose binding of a CTE name the scope rule does
     # not model (M150), or whose rewrite the target's generator cannot print where the statement as
-    # asked prints (`unprintable`, round 61 of #160). A deployment's configuration, not the
-    # statement: never repairable.
+    # asked prints (`unprintable`, round 61 of #160): the deployment's configuration, which a rewrite
+    # keeping what was asked meets again, so not in REPAIRABLE.
+    #
+    # Also a write on a row-filtered table of a form the filter is not applied to (`rls`): an INSERT
+    # that reads the rows already in the table; an UPDATE or DELETE on an engine other than
+    # PostgreSQL; and on PostgreSQL one with no WHERE, one joining other tables to it (FROM, USING)
+    # or with another clause, one naming a column with its schema or catalog, a field of a column or
+    # a function with its schema, one where a name in the table or the statement is one the keyed
+    # write needs for itself, and one with a column whose binding to the table's own rows cannot be
+    # told. Some of these messages describe a rewrite that is accepted (a subquery for FROM or USING,
+    # a name without its schema). The write path never reads `repairable`: the code's absence from
+    # REPAIRABLE governs only how the read path treats a refusal.
     POLICY_TARGET_UNSUPPORTED = "policy_target_unsupported"
     # The source accepts the statement as asked and refuses it once the access policy is applied:
     # a row filter, or the snapshot it was checked against, no longer matches the source (M158).

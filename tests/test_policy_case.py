@@ -164,8 +164,9 @@ def test_a_row_filter_binds_on_the_write_path_however_the_table_is_spelled(query
     from mnemiq.authz.grants import GrantSet
     from mnemiq.sql.decide_write import decide_write
     visible = {query_case: {"id", "region", "amount"}, "claim": {"id", "region", "amount"}}
-    v = decide_write(f"UPDATE {query_case} SET amount = 0 WHERE id = 1", visible,
-                     GrantSet(objects=frozenset(visible), writable=frozenset({query_case})),
+    # Through the read a write makes: an UPDATE of a filtered table is refused on DuckDB.
+    v = decide_write(f"INSERT INTO {query_case} (id, region, amount) SELECT id, region, amount FROM {query_case}",
+                     visible, GrantSet(objects=frozenset(visible), writable=frozenset({query_case})),
                      adapter=None, dialect="duckdb",
                      policy=AccessPolicy(row_filters={"claim": "region = 'west'"}), views={},
                      writes_enabled=True)

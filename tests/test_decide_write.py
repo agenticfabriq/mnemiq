@@ -77,5 +77,5 @@ def test_write_injects_row_filter_into_update():
     from mnemiq.sql.verdict import ApprovedWrite
     pol = AccessPolicy(row_filters={"claim": "region = 'US'"})
     v = decide_write("UPDATE claim SET amount = 0 WHERE id = 1", {"claim": {"id", "amount", "region"}},
-                     _grants(), adapter=_OkAdapter(), dialect="duckdb", policy=pol, writes_enabled=True)
+                     _grants(), adapter=_OkAdapter(), dialect="postgres", policy=pol, writes_enabled=True)
     assert isinstance(v, ApprovedWrite) and "region = 'US'" in v.target_sql

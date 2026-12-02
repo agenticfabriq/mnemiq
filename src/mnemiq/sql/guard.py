@@ -550,7 +550,7 @@ def a_table_named_in_text(text: str, dialect: str | None, outer: frozenset[str] 
     the text, never a reprint: sqlglot prints `int8` as BIGINT, so a filter's `int8['secret']` under
     `FROM kw AS int8` passed a check of the reprint while DuckDB read kw's column (Codex's fifth review
     of M230's branch). `outer` is every table and alias in scope from outside the text: the filtered
-    table's own name, and a write's, whose filter is conjoined to its statement (its sixth).
+    table's own name, and a write's, whose filter is placed in its statement (its sixth).
 
     Where the engine reads a reference is the engine's to say. On DuckDB, its own parser: a column
     reference whose name starts with a table or alias in scope, at an offset where sqlglot's parse

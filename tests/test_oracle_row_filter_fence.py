@@ -15,7 +15,7 @@ from mnemiq.sql.decide import decide
 from mnemiq.sql.decide_write import decide_write
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.verdict import Approved, ApprovedWrite, Refusal, RefusalCode
-from tests.stored_names import as_stored
+from tests.stored_names import as_stored, columns_stored
 
 # Columns as Oracle stores the unquoted names; DuckDB reads them alike.
 SCHEMA = {"CLAIM": {"ID", "AMOUNT"}, "entitlement": {"ID", "WHO"}, "SCRATCH": {"ID", "AMOUNT"}}
@@ -69,7 +69,7 @@ def test_a_mask_alone_is_not_fenced():
 @pytest.mark.parametrize("sql", ["UPDATE CLAIM SET amount = 1 WHERE id = 2",
                                  "DELETE FROM CLAIM WHERE id = 2"])
 def test_an_oracle_write_to_a_filtered_target_is_refused(sql):
-    """The target is filtered by conjunction, which no fence reaches."""
+    """The target is not read through a derived table, so no fence reaches it: the write is refused."""
     verdict = _write(sql, "oracle")
     assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.POLICY_TARGET_UNSUPPORTED
     assert not verdict.repairable  # the deployment's limit: no rewrite of the statement passes it
@@ -86,7 +86,17 @@ def test_an_oracle_write_that_only_reads_a_filtered_table_is_fenced_not_refused(
 
 @pytest.mark.parametrize("sql", ["UPDATE CLAIM SET amount = 1 WHERE id = 2",
                                  "DELETE FROM CLAIM WHERE id = 2"])
-def test_the_same_writes_on_duckdb_are_approved_as_before(sql):
-    verdict = _write(sql, "duckdb")
+def test_the_same_writes_are_keyed_on_postgresql_and_refused_on_duckdb(sql):
+    # PostgreSQL reads the unquoted names lowercase, and decides each table and column only as it stores it.
+    stored = columns_stored(SCHEMA, "postgres")
+    lower = {"claim": stored["CLAIM"], "entitlement": stored["entitlement"]}
+    verdict = decide_write(sql.replace("CLAIM", "claim"), {"claim": stored["CLAIM"]},
+                           GrantSet(frozenset({"claim"}), writable=frozenset({"claim"})),
+                           policy=AccessPolicy(row_filters={"claim": as_stored(FILTER, "postgres", "ID", "WHO")},
+                                               policy_schema=lower),
+                           dialect="postgres", writes_enabled=True)
     assert isinstance(verdict, ApprovedWrite), verdict
     assert "ROWNUM" not in verdict.target_sql.upper()
+    assert "mnemiq_fence AS MATERIALIZED" in verdict.target_sql, verdict.target_sql
+    duckdb = _write(sql, "duckdb")
+    assert isinstance(duckdb, Refusal) and duckdb.code is RefusalCode.POLICY_TARGET_UNSUPPORTED, duckdb

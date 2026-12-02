@@ -22,7 +22,7 @@ from sqlglot import exp
 from mnemiq.sql.identifiers import engine_name, resolve_identifier
 from mnemiq.sql.qualify import names_one_object, object_key
 from mnemiq.sql.reading import rendered_for
-from mnemiq.sql.rls import _PLACEHOLDER
+from mnemiq.sql.rls import _FILTERED_KEYS, _FILTERED_ROWS, _PLACEHOLDER, _ROW_KEYS
 from mnemiq.sql.scope import base_tables, column_tables, write_clause_tables
 from mnemiq.sql.verdict import Refusal, RefusalCode
 
@@ -128,7 +128,8 @@ def sent_as_decided(decided: frozenset, sent: frozenset, engine: str | None, pol
     a table the policy's rewrite of the statement as written did not narrow (`narrowed`, the objects it narrowed, by
     name: each read of a narrowed table in the text that runs is asked about by `outside_the_rewrite`). A write's own
     target, `written`, is held to the policy as the write decider holds it (an INSERT's target is not filtered; an
-    UPDATE's or a DELETE's is, by conjunction; a masked column of it is not written), not here."""
+    UPDATE's or a DELETE's is keyed to the rows its filter admits, on PostgreSQL, and refused elsewhere; a masked
+    column of it is not written), not here."""
     shown = engine_name(engine)
     for table, column in sorted(sent - decided, key=_order):
         return Refusal(code=RefusalCode.UNMODELLED_CALL,
@@ -190,14 +191,17 @@ def _write_target(tree: exp.Expression) -> exp.Table | None:
 
 
 def _the_rewrites(table: exp.Table, governed: str, policy, engine: str | None = None) -> bool:
-    """Whether `table` is read by the policy's derived table over it (`rls._derived_table`, as printed). On Oracle the
-    derived table reads the table exactly as the statement wrote it (`rls._as_written_on_oracle`), so the table may
-    carry the statement's own AS OF or SAMPLE clause, of literals alone as every table clause is (`guard`'s
+    """Whether `table` is read by the policy's derived table over it (`rls._derived_table`, as printed), or by the
+    filtered copy a keyed UPDATE or DELETE reads (`rls._keyed_to_the_filtered_rows`): the same query, as the first of
+    the write's two MATERIALIZED WITH queries (`_the_filtered_copy`), projecting the engine's row identity first. On
+    Oracle the derived table reads the table exactly as the statement wrote it (`rls._as_written_on_oracle`), so the
+    table may carry the statement's own AS OF or SAMPLE clause, of literals alone as every table clause is (`guard`'s
     `a_table_clause_not_literal`); and a table read for its rows alone projects the constant `1 AS MNEMIQ_ROW` (or
     `MNEMIQ_ROW_<n>`, `rls._rows_only`) as its one column. No other clause, alias or projection."""
     source = table.parent
     select = source.parent if isinstance(source, exp.From) else None
-    if not isinstance(select, exp.Select) or not isinstance(select.parent, exp.Subquery):
+    keyed = _the_filtered_copy(select, engine)
+    if not isinstance(select, exp.Select) or not (isinstance(select.parent, exp.Subquery) or keyed):
         return False
     oracle = (engine or "").lower() == "oracle"
     kept = ("this", "db", "catalog", *(_ORACLE_TABLE_CLAUSES if oracle else ()))
@@ -208,7 +212,15 @@ def _the_rewrites(table: exp.Table, governed: str, policy, engine: str | None = 
     if any(_held(value) for key, value in select.args.items() if key not in _FILTER_CLAUSES):
         return False
     rows_only = oracle and len(select.expressions) == 1 and _rows_only_constant(select.expressions[0])
-    for projection in select.expressions:
+    identity = list(_ROW_KEYS[engine.lower()]) if keyed else []
+    for position, projection in enumerate(select.expressions):
+        if position < len(identity):
+            system, copied = identity[position]
+            if not (isinstance(projection, exp.Alias) and projection.alias == copied
+                    and isinstance(projection.this, exp.Column) and not projection.this.table
+                    and projection.this.name == system):
+                return False
+            continue
         if rows_only or (isinstance(projection, exp.Alias) and isinstance(projection.this, exp.Null)):
             continue
         if not (isinstance(projection, exp.Column) and isinstance(projection.this, exp.Identifier)
@@ -244,6 +256,28 @@ def _rows_only_constant(projection: exp.Expression) -> bool:
             and not projection.this.is_string and projection.this.name == "1"
             and isinstance(projection.args.get("alias"), exp.Identifier)
             and not projection.args["alias"].quoted and _ROWS_ONLY_NAME.fullmatch(projection.alias) is not None)
+
+
+def _the_filtered_copy(select, engine: str | None) -> bool:
+    """Whether `select` is the query of a keyed write's filtered copy on `engine` (`rls._keyed_to_the_filtered_rows`),
+    on an engine with a row identity to key it by (`rls._ROW_KEYS`): the first of exactly two MATERIALIZED WITH
+    queries leading an UPDATE or DELETE, `rls._FILTERED_ROWS`, and then `rls._FILTERED_KEYS`, whose FROM is that copy
+    alone, by its bare name (a table of that name in a schema or catalog is not the copy; a read in its condition is
+    held to the policy's derived table like any other)."""
+    cte = select.parent if isinstance(select, exp.Select) else None
+    with_ = cte.parent if isinstance(cte, exp.CTE) else None
+    if (engine or "").lower() not in _ROW_KEYS or not isinstance(with_, exp.With) or with_.args.get("recursive") \
+            or not isinstance(with_.parent, (exp.Update, exp.Delete)) or len(with_.expressions) != 2:
+        return False
+    copy, keys = with_.expressions
+    if copy is not cte or copy.alias != _FILTERED_ROWS or keys.alias != _FILTERED_KEYS:
+        return False
+    if not (copy.args.get("materialized") and keys.args.get("materialized") and isinstance(keys.this, exp.Select)):
+        return False
+    source = keys.this.args.get("from_") or keys.this.args.get("from")
+    return (isinstance(source, exp.From) and isinstance(source.this, exp.Table) and source.this.name == _FILTERED_ROWS
+            and not source.this.args.get("db") and not source.this.args.get("catalog")
+            and not keys.this.args.get("joins"))
 
 
 def _conjuncts(node: exp.Expression) -> list[exp.Expression]:

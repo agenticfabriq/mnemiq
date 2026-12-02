@@ -152,7 +152,7 @@ def test_a_write_under_a_stale_row_filter_is_refused_the_same_way(tmp_path):
     the statement as asked included, so nothing there is the policy's alone."""
     source = _source(tmp_path, read_only=False)
     grants = _grants(STALE, writable={"claim"})
-    verdict = decide_write("UPDATE claim SET amount = 0 WHERE id = 1",
+    verdict = decide_write("INSERT INTO claim (id, region, amount) SELECT id, region, amount FROM claim",
                            visible_schema(STALE_SNAPSHOT, grants), grants,
                            policy=build_access_policy(STALE_SNAPSHOT, grants), adapter=source,
                            dialect="duckdb", target="duckdb", writes_enabled=True)
