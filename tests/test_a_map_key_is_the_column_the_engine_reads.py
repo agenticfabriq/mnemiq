@@ -24,6 +24,7 @@ from mnemiq.sql.views import body_of
 from tests.stored_names import as_stored, keyed, stored
 
 VISIBLE = {"claim": {"id", "region", "tags", "x"}, "sink": {"i", "s"}}
+FULL = {"claim": {"id", "region", "secret", "tags", "x", "attrs"}, "sink": {"i", "s"}}  # every column `_table` makes
 
 
 class _OkAdapter:
@@ -139,18 +140,24 @@ def test_a_map_key_the_target_cannot_print_is_refused_not_raised():
     # Codex's forty-seventh review of #160: sqlglot's Postgres and Oracle generators name a struct's
     # field by a plain identifier, so the Column or the Var a MAP literal's key becomes raised a
     # ValueError out of both deciders for those targets. The plan is refused, repairably, and a
-    # string key prints as before; the write path the same.
+    # string key prints as before; the write path the same. A lambda over such a key is refused on
+    # those engines before it is printed: neither runs one (`lambdas`).
     for target in ("postgres", "oracle"):
         visible, sink = keyed(VISIBLE, target, "claim", "sink"), stored("sink", target)
         for sql in ('SELECT list_transform(tags, "x.secret" -> map_keys(MAP {"x.secret": 1})[1]) FROM claim',
-                    "SELECT list_transform(tags, x -> MAP {x: 1}[x]) FROM claim",
-                    "SELECT MAP {region: 1}[region] FROM claim"):
+                    "SELECT list_transform(tags, x -> MAP {x: 1}[x]) FROM claim"):
             verdict = decide(as_stored(sql, target, "claim"), visible, dialect="duckdb", target=target)
-            assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.UNPRINTABLE_FOR_TARGET, (target, sql, verdict)
-            assert verdict.repairable and target in verdict.message and "MAP literal" in verdict.message, verdict
+            assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.UNMODELLED_CALL, (target, sql, verdict)
+            assert verdict.repairable and "lambda" in verdict.message, verdict
+        verdict = decide(as_stored("SELECT MAP {region: 1}[region] FROM claim", target, "claim"), visible,
+                         dialect="duckdb", target=target)
+        assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.UNPRINTABLE_FOR_TARGET, (target, verdict)
+        assert verdict.repairable and target in verdict.message and "MAP literal" in verdict.message, verdict
+        # A string key prints for these engines in a form neither runs nor reads back (`MAP STRUCT(1 AS a)`), and a
+        # rendering that does not read back is refused (`decide.decide_as_rendered`).
         verdict = decide(as_stored("SELECT MAP {'a': 1}['a'] FROM claim", target, "claim"), visible,
                          dialect="duckdb", target=target)
-        assert isinstance(verdict, Approved), verdict
+        assert isinstance(verdict, Refusal) and "cannot be read back" in verdict.message, verdict
         grants = GrantSet(frozenset(visible), writable=frozenset({sink}))
         verdict = decide_write(f"UPDATE {sink} SET s = 'b' WHERE MAP {{i: 1}}[i] = 1", visible, grants, adapter=_OkAdapter(),
                                dialect="duckdb", target=target, writes_enabled=True, policy=AccessPolicy())
@@ -162,7 +169,8 @@ def test_a_construct_the_target_cannot_render_is_refused_not_blanked():
     # `map_from_entries`, logged it as unsupported and wrote `SELECT  AS m FROM claim`, a statement
     # that is not the one decided, which the decider approved. Told to raise, the generator's
     # refusal is the unprintable one, without the MAP advice since the statement holds no literal;
-    # a lambda Postgres renders is approved as before, and DuckDB runs the call as written.
+    # DuckDB runs the call as written. PostgreSQL has no lambda: a list_filter is approved for it as
+    # the subquery over the list it runs, and a lambda it does not run as one is refused (`lambdas`).
     con = _table()
     sql = "SELECT map_from_entries([{'k': 'a', 'v': 1}]) AS m FROM claim"
     assert con.execute(sql).fetchall() == [({'a': 1},)]
@@ -171,7 +179,9 @@ def test_a_construct_the_target_cannot_render_is_refused_not_blanked():
     assert "MAP literal" not in verdict.message and "postgres" in verdict.message, verdict
     assert isinstance(decide(sql, VISIBLE, dialect="duckdb", target="duckdb"), Approved)
     verdict = decide("SELECT list_transform(tags, x -> x || 'a') FROM claim", VISIBLE, dialect="duckdb", target="postgres")
-    assert isinstance(verdict, Approved) and "TRANSFORM(" in verdict.target_sql, verdict
+    assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.UNMODELLED_CALL, verdict
+    verdict = decide("SELECT list_filter(tags, t -> t = 'north') FROM claim", VISIBLE, dialect="duckdb", target="postgres")
+    assert isinstance(verdict, Approved) and "UNNEST(tags) AS _t0(t)" in verdict.target_sql, verdict
     # the row-cap fallback renders the same way: sqlglot cannot parse the cap after ROLLUP, so the
     # capped plan is re-read without it (M137), and that render raises on the construct too (the
     # review gate on round 66)
@@ -277,8 +287,11 @@ def test_a_dotted_map_key_is_refused_before_the_parse_loses_it():
         verdict = _decide(sql)
         assert isinstance(verdict, Approved), (sql, verdict)
         assert con.execute(verdict.target_sql).fetchall() == rows, verdict.target_sql
-    verdict = _decide(kept)
+    # A dotted field of the parameter is the parameter's where the schema lists every table in full and none has
+    # a column `e` (`lambdas`); from the grant alone it is refused, as a table may have one.
+    verdict = decide(kept, VISIBLE, dialect="duckdb", target="duckdb", policy=AccessPolicy(policy_schema=FULL))
     assert isinstance(verdict, Approved) and "(e.region)" in verdict.target_sql, verdict
+    assert isinstance(_decide(kept), Refusal) and _decide(kept).code is RefusalCode.UNKNOWN_COLUMN
     assert con.execute(verdict.target_sql).fetchall() == [([None],)]
     grants = GrantSet(frozenset(VISIBLE), writable=frozenset({"sink"}))
     verdict = decide_write("UPDATE sink SET s = 'b' WHERE list_transform([{i: 1}], e -> MAP {e.i: 1}[i])[1] = 1", VISIBLE, grants,

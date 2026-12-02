@@ -262,17 +262,18 @@ def test_a_modelled_call_is_untouched(sql, dialect):
 
 def test_the_refusal_is_repairable_so_a_false_positive_costs_a_retry():
     """The measured cost of this guard, over 459 SELECTs in this suite, under both dialects, was Postgres `age()`:
-    a pure scalar function sqlglot does not model. Every other refusal was an attack fixture,
-    a case another guard already refused, or SQL that never reaches the decider.
+    a pure scalar function sqlglot does not model (since modelled, `authz_guard._PRINTED_BUILTINS`, as the PostgreSQL
+    printer writes it for date_diff). Every other refusal was an attack fixture, a case another guard already
+    refused, or SQL that never reaches the decider.
 
-    That one case is why UNMODELLED_CALL is repairable. The loop can rewrite `age(x)` into
-    arithmetic the engine does model, so a false positive costs an attempt rather than an
-    answer -- which is what keeps a fail-closed guard from being the thing people route around.
+    That case is why UNMODELLED_CALL is repairable. The loop can rewrite a call like `to_ascii(x)` into one the
+    engine does model, so a false positive costs an attempt rather than an answer -- which is what keeps a
+    fail-closed guard from being the thing people route around.
     """
-    v = _decide("SELECT age(created_at) FROM claim", "duckdb")
+    v = _decide("SELECT to_ascii(created_at) FROM claim", "duckdb")
     assert isinstance(v, Refusal) and v.code == RefusalCode.UNMODELLED_CALL
     assert v.repairable is True
-    assert "age" in v.message, "the model cannot repair what the refusal does not name"
+    assert "to_ascii" in v.message, "the model cannot repair what the refusal does not name"
 
 
 # --------------------------------------------------------------------------------------------

@@ -176,7 +176,8 @@ def test_layered_twins_are_walked_once_each(monkeypatch):
     verdict = _over_twins("SELECT id FROM abc0", "postgres", defs)
     assert isinstance(verdict, Approved), verdict
     walked = collections.Counter(name for name in parsed if name in layered)
-    assert set(walked) == set(layered) and max(walked.values()) == 1, walked.most_common(3)  # every twin, once
+    # every twin, once in the decision of the statement and once in the decision of the statement as rendered
+    assert set(walked) == set(layered) and max(walked.values()) == 2, walked.most_common(3)
 
 
 def test_a_view_walked_clean_near_the_top_still_meets_the_nesting_limit_deeper_down():

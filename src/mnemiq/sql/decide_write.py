@@ -3,6 +3,8 @@ from __future__ import annotations
 import sqlglot
 from sqlglot import exp
 
+from mnemiq.sql.as_sent import (SourceFacts, as_rendered, bound_reads, not_read_back, outside_the_rewrite, read_back,
+                                reader_for, sent_as_decided, written_elsewhere)
 from mnemiq.sql.deadline import bounded
 from mnemiq.authz.grants import GrantSet
 from mnemiq.contract import ViewDefinition
@@ -15,6 +17,7 @@ from mnemiq.sql.authz_guard import (
 )
 from mnemiq.sql.functions import (
     UnreadableCalls,
+    called_in,
     called_names,
     inventory_from,
     opaque_columns,
@@ -22,6 +25,7 @@ from mnemiq.sql.functions import (
 from mnemiq.sql.cls import check_cls
 from mnemiq.sql.guard import (a_table_clause_not_literal, bound_by_position, lacked_by_the_engine,
                                live_columns_for_bare_words, misgrouped_set_chain, niladic_names, unnamed_read)
+from mnemiq.sql.lambdas import check_lambdas, check_rendered, check_words
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.prove import prove_governed
 from mnemiq.sql.qualify import expand_tables, object_key
@@ -239,13 +243,13 @@ def _target_table(ast: exp.Expression) -> str | None:
 
 
 def check_write_shape(sql: str, dialect: str = "duckdb", executes_as: str | None = None,
-                      columns: dict[str, set[str]] | None = None) -> exp.Expression | Refusal:
+                      columns: dict[str, set[str]] | None = None, *, reread=None) -> exp.Expression | Refusal:
     """One bounded DML statement, or a Refusal. UPDATE/DELETE must be bounded by a WHERE. A
     read no node names (a method call, a COLUMNS inside an expression) is refused here as on the
     read side, before any check runs, for the engine that executes (M192, M193); in a write every
     star and every COLUMNS are, since no check expands them (M195), and so is a column reached by
     position, `#2`, as on the read side (M197; `columns` is the grant's map, as `check_shape`
-    takes it)."""
+    takes it). `reread`, where given, is applied to the parse before any check, as `check_shape` applies it."""
     try:
         statements = [as_duckdb_reads(s) for s in sqlglot.parse(sql, read=dialect) if s is not None]  # one tree for the guards and the render: `reading`
     except Exception:
@@ -265,7 +269,7 @@ def check_write_shape(sql: str, dialect: str = "duckdb", executes_as: str | None
                      f"MAP {{({key}): ...}}, or as MAP([{key}], [...])."),
             subject=key,
         )
-    ast = statements[0]
+    ast = statements[0] if reread is None else reread(statements[0])
     if isinstance(ast, _WRITE_ROOTS) and _has_unscoped_with(ast):
         # A LEADING `WITH` parks its CTEs in the write root's `with_` arg, outside where
         # `build_scope` roots itself -- so `base_tables` returns [] and every guard sees an empty
@@ -314,6 +318,170 @@ def check_write_shape(sql: str, dialect: str = "duckdb", executes_as: str | None
         if positional is not None:
             return positional
     return ast
+
+
+def _checked_write(shaped: exp.Expression, sql: str, visible: dict[str, set[str]], grants: GrantSet,
+                   policy: AccessPolicy, adapter, dialect: str, target: str,
+                   views: dict[str, ViewDefinition] | None, registry: dict[str, str] | None, *, rendered: bool = False,
+                   facts: SourceFacts | None = None):
+    """Every check that binds the write's names, holds each read to the grant and the policy and the target to the
+    write grant, in order, on the tree `check_write_shape` returned: the first refusal, or the table written and what
+    the checks read from the source. `decide_write` asks it of the write as written and of the write as rendered for
+    the engine (`decide_write_as_rendered`), where `sql` is that rendering (`rendered`: the write as asked, before
+    the policy's rewrite; the text that runs is read back separately, `as_sent.outside_the_rewrite`), the words the
+    engine binds and the calls it is asked for are read off it, and the source is read again only where `facts`, what
+    the first decision read from it, do not answer."""
+    lambdas = check_lambdas(shaped, target, known_columns(visible, policy))  # a name inside a lambda, as on the read side
+    if lambdas is not None:
+        return lambdas
+    ambiguous = fields_as_members(shaped, target, known_columns(visible, policy))  # M165, M167
+    if ambiguous is not None:
+        return ambiguous
+    # M194/M225: a word that reads as a column, checked against the live table too where present, as on
+    # the read path; a source that cannot say which columns it holds refuses.
+    try:
+        live = facts.live if facts is not None and facts.live else live_columns_for_bare_words(
+            shaped, policy, adapter, target, printed=sql if rendered else None)
+    except Exception:  # noqa: BLE001 -- the source could not list its columns: fail closed
+        return Refusal(code=RefusalCode.AMBIGUOUS_NILADIC_NAME,
+                       message="This engine could not confirm which column a name in the statement reads. Try "
+                               "again, or name the column with its table.")
+    named = niladic_names(shaped, known_columns(visible, policy), dialect, target, live=live,  # M194
+                          printed=sql if rendered else None)
+    if named is not None:
+        return named
+    if ambiguous is not None:
+        return ambiguous
+    # M150, as on the read side: no policy is applied for an engine whose CTE binding it misreads.
+    unsupported = check_policy_target(shaped, policy, target)
+    if unsupported is not None:
+        return unsupported
+
+    refusal = check_access(shaped, visible, target,  # every referenced table readable, cols exist
+                           columns=known_columns(visible, policy), registry=registry)
+    if refusal is not None:
+        return refusal
+    # A bare word read as a column, as on the read side; the rendering's words are no words the writer wrote.
+    unread = check_words(shaped, target, written=None if rendered else sql, dialect=dialect)
+    if unread is not None:
+        return unread
+    # M65: what `check_access` reads -- `base_tables` -- is empty for a source it cannot model,
+    # and an empty list passes. After it, so a source it already refuses keeps its refusal.
+    unmodelled = check_unmodelled_source(shaped)
+    if unmodelled is not None:
+        return unmodelled
+
+    # The read path's M43 fix, on the write path, because the premise is identical and a write
+    # is the worse place to lose it: measured before this line existed, `UPDATE claim SET
+    # amount = pg_read_file('/etc/passwd') WHERE id = 1` and `INSERT INTO claim (id, amount)
+    # SELECT customer_rows(), 1` were both APPROVED with tables=['claim'] -- the same audit lie,
+    # and here it persists what it read into a table.
+    # The inventory too, or the two paths diverge on the same source: without it this is the
+    # allowlist alone, so a macro named `length` or `count_star` could feed an approved UPDATE
+    # that stores what it read into a granted table. Both dialects, as on the read path: the
+    # guard renders to find the names the source will be asked for, and `target` has already
+    # been defaulted to `dialect` at the top of this function.
+    # Asked about the names this statement calls, where per-name is sound (M101): reading a
+    # whole Oracle dictionary cost 4.8 s a decision at 107,886 synonyms. A statement whose calls
+    # cannot be read gets the whole-source answer, so the guard decides it as it always did.
+    try:
+        called = called_in(sql) if rendered else called_names(shaped, dialect, target)
+    except UnreadableCalls:
+        called = None
+    functions = (facts.inventory_for(called) if facts is not None else None) or inventory_from(adapter, called=called)
+    opaque = check_unmodelled_calls(shaped, functions, dialect, target, called=called if rendered else None)
+    if opaque is not None:
+        return opaque
+
+    # And the column form, for the reason above stated once more: a write is the worse place to
+    # lose it. `INSERT INTO notes SELECT id, leaked FROM vc_t` stores what the virtual column's
+    # expression returned into a table the caller may read forever (M100, the M30 shape).
+    computed_columns = facts.computed_columns if facts is not None else opaque_columns(adapter, functions)
+    computed = check_opaque_columns(shaped, computed_columns, target,
+                                    columns=known_columns(visible, policy))
+    if computed is not None:
+        return computed
+
+    # A write needs RAW access: a masked column is treated as denied for writes.
+    write_cls = check_cls(shaped, AccessPolicy(denied=policy.denied | policy.masked), target,
+                          columns=known_columns(visible, policy))
+    if write_cls is not None:
+        return write_cls
+
+
+    tgt = _target_table(shaped)
+    if tgt is None:
+        return Refusal(
+            code=RefusalCode.AMBIGUOUS_WRITE_TARGET,
+            message="This engine cannot tell which single table this statement writes to.",
+        )
+    # An INSERT's target is not a base table, so the grant check's test that the engine reads
+    # a name as written (M223) has not seen it: on Oracle a write grant on a quoted `sales`
+    # approved `INSERT INTO sales`, which writes SALES.
+    misread = not_read_as_written(_target_node(shaped), grants.writable, target, registry)
+    if misread is not None:
+        return misread
+    if not grants.allows_write(tgt):
+        return Refusal(
+            code=RefusalCode.UNAUTHORIZED_WRITE,
+            message=f"You may not write to {tgt!r}.",
+            subject=tgt,
+        )
+
+    # Ordered AFTER the grant check, and that ordering is the finding. Mirroring `decide`
+    # (access -> CLS -> views) is wrong on this path: an INSERT's target is not a base table, so
+    # `check_access` never covers it, and `check_views` walked it anyway. `INSERT INTO
+    # hidden_view ...` then refused UNGOVERNED_VIEW naming the view AND its row-filtered base --
+    # three facts about objects the caller holds no grant on, and distinguishable from the
+    # plain-target refusal, so a probe rather than one leaked bit.
+    #
+    # A row filter cannot be applied through a view, so a write that READS one is declined
+    # exactly as a read of it is. The rewrite below cannot see through a view either, so without
+    # this a filter on the view's base table reached nothing: measured, an INSERT selecting from
+    # a governed view was approved and copied every row into an ungoverned table, where a later
+    # plain SELECT returns them forever. The read decider has had this floor since M27; the write
+    # decider had no `views` parameter at all, so it could not have run it even in principle.
+    ungoverned = check_views(shaped, {} if views is None else views, set(policy.row_filters),
+                             known=set(policy.policy_schema),
+                             granted=set(visible), dialect=target)
+    if ungoverned is not None:
+        return ungoverned
+    return tgt, SourceFacts(live, called, functions, computed_columns)
+
+
+def decide_write_as_rendered(asked: exp.Expression, dialect: str, target: str, visible: dict[str, set[str]],
+                             grants: GrantSet, policy: AccessPolicy, *, written: str | None, adapter=None,
+                             registry: dict[str, str] | None = None,
+                             views: dict[str, ViewDefinition] | None = None, narrowed=(),
+                             facts: SourceFacts | None = None) -> Refusal | None:
+    """The write as rendered for `target`, decided again, as `decide.decide_as_rendered` decides a read: rendered and
+    read back in `target`'s dialect, held to every check `decide_write` holds a write to (`_checked_write`) with the
+    same grants, policy and schema, and refused where that decision refuses, where it writes another table than
+    `written` (the table the write as written writes), or where it reads what `asked` does not read or what the
+    policy's rewrite of `asked` (`narrowed`) does not cover. `facts` are what the decision of `asked` read from the
+    source, read again here. The decision made here renders nothing again."""
+    columns = known_columns(visible, policy)
+    try:
+        text = read_back(asked, dialect, target)
+    except (ValueError, sqlglot.errors.SqlglotError) as exc:
+        return unprintable(target, exc, policys=False, tree=asked)
+    back = check_write_shape(text, dialect=target, executes_as=target, columns=visible, reread=reader_for(target))
+    if isinstance(back, Refusal):
+        return as_rendered(back, target)
+    checked = _checked_write(back, text, visible, grants, policy, adapter, target, target, views, registry,
+                             rendered=True, facts=facts)
+    if isinstance(checked, Refusal):
+        return as_rendered(checked, target)
+    elsewhere = written_elsewhere(written, checked[0], target)
+    if elsewhere is not None:
+        return elsewhere
+    unplaceable = unplaceable_policy(back, policy, target)
+    if unplaceable is not None:
+        return as_rendered(unplaceable, target)
+    decided, sent = bound_reads(asked, target, columns), bound_reads(back, target, columns)
+    if decided is None or sent is None:
+        return not_read_back(target)
+    return sent_as_decided(decided, sent, target, policy, narrowed, written=written)
 
 
 @bounded
@@ -372,111 +540,11 @@ def decide_write(
     shaped = check_write_shape(sql, dialect=dialect, executes_as=target, columns=visible)
     if isinstance(shaped, Refusal):
         return shaped
-    ambiguous = fields_as_members(shaped, target, known_columns(visible, policy))  # M165, M167
-    if ambiguous is not None:
-        return ambiguous
-    # M194/M225: a word that reads as a column, checked against the live table too where present, as on
-    # the read path; a source that cannot say which columns it holds refuses.
-    try:
-        live = live_columns_for_bare_words(shaped, policy, adapter, target)
-    except Exception:  # noqa: BLE001 -- the source could not list its columns: fail closed
-        return Refusal(code=RefusalCode.AMBIGUOUS_NILADIC_NAME,
-                       message="This engine could not confirm which column a name in the statement reads. Try "
-                               "again, or name the column with its table.")
-    named = niladic_names(shaped, known_columns(visible, policy), dialect, target, live=live)  # M194
-    if named is not None:
-        return named
-    if ambiguous is not None:
-        return ambiguous
-    # M150, as on the read side: no policy is applied for an engine whose CTE binding it misreads.
-    unsupported = check_policy_target(shaped, policy, target)
-    if unsupported is not None:
-        return unsupported
-
-    refusal = check_access(shaped, visible, target,  # every referenced table readable, cols exist
-                           columns=known_columns(visible, policy), registry=registry)
-    if refusal is not None:
-        return refusal
-    # M65: what `check_access` reads -- `base_tables` -- is empty for a source it cannot model,
-    # and an empty list passes. After it, so a source it already refuses keeps its refusal.
-    unmodelled = check_unmodelled_source(shaped)
-    if unmodelled is not None:
-        return unmodelled
-
-    # The read path's M43 fix, on the write path, because the premise is identical and a write
-    # is the worse place to lose it: measured before this line existed, `UPDATE claim SET
-    # amount = pg_read_file('/etc/passwd') WHERE id = 1` and `INSERT INTO claim (id, amount)
-    # SELECT customer_rows(), 1` were both APPROVED with tables=['claim'] -- the same audit lie,
-    # and here it persists what it read into a table.
-    # The inventory too, or the two paths diverge on the same source: without it this is the
-    # allowlist alone, so a macro named `length` or `count_star` could feed an approved UPDATE
-    # that stores what it read into a granted table. Both dialects, as on the read path: the
-    # guard renders to find the names the source will be asked for, and `target` has already
-    # been defaulted to `dialect` at the top of this function.
-    # Asked about the names this statement calls, where per-name is sound (M101): reading a
-    # whole Oracle dictionary cost 4.8 s a decision at 107,886 synonyms. A statement whose calls
-    # cannot be read gets the whole-source answer, so the guard decides it as it always did.
-    try:
-        called = called_names(shaped, dialect, target)
-    except UnreadableCalls:
-        called = None
-    functions = inventory_from(adapter, called=called)
-    opaque = check_unmodelled_calls(shaped, functions, dialect, target)
-    if opaque is not None:
-        return opaque
-
-    # And the column form, for the reason above stated once more: a write is the worse place to
-    # lose it. `INSERT INTO notes SELECT id, leaked FROM vc_t` stores what the virtual column's
-    # expression returned into a table the caller may read forever (M100, the M30 shape).
-    computed = check_opaque_columns(shaped, opaque_columns(adapter, functions), target,
-                                    columns=known_columns(visible, policy))
-    if computed is not None:
-        return computed
-
-    # A write needs RAW access: a masked column is treated as denied for writes.
-    write_cls = check_cls(shaped, AccessPolicy(denied=policy.denied | policy.masked), target,
-                          columns=known_columns(visible, policy))
-    if write_cls is not None:
-        return write_cls
-
-
-    tgt = _target_table(shaped)
-    if tgt is None:
-        return Refusal(
-            code=RefusalCode.AMBIGUOUS_WRITE_TARGET,
-            message="This engine cannot tell which single table this statement writes to.",
-        )
-    # An INSERT's target is not a base table, so the grant check's test that the engine reads
-    # a name as written (M223) has not seen it: on Oracle a write grant on a quoted `sales`
-    # approved `INSERT INTO sales`, which writes SALES.
-    misread = not_read_as_written(_target_node(shaped), grants.writable, target, registry)
-    if misread is not None:
-        return misread
-    if not grants.allows_write(tgt):
-        return Refusal(
-            code=RefusalCode.UNAUTHORIZED_WRITE,
-            message=f"You may not write to {tgt!r}.",
-            subject=tgt,
-        )
-
-    # Ordered AFTER the grant check, and that ordering is the finding. Mirroring `decide`
-    # (access -> CLS -> views) is wrong on this path: an INSERT's target is not a base table, so
-    # `check_access` never covers it, and `check_views` walked it anyway. `INSERT INTO
-    # hidden_view ...` then refused UNGOVERNED_VIEW naming the view AND its row-filtered base --
-    # three facts about objects the caller holds no grant on, and distinguishable from the
-    # plain-target refusal, so a probe rather than one leaked bit.
-    #
-    # A row filter cannot be applied through a view, so a write that READS one is declined
-    # exactly as a read of it is. The rewrite below cannot see through a view either, so without
-    # this a filter on the view's base table reached nothing: measured, an INSERT selecting from
-    # a governed view was approved and copied every row into an ungoverned table, where a later
-    # plain SELECT returns them forever. The read decider has had this floor since M27; the write
-    # decider had no `views` parameter at all, so it could not have run it even in principle.
-    ungoverned = check_views(shaped, {} if views is None else views, set(policy.row_filters),
-                             known=set(policy.policy_schema),
-                             granted=set(visible), dialect=target)
-    if ungoverned is not None:
-        return ungoverned
+    checked = _checked_write(shaped, sql, visible, grants, policy, adapter, dialect, target, views, registry)
+    if isinstance(checked, Refusal):
+        return checked
+    tgt, facts = checked
+    live = facts.live
 
     # Provenance is read from the statement as ASKED, before the rewrite touches it -- the same
     # ordering, and the same reason, as the read path. The RLS predicate reads whatever the POLICY
@@ -517,6 +585,12 @@ def decide_write(
     if isinstance(governed, Refusal):
         return governed
     shaped = governed
+    # The write as rendered for the engine is decided again, and approved only where it reads what this decision
+    # approved and writes the table it writes (`decide_write_as_rendered`).
+    again = decide_write_as_rendered(asked, dialect, target, visible, grants, policy, written=tgt, adapter=adapter,
+                                     registry=registry, views=views, narrowed=narrowed, facts=facts)
+    if again is not None:
+        return again
     # Federation: 'catalog.table' -> 'catalog.schema.table', as `decide` does, so the write runs in
     # the schema the registry names. Run as written, DuckDB read `pg.claim` in the catalog's default
     # schema and changed a same-named table there (M229). No-op on a single source.
@@ -539,9 +613,16 @@ def decide_write(
         held, written = with_filters_held(shaped, registry, dialect=dialect)
         plan_sql = held.sql(dialect=dialect)
         target_sql = asked_sql if asked_plan == plan_sql else rendered_for(held, dialect, target)
+        # Each table the policy narrowed is read through its derived table, the target aside, as on the read side
+        # (`as_sent.outside_the_rewrite`).
+        outside = outside_the_rewrite(target_sql, target, policy, narrowed, registry)
+        # A lambda the printer writes for the target is held to the rules as on the read side (`lambdas.check_rendered`).
+        rendered = outside or check_rendered(target_sql, target, known_columns(visible, policy))
         plan_sql, target_sql = as_written(plan_sql, written, dialect), as_written(target_sql, written, target)
     except (ValueError, sqlglot.errors.SqlglotError) as exc:
         return unprintable(target, exc, policys=True, tree=shaped)
+    if rendered is not None:
+        return rendered
     if adapter is not None:
         # the snapshot can be stale, and only the source knows the truth. `prove` picks the proof
         # the source understands -- `EXPLAIN` is not Oracle syntax (see mnemiq.sql.prove).

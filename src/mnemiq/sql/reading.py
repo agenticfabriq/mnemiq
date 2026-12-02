@@ -208,6 +208,163 @@ def is_lambda_parameter(node: exp.Expression) -> bool:
     return False
 
 
+# Where an Identifier NAMES something, by the node it hangs from and the slot it fills there: a column's and a table's
+# own parts, an alias and a column list, a CTE's name, a lambda's declared parameters, a field's name (the right of
+# a dot), a call's name, a named argument's or a struct key's name (the value beside it is a value), a column or a
+# JSON_TABLE column definition, a type, an INSERT's column list, a USING key (which the join-key rules read), a
+# window's name where it is referenced, an ordinality name, a conflict target, a list comprehension's variable,
+# a collation, a PIVOT's names. Derived from every slot sqlglot 30.29 fills with an Identifier over the test corpus
+# and the constructs that reach each one; every slot not listed holds a value.
+_NAME_SLOTS: dict[type, frozenset[str]] = {
+    exp.Column: frozenset({"this", "table", "db", "catalog"}),
+    exp.Table: frozenset({"this", "db", "catalog"}),
+    exp.TableAlias: frozenset({"this", "columns"}),
+    exp.Alias: frozenset({"alias"}),
+    exp.Aliases: frozenset({"expressions"}),
+    exp.CTE: frozenset({"alias"}),
+    exp.Lambda: frozenset({"expressions"}),
+    exp.Dot: frozenset({"expression"}),
+    exp.Anonymous: frozenset({"this"}),
+    exp.Kwarg: frozenset({"this"}),
+    exp.PropertyEQ: frozenset({"this"}),
+    exp.ColumnDef: frozenset({"this"}),
+    exp.JSONColumnDef: frozenset({"this"}),
+    exp.DataType: frozenset({"this", "kind", "expressions"}),
+    exp.DataTypeParam: frozenset({"this", "expression"}),
+    exp.Schema: frozenset({"this", "expressions"}),
+    exp.Join: frozenset({"using"}),
+    exp.Window: frozenset({"alias"}),
+    exp.Unnest: frozenset({"offset"}),
+    exp.OnConflict: frozenset({"conflict_keys", "constraint"}),
+    exp.Comprehension: frozenset({"expression", "position"}),
+    exp.Collate: frozenset({"expression"}),
+    exp.Pivot: frozenset({"columns", "expressions"}),
+}
+
+
+def names_a_value(node: exp.Identifier) -> bool:
+    """Whether an Identifier stands where the engine reads a value (a column, or a lambda's parameter), decided by
+    the slot it fills (`_NAME_SLOTS`): `a` in `f(a => v)` and `y` in `v AS y` are names, `v` in both is a value.
+    Three slots are names only in context: the head of a dotted name whose chain ends in a call (a qualified call's
+    schema, which the call checks refuse or model) or that is a table's name; a window's own name in a WINDOW
+    clause; a database link inside a table's name. An Identifier with no parent stands in no statement."""
+    parent = node.parent
+    if parent is None:
+        return False
+    key = node.arg_key
+    for cls in type(parent).__mro__:
+        if key in _NAME_SLOTS.get(cls, ()):
+            return False
+    if isinstance(parent, exp.Dot) and key == "this":
+        top = parent
+        while isinstance(top.parent, exp.Dot) and top.parent.this is top:
+            top = top.parent
+        return not (isinstance(top.expression, exp.Func) or isinstance(top.parent, exp.Table))
+    if isinstance(parent, exp.Window) and key == "this" and parent.arg_key == "windows":
+        return False
+    if isinstance(parent, (exp.Placeholder, exp.Parameter)) and parent.find_ancestor(exp.Table) is not None:
+        return False
+    return True
+
+
+# Where a Var (a bare word the parse did not read as a column) is a keyword to every engine: an INTERVAL's unit and
+# an interval type's span, an EXTRACT's part, a sample's method, a collation, a named argument's name, an upsert's
+# action.
+_KEYWORD_VAR_SLOTS: dict[type, frozenset[str]] = {
+    exp.Interval: frozenset({"unit"}),
+    exp.IntervalSpan: frozenset({"this", "expression"}),
+    exp.Extract: frozenset({"this"}),
+    exp.TableSample: frozenset({"method"}),
+    exp.Collate: frozenset({"expression"}),
+    exp.Kwarg: frozenset({"this"}),
+    exp.OnConflict: frozenset({"action"}),
+}
+# The date and time calls whose unit the printer for an engine writes as a quoted string or as an INTERVAL's unit, so
+# the engine reads it as a keyword (measured on DuckDB 1.5 and PostgreSQL 16); elsewhere a unit is written as a bare
+# argument, which the engine may read as a column.
+_UNIT_KEYWORD_CALLS: dict[str, frozenset[type]] = {
+    "duckdb": frozenset({exp.DateAdd, exp.DateSub, exp.DatetimeAdd, exp.DatetimeSub, exp.TimestampAdd,
+                         exp.TimestampSub, exp.TimeAdd, exp.TimeSub, exp.TsOrDsAdd, exp.DateDiff, exp.DatetimeDiff,
+                         exp.TimestampDiff, exp.TimeDiff, exp.TsOrDsDiff, exp.TimestampTrunc, exp.DatetimeTrunc,
+                         exp.DateTrunc, exp.TimeSlice}),
+    "postgres": frozenset({exp.DateAdd, exp.DateSub, exp.DatetimeAdd, exp.DatetimeSub, exp.TimestampAdd,
+                           exp.TimestampSub, exp.TsOrDsAdd, exp.DateDiff, exp.TsOrDsDiff, exp.TimestampTrunc,
+                           exp.DateTrunc, exp.LastDay}),
+}
+
+
+# The date and time calls some engine's printer writes with the unit as a keyword (`_UNIT_KEYWORD_CALLS`, any engine).
+UNIT_CALLS = frozenset().union(*_UNIT_KEYWORD_CALLS.values())
+
+
+def var_is_a_keyword(node: exp.Var, engine: str | None) -> bool:
+    """Whether `engine` reads a Var where it stands as a keyword, never as a column: in a keyword slot
+    (`_KEYWORD_VAR_SLOTS`); as the unit of a date or time call the engine's printer quotes or writes as an INTERVAL's
+    unit (`_UNIT_KEYWORD_CALLS`); `ALL` in ORDER BY ALL on DuckDB; a database link inside a table's name. A MAP
+    literal's key holding an Identifier (a key spelled as an enclosing lambda's parameter, `as_duckdb_reads`) is that
+    parameter's reference, read by the Identifier rules; a Var holding an Identifier anywhere else is no keyword. Any
+    other Var stands where the engine may read a column."""
+    parent, key = node.parent, node.arg_key
+    if parent is None:
+        return False
+    if isinstance(node.this, exp.Identifier):
+        return _a_map_key(node)
+    if key in _KEYWORD_VAR_SLOTS.get(type(parent), ()):
+        return True
+    name = {"postgresql": "postgres"}.get((engine or "").lower(), (engine or "").lower())
+    if key == "unit" and type(parent) in _UNIT_KEYWORD_CALLS.get(name, ()):
+        return True
+    if isinstance(parent, exp.Ordered) and key == "this" and node.name.upper() == "ALL":
+        return name == "duckdb"
+    return isinstance(parent, (exp.Placeholder, exp.Parameter)) and parent.find_ancestor(exp.Table) is not None
+
+
+def _a_map_key(node: exp.Expression) -> bool:
+    """Whether `node` is the key of an item of a MAP literal's struct (`map_struct`)."""
+    item = node.parent
+    if not (isinstance(item, exp.PropertyEQ) and node.arg_key == "this" and isinstance(item.parent, exp.Struct)):
+        return False
+    holder = item.parent.parent
+    while isinstance(holder, (exp.Bracket, exp.Paren)):
+        holder = holder.parent
+    return isinstance(holder, exp.ToMap) and map_struct(holder) is item.parent
+
+
+def _arrow_right_side(lam: exp.Lambda) -> exp.Expression:
+    """The right side of a JSON arrow as the engine reads it: each name in it spelled like the arrow's left side,
+    alone or leading a dotted name (`c` and `c.secret` in `concat(c -> c.secret)`), is a column, which every column
+    rule reads. A name a lambda inside the right side declares stays that lambda's parameter. Changed in place and
+    returned."""
+    params = {p.name for p in lam.expressions}
+    body = lam.this
+    if not isinstance(body, exp.Expression):
+        return body
+    for ident in [node for node in body.walk() if isinstance(node, exp.Identifier)]:
+        if ident.name not in params or not names_a_value(ident):
+            continue
+        holder, shadowed = ident.parent, False
+        while holder is not None and holder is not lam:
+            if isinstance(holder, exp.Lambda) and ident.name in {p.name for p in holder.expressions}:
+                shadowed = True
+                break
+            holder = holder.parent
+        if shadowed:
+            continue
+        top, parts = ident, [ident]
+        while isinstance(top.parent, exp.Dot) and top.parent.this is top and isinstance(top.parent.expression, exp.Identifier):
+            top = top.parent
+            parts.append(top.expression)
+        head = [part.copy() for part in parts[:4]]
+        column: exp.Expression = exp.Column(this=head[-1], **dict(zip(("table", "db", "catalog"), reversed(head[:-1]))))
+        for field in parts[4:]:
+            column = exp.Dot(this=column, expression=field.copy())
+        if top is body:
+            lam.set("this", column)
+        else:
+            top.replace(column)
+    return lam.this
+
+
 # What sqlglot's SELECT around a bare VALUES may carry besides its star and its source: the modifiers
 # it moved off the VALUES, which go back onto it.
 _VALUES_MODIFIERS = ("order", "limit", "offset")
@@ -254,7 +411,7 @@ def as_duckdb_reads(ast: exp.Expression) -> exp.Expression:
     bare VALUES operand the VALUES again, its modifiers moved back (`bare_values`), as 30.12 parsed it; a Lambda
     outside a lambda taker the JSON extract over Columns, innermost first; and then every MAP
     literal's bare key the Column it is, or the Var of an enclosing lambda's parameter spelled
-    exactly. The Var carries the
+    exactly; the right side of each such JSON extract is read as columns (`_arrow_right_side`). The Var carries the
     key's own Identifier, so its name compares bare and its render keeps the quotes: rendered
     by name, `"x.secret"` became `x.secret`, which the next parse reduced to `secret`, and
     `MAP {secret: 1}` ran against the column where the text read the parameter (Codex's
@@ -278,7 +435,7 @@ def as_duckdb_reads(ast: exp.Expression) -> exp.Expression:
             continue
         columns = [exp.Column(this=p.copy()) if isinstance(p, exp.Identifier) else p.copy() for p in lam.expressions]
         left = columns[0] if len(columns) == 1 else exp.Tuple(expressions=columns)
-        lam.replace(exp.JSONExtract(this=left, expression=lam.this.copy()))
+        lam.replace(exp.JSONExtract(this=left, expression=_arrow_right_side(lam).copy()))
     for node in list(ast.find_all(exp.ToMap)):
         struct = map_struct(node)
         for item in struct.expressions if struct is not None else ():

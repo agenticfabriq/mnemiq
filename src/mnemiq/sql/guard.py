@@ -24,7 +24,7 @@ _ALLOWED_ROOTS = (exp.Select, exp.Union)
 
 def check_shape(
     sql: str, dialect: str = "duckdb", max_rows: int = MAX_ROWS, executes_as: str | None = None,
-    columns: dict[str, set[str]] | None = None,
+    columns: dict[str, set[str]] | None = None, *, reread=None,
 ) -> exp.Expression | Refusal:
     """Parse and enforce the shape of the query. Returns the AST, with a LIMIT guaranteed.
 
@@ -44,6 +44,9 @@ def check_shape(
     fail-closed behaviour and the false refusals that come with it; loosening on a missing map
     would make forgetting to pass it a silent grant, which is the shape this whole file exists
     against.
+
+    `reread`, where given, is applied to the parse before any check: how a decider reads back a statement it
+    rendered (`as_sent.list_filters_read_back`).
     """
     try:
         statements = sqlglot.parse(sql, read=dialect)
@@ -74,6 +77,8 @@ def check_shape(
             subject=key,
         )
     ast = as_duckdb_reads(statements[0])  # one tree for the guards and the render: `reading`
+    if reread is not None:
+        ast = reread(ast)
     if not isinstance(ast, _ALLOWED_ROOTS):
         return Refusal(
             code=RefusalCode.NOT_SELECT_ONLY,
@@ -428,7 +433,8 @@ _CALL_ADVICE: dict[str, tuple[str, ...]] = {
 def _call_advice(dialect: str | None, target: str | None, taken: frozenset[str]) -> str | None:
     """The first of the dialect's call spellings the decider approves as the retry: a call the
     function guard models (a typed node, or a name on its allow-list) whose printing for the
-    target holds no bare niladic word in `taken`, the words the tables read have as columns."""
+    target holds no bare niladic word in `taken`, the words the tables read have as columns, and
+    which the target reads back as no column (SQLite reads a bare `LOCALTIMESTAMP` as one)."""
     from mnemiq.sql.authz_guard import _KNOWN_FUNCTIONS  # authz_guard imports this module
 
     for call in _CALL_ADVICE.get((dialect or "").lower(), ()):
@@ -440,6 +446,11 @@ def _call_advice(dialect: str | None, target: str | None, taken: frozenset[str])
         if isinstance(node, exp.Anonymous) and str(node.this).upper() not in _KNOWN_FUNCTIONS:
             continue
         if set(_bare_niladic_words(printed)) & taken:
+            continue
+        try:
+            if sqlglot.parse_one(f"SELECT {printed}", read=target).find(exp.Column) is not None:
+                continue
+        except Exception:  # noqa: BLE001 -- a printing the target does not read back is no advice
             continue
         return call
     return None
@@ -593,17 +604,19 @@ class LiveColumnsUnavailable(Exception):
     cannot be told from the function: the decider fails closed (M225)."""
 
 
-def live_columns_for_bare_words(ast: exp.Expression, policy, adapter, engine: str | None) -> dict:
+def live_columns_for_bare_words(ast: exp.Expression, policy, adapter, engine: str | None,
+                                printed: str | None = None) -> dict:
     """The columns the source says the statement's tables and the policy's hold now, lowercased by
     table, when a word the engine reads as a column (`_words_for`) appears in the statement or a row
     filter; else {}. The snapshot can lag the source, so a filter or a read of such a column the
     snapshot does not list was approved (M225). Raises if the source must be asked and cannot answer,
-    and the caller fails closed; with no source, {} (the snapshot alone decides, as before)."""
+    and the caller fails closed; with no source, {} (the snapshot alone decides, as before). The words are read off
+    `printed` where the caller holds the statement as printed for the engine."""
     from mnemiq.sql.scope import base_tables
 
     texts = [f for f in (policy.row_filters or {}).values() if f] if policy is not None else []
     try:
-        texts.append(ast.sql(dialect=engine))
+        texts.append(printed if printed is not None else ast.sql(dialect=engine))
     except Exception:  # noqa: BLE001 -- a statement the engine cannot print is refused downstream (unprintable),
         pass            # so there is no live word to check here; the row filters are still scanned
     if not any(_bare_niladic_words(text, engine) for text in texts):
@@ -629,7 +642,7 @@ def live_columns_for_bare_words(ast: exp.Expression, policy, adapter, engine: st
 
 
 def niladic_names(ast: exp.Expression, columns, dialect: str | None = None,
-                  target: str | None = None, live: dict | None = None) -> Refusal | None:
+                  target: str | None = None, live: dict | None = None, printed: str | None = None) -> Refusal | None:
     """A column named like a niladic SQL function is read through the function's node, which
     no grant, deny or mask check sees: DuckDB binds a bare `current_date` to a same-named
     column of the query's own FROM before the function, and sqlglot reads the name as
@@ -654,7 +667,8 @@ def niladic_names(ast: exp.Expression, columns, dialect: str | None = None,
     are found as the engine that runs the query binds them (`target`), as the decider finds
     them: whether a CTE stands in front of a base table folds names by the engine's rule
     (the review gate on the fifth commit). The words are read off the statement as printed
-    for the target (`_bare_niladic_words`), what the engine binds; a statement the target
+    for the target (`_bare_niladic_words`), what the engine binds, or off `printed` where the caller holds the
+    statement as printed for the target (the statement as rendered, decided again); a statement the target
     cannot print is read as printed for the dialect and the fall-back logged, and the
     decider's own printing for the target fails the statement after this."""
     from mnemiq.sql.scope import base_tables  # scope imports this module's checks
@@ -678,7 +692,7 @@ def niladic_names(ast: exp.Expression, columns, dialect: str | None = None,
 
     taken = frozenset(name for table in referenced for name in columns_of(table))
     try:
-        printed = ast.sql(dialect=engine)
+        printed = printed if printed is not None else ast.sql(dialect=engine)
     except Exception as exc:  # noqa: BLE001 -- the decider's own printing fails the statement after this
         try:
             printed = ast.sql(dialect=dialect)
@@ -877,6 +891,7 @@ _NATIVE = (
     ("CONNECT BY", frozenset({"oracle"}), "write the hierarchy as a WITH RECURSIVE query"),
     ("SEMI or ANTI join", frozenset({"duckdb"}),
      "write it as WHERE EXISTS (SELECT 1 FROM ... WHERE ...) or WHERE NOT EXISTS (...)"),
+    ("ORDER BY ALL", frozenset({"duckdb"}), "name the columns to order by"),
 )
 
 
@@ -887,14 +902,34 @@ def _uses(ast: exp.Expression, construct: str) -> bool:
         return any(distinct.args.get("on") is not None for distinct in ast.find_all(exp.Distinct))
     if construct == "CONNECT BY":
         return ast.find(exp.Connect) is not None
+    if construct == "ORDER BY ALL":
+        return any(isinstance(node.this, exp.Var) and node.this.name.upper() == "ALL"
+                   for node in ast.find_all(exp.Ordered))
     return any((join.args.get("kind") or "").upper() in ("SEMI", "ANTI") for join in ast.find_all(exp.Join))
 
 
+def named_by_a_string(ast: exp.Expression) -> Refusal | None:
+    """A name written as a string (`dynamic_identifier('...')`, Snowflake's `IDENTIFIER('...')`), refused on every
+    engine: none of them has the call."""
+    if ast.find(exp.DynamicIdentifier) is None:
+        return None
+    return Refusal(
+        code=RefusalCode.UNMODELLED_CALL,
+        message=("A name written as a string (dynamic_identifier('...'), IDENTIFIER('...')) is not accepted: no "
+                 "engine this runs on has that call. Write the column or table name itself."),
+        subject="dynamic_identifier",
+    )
+
+
 def lacked_by_the_engine(ast: exp.Expression, *engines: str | None) -> Refusal | None:
-    """A construct one of `engines` does not have (`_NATIVE`), refused with how to write it there; and
-    on DuckDB, which has SEMI and ANTI joins, one written with a side (`LEFT SEMI`, `RIGHT ANTI`), which
-    is not DuckDB's syntax. The deciders ask it of the dialect the statement is read in and of the engine
-    that runs it: a construct either lacks is one that dialect's printer writes in another shape."""
+    """A name written as a string, which no engine has (`named_by_a_string`); a construct one of `engines` does not
+    have (`_NATIVE`), refused with how to write it there; and on DuckDB, which has SEMI and ANTI joins, one written
+    with a side (`LEFT SEMI`, `RIGHT ANTI`), which is not DuckDB's syntax. The deciders ask it of the dialect the
+    statement is read in and of the engine that runs it: a construct either lacks is one that dialect's printer
+    writes in another shape."""
+    by_a_string = named_by_a_string(ast)
+    if by_a_string is not None:
+        return by_a_string
     for engine in dict.fromkeys(engines):
         name = (engine or "").lower()
         shown = engine_name(engine)
