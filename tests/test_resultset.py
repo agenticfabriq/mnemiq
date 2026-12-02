@@ -84,3 +84,13 @@ def test_fractional_seconds_spelled_differently_still_differ():
 
     assert normalize(datetime(2020, 1, 2, 3, 4, 5, 500000)) == "2020-01-02 03:04:05.500000"
     assert normalize("2020-01-02 03:04:05.5") != normalize(datetime(2020, 1, 2, 3, 4, 5, 500000))
+
+
+def test_deep_modes_vote_groups_a_timestamp_with_its_text():
+    # The same instant, typed a timestamp by one candidate and returned as text by another, states one fact: the
+    # vote's clustering reads cells through `normalize`, so the date-time spelling reaches it too (M299).
+    from datetime import datetime
+
+    timestamp = pa.table({"at": pa.array([datetime(2020, 1, 2, 3, 4, 5)], type=pa.timestamp("us"))})
+    text = pa.table({"at": ["2020-01-02 03:04:05"]})
+    assert cluster([timestamp, text]) == [[0, 1]]
