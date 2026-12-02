@@ -260,7 +260,8 @@ def test_a_control_whose_source_cannot_be_opened_is_refused_without_its_password
               "embed_api_key": STUB_KEY}
     env.write_text("".join(f"MNEMIQ_{name.upper()}='{value}'\n" for name, value in values.items()))
     cfg_path = write_config(tmp_path, deployment=replace(d, env=env),
-                            control=[{"name": "current", "answers": str(answers_file(tmp_path, gold_for=2))}])
+                            control=[{"name": "current", "answers": str(answers_file(tmp_path, gold_for=2)),
+                                      "executor": "engine"}])   # a native control is refused before any source opens
     assert main(["sweep", "report", "--config", str(cfg_path)]) == 1
     said = capfd.readouterr()
     assert "cannot be opened to grade the control 'current'" in said.err

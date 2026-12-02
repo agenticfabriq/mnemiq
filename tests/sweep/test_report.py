@@ -221,7 +221,7 @@ def test_a_control_answer_is_run_on_the_source_and_graded(tmp_path):
 def test_a_controls_error_says_whose_it_is(tmp_path, monkeypatch):
     answers = tmp_path / "answers.json"
     answers.write_text(json.dumps([{"id": "book-count", "sql": "SELECT COUNT(*) AS books FROM books"},
-                                   {"id": "canadian-authors", "sql": "SELECT CAST(name AS INTEGER) AS n FROM authors"},
+                                   {"id": "canadian-authors", "sql": "SELECT no_such_column AS n FROM authors"},
                                    {"id": "book-prices", "sql": "SELECT title FROM books"}]))
     cfg = load_config(write_config(tmp_path, control=[{"name": "current", "answers": str(answers)}]))
     cancel_gold_once(monkeypatch, "book-count")

@@ -95,3 +95,55 @@ def test_a_runaway_query_is_interrupted(db):
     with pytest.raises(Exception) as exc:
         SQLiteAdapter(db).execute_arrow(runaway, timeout_s=0.5)
     assert "interrupt" in str(exc.value).lower() or "timed out" in str(exc.value).lower()
+
+
+def test_a_mixed_type_sqlite_column_is_read_as_text(tmp_path):
+    # SQLite lets one column hold values of several types; pyarrow refuses to build such a column (M299).
+    path = tmp_path / "mixed.sqlite"
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE t (v)")
+    con.executemany("INSERT INTO t VALUES (?)", [(1,), ("a",), (None,)])
+    con.commit()
+    con.close()
+    table = SQLiteAdapter(str(path)).execute_arrow("SELECT v FROM t ORDER BY rowid")
+    assert table.column("v").to_pylist() == ["1", "a", None]
+
+
+
+def test_a_datetime_column_read_natively_does_not_yet_match_its_duckdb_reading(tmp_path):
+    # The known residual of grading a control natively (owner, 2026-12-02): DuckDB types a DATETIME-declared column a
+    # timestamp, which the grader spells with a 'T'; SQLite returns its stored text, with a space. Making the two
+    # compare alike changes the grading contract the second grader shares, so it starts there, not here.
+    from mnemiq.adapters.resolve import adapter_for
+    from mnemiq.config import SourceSpec
+    from mnemiq.eval.grade import results_match
+
+    path = tmp_path / "when.sqlite"
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE events (id INTEGER PRIMARY KEY, happened DATETIME)")
+    con.execute("INSERT INTO events VALUES (1, '2020-01-02 03:04:05')")
+    con.commit()
+    con.close()
+    duck = adapter_for(SourceSpec(id="when", kind="sqlite", target=str(path), catalog="src", schema="main"))
+    gold = duck.execute_arrow("SELECT happened FROM events")
+    candidate = SQLiteAdapter(str(path)).execute_arrow("SELECT happened FROM events")
+    assert type(gold.column(0).to_pylist()[0]).__name__ == "datetime"   # the premise: DuckDB reads a timestamp
+    assert not results_match(gold, candidate)
+
+def test_a_path_with_a_hash_or_question_mark_is_opened_read_only_as_itself(tmp_path):
+    # Spliced raw into a `file:` URI, a '#' or '?' ends the path early: SQLite would open (and create) another file,
+    # read-write, and every statement would fail as the caller's own error (M299's final review).
+    folder = tmp_path / "run#1?x"
+    folder.mkdir()
+    path = folder / "db.sqlite"
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE t (v)")
+    con.execute("INSERT INTO t VALUES (7)")
+    con.commit()
+    con.close()
+    adapter = SQLiteAdapter(str(path))
+    assert adapter.execute_arrow("SELECT v FROM t").column("v").to_pylist() == [7]
+    with pytest.raises(sqlite3.OperationalError, match="readonly"):
+        adapter.execute("CREATE TABLE u (v)")
+    adapter.close()
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["run#1?x"]   # nothing created beside it

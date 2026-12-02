@@ -2,10 +2,20 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+from pathlib import Path
 
 import pyarrow as pa
 
 from mnemiq.adapters.base import QueryTimedOut
+
+
+def _column(values) -> pa.Array:
+    """A result column as pyarrow builds it, or as text when it holds values of several types, which SQLite allows and
+    pyarrow refuses: each value's str, None kept, rather than failing a statement SQLite answered."""
+    try:
+        return pa.array(list(values))
+    except (pa.ArrowInvalid, pa.ArrowTypeError):
+        return pa.array([None if value is None else str(value) for value in values], type=pa.string())
 
 
 class SQLiteAdapter:
@@ -22,7 +32,12 @@ class SQLiteAdapter:
     def __init__(self, path: str) -> None:
         # mode=ro rejects every write at the driver; interrupt() is documented safe to call
         # from another thread even though the connection itself is single-threaded.
-        self._con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        # As a URI the path is quoted (`as_uri`): spliced in raw, a '#' or '?' in it ends the path early, and SQLite
+        # opens, and creates, another file without mode=ro.
+        self._con = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True)
+
+    def close(self) -> None:
+        self._con.close()
 
     def introspect(self) -> list[str]:
         rows = self._con.execute(
@@ -77,7 +92,7 @@ class SQLiteAdapter:
         names, rows = self._interruptible(sql, timeout_s)
         # Column-major, by position -- so duplicate output names survive (a dict would not).
         columns = list(zip(*rows)) if rows else [() for _ in names]
-        arrays = [pa.array(list(col)) for col in columns]
+        arrays = [_column(col) for col in columns]
         return pa.Table.from_arrays(arrays, names=names)
 
     def _interruptible(self, sql: str, timeout_s: float | None) -> tuple[list[str], list[tuple]]:

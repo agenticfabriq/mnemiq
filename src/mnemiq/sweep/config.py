@@ -314,10 +314,13 @@ class Machine(_Section):
 
 
 class Control(_Section):
-    """Another system's answers to the same questions, read beside the sweep's own."""
+    """Another system's answers to the same questions, read beside the sweep's own. `executor` says where its SQL
+    runs: `"native"` on its source's own executor, as the system that wrote it ran it, or `"engine"` on the
+    deployment's own adapter, the one the arms run on."""
 
     name: _Text
     answers: str
+    executor: Literal["native", "engine"] = "native"
 
     _answers = field_validator("answers")(_path)
 
