@@ -292,7 +292,11 @@ The rule, fixed before any answer is written:
 ### `[[control]]`
 
 Optional, repeatable: another system's answers to the same questions, graded beside the arms
-([controls](#controls-another-systems-answers)). Each has a `name` and `answers`, a JSON file.
+([controls](#controls-another-systems-answers)). Each has a `name` and `answers`, a JSON file, and may have an
+`executor`:
+
+- `"native"` (the default): its SQL runs on its source's own executor, as the system that wrote it ran it.
+- `"engine"`: its SQL runs on mnemiq's DuckDB executor, for SQL written for mnemiq.
 
 ## The rounds
 
@@ -410,9 +414,23 @@ A `[[control]]` grades your current system's answers, or any other system's, bes
 arm compares with it. Its `answers` file is a JSON list where each answer is `{"id": ..., "sql": ...}` or
 `{"id": ..., "declined": true}`, each naming a case of the question file at most once.
 
-The SQL is graded by the same grader as the arms, on the deployment's source, which is opened read-only whatever the
-deployment allows. That read-only attach is the only barrier: a control's SQL is the operator's own file, and it
-bypasses the engine's SQL checks, the decider among them. Put in a control only SQL you would run yourself.
+The SQL is graded by the same grader as the arms, against the same gold. Where it runs is the control's `executor`:
+
+- **`"native"`, the default,** runs it on its source's own executor, which is how another system ran it: SQLite's own
+  driver for a SQLite source, so SQL written for SQLite (backtick quoting, `IIF`, a column outside GROUP BY) is
+  graded as SQLite answers it. A DuckDB or Oracle source is already its own engine. A Postgres source (a deployment
+  with no manifest is one) or a deployment of several sources has no native executor for a control, and is refused
+  before any answer is graded, saying to set `executor = "engine"`. Native SQLite grading uses the Python driver's
+  SQLite library, and its version can change a result: one release rejects a query another runs.
+- **`"engine"`** runs it on mnemiq's DuckDB executor, for SQL written for mnemiq.
+
+**Upgrading:** a control on a Postgres source or on several sources, which graded before, now stops `mnemiq sweep
+report` until it says `executor = "engine"`. A control on a SQLite source is now graded natively, and its numbers can
+change when it is re-graded.
+
+The gold runs on the deployment's adapter either way. Each source is opened read-only whatever the deployment allows,
+and that is the only barrier: a control's SQL is the operator's own file, and it bypasses the engine's SQL checks, the
+decider among them. Put in a control only SQL you would run yourself.
 
 A control is shown in every round's table, paired with each run of the start. It never decides what the screen keeps
 or what is proposed, and it can be added to a sweep that has already run.
