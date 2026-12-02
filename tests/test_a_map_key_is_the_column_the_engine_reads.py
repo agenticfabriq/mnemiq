@@ -21,7 +21,7 @@ from mnemiq.sql.reading import LostTryCast, dotted_map_keys, unprintable
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.verdict import Approved, ApprovedWrite, Refusal, RefusalCode
 from mnemiq.sql.views import body_of
-from tests.stored_names import as_stored, keyed, stored
+from tests.stored_names import as_stored, columns_stored, keyed, stored
 
 VISIBLE = {"claim": {"id", "region", "tags", "x"}, "sink": {"i", "s"}}
 FULL = {"claim": {"id", "region", "secret", "tags", "x", "attrs"}, "sink": {"i", "s"}}  # every column `_table` makes
@@ -143,7 +143,7 @@ def test_a_map_key_the_target_cannot_print_is_refused_not_raised():
     # string key prints as before; the write path the same. A lambda over such a key is refused on
     # those engines before it is printed: neither runs one (`lambdas`).
     for target in ("postgres", "oracle"):
-        visible, sink = keyed(VISIBLE, target, "claim", "sink"), stored("sink", target)
+        visible, sink = columns_stored(keyed(VISIBLE, target, "claim", "sink"), target), stored("sink", target)
         for sql in ('SELECT list_transform(tags, "x.secret" -> map_keys(MAP {"x.secret": 1})[1]) FROM claim',
                     "SELECT list_transform(tags, x -> MAP {x: 1}[x]) FROM claim"):
             verdict = decide(as_stored(sql, target, "claim"), visible, dialect="duckdb", target=target)
@@ -157,7 +157,13 @@ def test_a_map_key_the_target_cannot_print_is_refused_not_raised():
         # rendering that does not read back is refused (`decide.decide_as_rendered`).
         verdict = decide(as_stored("SELECT MAP {'a': 1}['a'] FROM claim", target, "claim"), visible,
                          dialect="duckdb", target=target)
-        assert isinstance(verdict, Refusal) and "cannot be read back" in verdict.message, verdict
+        if target == "oracle":
+            # Printed for Oracle as `MAP STRUCT(1 AS a)['a']`, which is no Oracle SQL and which Oracle's parser cannot
+            # read back: refused, repairably, before anything is decided on it.
+            assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.UNRESOLVABLE_CALLS, verdict
+            assert verdict.repairable and "read back" in verdict.message, verdict
+        else:
+            assert isinstance(verdict, Refusal) and "cannot be read back" in verdict.message, verdict
         grants = GrantSet(frozenset(visible), writable=frozenset({sink}))
         verdict = decide_write(f"UPDATE {sink} SET s = 'b' WHERE MAP {{i: 1}}[i] = 1", visible, grants, adapter=_OkAdapter(),
                                dialect="duckdb", target=target, writes_enabled=True, policy=AccessPolicy())

@@ -1,16 +1,20 @@
 from __future__ import annotations
 
+import collections
+import dataclasses
 import re
 import threading
 from typing import NamedTuple
+from dataclasses import dataclass
 
 from sqlglot import exp
+from sqlglot.dialects.dialect import Dialect
 from sqlglot.errors import OptimizeError
-from sqlglot.optimizer.scope import build_scope
+from sqlglot.optimizer.scope import ScopeType, build_scope
 
 from mnemiq.sql.deadline import paused
-from mnemiq.sql.identifiers import (resolve, resolve_identifier, resolve_name, resolve_stored,
-                                    rules_for)
+from mnemiq.sql.identifiers import (entry_name, resolve, resolve_exactly, resolve_identifier, resolve_name,
+                                    resolve_stored, rules_for)
 from mnemiq.sql.qualify import object_key
 
 
@@ -971,10 +975,14 @@ def _stored_matches(stored: str, name: str, dialect: str | None) -> bool:
 def _schema_lists(columns, key: str, column: exp.Column, dialect: str | None) -> bool:
     """Whether the schema lists table `key` with the column, compared as the engine compares names
     (`check_access`'s rule, M170): both sides fold where the engine folds, as typed where quoting
-    keeps case."""
+    keeps case. On Oracle the reference is read as Oracle reads it, an unquoted name folded and a
+    quoted one as written, against the stored names as they are: the one reading of a column's name
+    that Oracle's binding (`oracle_bindings`) makes too."""
     if columns is None or key not in columns:
         return False
     stored = columns[key]
+    if (dialect or "").lower() == _ORACLE:
+        return resolve_identifier(column.this, dialect) in stored
     if rules_for(dialect).quoting_preserves_case:
         return column.name in stored
     name = resolve_identifier(column.this, dialect)
@@ -1003,15 +1011,7 @@ def _source_name(scope, source: str, dialect: str | None) -> str | None:
     and the same text quoted and unquoted is two names on PostgreSQL and Oracle, so the key alone
     cannot say."""
     node = _from_items(scope)[source][0]
-    if not isinstance(node, exp.Table):
-        # A derived table's node is its query; its alias is on the nearest subquery around it.
-        while node.args.get("alias") is None and isinstance(node.parent, exp.Subquery):
-            node = node.parent
-    pivots = node.args.get("pivots") or []
-    alias = pivots[-1].args.get("alias") if pivots else node.args.get("alias")
-    if alias is not None and alias.this is not None:
-        return resolve_identifier(alias, dialect)
-    return resolve_identifier(node.this, dialect) if isinstance(node, exp.Table) else None
+    return entry_name(node if isinstance(node, exp.Table) else _from_entry(node), dialect)
 
 
 def _named_by(scope, source: str, qualifier: str | None, dialect: str | None) -> bool:
@@ -1062,9 +1062,11 @@ GENERATED_NAME = "\0generated-name"
 # A projection with no alias, named by the engine itself (`?column?`, a literal's text): the
 # name no reference spells, holding the position among a derived output's names.
 _ENGINE_NAMED = "\0engine-named"
+# The source of a FROM entry whose name as written another entry of its scope shares (`_exposed_by`).
+_ALIKE = object()
 
 
-def _exposed(source, column: exp.Column, columns, dialect: str | None):
+def _exposed(source, column: exp.Column, columns, dialect: str | None, trail: list | None = None):
     """What a derived source exposes under a column's name, DuckDB's renaming of duplicate
     output names allowed for. A later column of a name an earlier output already took is
     renamed `name_1`, `name_2`, ... by rules of collision no name-based reading follows exactly
@@ -1075,7 +1077,8 @@ def _exposed(source, column: exp.Column, columns, dialect: str | None):
     base name twice (the engine renames only a duplicate), or where the output's names cannot
     be told: `GENERATED_NAME`, which is refused. A name of that form over an output that
     carries the base once or never is an honest column, read directly (the ui lane's replay:
-    `end_hour_24` beside one `end_hour` was refused, and nothing was renamed)."""
+    `end_hour_24` beside one `end_hour` was refused, and nothing was renamed). `trail`, where given, as
+    `_exposure` fills it."""
     suffixed = re.fullmatch(r"(.+)_([1-9]\d*)", column.name)
     if suffixed is not None:
         names = _output_names(source, columns, dialect, frozenset())
@@ -1087,7 +1090,7 @@ def _exposed(source, column: exp.Column, columns, dialect: str | None):
             # `d.secret_1`), so a `_N` reference beside one is the engine's own, fail-closed.
             return ("table", GENERATED_NAME)
     name = resolve_identifier(column.this, dialect)
-    return _exposure(source, name, column, columns, dialect, frozenset())
+    return _exposure(source, name, column, columns, dialect, frozenset(), trail=trail)
 
 
 def _projection_name(projection: exp.Expression, dialect: str | None) -> str | None:
@@ -1123,6 +1126,15 @@ def _projection_name(projection: exp.Expression, dialect: str | None) -> str | N
     return None
 
 
+def _from_entry(node: exp.Expression) -> exp.Expression:
+    """The FROM entry a selected source's node is: sqlglot hands a derived table's query, held in its Subquery, and
+    the entry is the nearest Subquery around it with an alias, or the outermost one with none. Never past an alias: a
+    derived table first in a parenthesised join sits in the join's alias-less parentheses, which are no entry of it."""
+    while node.args.get("alias") is None and isinstance(node.parent, exp.Subquery):
+        node = node.parent
+    return node
+
+
 def _in_from_order(scope) -> list[str]:
     """The scope's selected sources in FROM order, as the engine lists a star's columns (M215).
     sqlglot's `selected_sources` lists base tables before derived ones, so a star over `(SELECT *
@@ -1153,7 +1165,7 @@ def _in_from_order(scope) -> list[str]:
 
 
 def _exposure(scope, name: str, column: exp.Column, columns, dialect: str | None,
-              seen: frozenset[int], listed: tuple[str, ...] | None = None):
+              seen: frozenset[int], listed: tuple[str, ...] | None = None, trail: list | None = None):
     """What `scope` (a derived table's or CTE's) exposes under `name`, in projection order (M181).
 
     The first projection that can expose the name settles it, as DuckDB binds the first column
@@ -1172,6 +1184,9 @@ def _exposure(scope, name: str, column: exp.Column, columns, dialect: str | None
     unexposed instead, the column would bind outward to a table that grants the name (the ui
     lane's edges on M181), and an unlisted table taking the name FIRST let `wide` own `secret`
     over a join with claim and dropped claim's mask (the review gate).
+
+    `trail`, where given, gets the FROM entries under the stars the name was settled through, outermost first, down to
+    the base table's own where a base table settles it: the occurrences that supply the name, by this same reading.
     """
     if not hasattr(scope, "expression"):
         return _NAMED  # a table function or another source whose columns are its own
@@ -1190,7 +1205,7 @@ def _exposure(scope, name: str, column: exp.Column, columns, dialect: str | None
             if listed and name in listed and inner.expression.find(exp.Table) is None:
                 return _NAMED
             return None
-        return _exposure(inner, name, column, columns, dialect, seen, listed)
+        return _exposure(inner, name, column, columns, dialect, seen, listed, trail)
     if listed is None:
         listed = _column_list(scope, dialect)
     if listed and name in listed:
@@ -1286,7 +1301,11 @@ def _exposure(scope, name: str, column: exp.Column, columns, dialect: str | None
                     if stored and not _pattern_picks(pattern, stored):
                         continue  # listed, and the pattern picks none of its spellings
                 if _schema_lists(columns, key, column, dialect):
-                    return ("first", earlier) if earlier else ("table", key)
+                    if earlier:
+                        return ("first", earlier)
+                    if trail is not None:
+                        trail.append(node)
+                    return ("table", key)
                 if columns is not None and key in columns:
                     # Listed in full (the policy schema's, every column of the snapshot's) and
                     # lacking the name: the table does not have it, and the engine reads on to a
@@ -1298,13 +1317,18 @@ def _exposure(scope, name: str, column: exp.Column, columns, dialect: str | None
                 else:
                     unlisted = unlisted or key
                 continue
-            found = _exposure(inner, name, column, columns, dialect, seen)
+            below = [] if trail is not None else None
+            found = _exposure(inner, name, column, columns, dialect, seen, trail=below)
             if found is None:
                 continue
             if found[0] == "first":
                 listed_without = listed_without or found[1]
                 continue
-            return ("first", earlier) if earlier else found
+            if earlier:
+                return ("first", earlier)
+            if trail is not None:
+                trail.extend([_from_entry(node), *below])
+            return found
         if unlisted or listed_without:
             return ("first", unlisted or listed_without)  # the star may expose it: settled here
     return None
@@ -1840,6 +1864,428 @@ def _correlates(scope, dialect: str | None = None) -> bool:
     if scope.is_subquery:
         return True
     return bool(scope.is_derived_table) and (dialect or "").lower() == "duckdb"
+@dataclass(frozen=True)
+class _Exposed:
+    """A name a qualifier can read a source by: `aliased` where it is an alias the query gives the source (on Oracle an
+    object column's attribute is read only through one), `schema` and `table` an unaliased table's own, as written,
+    `position` which FROM entry holds the source (0 the FROM, k + 1 the k-th join), `source` what it reads (the
+    base table's node, or the scope of a derived table, a CTE or a LATERAL; None for a pivoted source, whose columns
+    no name is bound to), `node` the FROM entry's own node, which occurrence of a source it is, and `select` the
+    query whose FROM holds it."""
+
+    name: str
+    aliased: bool
+    schema: str | None
+    table: str | None
+    position: int
+    source: object = None
+    node: object = None
+    select: object = None
+
+
+class _OracleScopes:
+    """The sources each name of a statement can see, as Oracle binds a name (measured on Oracle Free 23; a name no
+    source it can see has is a function or a package member of that name to Oracle, or no column at all):
+
+    - its own query's sources, all of them; but in a join's ON clause only those of its join group, a JOIN binding
+      tighter than a comma, and of those only the ones joined so far;
+    - in a correlated expression subquery (scalar, EXISTS, IN) also what the query around it sees where it sits;
+    - in a LATERAL or CROSS APPLY also every source before it in its query's FROM, across a comma too, and what that
+      query sees from outside;
+    - in a derived table only what its query sees from outside (inside a correlated subquery, that subquery's
+      outside), never that query's own sources;
+    - in a CTE body nothing outside it;
+    - in a set operation's branch what the set operation sees.
+
+    `ok` is False where the scopes cannot be built, and then no name is known to see anything; nor does a scope the
+    walk did not yield (a write's own, which sqlglot does not model)."""
+
+    def __init__(self, ast: exp.Expression, dialect: str | None) -> None:
+        self.dialect = dialect
+        root = _bound_root(ast, dialect)
+        self.ok = root is not None
+        scopes = list(root.traverse()) if root is not None else []
+        self.by_expression = {id(scope.expression): scope for scope in scopes}
+        self.exposed = {id(scope): _exposed_by(scope, dialect) for scope in scopes}
+
+    def scope_of(self, node: exp.Expression):
+        """The nearest scope holding `node`, or None."""
+        node = node.parent
+        while node is not None:
+            scope = self.by_expression.get(id(node))
+            if scope is not None:
+                return scope
+            node = node.parent
+        return None
+
+    def reach(self, scope, at: exp.Expression) -> list[list[_Exposed]]:
+        """What a name at `at`, in `scope`, can read a source by, nearest first."""
+        group = _join_group(at, scope.expression)
+        own = [entry for entry in self.exposed.get(id(scope), [])
+               if group is None or group[0] <= entry.position <= group[1]]
+        return [own, *self.outside(scope)]
+
+    def outside(self, scope) -> list[list[_Exposed]]:
+        """What a name in `scope` can read from outside it."""
+        parent, kind = scope.parent, scope.scope_type
+        if parent is None or kind in (ScopeType.ROOT, ScopeType.CTE):
+            return []
+        if kind is ScopeType.DERIVED_TABLE:
+            return self.outside(parent)
+        if kind is ScopeType.UDTF:
+            position = _position(scope.expression, parent.expression)
+            return [[entry for entry in self.exposed.get(id(parent), []) if entry.position < position],
+                    *self.outside(parent)]
+        return self.reach(parent, scope.expression)  # an expression subquery, a LATERAL's own query, a branch
+
+    def sees(self, node: exp.Expression) -> list[list[_Exposed]] | None:
+        """`reach` for the name `node`, or None where no scope holds it."""
+        scope = self.scope_of(node) if self.ok else None
+        return None if scope is None else self.reach(scope, node)
+
+
+def unbound_qualifiers(ast: exp.Expression, dialect: str | None = None) -> set[int]:
+    """`id(column node)` for every column whose qualifier, read whole, names no source the column can see, as Oracle
+    binds a qualifier (`_OracleScopes`). Where the scopes cannot be built, every qualified column.
+
+    The whole qualifier must name a source. `T.C`: one of those names. `A.B.C`: `A` an alias one of them is given (`B`
+    a column, `C` its attribute), or `A.B` a table read with no alias whose own schema and name are `A` and `B`. Longer:
+    `A` an alias. A column named by a call (`OTHER.F(x) WITHIN GROUP (...)`) is a call, read with the calls.
+
+    Names are read as the engine reads them (`resolve_identifier`)."""
+    columns = [column for column in ast.find_all(exp.Column)
+               if column.args.get("table") is not None and column.this.find(exp.Func) is None]
+    if not columns:
+        return set()
+    scopes = _OracleScopes(ast, dialect)
+    unbound: set[int] = set()
+    for column in columns:
+        reach = scopes.sees(column)
+        if reach is None or not _names_a_source(column, reach, dialect):
+            unbound.add(id(column))
+    return unbound
+
+
+def bare_names(ast: exp.Expression) -> list[exp.Expression]:
+    """Every name with no qualifier Oracle reads as a column or, where no source it can see has the column, as a
+    no-argument function of that name: a column named by an identifier alone, and a bare word (a Var) anywhere Oracle
+    does not read a keyword, by the one reading of where a word is a keyword (`reading.var_is_a_keyword`: an
+    INTERVAL's unit, EXTRACT's part and the other keyword slots), where the call holding it writes it bare for Oracle
+    (measured: `TRUNC(created, LEAKFN)` ran the schema's `LEAKFN`)."""
+    from mnemiq.sql.reading import var_is_a_keyword
+
+    found: list[exp.Expression] = [column for column in ast.find_all(exp.Column)
+                                   if column.args.get("table") is None and isinstance(column.this, exp.Identifier)]
+    for var in ast.find_all(exp.Var):
+        if not var_is_a_keyword(var, _ORACLE) and re.fullmatch(r"[^\W\d][\w$#]*", var.name) and _written_bare(var):
+            found.append(var)
+    return found
+
+
+def _written_bare(var: exp.Var) -> bool:
+    """Whether the function holding `var` writes its word bare when rendered for Oracle, not as a literal (sqlglot
+    reads `DATE_ADD(x, 1, 'DAY')` back with the unit a word, which Oracle reads as the literal written)."""
+    from mnemiq.sql.functions import _LITERALS
+
+    try:
+        tokens = Dialect.get_or_raise("oracle").tokenize(var.parent.sql(dialect="oracle"))
+    except Exception:
+        return True  # cannot tell: read as the word
+    return any(token.text.upper() == var.name.upper() and token.token_type not in _LITERALS for token in tokens)
+
+
+@dataclass(frozen=True)
+class OracleBinding:
+    """What Oracle reads one name as (`oracle_bindings`).
+
+    `kind` is one of:
+
+    - `column`: a column of a base table, `table` its key and `column` the name as the schema lists it;
+    - `output`: a name a derived table, a CTE or a LATERAL exposes, whose own nodes are bound in their own scope,
+      `via` the node of the source that exposes it;
+    (`source`, of a `column` and an `output`: the FROM entry's node the name is read through, which occurrence of its
+    source it is; `through`, the FROM entries from that one down the stars the name is read through, by the reading
+    that binds it (`_exposure`), to the one whose own column or projection it reads);
+    - `joined`: a column of the sources a USING join on its name joins, or a NATURAL join on the columns they share,
+      read unqualified, which Oracle reads as the joined column (measured on Oracle Free 23; qualified, Oracle refuses
+      it, ORA-25154 and ORA-25155);
+    - `alias`: a select alias Oracle reads there;
+    - `answered`: a word in `answered`, unquoted, that no column of a source the name can see has: Oracle's own
+      builtin or pseudo-column, which no function a schema defines takes; what the grant makes of it is another
+      rule's;
+    - `unbound`: no column of a source the name can see, which Oracle runs as a function of that name, or refuses;
+    - `missing`: a qualifier naming a source that has no column of that name, which Oracle refuses;
+    - `ambiguous`: a column of more than one of the sources nearest the name that have it, or read through a
+      qualifier more than one of them goes by, which Oracle refuses;
+    - `alike`: read through a source whose name as written another source of its scope shares (`"o"` and `o`), which
+      this reading does not tell apart;
+    - `unreadable`: read through a source whose own scopes sqlglot cannot read;
+    - `generated`: a name the engine makes up for a duplicate output column (`GENERATED_NAME`);
+    - `unmodelled`: a pivoted source, whose columns no name is bound to here;
+    - `listed`: a name whose spelling as written is a column of a source it can see (`table`, `column`), which Oracle
+      reads as another name (unquoted `id` is ID, and a column listed `id` was created quoted);
+    - `unmeasured`: a name holding a letter whose fold on Oracle is not measured (`identifiers.resolve_exactly`)."""
+
+    kind: str
+    table: str | None = None
+    column: str | None = None
+    via: exp.Expression | None = dataclasses.field(default=None, compare=False, repr=False)
+    source: exp.Expression | None = dataclasses.field(default=None, compare=False, repr=False)
+    through: tuple = dataclasses.field(default=(), compare=False, repr=False)
+
+
+_ORACLE = "oracle"
+
+
+def oracle_bindings(ast: exp.Expression, columns, answered: frozenset[str],
+                    aliases=None) -> dict[int, OracleBinding]:
+    """`id(node)` -> what Oracle reads the name as, for every name in `ast` Oracle reads as a column or as a
+    no-argument function of that name: each column named by an identifier, qualified or not, and each bare word
+    `bare_names` reads where no keyword stands. Bound as Oracle binds a name (`_OracleScopes`, measured on Oracle Free 23),
+    over `columns`, every column of every table the decider knows of, the grant's and the hidden ones alike
+    (`known_columns`), by Oracle's identifier rule alone: an unquoted name folded as Oracle folds it, a quoted one kept
+    as written, and the stored name matched exactly.
+
+    A bare name binds to the nearest of its levels with a source that has it: its own query's sources (a join's ON its
+    join group alone), then the query around it as `_OracleScopes` reads that. A qualified name binds to the nearest
+    source of its qualifier's name, and to that source's column, or else names a table read with no alias by its
+    schema and name; three parts and more after an alias are an object column's attribute, bound to the column.
+    `aliases(node)` gives the select aliases Oracle reads a bare name as there, resolved, and whether they are read
+    before the columns of a source (a bare ORDER BY item) or only where no column has the name; None reads no alias.
+    A word in `answered`, unquoted, binds as `answered` where no column has it: the binding says what Oracle reads,
+    and whether the statement may read it is for the decider's other rules. Where the scopes cannot be built,
+    or a scope is one the walk does not model, every name is `unbound`."""
+    scopes = _OracleScopes(ast, _ORACLE)
+    found: dict[int, OracleBinding] = {}
+    names = [column for column in ast.find_all(exp.Column) if isinstance(column.this, exp.Identifier)]
+    names += [node for node in bare_names(ast) if isinstance(node, exp.Var)]
+    for node in names:
+        found[id(node)] = _oracle_binding(node, scopes, columns, answered, aliases)
+    return found
+
+
+def _measured(column: exp.Column) -> bool:
+    """Whether Oracle's fold of every part of the name is measured (`resolve_exactly`)."""
+    parts = [column.args.get(key) for key in ("catalog", "db", "table")] + [column.this]
+    return all(resolve_exactly(part.name, quoted=bool(part.args.get("quoted")), dialect=_ORACLE) is not None
+               for part in parts if isinstance(part, exp.Identifier))
+
+
+def _oracle_binding(node: exp.Expression, scopes: _OracleScopes, columns, answered, aliases) -> OracleBinding:
+    reach = scopes.sees(node)
+    if reach is None:
+        return OracleBinding("unbound")
+    column = node if isinstance(node, exp.Column) else exp.column(node.name)
+    if not _measured(column):
+        return OracleBinding("unmeasured")
+    parts = [resolve_identifier(column.args[key], _ORACLE) for key in ("catalog", "db", "table")
+             if column.args.get(key) is not None]
+    if parts:
+        return _qualified_binding(column, parts, reach, columns)
+    name = resolve_identifier(column.this, _ORACLE)
+    read_as, first = aliases(node) if aliases is not None and isinstance(node, exp.Column) else (frozenset(), False)
+    if first and name in read_as:
+        return OracleBinding("alias")
+    for level in reach:
+        found = [(entry, hit) for entry in level if (hit := _source_binding(entry, column, columns)) is not None]
+        alike = next((hit for _, hit in found if hit.kind == "alike"), None)
+        if alike is not None:
+            return alike
+        if len(found) > 1 and _joined_by_name([entry for entry, _ in found], name):
+            return OracleBinding("joined")
+        # Two of the level's sources holding the name, two occurrences of one table or two derived tables alike
+        # included, is ambiguous to Oracle (measured on Oracle Free 23: ORA-00918).
+        if len({id(entry.node) if entry.node is not None else id(entry) for entry, _ in found}) > 1:
+            return OracleBinding("ambiguous")
+        if found:
+            return found[0][1]
+    if name in read_as:
+        return OracleBinding("alias")
+    if not column.this.args.get("quoted") and name in answered:
+        return OracleBinding("answered")
+    listed = next((found for level in reach for entry in level
+                   if (found := _listed_as_written(entry, column, columns)) is not None), None)
+    return listed or OracleBinding("unbound")
+
+
+def _joined_by_name(entries: list[_Exposed], name: str) -> bool:
+    """Whether the sources `entries` hold, each with a column of `name` at one level, are those joined on `name`: each
+    the right side of a USING join on it, or of a NATURAL join whose left side (its sources from the last comma before
+    it) has a column of it too, but for one before them. Measured on Oracle Free 23: a chain of USING or of NATURAL
+    joins on the name reads it as one column, a NATURAL join of a table with itself on every column; a third source with
+    a column of the name, joined ON or by another key, makes it ambiguous (ORA-00918)."""
+    select = entries[0].select  # the query of the level the name is bound in
+    if not isinstance(select, exp.Select):
+        return False
+    joins = select.args.get("joins") or []
+    holding = {entry.position for entry in entries}
+    joined = set()
+    for at, join in enumerate(joins):
+        if any(resolve_identifier(key, _ORACLE) == name for key in join.args.get("using") or ()):
+            joined.add(at + 1)
+        elif (join.args.get("method") or "").upper() == "NATURAL" and at + 1 in holding:
+            left = max([0, *(index + 1 for index, earlier in enumerate(joins[:at]) if _is_comma(earlier))])
+            if any(left <= position <= at for position in holding):
+                joined.add(at + 1)
+    return bool(joined) and sum(entry.position not in joined for entry in entries) <= 1
+
+
+def _qualified_binding(column: exp.Column, parts: list, reach: list[list[_Exposed]], columns) -> OracleBinding:
+    named = next(([entry for entry in level if entry.name and entry.name == parts[0]] for level in reach
+                  if any(entry.name and entry.name == parts[0] for entry in level)), [])
+    if len(named) > 1:
+        # One name two sources of the nearest level go by (`o` and `"O"`: one alias written twice), which Oracle
+        # refuses a name read through (ORA-00918, measured).
+        return OracleBinding("ambiguous")
+    nearest = named[0] if named else None
+    if len(parts) == 1:
+        if nearest is None:
+            return OracleBinding("unbound")
+        if isinstance(column.parent, exp.Dot) and column.arg_key == "this" and not nearest.aliased:
+            return OracleBinding("unbound")  # a field read through no alias: Oracle reads a field only after one
+        return _named_binding(nearest, column, columns)
+    if nearest is not None and nearest.aliased:
+        # An alias, a column of its source, and that column's attributes: bound to the column.
+        held = [column.args[key] for key in ("catalog", "db", "table") if column.args.get(key) is not None]
+        return _named_binding(nearest, exp.column(held[1].copy()), columns)
+    if len(parts) == 2:
+        for level in reach:
+            for entry in level:
+                if not entry.aliased and (entry.schema, entry.table) == (parts[0], parts[1]):
+                    return _named_binding(entry, column, columns)
+    return OracleBinding("unbound")
+
+
+def _named_binding(entry: _Exposed, column: exp.Column, columns) -> OracleBinding:
+    """The column of `entry`'s source a qualified name reads, by Oracle's reading of the name."""
+    return (_source_binding(entry, column, columns) or _listed_as_written(entry, column, columns)
+            or OracleBinding("missing"))
+
+
+def _source_binding(entry: _Exposed, column: exp.Column, columns) -> OracleBinding | None:
+    """What `entry`'s source reads a column of `column`'s name as, by Oracle's reading of the name, or None where it
+    has none."""
+    source = entry.source
+    if source is None:
+        return OracleBinding("unmodelled")
+    if source is _ALIKE:
+        return OracleBinding("alike")
+    occurrence = entry.node if isinstance(entry.node, exp.Expression) else None
+    if isinstance(source, exp.Table):
+        key = object_key(source)
+        listed = columns.get(key) if columns is not None else None
+        name = resolve_identifier(column.this, _ORACLE)
+        return (OracleBinding("column", key, name, source=occurrence, through=(occurrence,))
+                if listed and name in listed else None)
+    trail: list = []
+    try:
+        exposed = _exposed(source, column, columns, _ORACLE, trail)
+    except OptimizeError as exc:
+        # sqlglot's "Alias already used": two sources under one key, written alike; any other error of its scopes
+        # leaves the source's reading unknown.
+        return OracleBinding("alike" if str(exc).startswith("Alias already used") else "unreadable")
+    if exposed is None:
+        return None
+    if exposed == ("table", AMBIGUOUS_SOURCE):
+        return OracleBinding("ambiguous")  # a star's qualifier more than one source goes by (`_exposure`)
+    if exposed == ("table", UNBOUND_SOURCE):
+        return OracleBinding("unbound")  # a star's qualifier no source of its own FROM goes by
+    through = (occurrence, *trail)
+    if exposed == _NAMED:
+        return OracleBinding("output", via=getattr(source, "expression", None), source=occurrence, through=through)
+    if exposed == ("table", GENERATED_NAME):
+        return OracleBinding("generated")
+    return OracleBinding("column", exposed[1], resolve_identifier(column.this, _ORACLE), source=occurrence,
+                         through=through if exposed[0] == "table" else ())
+
+
+def _listed_as_written(entry: _Exposed, column: exp.Column, columns) -> OracleBinding | None:
+    """`listed` where `entry` is a base table listing the name as written, which Oracle reads as another."""
+    source = entry.source
+    if not isinstance(source, exp.Table) or columns is None:
+        return None
+    key = object_key(source)
+    return OracleBinding("listed", key, column.name) if column.name in (columns.get(key) or ()) else None
+
+
+def _exposed_by(scope, dialect: str | None) -> list[_Exposed]:
+    """The names a scope's own sources are known by: a source's alias where it has one (a PIVOT's or UNPIVOT's where it
+    is pivoted), else a table's name, with its schema as written. An unaliased derived table has none, and its columns
+    are read under the empty name."""
+    expression = scope.expression
+    found: list[_Exposed] = []
+    nodes = [*scope.tables, *scope.derived_tables, *scope.udtfs]
+    # sqlglot keys a scope's sources by the name as written: two sources written alike (`"o"` and `o`, two aliases on
+    # Oracle) share one key, and the key holds one of them. Neither is read through it.
+    written = collections.Counter(node.alias_or_name for node in nodes if node.alias_or_name)
+    for node in nodes:
+        position = _position(node, expression)
+        pivots = node.args.get("pivots") or []
+        alias = pivots[-1].args.get("alias") if pivots else node.args.get("alias")
+        # The one reading of an item's name (`identifiers.entry_name`), the shared binding's too.
+        name = entry_name(node, dialect) if alias is not None and alias.this is not None else None
+        source = None if pivots else scope.sources.get(node.alias_or_name)
+        if written[node.alias_or_name] > 1:
+            source = _ALIKE
+        if source is None and not pivots and isinstance(node, exp.Table):
+            source = node
+        if name:
+            found.append(_Exposed(name, True, None, None, position, source, node, expression))
+        elif isinstance(node, exp.Table) and not pivots:
+            db = node.args.get("db")
+            found.append(_Exposed(resolve_identifier(node.this, dialect), False,
+                                  resolve_identifier(db, dialect) if db is not None else None,
+                                  resolve_identifier(node.this, dialect), position, source, node, expression))
+        elif pivots:
+            found.append(_Exposed("", True, None, None, position, None, node, expression))
+        else:
+            found.append(_Exposed("", False, None, None, position, source, node, expression))
+    return found
+
+
+def _position(node: exp.Expression, query: exp.Expression) -> int:
+    """Which FROM entry of `query` holds `node`: 0 the FROM, k + 1 the k-th join, and after every join otherwise."""
+    joins = query.args.get("joins") or []
+    child = node
+    while child is not None and child.parent is not query:
+        child = child.parent
+    if child is None or child.arg_key == "from_":
+        return 0
+    return next((index + 1 for index, join in enumerate(joins) if join is child), len(joins) + 1)
+
+
+def _is_comma(join: exp.Join) -> bool:
+    """A join written with a comma: no ON, USING, kind, side or method, and no APPLY."""
+    if any(join.args.get(key) for key in ("on", "using", "kind", "side", "method")):
+        return False
+    return not (isinstance(join.this, exp.Lateral) and join.this.args.get("cross_apply") is not None)
+
+
+def _join_group(node: exp.Expression, query: exp.Expression) -> tuple[int, int] | None:
+    """The FROM entries of `query` a name at `node` can read where `node` sits in one of its joins' ON or USING clause:
+    that join's group (from the entry after the last comma before it) up to the join's own entry; None elsewhere."""
+    child = node
+    while child is not None and child is not query:
+        parent = child.parent
+        if isinstance(parent, exp.Join) and parent.parent is query and child.arg_key in ("on", "using"):
+            joins = query.args.get("joins") or []
+            last = _position(parent, query)
+            first = max([0, *(index + 1 for index, join in enumerate(joins[:last - 1]) if _is_comma(join))])
+            return first, last
+        child = parent
+    return None
+
+
+def _names_a_source(column: exp.Column, reach: list[list[_Exposed]], dialect: str | None) -> bool:
+    parts = [resolve_identifier(column.args[key], dialect) for key in ("catalog", "db", "table")
+             if column.args.get(key) is not None]
+    nearest = next((entry for level in reach for entry in level if entry.name and entry.name == parts[0]), None)
+    if len(parts) == 1:
+        return nearest is not None
+    if nearest is not None and nearest.aliased:
+        return True  # an alias, a column of it, and the column's attributes
+    return len(parts) == 2 and any(not entry.aliased and (entry.schema, entry.table) == (parts[0], parts[1])
+                                   for level in reach for entry in level)
 
 
 def column_tables(ast: exp.Expression, dialect: str | None = None,
@@ -2370,6 +2816,17 @@ def write_clause_tables(ast: exp.Expression, dialect: str | None, columns,
         elif found is not None:
             out[id(column)] = found[1]
     return out
+
+
+def bound_tables(column: exp.Column, resolved: dict[int, str] | None, referenced: set[str],
+                 named: set[int] | frozenset[int] = frozenset()) -> set[str]:
+    """`candidate_tables`, but for a column the shared binding bound to one base table, qualified or not, that
+    table alone: for a name another binding of the same column also reads (Oracle's, `oracle_bindings`), which the
+    policy is asked about beside it, where the two readings differ."""
+    table = resolved.get(id(column)) if resolved is not None else None
+    if table is not None and table not in (AMBIGUOUS_SOURCE, UNBOUND_SOURCE, INVISIBLE_SOURCE):
+        return {table}
+    return candidate_tables(column, resolved, referenced, named)
 
 
 def candidate_tables(

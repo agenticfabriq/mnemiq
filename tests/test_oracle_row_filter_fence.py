@@ -15,9 +15,11 @@ from mnemiq.sql.decide import decide
 from mnemiq.sql.decide_write import decide_write
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.verdict import Approved, ApprovedWrite, Refusal, RefusalCode
+from tests.stored_names import as_stored
 
-SCHEMA = {"CLAIM": {"id", "amount"}, "entitlement": {"id", "who"}, "SCRATCH": {"id", "amount"}}
-FILTER = "id IN (SELECT id FROM entitlement WHERE who = 'r')"
+# Columns as Oracle stores the unquoted names; DuckDB reads them alike.
+SCHEMA = {"CLAIM": {"ID", "AMOUNT"}, "entitlement": {"ID", "WHO"}, "SCRATCH": {"ID", "AMOUNT"}}
+FILTER = "ID IN (SELECT ID FROM entitlement WHERE WHO = 'r')"
 POLICY = AccessPolicy(row_filters={"CLAIM": FILTER}, policy_schema=SCHEMA)
 VISIBLE = {"CLAIM": SCHEMA["CLAIM"], "SCRATCH": SCHEMA["SCRATCH"]}
 GRANTS = GrantSet(frozenset({"CLAIM", "SCRATCH"}), writable=frozenset({"CLAIM", "SCRATCH"}),
@@ -29,6 +31,7 @@ def _read(sql, engine, policy=POLICY):
 
 
 def _write(sql, engine):
+    sql = as_stored(sql, engine, "id", "amount")  # a write's columns as the engine stores them
     return decide_write(sql, VISIBLE, GRANTS, policy=POLICY, dialect=engine, target=engine,
                         writes_enabled=True)
 
@@ -37,7 +40,7 @@ def test_an_oracle_read_fences_the_filtered_table_inside_its_derived_table():
     verdict = _read("SELECT id FROM CLAIM WHERE amount > 5", "oracle")
     assert isinstance(verdict, Approved), verdict
     # Inside the derived table, beside the policy: outside it, the fence would fence nothing.
-    assert "WHERE (id IN (SELECT id FROM entitlement WHERE who = 'r')\n) AND ROWNUM > 0) CLAIM" in (
+    assert "WHERE (ID IN (SELECT ID FROM entitlement WHERE WHO = 'r')\n) AND ROWNUM > 0) CLAIM" in (
         verdict.target_sql), verdict.target_sql
     assert "ROWNUM" not in verdict.asked_sql  # what the caller is shown is what they asked
 

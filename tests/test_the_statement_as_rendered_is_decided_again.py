@@ -544,6 +544,90 @@ def test_a_narrowed_table_is_found_under_its_federated_name():
     assert isinstance(refused, Refusal) and "`pg.claim`" in refused.message, refused
 
 
+# On Oracle the policy's derived table reads the table exactly as the statement wrote it, its AS OF or SAMPLE clause
+# included, and projects only the columns the statement reads; a table read for its rows alone projects the constant
+# `1 AS MNEMIQ_ROW` (or `MNEMIQ_ROW_<n>`). Those shapes, and only those, are the rewrite's own read on Oracle.
+ORACLE_OWN = [
+    ("SELECT c.id FROM (SELECT id, NULL AS secret FROM claim AS OF SCN 1) c", "masked"),
+    (f"SELECT c.id FROM (SELECT id FROM claim AS OF SCN 1 WHERE {PLACEHOLDER} AND ROWNUM > 0) c", "rowfilter"),
+    (f"SELECT c.id FROM (SELECT id, NULL AS secret FROM claim SAMPLE (10) WHERE {PLACEHOLDER} AND ROWNUM > 0) c",
+     "masked+rf"),
+    (f"SELECT o.id FROM other o WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS MNEMIQ_ROW FROM claim WHERE {PLACEHOLDER} "
+     "AND ROWNUM > 0) k)", "rowfilter"),
+    (f"SELECT o.id FROM other o WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS MNEMIQ_ROW_2 FROM claim AS OF SCN 1 "
+     f"WHERE {PLACEHOLDER} AND ROWNUM > 0) k)", "rowfilter"),
+]
+
+
+@pytest.mark.parametrize("text,variant", ORACLE_OWN)
+def test_the_oracle_policy_s_own_derived_table_is_its_read(text, variant):
+    assert _rewrite(text, variant, engine="oracle") is None
+
+
+@pytest.mark.parametrize("text,variant", [
+    # a copy that keeps a masked column, or reads the table under an alias of its own
+    ("SELECT c.id FROM (SELECT id, secret FROM claim AS OF SCN 1) c", "masked"),
+    (f"SELECT c.id FROM (SELECT id FROM claim AS OF SCN 1 k WHERE {PLACEHOLDER}) c", "rowfilter"),
+    # a table clause holding anything but literals
+    (f"SELECT c.id FROM (SELECT id FROM claim AS OF SCN TO_NUMBER('1') WHERE {PLACEHOLDER}) c", "rowfilter"),
+    # a constant other than the policy's: another value, a string, a quoted or another name, beside a column
+    (f"SELECT o.id FROM other o WHERE EXISTS (SELECT 1 FROM (SELECT 2 AS MNEMIQ_ROW FROM claim WHERE {PLACEHOLDER}) k)",
+     "rowfilter"),
+    (f"SELECT o.id FROM other o WHERE EXISTS (SELECT 1 FROM (SELECT '1' AS MNEMIQ_ROW FROM claim "
+     f"WHERE {PLACEHOLDER}) k)", "rowfilter"),
+    (f"SELECT o.id FROM other o WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS \"MNEMIQ_ROW\" FROM claim "
+     f"WHERE {PLACEHOLDER}) k)", "rowfilter"),
+    (f"SELECT o.id FROM other o WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS MNEMIQ_ROW_0 FROM claim "
+     f"WHERE {PLACEHOLDER}) k)", "rowfilter"),
+    (f"SELECT o.id FROM other o WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS SECRET FROM claim WHERE {PLACEHOLDER}) k)",
+     "rowfilter"),
+    (f"SELECT c.id FROM (SELECT 1 AS MNEMIQ_ROW, secret FROM claim WHERE {PLACEHOLDER}) c", "rowfilter"),
+    # the policy's wrapper without the row filter it must hold
+    ("SELECT c.id FROM (SELECT id FROM claim AS OF SCN 1) c", "rowfilter"),
+])
+def test_any_other_read_of_a_narrowed_table_is_refused_on_oracle(text, variant):
+    refused = _rewrite(text, variant, engine="oracle")
+    assert isinstance(refused, Refusal) and "`claim`" in refused.message, refused
+
+
+@pytest.mark.parametrize("engine", ["duckdb", "postgres"])
+def test_the_rows_only_constant_is_the_rewrite_s_on_oracle_alone(engine):
+    text = f"SELECT o.id FROM other o WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS MNEMIQ_ROW FROM claim WHERE {PLACEHOLDER}) k)"
+    assert _rewrite(text, "rowfilter", engine="oracle") is None
+    refused = _rewrite(text, "rowfilter", engine=engine)
+    assert isinstance(refused, Refusal) and "`claim`" in refused.message, refused
+
+
+ORACLE_SCHEMA = {"CLAIM": {"ID", "SECRET", "NOTE"}, "OTHER": {"ID", "MNEMIQ_ROW"}}
+ORACLE_POLICIES = {
+    "masked": dict(masked={("CLAIM", "SECRET")}),
+    "rowfilter": dict(row_filters={"CLAIM": "ID <> 1"}),
+    "masked+rf": dict(masked={("CLAIM", "SECRET")}, row_filters={"CLAIM": "ID <> 1"}),
+    "denied+rf": dict(denied={("CLAIM", "ID"), ("CLAIM", "SECRET"), ("CLAIM", "NOTE")}, row_filters={"CLAIM": "1 = 1"}),
+}
+
+
+@pytest.mark.parametrize("sql,clause,variants", [
+    ("SELECT C.ID, C.SECRET FROM CLAIM AS OF SCN 1 C", "AS OF SCN 1", ["masked", "rowfilter", "masked+rf"]),
+    ("SELECT C.ID, C.SECRET FROM CLAIM SAMPLE (10) C", "SAMPLE (10)", ["masked", "rowfilter", "masked+rf"]),
+    ("SELECT O.ID FROM OTHER O WHERE EXISTS (SELECT 1 FROM CLAIM AS OF SCN 1 K WHERE MNEMIQ_ROW = 7)", "AS OF SCN 1",
+     ["denied+rf"]),
+])
+def test_a_statement_reading_a_table_with_its_own_clause_is_approved_on_oracle_through_the_policy(sql, clause,
+                                                                                                variants):
+    """The statement as rendered is decided again with its policy's rewrite: on Oracle that rewrite reads the table as
+    written, its clause kept, and projects only what is read, and it is approved as the rewrite's own read."""
+    for variant in variants:
+        visible = {t: set(c) for t, c in ORACLE_SCHEMA.items()}
+        policy = AccessPolicy(**ORACLE_POLICIES[variant], policy_schema={t: set(c) for t, c in ORACLE_SCHEMA.items()})
+        verdict = decide(sql, visible, dialect="oracle", target="oracle", policy=policy)
+        assert isinstance(verdict, Approved), (variant, verdict)
+        wrapped = [select for select in sqlglot.parse_one(verdict.target_sql, read="oracle").find_all(exp.Select)
+                   if isinstance(select.parent, exp.Subquery) and isinstance(select.args["from_"].this, exp.Table)
+                   and select.args["from_"].this.name == "CLAIM"]
+        assert wrapped and all(clause in select.sql("oracle") for select in wrapped), (variant, verdict.target_sql)
+
+
 @pytest.mark.parametrize("dialect,sql", [
     ("duckdb", "SELECT date_diff('month', a.opened, a.opened) AS d FROM acct a"),
     ("duckdb", "SELECT date_diff('year', a.opened, a.opened) AS d FROM acct a"),

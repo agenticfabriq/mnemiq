@@ -37,7 +37,12 @@ _GRANTS = GrantSet(frozenset({"CLAIM"}))
 
 def _plan(replies, target="duckdb", **kw):
     generator = FakeGenerator(replies)
-    outcome = plan_query(_packet(), _snapshot(), _GRANTS, generator, target=target, **kw)
+    snapshot = _snapshot()
+    if target == "oracle":  # the columns as Oracle stores the unquoted names
+        snapshot = snapshot.model_copy(update={"columns": [
+            column.model_copy(update={"name": column.name.upper(), "id": f"{column.object_id}.{column.name.upper()}"})
+            for column in snapshot.columns]})
+    outcome = plan_query(_packet(), snapshot, _GRANTS, generator, target=target, **kw)
     return outcome, generator
 
 
@@ -113,8 +118,8 @@ def test_logic_lint_is_corrected_once_and_approved():
     snapshot = Snapshot(
         version="v1", source_id="s", created_at="2026-07-15T00:00:00Z",
         columns=[
-            Column(id="CLAIM.name", object_id="CLAIM", name="name"),
-            Column(id="CLAIM.score", object_id="CLAIM", name="score"),
+            Column(id="CLAIM.NAME", object_id="CLAIM", name="NAME"),  # as Oracle stores the unquoted names
+            Column(id="CLAIM.SCORE", object_id="CLAIM", name="SCORE"),
         ],
     )
     packet = ContextPacket(
@@ -190,8 +195,8 @@ def test_without_a_corrector_a_lint_falls_back_to_regenerate_then_defers():
 
     snapshot = Snapshot(
         version="v1", source_id="s", created_at="2026-07-15T00:00:00Z",
-        columns=[Column(id="CLAIM.score", object_id="CLAIM", name="score"),
-                 Column(id="CLAIM.name", object_id="CLAIM", name="name")],
+        columns=[Column(id="CLAIM.SCORE", object_id="CLAIM", name="SCORE"),  # as Oracle stores the unquoted names
+                 Column(id="CLAIM.NAME", object_id="CLAIM", name="NAME")],
     )
     packet = ContextPacket(question="q", cards=[RetrievedCard(object_id="CLAIM", card="c", score=1.0)],
                            grant_fingerprint="fp", enrichment_version="v1")

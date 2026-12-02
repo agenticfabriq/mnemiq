@@ -312,9 +312,9 @@ def test_a_pool_session_or_protocol_fault_is_unavailable_at_every_proof_position
                          ids=["pool exhausted", "forced logoff", "no authentication protocol"])
 def test_through_both_deciders_an_exhausted_oracle_pool_is_unavailable_not_the_model_s(code):
     pytest.importorskip("oracledb")
-    snapshot = _snapshot()
+    snapshot = _snapshot(oracle=True)
     grants = GrantSet(frozenset({"CLAIM"}), writable=frozenset({"CLAIM"}),
-                      row_filters={"CLAIM": ENTITLED})
+                      row_filters={"CLAIM": ENTITLED_AS_STORED})
     read = decide("SELECT id FROM CLAIM", visible_schema(snapshot, grants),
                   adapter=_OracleScripted(_fault(code)), dialect="oracle", target="oracle",
                   policy=build_access_policy(snapshot, grants))
@@ -323,7 +323,7 @@ def test_through_both_deciders_an_exhausted_oracle_pool_is_unavailable_not_the_m
     # No row filter on the write: on Oracle an UPDATE of a filtered table is refused before any
     # proof, as a limit of the deployment, so the proof is reached only on a plain grant.
     plain = GrantSet(frozenset({"CLAIM"}), writable=frozenset({"CLAIM"}))
-    write = decide_write("UPDATE CLAIM SET amount = 0 WHERE id = 1",
+    write = decide_write("UPDATE CLAIM SET AMOUNT = 0 WHERE ID = 1",
                          visible_schema(snapshot, plain), plain,
                          policy=build_access_policy(snapshot, plain),
                          adapter=_OracleScripted(_fault(code)), dialect="oracle", target="oracle",
@@ -406,8 +406,10 @@ def test_postgres_tells_a_lost_connection_and_a_cancelled_statement_from_a_state
     assert [type(exc).__name__ for exc in unanswered if not postgres_unavailable(exc)] == []
 
 
-def _snapshot():
+def _snapshot(oracle=False):
     names = [("CLAIM", "id"), ("CLAIM", "amount"), ("entitlement", "id"), ("entitlement", "who")]
+    if oracle:  # the columns as Oracle stores the unquoted names
+        names = [(t, c.upper()) for t, c in names]
     return Snapshot(version="v1", source_id="s", created_at="2026-10-17T00:00:00Z",
                     columns=[Column(id=f"{t}.{c}", object_id=t, name=c) for t, c in names])
 
@@ -439,6 +441,7 @@ def _closed_source(tmp_path, name="s"):
 
 
 ENTITLED = "id IN (SELECT id FROM entitlement WHERE who = 'r')"
+ENTITLED_AS_STORED = "ID IN (SELECT ID FROM entitlement WHERE WHO = 'r')"
 
 
 def test_through_both_deciders_a_closed_source_is_unavailable_not_the_model_s(tmp_path):

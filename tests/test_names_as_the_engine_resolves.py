@@ -20,7 +20,7 @@ from mnemiq.sql.decide import decide
 from mnemiq.sql.decide_write import decide_write
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.verdict import Approved, ApprovedWrite, Refusal, RefusalCode
-from tests.stored_names import as_stored, keyed, policy_keyed
+from tests.stored_names import as_stored, columns_stored, keyed, policy_keyed
 
 GRANTED = {"claim": {"id", "amount", "secret"}}
 HIDDEN = {"claim": {"id", "amount"}}
@@ -112,7 +112,8 @@ QUALIFIERS = [
 @pytest.mark.parametrize("engine", ["duckdb", "oracle", "postgres"])
 @pytest.mark.parametrize("sql", QUALIFIERS)
 def test_a_hidden_column_behind_a_qualifier_in_another_case_is_refused(sql, engine):
-    verdict = _decide(sql, HIDDEN, engine)
+    # Every name as the engine stores it unquoted, so the statement's lowercase names read them on Oracle too.
+    verdict = _decide(sql, columns_stored(HIDDEN, engine), engine)
     assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.UNKNOWN_COLUMN, (
         engine, sql, verdict)
     assert verdict.subject == "secret", verdict
@@ -189,7 +190,8 @@ def two(con):
 @pytest.mark.parametrize("engine", ["duckdb", "oracle", "postgres"])
 @pytest.mark.parametrize("sql", NEAREST)
 def test_a_hidden_column_behind_a_qualifier_the_nearest_scope_names_is_refused(sql, engine):
-    verdict = _decide(sql, CLAIM_HIDDEN, engine)
+    # Every name as the engine stores it unquoted, so the statement's lowercase names read them on Oracle too.
+    verdict = _decide(sql, columns_stored(CLAIM_HIDDEN, engine), engine)
     assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.UNKNOWN_COLUMN, (
         engine, sql, verdict)
     assert verdict.subject == "secret", verdict

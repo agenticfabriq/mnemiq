@@ -1,16 +1,46 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 
 import sqlglot
 from sqlglot import exp
 from sqlglot.dialects.dialect import Dialect
+from sqlglot.tokens import TokenType
 
-from mnemiq.sql.functions import FunctionInventory, Unanswered, UnreadableCalls, called_names
-from mnemiq.sql.identifiers import engine_name, resolve, resolve_exactly, resolve_identifier, resolve_stored, rules_for
+from mnemiq.sql.functions import (
+    FunctionInventory,
+    Unanswered,
+    UnreadableCalls,
+    UnrenderedForOracle,
+    as_oracle_receives,
+    call_spellings,
+    called_names,
+    oracle_called_part,
+    qualified_call,
+    qualified_call_nodes,
+    split_qualified,
+)
+from mnemiq.sql.identifiers import (engine_name, reference_name, resolve, resolve_exactly, resolve_identifier,
+                                    resolve_stored, rules_for)
 from mnemiq.sql.qualify import engine_key, engine_parts, object_key, stored_key, stored_parts
-from mnemiq.sql.scope import (AMBIGUOUS_SOURCE, GENERATED_NAME, INVISIBLE_SOURCE, UNBOUND_SOURCE, KnownColumns,
-                              base_tables, candidate_tables, column_tables, write_clause_tables, write_from_items)
+from mnemiq.sql.scope import (
+    AMBIGUOUS_SOURCE,
+    GENERATED_NAME,
+    INVISIBLE_SOURCE,
+    UNBOUND_SOURCE,
+    KnownColumns,
+    OracleBinding,
+    base_tables,
+    bound_tables,
+    candidate_tables,
+    column_tables,
+    fields_as_members,
+    oracle_bindings,
+    unbound_qualifiers,
+    write_clause_tables,
+    write_from_items,
+)
 from mnemiq.sql.verdict import Refusal, RefusalCode
 
 
@@ -92,7 +122,7 @@ def _pseudo_column(ast: exp.Expression, dialect: str | None) -> Refusal | None:
         identifier = node.this if isinstance(node, exp.Column) else node.expression
         if not isinstance(identifier, exp.Identifier):
             continue
-        folded = identifier.name if identifier.quoted else identifier.name.upper()
+        folded = resolve(identifier.name, quoted=bool(identifier.quoted), dialect="oracle")
         if folded == "ROWID" or (folded == "ROWNUM" and not identifier.quoted):
             if isinstance(node, exp.Dot):
                 return _pseudo_field_refusal(node, folded)
@@ -411,6 +441,19 @@ def _what_each_place_sees(dialect: str | None) -> str:
     return (f"Checked for {named}, a join's ON is read as seeing only the tables joined up to it since the "
             f"last comma, {lateral} only the tables before it, and a subquery in a FROM that is not "
             "LATERAL none of them.")
+def _unreadable_on_oracle(ast: exp.Expression) -> Refusal | None:
+    """On Oracle, as it receives the statement: a name holding a double quote, which Oracle refuses in every name
+    (ORA-25716, measured on Oracle Free 23). A name with a character whose fold on Oracle is not measured is refused
+    for every engine by `_unmeasured_name`, each table, alias, column and call part alike."""
+    for node in ast.find_all(exp.Identifier):
+        source = isinstance(node.parent, exp.Table) or (isinstance(node.parent, exp.TableAlias)
+                                                        and node.parent.this is node)
+        code = RefusalCode.UNKNOWN_TABLE if source else RefusalCode.UNKNOWN_COLUMN
+        if '"' in node.name:
+            return Refusal(code=code, message=(f"{node.sql(dialect='oracle')} holds a double quote, which no name on "
+                                               "Oracle can hold. Write the name without one."),
+                           subject=node.name)
+    return None
 
 
 def _as_listed(key: str, dialect: str | None) -> str | None:
@@ -440,8 +483,15 @@ def _write_as_listed(key: str, dialect: str | None) -> str:
 def check_access(ast: exp.Expression, visible: dict[str, set[str]],
                  dialect: str | None = None,
                  columns: dict[str, set[str]] | None = None,
-                 registry: dict[str, str] | None = None) -> Refusal | None:
+                 registry: dict[str, str] | None = None, *,
+                 as_received: bool = False) -> Refusal | None:
     """Re-check every table and column the query touches against what the identity may see.
+
+    On Oracle, the checks run on the statement as Oracle receives it: `ast` itself where `as_received` says it is that
+    statement (the decider decides the statement Oracle is sent), else its rendering for Oracle read back by Oracle's
+    parser (`_as_oracle_receives`), which must read no table or column the statement as written does not. There every
+    name of a SELECT is bound as Oracle binds it (`oracle_bindings`), a statement with no table included, and the grant
+    is checked on the column it binds to.
 
     `columns` is the schema the resolver binds a derived table's star through (M181): the grant's
     and the policy's columns together, from `known_columns`, so a column hidden from this
@@ -454,10 +504,21 @@ def check_access(ast: exp.Expression, visible: dict[str, set[str]],
     table. It can still *name* one -- `users`, `employees`, `salaries` are in every schema it
     was trained on. This is the lock that makes naming it useless.
     """
+    if as_received and (dialect or "").lower() == "oracle":
+        return _schema_type(ast) or _check_access(ast, visible, dialect, columns, registry, received=True)
+    return _check_access(ast, visible, dialect, columns, registry, received=False)
+
+
+def _check_access(ast: exp.Expression, visible: dict[str, set[str]], dialect: str | None,
+                  columns: dict[str, set[str]] | None, registry: dict[str, str] | None, *,
+                  received: bool) -> Refusal | None:
+    """`check_access`; `received` where `ast` is the statement as Oracle receives it, read in Oracle's scopes."""
+    oracle = (dialect or "").lower() == "oracle"
+    as_received = oracle and received
     # tables, and the aliases that stand for them. `base_tables` -- not `find_all` minus a flat
     # set of CTE names -- because a reference inside a CTE body naming that same CTE reads the
     # base table, and skipping it let an ungranted table through (M31).
-    unmeasured = _unmeasured_name(ast, dialect)
+    unmeasured = _unmeasured_name(ast, dialect) or (_unreadable_on_oracle(ast) if as_received else None)
     if unmeasured is not None:
         return unmeasured
     alias_to_table: dict[str, str] = {}
@@ -481,45 +542,12 @@ def check_access(ast: exp.Expression, visible: dict[str, set[str]],
         return pseudo
 
     if resolved is None and ast.find(exp.Select) is not None:
-        # Which table each column reads cannot be told (a VALUES list inside a set operation is one
-        # shape), so no column can be checked against its table: refused, never read by name alone.
-        # A write with no query in it has no scope to read: its one target is every column's table,
-        # and `decide_write` holds it to one target. A source shape this engine does not model is
-        # named where it is the cause.
-        shape = check_unmodelled_source(ast)
-        if shape is not None:
-            return shape
-        if write_from_items(ast):
-            return Refusal(
-                code=RefusalCode.UNMODELLED_SOURCE,
-                message=("An UPDATE ... FROM or a DELETE ... USING that also holds a query (a subquery, or a "
-                         "LATERAL or a subquery in that FROM or USING) is not supported here: this engine cannot "
-                         "tell which table each of its columns reads. Join the tables in the FROM or USING and "
-                         "compare their columns in the write's own WHERE, or leave the FROM or USING out and read "
-                         "those tables in a subquery."),
-                subject="FROM",
-            )
-        place = _query_in_insert_clause(ast)
-        if place is not None:
-            return Refusal(
-                code=RefusalCode.UNMODELLED_SOURCE,
-                message=(f"A query inside an INSERT's {place} is not supported, so this engine cannot tell "
-                         "which tables it reads. "
-                         + ("Write the INSERT as INSERT ... SELECT, reading the tables in that SELECT."
-                            if place == "VALUES list" else
-                            "Set the column from a value or from the row being inserted (excluded) instead.")),
-                subject=place,
-            )
-        return Refusal(
-            code=RefusalCode.UNMODELLED_SOURCE,
-            message=("This engine cannot tell which table each column of this statement reads, so it "
-                     "cannot check them. A VALUES list inside a UNION, INTERSECT or EXCEPT is one cause: "
-                     "write it with SELECTs over tables and subqueries instead."),
-            subject=None,
-        )
+        return _unreadable_scopes_refusal(ast)
 
-    if not alias_to_table:
-        return None  # a query over CTEs alone; their sources were checked above
+    if not alias_to_table and not as_received:
+        # A query over CTEs alone, or over no table; their sources were checked above. On Oracle its names are read
+        # all the same, as Oracle receives them: such a query runs what a name names.
+        return _as_oracle_receives(ast, visible, columns, registry) if oracle else None
 
     # Names are compared as the engine resolves them where that is exact (M170): DuckDB and
     # SQLite keep a name's case without telling names apart by it, so `SECRET` and a stored
@@ -532,13 +560,16 @@ def check_access(ast: exp.Expression, visible: dict[str, set[str]],
     # against the hidden names folded the same way (below), since with the complete schema the
     # key carries no positive check and a spelling the engine folds onto a hidden name passed
     # as typed; that refuses more, never less. The grant side stays as typed, as here.
+    # On Oracle a reference is read as Oracle reads it, an unquoted name folded and a quoted one as
+    # written, against the stored names as they are (`scope._schema_lists`, `oracle_bindings`): the
+    # stored side never folded, so a quoted-case column stays another column.
     folds = not rules_for(dialect).quoting_preserves_case
 
     def as_engine(names) -> set[str]:
         return {resolve_stored(n, dialect) for n in names} | set(names) if folds else set(names)
 
-    def written(identifier: exp.Expression | None, text: str) -> str:
-        if folds and isinstance(identifier, exp.Identifier):
+    def written(identifier: exp.Expression | None, text: str, *, fold_oracle: bool = True) -> str:
+        if (folds or (oracle and fold_oracle)) and isinstance(identifier, exp.Identifier):
             return resolve_identifier(identifier, dialect) or text
         return text
 
@@ -648,7 +679,9 @@ def check_access(ast: exp.Expression, visible: dict[str, set[str]],
             # spelled so was missed (the review gate). Without the complete schema the key is
             # held to the grant as typed, as a column is.
             spelled = key.name if hasattr(key, "name") else str(key)
-            typed = written(key, spelled)
+            # As typed on Oracle, beside the folded reading below: the key's grant check keeps the catalog
+            # boundary's reading (a column the grant spells `id` is no key `ID`, and the reverse).
+            typed = written(key, spelled, fold_oracle=False)
             as_engine_reads = resolve_identifier(key, dialect) or spelled
             for table in sorted(reached):
                 hidden = typed in hidden_on[table] or as_engine_reads in folded(hidden_on[table])
@@ -732,6 +765,25 @@ def check_access(ast: exp.Expression, visible: dict[str, set[str]],
     written_by = (write_clause_tables(ast, dialect, columns if columns is not None else visible, named)
                   if writing else {})
 
+    # As Oracle receives a SELECT, every name in it is also bound as Oracle binds it, over every column of every table
+    # in reach, and the grant is checked on the column it binds to (`oracle_bindings`, `_binding_refusal`): a name no
+    # source its scope can see has runs a function of that name or is refused (measured on Oracle Free 23). A word
+    # Oracle answers itself (`ORACLE_ANSWERED`) is no binding refusal. Both readings hold every name: the rules below
+    # first, each name as the shared binding reads it, so a name the grant withholds keeps its own refusal; then the
+    # bindings.
+    bindings = (oracle_bindings(ast, listed, ORACLE_ANSWERED, oracle_aliases)
+                if as_received and isinstance(ast, exp.Query) else {})
+
+    def or_as_bound(column: exp.Column, refusal: Refusal) -> Refusal:
+        """`refusal`, a name refused as no column of what the shared binding bound it to; on Oracle, where Oracle binds
+        the name to a base table's column, to a column listed in another spelling, or through a pivoted source, and
+        refuses it, that refusal instead, which names the column Oracle reads, says how to write it, or names the
+        source this engine does not model as the cause."""
+        bound = bindings.get(id(column))
+        if bound is None or bound.kind not in ("column", "listed", "unmodelled"):
+            return refusal
+        return _binding_refusal(column, bound, visible, dialect) or refusal
+
     for column in ast.find_all(exp.Column):
         name = written(column.this, column.name)  # the refusal keeps the spelling written
         qualifier = column.table
@@ -759,45 +811,9 @@ def check_access(ast: exp.Expression, visible: dict[str, set[str]],
                          "Name the columns, qualified with a source of that FROM."),
                 subject=spelled,
             )
-        if table == UNBOUND_SOURCE:
-            spelled = column.sql(dialect=dialect)
-            return Refusal(
-                code=RefusalCode.UNKNOWN_COLUMN,
-                message=(f"{spelled!r} is read through a `*` whose qualifier names no table or subquery of "
-                         "its own FROM, which this engine does not read. Name the columns, qualified with "
-                         "a source of that FROM."),
-                subject=spelled,
-            )
-        if table == AMBIGUOUS_SOURCE and not qualifier:
-            spelled = column.sql(dialect=dialect)
-            return Refusal(
-                code=RefusalCode.UNKNOWN_COLUMN,
-                message=(f"{spelled!r} is a column of more than one table of its FROM, which the engine "
-                         "reads as ambiguous. Qualify it with the alias of the table you mean."),
-                subject=spelled,
-            )
-        if table == AMBIGUOUS_SOURCE:
-            spelled = column.sql(dialect=dialect)
-            return Refusal(
-                code=RefusalCode.UNKNOWN_COLUMN,
-                message=(f"{spelled!r} is read through a name more than one source of the query goes by, "
-                         "one alias written twice as the engine reads names, so which source it reads "
-                         "cannot be told. Give each source an alias of its own."),
-                subject=spelled,
-            )
-        if table == INVISIBLE_SOURCE:
-            spelled = column.sql(dialect=dialect)
-            return Refusal(
-                code=RefusalCode.UNKNOWN_COLUMN,
-                message=(f"{spelled!r} is read where a table of its FROM that "
-                         + ("goes by that name" if qualifier else "has that column")
-                         + f" cannot be seen. {_what_each_place_sees(dialect)} "
-                         + ("Read it where that table can be seen, or join the table before the place that reads it."
-                            if qualifier else
-                            "Qualify it with the alias of a table that place can see, or join the table before "
-                            "the place that reads it.")),
-                subject=spelled,
-            )
+        unbound = _unbound_source_refusal(column, table, dialect)
+        if unbound is not None:
+            return unbound
         if table == GENERATED_NAME:
             return Refusal(
                 code=RefusalCode.UNKNOWN_COLUMN,
@@ -809,11 +825,11 @@ def check_access(ast: exp.Expression, visible: dict[str, set[str]],
             )
         if table is not None:
             if name not in as_engine(visible[table]):
-                return Refusal(
+                return or_as_bound(column, Refusal(
                     code=RefusalCode.UNKNOWN_COLUMN,
                     message=f"{table!r} has no column {column.name!r}. Use only listed columns.",
                     subject=column.name,
-                )
+                ))
         elif qualifier:
             # Bound to no source, in its own scope or outward as the engine binds it: refused. A
             # column bound to a CTE's or subquery's own named projection is in `named`, above. Where
@@ -823,19 +839,20 @@ def check_access(ast: exp.Expression, visible: dict[str, set[str]],
             if unmodelled is not None:
                 return unmodelled
             spelled = column.sql(dialect=dialect)
-            return Refusal(
+            return or_as_bound(column, Refusal(
                 code=RefusalCode.UNKNOWN_COLUMN,
                 message=(f"{spelled!r} names no table or subquery this engine can bind it to. Qualify it "
                          "with the alias of a table or subquery the query reads, as written in its FROM."),
                 subject=spelled,
-            )
+            ))
         elif _left_out_by_star(column):
             # An EXCLUDE item names a column the star leaves out, and reads none; a RENAME item no
             # source of its star has renames nothing (DuckDB ignores it, measured), and reads none.
             continue
-        elif name not in aliases_of(column):
+        elif alias_to_table and name not in aliases_of(column):
             # Bound to no source as the engine binds a bare name, and no alias of its own SELECT:
-            # refused, naming a source this engine does not model where the statement reads through one,
+            # refused (a statement that reads no table at all is read on Oracle by the bindings below),
+            # naming a source this engine does not model where the statement reads through one,
             # and saying why where it sits in a subquery in a FROM, which reads no table beside it off
             # DuckDB.
             unmodelled = check_unmodelled_source(ast)
@@ -844,16 +861,134 @@ def check_access(ast: exp.Expression, visible: dict[str, set[str]],
             if (dialect or "").lower() != "duckdb" and _in_a_derived_table(column) and any(
                     name in as_engine(visible.get(table, ())) for table in set(alias_to_table.values())):
                 engine = engine_name(dialect)
-                return Refusal(
+                return or_as_bound(column, Refusal(
                     code=RefusalCode.UNKNOWN_COLUMN,
                     message=(f"{column.name!r} is not a column of the tables its subquery in a FROM reads, and "
                              f"on {engine} a subquery in a FROM that is not LATERAL reads no other table of its "
                              "query. Read it from a table of that subquery's own FROM, or write the subquery as "
                              "LATERAL."),
                     subject=column.name,
-                )
-            return _unknown_column(column.name)
+                ))
+            return or_as_bound(column, _unknown_column(column.name))
 
+    if as_received:
+        # Every name by the column Oracle binds it to. A bare word (a Var) Oracle may read as a name is refused by the
+        # one rule for bare words, which every decider asks right after this (`lambdas.check_words`).
+        for node in ast.find_all(exp.Column):
+            bound = bindings.get(id(node))
+            if bound is not None:
+                refused = _binding_refusal(node, bound, visible, dialect)
+                if refused is not None:
+                    return refused
+        return None
+    # On Oracle, every check above again, on the statement as Oracle receives it.
+    return _as_oracle_receives(ast, visible, columns, registry) if oracle else None
+
+
+def check_bound_as_written(ast: exp.Expression, columns, dialect: str | None) -> Refusal | None:
+    """The statement as written, before it is rendered for the engine and read back (`decide` on Oracle, which decides
+    the statement as Oracle receives it): its fields read as fields (`fields_as_members`), each column the shared
+    binding (`column_tables`) binds to no one source refused as `check_access` refuses it there
+    (`_unbound_source_refusal`), and a statement whose scopes cannot be read refused. Oracle's printer writes some
+    constructs in another shape, an APPLY as a JOIN LATERAL that ends no join, so the statement as received can bind a
+    name the statement as written binds to none; both are held to the rules."""
+    written = ast.copy()
+    if fields_as_members(written, dialect, columns) is not None:
+        return None  # the statement as received is refused the same way, or read with its fields
+    resolved = column_tables(written, dialect, columns)
+    if resolved is None:
+        return _unreadable_scopes_refusal(written) if written.find(exp.Select) is not None else None
+    for column in written.find_all(exp.Column):
+        refused = _unbound_source_refusal(column, resolved.get(id(column)), dialect)
+        if refused is not None:
+            return refused
+    return None
+
+
+def _unreadable_scopes_refusal(ast: exp.Expression) -> Refusal:
+    """The refusal of a statement whose scopes the shared binding cannot read (`column_tables` answers None)."""
+    # Which table each column reads cannot be told (a VALUES list inside a set operation is one
+    # shape), so no column can be checked against its table: refused, never read by name alone.
+    # A write with no query in it has no scope to read: its one target is every column's table,
+    # and `decide_write` holds it to one target. A source shape this engine does not model is
+    # named where it is the cause.
+    shape = check_unmodelled_source(ast)
+    if shape is not None:
+        return shape
+    if write_from_items(ast):
+        return Refusal(
+            code=RefusalCode.UNMODELLED_SOURCE,
+            message=("An UPDATE ... FROM or a DELETE ... USING that also holds a query (a subquery, or a "
+                     "LATERAL or a subquery in that FROM or USING) is not supported here: this engine cannot "
+                     "tell which table each of its columns reads. Join the tables in the FROM or USING and "
+                     "compare their columns in the write's own WHERE, or leave the FROM or USING out and read "
+                     "those tables in a subquery."),
+            subject="FROM",
+        )
+    place = _query_in_insert_clause(ast)
+    if place is not None:
+        return Refusal(
+            code=RefusalCode.UNMODELLED_SOURCE,
+            message=(f"A query inside an INSERT's {place} is not supported, so this engine cannot tell "
+                     "which tables it reads. "
+                     + ("Write the INSERT as INSERT ... SELECT, reading the tables in that SELECT."
+                        if place == "VALUES list" else
+                        "Set the column from a value or from the row being inserted (excluded) instead.")),
+            subject=place,
+        )
+    return Refusal(
+        code=RefusalCode.UNMODELLED_SOURCE,
+        message=("This engine cannot tell which table each column of this statement reads, so it "
+                 "cannot check them. A VALUES list inside a UNION, INTERSECT or EXCEPT is one cause: "
+                 "write it with SELECTs over tables and subqueries instead."),
+        subject=None,
+    )
+
+
+def _unbound_source_refusal(column: exp.Column, table: str | None, dialect: str | None) -> Refusal | None:
+    """The refusal of a column the shared binding (`column_tables`) bound to no one source: read through a star whose
+    qualifier names none, through a qualifier two sources go by or as a bare name two tables hold, or where a source
+    its place in the FROM cannot see holds it or goes by its qualifier (`scope._sight`); None for any other."""
+    qualifier = column.table
+    if table == UNBOUND_SOURCE:
+        spelled = column.sql(dialect=dialect)
+        return Refusal(
+            code=RefusalCode.UNKNOWN_COLUMN,
+            message=(f"{spelled!r} is read through a `*` whose qualifier names no table or subquery of "
+                     "its own FROM, which this engine does not read. Name the columns, qualified with "
+                     "a source of that FROM."),
+            subject=spelled,
+        )
+    if table == AMBIGUOUS_SOURCE and not qualifier:
+        spelled = column.sql(dialect=dialect)
+        return Refusal(
+            code=RefusalCode.UNKNOWN_COLUMN,
+            message=(f"{spelled!r} is a column of more than one table of its FROM, which the engine "
+                     "reads as ambiguous. Qualify it with the alias of the table you mean."),
+            subject=spelled,
+        )
+    if table == AMBIGUOUS_SOURCE:
+        spelled = column.sql(dialect=dialect)
+        return Refusal(
+            code=RefusalCode.UNKNOWN_COLUMN,
+            message=(f"{spelled!r} is read through a name more than one source of the query goes by, "
+                     "one alias written twice as the engine reads names, so which source it reads "
+                     "cannot be told. Give each source an alias of its own."),
+            subject=spelled,
+        )
+    if table == INVISIBLE_SOURCE:
+        spelled = column.sql(dialect=dialect)
+        return Refusal(
+            code=RefusalCode.UNKNOWN_COLUMN,
+            message=(f"{spelled!r} is read where a table of its FROM that "
+                     + ("goes by that name" if qualifier else "has that column")
+                     + f" cannot be seen. {_what_each_place_sees(dialect)} "
+                     + ("Read it where that table can be seen, or join the table before the place that reads it."
+                        if qualifier else
+                        "Qualify it with the alias of a table that place can see, or join the table before "
+                        "the place that reads it.")),
+            subject=spelled,
+        )
     return None
 
 
@@ -912,11 +1047,539 @@ _PRINTED_BUILTINS = frozenset({"AGE"})
 _KNOWN_FUNCTIONS = _known_function_names() | _PRINTED_BUILTINS
 
 
+# The words Oracle answers itself, as a builtin or a pseudo-column, unquoted, whatever function a schema defines
+# (measured on Oracle Free 23: USER, UID, LEVEL, ROWNUM and ROWID no schema can define; SESSIONTIMEZONE, DBTIMEZONE,
+# ORA_ROWSCN, CONNECT_BY_ISLEAF, CONNECT_BY_ISCYCLE and ORA_INVOKING_USER answered the builtin with a schema function of
+# that name defined; COLUMN_VALUE, OBJECT_VALUE, OBJECT_ID and CURRENT_SCHEMA ran the schema's, and are not here).
+# SYSDATE, SYSTIMESTAMP, CURRENT_DATE, CURRENT_TIMESTAMP and LOCALTIMESTAMP sqlglot reads as functions.
+# Where no source's column has its name, such a word binds as Oracle's own (`answered`), not as a schema's function,
+# and is no binding refusal. Every other rule still reads it: in a statement that reads a table it is a bare name no
+# granted table lists, an unknown column, and ROWNUM and ROWID have refusals of their own wherever they stand; so a
+# statement using one of the others is approved only where it reads no table.
+ORACLE_ANSWERED = frozenset({"USER", "UID", "LEVEL", "ROWNUM", "ROWID", "SESSIONTIMEZONE", "DBTIMEZONE", "ORA_ROWSCN",
+                             "CONNECT_BY_ISLEAF", "CONNECT_BY_ISCYCLE", "ORA_INVOKING_USER"})
+
+
+def _as_oracle_receives(ast: exp.Expression, visible: dict[str, set[str]], columns, registry) -> Refusal | None:
+    """`check_access` on the statement as Oracle receives it (`as_oracle_receives`), for a caller that hands the
+    statement as written (`decide` hands the statement as received itself), its fields read as `decide` reads the
+    statement's (`fields_as_members`): refused where it reads a table or a column the statement as written does not
+    (`reads_only_what_it_names`), and where any check refuses it there. None where the statement does not render for
+    Oracle at all, and so is never sent there; refused where its rendering cannot be read back."""
+    try:
+        _, received = as_oracle_receives(ast)
+    except UnrenderedForOracle:
+        return None  # never sent to Oracle: the decider refuses a statement it cannot print, saying why
+    except UnreadableCalls:
+        return Refusal(
+            code=RefusalCode.UNRESOLVABLE_CALLS,
+            message=("This query could not be read back as Oracle would receive it, so this engine cannot confirm what "
+                     "each name in it reads. Answer using only the listed tables and columns and standard SQL."),
+            repairable_override=True,
+        )
+    # On Oracle a name whose qualifier names no source the name can see is no column: it runs a function or a package
+    # member of that name, with no parentheses (measured on Oracle Free 23: `SELECT APP.LEAK_FN`, `PKG.NOARG`, `OTHER.F`,
+    # `OTHER.PKG.ID` beside a local table `PKG`, `OTHER.F` inside a derived table beside a source aliased `OTHER`, and
+    # in a SELECT with no FROM, each ran it), or it is an error. Read before any reference is read as a field, since
+    # Oracle reads a field only after an alias; refused whatever the catalogue holds, after the column rules of the
+    # statement as decided, whose refusals name a column a person may not read.
+    refused = _unbound_qualifier(received) or _schema_type(received)
+    if refused is not None:
+        return refused
+    schema = columns if columns is not None else visible
+    misread = fields_as_members(received, "oracle", schema)
+    if misread is not None:
+        return misread
+    decided = ast.copy()
+    fields_as_members(decided, "oracle", schema)
+    return (reads_only_what_it_names(received, decided, schema)
+            or _check_access(received, visible, "oracle", columns, registry, received=True))
+
+
+def check_oracle_received(received: exp.Expression, written: exp.Expression, columns, *, sent: str | None = None,
+                          sql: str | None = None, dialect: str | None = None) -> Refusal | None:
+    """The checks the statement as Oracle receives it (`received`, read back from its rendering `sent`) meets against
+    the statement as written (`written`, parsed from `sql` as `dialect`), before either is read further: no type is
+    named with a schema, it calls and casts to no name the text as written spells another way (`renamed_for_oracle`),
+    and it reads nothing the statement as written does not (`reads_only_what_it_names`)."""
+    renamed = renamed_for_oracle(sql, dialect, sent, received) if sql is not None and sent is not None else None
+    return _schema_type(received) or renamed or reads_only_what_it_names(received, written, columns)
+
+
+def _oracle_reading(parts: tuple[tuple[str, bool], ...]) -> tuple[str | None, ...]:
+    return tuple(resolve_exactly(text, quoted=quoted, dialect="oracle") for text, quoted in parts)
+
+
+def renamed_for_oracle(sql: str, dialect: str | None, sent: str, received: exp.Expression) -> Refusal | None:
+    """The refusal of a call or a type the rendering for Oracle (`sent`, read back as `received`) writes under another
+    name than the text as written (`sql`, in `dialect`): each read by Oracle's rule for names (`resolve_exactly`), and
+    the calls compared call by call among those spelled alike but for case that both write: each written call is
+    matched with one call sent that Oracle reads as it (sqlglot writes `"upper"(x)` as `UPPER(x)`, which Oracle reads as
+    the builtin, whatever other call is written `upper(x)`; and an unquoted name in upper case letter by letter, where
+    Oracle keeps `ß`), and a call the rendering writes besides (`DATE '...'` as `TO_DATE(...)`, `ID % 3` as `MOD`) is
+    none of the statement's; a quoted call written that the rendering sends under no name spelled alike
+    (`"lcase"(x)` as `LOWER(x)`), the quoted name naming the object as written, and an unquoted one is asked of the
+    source as written instead (`unsent_calls`); and a type written quoted against its rendering, which sqlglot writes
+    unquoted (`CAST(x AS "Shape_T")` as `Shape_T`)."""
+    def spelled(parts) -> str:
+        return ".".join(f'"{text}"' if quoted else text for text, quoted in parts)
+
+    def alike(parts) -> tuple[str, ...]:
+        return tuple(text.casefold() for text, _ in parts)
+
+    written: dict[tuple[str, ...], list] = {}
+    for parts in call_spellings(sql, dialect):
+        written.setdefault(alike(parts), []).append(parts)
+    sending: dict[tuple[str, ...], list] = {}
+    for parts in call_spellings(sent, "oracle"):
+        sending.setdefault(alike(parts), []).append(parts)
+    for key, calls in written.items():
+        if key not in sending:
+            quoted = next((call for call in calls if any(part_quoted for _, part_quoted in call)), None)
+            if quoted is not None:
+                return Refusal(
+                    code=RefusalCode.UNPRINTABLE_FOR_TARGET,
+                    message=(f"Written for Oracle, {spelled(quoted)} would be sent under another name, which reads "
+                             "another object than the one written. Write it as Oracle stores it, unquoted where it is "
+                             "stored in upper case."),
+                    subject=quoted[-1][0],
+                )
+            continue  # an unquoted name sent as another (`LCASE` as `LOWER`): asked of the source (`unsent_calls`)
+        left = Counter(map(_oracle_reading, sending[key]))
+        for call in calls:
+            reading = _oracle_reading(call)
+            if left[reading] > 0:
+                left[reading] -= 1
+                continue
+            sent_as = next((parts for parts in sending[key] if _oracle_reading(parts) != reading), sending[key][0])
+            return _renamed(call[-1][0], spelled(call), spelled(sent_as))
+    try:
+        tokens = Dialect.get_or_raise(dialect).tokenize(sql)
+    except Exception:  # noqa: BLE001 -- the statement's own reading refuses it
+        tokens = []
+    quoted = {token.text for token in tokens if token.token_type is TokenType.IDENTIFIER}
+    for kind in oracle_type_names(received):
+        if kind in quoted and resolve(kind, quoted=False, dialect="oracle") != kind:
+            return _renamed(kind, f'"{kind}"', kind)
+    return None
+
+
+def unsent_calls(sql: str, dialect: str | None, sent: str) -> frozenset[str]:
+    """The calls the text as written (`sql`, in `dialect`) writes, unquoted, that its rendering for Oracle (`sent`)
+    writes under no name spelled alike (`LCASE(x)` as `LOWER(x)`), as called names (`qualified_call`,
+    `oracle_called_part`): Oracle would run what the schema defines of each for the text as written, so each is asked
+    of the source beside the calls sent. Raises `UnreadableCalls` where a name's fold on Oracle is not known."""
+    def alike(parts) -> tuple[str, ...]:
+        return tuple(text.casefold() for text, _ in parts)
+
+    sending = {alike(parts) for parts in call_spellings(sent, "oracle")}
+    found: set[str] = set()
+    for parts in call_spellings(sql, dialect):
+        if alike(parts) in sending or any(quoted for _, quoted in parts):
+            continue
+        found.add(oracle_called_part(parts[-1][0]))
+        if len(parts) > 1:
+            found.add(qualified_call(*parts))
+    return frozenset(found)
+
+
+def _renamed(subject: str, written: str, sent: str) -> Refusal:
+    return Refusal(
+        code=RefusalCode.UNPRINTABLE_FOR_TARGET,
+        message=(f"Written for Oracle, {written} would be sent as {sent}, which Oracle reads as another name. Write "
+                 "it as Oracle stores it, unquoted where it is stored in upper case."),
+        subject=subject,
+    )
+
+
+def _column_key(column: exp.Column) -> tuple[tuple[str, ...], str]:
+    parts = tuple(resolve_identifier(column.args[key], "oracle") or "" for key in ("catalog", "db", "table")
+                  if column.args.get(key) is not None)
+    this = column.this
+    if isinstance(this, exp.Star):
+        return parts, "*"
+    return parts, (resolve_identifier(this, "oracle") or "") if isinstance(this, exp.Identifier) else this.sql("oracle")
+
+
+def reads_only_what_it_names(received: exp.Expression, decided: exp.Expression, columns) -> Refusal | None:
+    """The refusal of the first table or column the statement as Oracle receives it reads where the statement as
+    decided does not, whatever the grant lists: a table by its name; a name Oracle binds to a column of a base table
+    (`oracle_bindings`) by that column, so a name another scope reads under the same spelling does not count (a
+    rendering `WEEK` reads ORDERS.WEEK though the statement reads SAFE.WEEK in a subquery; `SESSION_USER()` is written
+    `SESSION_USER`, which Oracle reads as the column of that name where the table has one); any other name by its
+    spelling."""
+    tables = {object_key(table) for table in base_tables(decided, "oracle")}
+    for table in base_tables(received, "oracle"):
+        if object_key(table) not in tables:
+            return Refusal(
+                code=RefusalCode.UNKNOWN_TABLE,
+                message=(f"Sent to Oracle, this query would read {object_key(table)!r}, which the query as written does "
+                         "not name. Answer using only the tables provided."),
+                subject=object_key(table),
+            )
+    bound_in = oracle_bindings(decided, columns, ORACLE_ANSWERED, oracle_aliases)
+    read = {(binding.table, binding.column) for binding in bound_in.values() if binding.kind == "column"}
+    names = {_column_key(column) for column in decided.find_all(exp.Column)}
+    bound = oracle_bindings(received, columns, ORACLE_ANSWERED, oracle_aliases)
+    for column in received.find_all(exp.Column):
+        binding = bound.get(id(column))
+        if binding is not None and binding.kind == "column":
+            unread = (binding.table, binding.column) not in read
+        else:
+            unread = _column_key(column) not in names
+        if unread:
+            spelled = column.sql(dialect="oracle")
+            return Refusal(
+                code=RefusalCode.UNKNOWN_COLUMN,
+                message=(f"Sent to Oracle, part of this query would be written {spelled!r}, which the query as written "
+                         "does not read there, and Oracle would read it as a column or run a function of that name. "
+                         "Write it with the listed columns and standard SQL functions."),
+                subject=spelled,
+            )
+    return None
+
+
+def oracle_aliases(column: exp.Expression) -> tuple[frozenset[str], bool]:
+    """The select aliases Oracle reads a bare name as where `column` sits, resolved by Oracle's rule for names (an
+    unquoted name folded to upper case, a quoted one as written; one whose fold is not measured, `resolve_exactly`,
+    none), and whether Oracle reads them before a column of the same name. Only a bare item of the query's own ORDER BY reads one (`_ALIAS_BARE`), and before a column of its name
+    (measured on Oracle Free 23: `SELECT id AS region ... ORDER BY region` ordered by id). Inside an expression there
+    no alias is read: Oracle 23 reads one (`ORDER BY region || ''` ordered by id too), and earlier releases are not
+    measured. A set operation's ORDER BY reads the names of its first branch's output."""
+    if not isinstance(column, exp.Column) or column.args.get("table") is not None:
+        return frozenset(), False
+    clause, bare = _clause_of(column, "oracle")
+    if clause != "order" or not bare:
+        return frozenset(), False
+    query = column.find_ancestor(exp.Select, exp.SetOperation)
+    while isinstance(query, (exp.SetOperation, exp.Subquery, exp.Paren)):
+        query = query.left if isinstance(query, exp.SetOperation) else query.this
+    if not isinstance(query, exp.Select):
+        return frozenset(), False
+    names = set()
+    for projection in query.selects:
+        named = projection.args.get("alias") if isinstance(projection, exp.Alias) and projection.alias else (
+            projection.this if isinstance(projection, exp.Column) else None)
+        if isinstance(named, exp.Identifier):
+            names.add(resolve_exactly(named.name, quoted=bool(named.args.get("quoted")), dialect="oracle"))
+    return frozenset(name for name in names if name), bare
+
+
+def oracle_bound(ast: exp.Expression, columns) -> dict[int, OracleBinding]:
+    """What Oracle binds each name of a SELECT to (`oracle_bindings`) over `columns`, with the select aliases it reads
+    (`oracle_aliases`) and the words it answers itself (`ORACLE_ANSWERED`, bound as `answered` where no column has the
+    name): the column every policy check on Oracle asks about for a name bound to one. Empty for any other
+    statement."""
+    return oracle_bindings(ast, columns, ORACLE_ANSWERED, oracle_aliases) if isinstance(ast, exp.Query) else {}
+
+
+def _binding_refusal(node: exp.Expression, bound: OracleBinding, visible: dict[str, set[str]],
+                     dialect: str | None) -> Refusal | None:
+    """The refusal of a name by what Oracle binds it to (`oracle_bindings`): a column the grant leaves out, a name that
+    binds to no column, to a column its qualifier's source lacks or to more than one, a name the engine made up, and a
+    pivoted source's; None for a granted column, a source's output name, a select alias, a word Oracle answers (which
+    the grant's own rules still read, `ORACLE_ANSWERED`) and a column a USING or a NATURAL join joins, checked as the
+    join's (its key, and a NATURAL join's every column)."""
+    spelled = node.sql(dialect=dialect) if isinstance(node, exp.Column) else node.name
+    if bound.kind == "column":
+        if bound.column in visible.get(bound.table, ()):
+            return None
+        return Refusal(
+            code=RefusalCode.UNKNOWN_COLUMN,
+            message=f"{bound.table!r} has no column {bound.column!r}. Use only listed columns.",
+            subject=bound.column,
+        )
+    if bound.kind in ("output", "alias", "answered", "joined"):
+        return None  # `joined`: the join's own reading checks both sides (a USING key, a NATURAL join's columns)
+    if bound.kind == "unbound":
+        return _unbound_qualifier_refusal(spelled) if node.args.get("table") is not None else _unseen_name(spelled)
+    if bound.kind == "generated":
+        return Refusal(
+            code=RefusalCode.UNKNOWN_COLUMN,
+            message=(f"{node.name!r} is a name the engine makes up for a duplicate column of a subquery's output, which "
+                     "says nothing about which column is read. Alias each column of the subquery distinctly and read "
+                     "it by that name."),
+            subject=node.name,
+        )
+    if bound.kind == "unmodelled":
+        return Refusal(
+            code=RefusalCode.UNMODELLED_SOURCE,
+            message=(f"{spelled!r} reads a PIVOT or UNPIVOT source, whose columns this engine cannot attribute. Write "
+                     "the reshaping as a query over named columns instead."),
+            subject=spelled,
+        )
+    if bound.kind == "listed":
+        written_as = exp.to_identifier(bound.column, quoted=True).sql(dialect="oracle")
+        return Refusal(
+            code=RefusalCode.UNKNOWN_COLUMN,
+            message=(f"{spelled} is read by Oracle as {resolve_identifier(node.this, 'oracle')!r}, and the column is "
+                     f"listed as {bound.column!r} on {bound.table!r}. Write it as listed: {written_as}."),
+            subject=node.name,
+        )
+    if bound.kind == "unmeasured":
+        return Refusal(
+            code=RefusalCode.UNKNOWN_COLUMN,
+            message=(f"How {spelled} reads unquoted here is not known. Write the name quoted, as it is stored."),
+            subject=node.name,
+        )
+    if bound.kind == "ambiguous" and node.args.get("table") is not None:
+        qualifier = node.args["table"].sql(dialect="oracle")
+        return Refusal(
+            code=RefusalCode.UNKNOWN_COLUMN,
+            message=(f"{spelled!r} is qualified by {qualifier}, a name more than one source of this part of the query "
+                     "goes by as Oracle reads names. Give each source an alias of its own."),
+            subject=spelled,
+        )
+    if bound.kind == "ambiguous":
+        return Refusal(
+            code=RefusalCode.UNKNOWN_COLUMN,
+            message=(f"{spelled!r} names a column of more than one table this part of the query reads. Qualify it "
+                     "with the alias of the table you mean."),
+            subject=spelled,
+        )
+    if bound.kind == "alike":
+        return Refusal(
+            code=RefusalCode.UNMODELLED_SOURCE,
+            message=(f"{spelled!r} is read in a part of the query where two sources are written alike but for quoting, "
+                     "which this engine does not tell apart. Give each source an alias of its own."),
+            subject=spelled,
+        )
+    if bound.kind == "unreadable":
+        return Refusal(
+            code=RefusalCode.UNMODELLED_SOURCE,
+            message=(f"{spelled!r} is read through a source whose own parts this engine cannot read, so which column "
+                     "it reads cannot be told. Write that source as a plain query over the listed tables."),
+            subject=spelled,
+        )
+    return _unknown_column(node.name)  # `missing`: its qualifier's source has no such column
+
+
+def oracle_type_names(ast: exp.Expression) -> list[str]:
+    """Every type the statement names that is no type sqlglot models, unqualified, as written (`CAST(x AS SHAPE_T)`,
+    `JSON_VALUE(... RETURNING SHAPE_T)`): a type the schema can define, whose MAP or ORDER member Oracle runs to order
+    or compare its objects (measured on Oracle Free 23). A type named with a schema is refused outright
+    (`_schema_type`)."""
+    found = []
+    for node in ast.find_all(exp.DataType):
+        kind = node.args.get("kind")
+        if node.this is exp.DataType.Type.USERDEFINED and isinstance(kind, str) and "." not in kind:
+            found.append(kind)
+    return found
+
+
+def oracle_called_names(ast: exp.Expression) -> frozenset[str]:
+    """The names an Oracle statement may call beyond those `called_names` reads, as called names: each type
+    `oracle_type_names` reads (`oracle_called_part`). Raises `UnreadableCalls` where Oracle's fold of one is not
+    known."""
+    return frozenset(oracle_called_part(kind) for kind in oracle_type_names(ast))
+
+
+def check_oracle_sent(tree: exp.Expression, decided: exp.Expression, visible: dict[str, set[str]], policy, columns,
+                      placeholders, *, policys: bool, computed: frozenset = frozenset()) -> Refusal | None:
+    """The statement as it is sent to Oracle, read again: every table it reads is one the statement as decided
+    (`decided`) reads, as Oracle reads its name; and, bound again (`oracle_bindings`), every name binds to a granted
+    column the policy neither denies nor masks as stored and the source does not compute on read (`computed`, the
+    names Oracle stores), to a source's output, a select alias or a word Oracle answers, or is one of the placeholders
+    a row filter is held out of the tree by. A rewrite that reads anything else is refused as the policy's
+    (`policys`), else as the statement's."""
+    if not isinstance(tree, exp.Query):
+        return None
+    read = {engine_parts(table, "oracle") for table in base_tables(decided, "oracle")}
+    for table in base_tables(tree, "oracle"):
+        if engine_parts(table, "oracle") not in read:
+            return Refusal(
+                code=RefusalCode.POLICY_TARGET_UNSUPPORTED if policys else RefusalCode.UNKNOWN_TABLE,
+                message=(f"Sent to Oracle, this query would read {table.sql(dialect='oracle')}, a table the statement as "
+                         "decided does not read by that name, so it is not sent."),
+                subject=object_key(table),
+            )
+    bindings = oracle_bindings(tree, columns, ORACLE_ANSWERED, oracle_aliases)
+    for node in [*tree.find_all(exp.Column), *tree.find_all(exp.Var)]:
+        bound = bindings.get(id(node))
+        if DECIDED in node.meta and not _binds_as_decided(node, bound, node.meta[DECIDED]):
+            return Refusal(
+                code=RefusalCode.POLICY_TARGET_UNSUPPORTED if policys else RefusalCode.UNKNOWN_COLUMN,
+                message=("Sent to Oracle, this query would read a name it writes as another column than the statement "
+                         "as decided reads, so it is not sent."
+                         + (" This is the access policy's rewrite, not the statement." if policys else "")),
+                subject=node.sql(dialect="oracle"),
+            )
+        if bound is None or bound.kind in ("output", "alias", "answered", "joined"):
+            continue
+        if bound.kind == "column" and bound.column in visible.get(bound.table, ()) \
+                and not policy.masks(bound.table, bound.column) and not policy.denies(bound.table, bound.column) \
+                and (bound.table, bound.column) not in computed:
+            continue
+        if bound.kind == "unbound" and node.args.get("table") is None and node.name in placeholders:
+            continue
+        spelled = node.sql(dialect="oracle")
+        if policys:
+            return Refusal(
+                code=RefusalCode.POLICY_TARGET_UNSUPPORTED,
+                message=("The access policy's rewrite of this statement would read, sent to Oracle, a name the statement "
+                         "as decided does not read that way, so it is not sent. This is the policy's rewrite, not the "
+                         "statement."),
+                subject=spelled,
+            )
+        return _binding_refusal(node, bound, visible, "oracle") or _unseen_name(spelled)
+    return None
+
+
+# What each name of the statement as decided binds to, kept on its node through every rewrite (`mark_decided`); which
+# occurrence of a source each FROM entry is, kept on its node and carried onto the access policy's derived table that
+# replaces a table; and the table each of the policy's derived tables reads (`rls.apply_row_and_mask`).
+DECIDED = "mnemiq_decided_binding"
+OCCURRENCE = "mnemiq_occurrence"
+POLICYS = "mnemiq_policys_table"
+_FROM_ENTRIES = (exp.Table, exp.Subquery, exp.Lateral, exp.Unnest)
+
+
+def mark_decided(ast: exp.Expression, columns) -> None:
+    """Number each FROM entry of `ast`, each occurrence of a source its own, and keep on each name what Oracle binds it
+    to there (`oracle_bound`), the occurrence it is read through and the occurrence that holds the column it reads
+    (`_supplier`), so what is sent after any rewrite is held to them (`check_oracle_sent`)."""
+    for index, node in enumerate(ast.find_all(*_FROM_ENTRIES)):
+        node.meta[OCCURRENCE] = index
+    bound = oracle_bound(ast, columns)
+    for node in [*ast.find_all(exp.Column), *ast.find_all(exp.Var)]:
+        binding = bound.get(id(node))
+        if binding is None:
+            continue
+        reached = _supplier(binding) if binding.kind == "column" else None
+        node.meta[DECIDED] = (binding.kind, binding.table, binding.column, _occurrence(binding.source),
+                              _occurrence(reached))
+
+
+def _occurrence(node: exp.Expression | None) -> int | None:
+    return node.meta.get(OCCURRENCE) if isinstance(node, exp.Expression) else None
+
+
+def _policys(via: exp.Expression | None) -> str | None:
+    """The table the access policy's derived table reads, where `via` (an output's source) is one."""
+    if isinstance(via, exp.Select) and isinstance(via.parent, exp.Subquery):
+        via = via.parent
+    return via.meta.get(POLICYS) if isinstance(via, exp.Expression) else None
+
+
+def _binds_as_decided(node: exp.Expression, bound: OracleBinding | None, decided: tuple) -> bool:
+    """Whether a name of the statement as decided binds, in what is sent, as it did there: to the same thing, through
+    the same occurrence of its source; and, where it read a base table's column, held by the same occurrence of the
+    table (`_supplier`), which may be the policy's derived table that replaced it, projecting the column (masked as
+    NULL where the policy masks it), directly or through the stars of the statement's own derived tables and CTEs over
+    it. Never to the output of a policy's derived table where it read anything else."""
+    if bound is None:
+        return False
+    kind, table, column, at, reached = decided
+    if kind in ("column", "output") and _occurrence(bound.source) != at:
+        return False
+    if (bound.kind, bound.table, bound.column) == (kind, table, column):
+        if kind == "output":
+            return _policys(bound.via) is None
+        if kind == "column":
+            return _occurrence(_supplier(bound)) == reached
+        return True
+    if kind == "column" and bound.kind == "output":
+        name = resolve_identifier(node.this, "oracle") if isinstance(node, exp.Column) else node.name
+        supplier = _supplier(bound)
+        return (name == column and supplier is not None and supplier.meta.get(POLICYS) == table
+                and _occurrence(supplier) == reached)
+    return False
+
+
+def _supplier(bound: OracleBinding) -> exp.Expression | None:
+    """The FROM entry holding what a name bound as `bound` reads, by the reading that binds it (`bound.through`): the
+    access policy's derived table whose projection it reads, or the base table whose column it reads; None where it
+    reads a projection of anything else, or through no FROM entry the binding names."""
+    last = bound.through[-1] if bound.through else None
+    if isinstance(last, exp.Subquery) and POLICYS in last.meta:
+        return last
+    return last if bound.kind == "column" and isinstance(last, exp.Table) else None
+
+
+def _unseen_name(spelled: str) -> Refusal:
+    return Refusal(
+        code=RefusalCode.UNKNOWN_COLUMN,
+        message=(f"{spelled!r} is no column of a table this part of the query can see, and on Oracle such a name runs "
+                 "a function of that name or is no column at all. A derived table or a WITH query does not see the "
+                 "tables of the query it sits in, and a query with no FROM sees none. Use only the listed tables and "
+                 "columns, each in the part of the query that reads its table."),
+        subject=spelled,
+    )
+
+
+def _unbound_qualifier(received: exp.Expression) -> Refusal | None:
+    """The refusal of the first name whose qualifier names no source the name can see (`unbound_qualifiers`); where the
+    qualifier is the table an UPDATE or a DELETE writes, by its name or its alias, refused as that (the binding read
+    here does not place a write's own table, so such a name is never read as its column)."""
+    unbound = unbound_qualifiers(received, "oracle")
+    written = _written_table_names(received)
+    for column in received.find_all(exp.Column):
+        if id(column) in unbound:
+            spelled = column.sql(dialect="oracle")
+            qualifier = column.args.get("table")
+            if (written and column.args.get("db") is None and column.args.get("catalog") is None
+                    and resolve_identifier(qualifier, "oracle") in written):
+                return _written_table_qualifier_refusal(spelled, column.table)
+            return _unbound_qualifier_refusal(spelled)
+    return None
+
+
+def _written_table_names(received: exp.Expression) -> frozenset[str]:
+    """The names an UPDATE's or a DELETE's own table goes by, as Oracle reads them: its name and its alias."""
+    table = received.this if isinstance(received, (exp.Update, exp.Delete)) else None
+    if not isinstance(table, exp.Table):
+        return frozenset()
+    names = {resolve_identifier(table.this, "oracle"), resolve_identifier(table.args.get("alias"), "oracle")}
+    return frozenset(name for name in names if name is not None)
+
+
+def _written_table_qualifier_refusal(spelled: str, qualifier: str) -> Refusal:
+    return Refusal(
+        code=RefusalCode.UNKNOWN_COLUMN,
+        message=(f"{spelled!r} qualifies a column with {qualifier!r}, the table this statement writes, and on Oracle a "
+                 "column of the written table is not accepted with a qualifier. Name it without one. Inside a subquery "
+                 "an unqualified name is read from the subquery's own tables first, so it reads the written table "
+                 "only where none of them has a column of that name."),
+        subject=spelled,
+    )
+
+
+def _unbound_qualifier_refusal(spelled: str) -> Refusal:
+    return Refusal(
+        code=RefusalCode.UNKNOWN_COLUMN,
+        message=(f"{spelled!r} names no table or alias this part of the query can see, and on Oracle such a "
+                 "name runs a function of that name or is no column at all. A derived table or a WITH query "
+                 "does not see the tables of the query it sits in, a set operation's branch does not see "
+                 "another branch's, a LATERAL sees only the tables before it, a join's ON only the tables "
+                 "joined before it in its own join (a comma ends one), a query with no FROM sees none, and a "
+                 "name of three parts names a table read with no alias (schema.table.column). Use only the "
+                 "listed tables and columns, each qualified by an alias of its own query."),
+        subject=spelled,
+    )
+
+
+def _schema_type(received: exp.Expression) -> Refusal | None:
+    """The refusal of a type named with a schema (`CAST(x AS OTHER.T)`, `RETURNING OTHER.T`), which no source here
+    places (measured on Oracle Free 23: a CAST to, and a JSON_VALUE returning, another schema's object type ran none of
+    its code)."""
+    for node in received.find_all(exp.DataType):
+        kind = node.args.get("kind")
+        if node.this is exp.DataType.Type.USERDEFINED and isinstance(kind, str) and "." in kind:
+            return Refusal(
+                code=RefusalCode.UNMODELLED_CALL,
+                message=(f"{kind} is a type of a schema, and this engine cannot confirm what reading a value as that "
+                         "type runs. Use a built-in type."),
+                subject=kind,
+            )
+    return None
+
+
 def check_unmodelled_calls(
     ast: exp.Expression,
     inventory: FunctionInventory | None = None,
     *dialects: str,
     called: frozenset[str] | None = None,
+    also: frozenset[str] = frozenset(),
 ) -> Refusal | None:
     """Refuse a call this engine cannot model, because it cannot say what such a call reads.
 
@@ -987,10 +1650,27 @@ def check_unmodelled_calls(
 
     `called`, where given, is what the statement calls as the source is handed it (`functions.called_in`), read in
     place of `called_names`' printing of `ast`: the statement as rendered, decided again.
+
+    A call carrying a qualifier, where the source places qualified calls (`places_qualified`), is the source's to
+    place, whatever name sqlglot models: refused below unless it places the call at no code of a user's, and Oracle's
+    own members only where its allow-list names them (`adapters/oracle.py`, `ORACLE_ALLOWED`).
+
+    On an Oracle target, `also` holds, as called names, the types the statement names that sqlglot does not model
+    (`oracle_called_names`), asked of the source with its calls; and each such type (`oracle_type_names`) is refused
+    unless a source asked about it by name says the schema defines no such type and no synonym of it reaches code of a
+    user's.
     """
+    placing = inventory is not None and inventory.asked_names is not None and inventory.places_qualified
+    try:
+        placed_by_source = qualified_call_nodes(ast) if placing else {}
+    except UnreadableCalls:
+        placed_by_source = {}  # refused below, where the calls are read
+    # The engine that runs the statement is the last dialect given (`decide` passes the parse dialect, then the target).
+    target_is_oracle = bool(dialects) and _executes_on_oracle(dialects[-1])
     for call in ast.find_all(exp.Anonymous):
         name = str(call.this)
-        if name.upper() in _KNOWN_FUNCTIONS:
+        known = resolve(name, quoted=False, dialect="oracle") if target_is_oracle else name.upper()
+        if known in _KNOWN_FUNCTIONS or id(call) in placed_by_source:
             continue
         return Refusal(
             code=RefusalCode.UNMODELLED_CALL,
@@ -1012,6 +1692,19 @@ def check_unmodelled_calls(
         if inventory.unanswered:
             return _source_did_not_answer("which functions it defines", inventory.reason)
         return _cannot_resolve(inventory)
+    # On an Oracle target, a call carrying a qualifier runs what the qualifier names, whatever builtin shares its bare
+    # name: only a source asked about the call can place it (`places_qualified`, below). With no inventory, or one
+    # answering for the whole source, nothing placed it, so it is refused before anything below can clear it.
+    types = oracle_type_names(ast) if target_is_oracle else []
+    if inventory.asked_names is None and target_is_oracle:
+        try:
+            qualified = sorted(name for name in called_names(ast, *dialects) if split_qualified(name))
+        except UnreadableCalls:
+            return _cannot_resolve(inventory, unreadable=True)
+        for name in qualified:
+            return _unplaced(name)
+        for kind in types:
+            return _unplaced_type(kind)
     # A whole-source answer naming nothing clears every statement. A narrow one (M101) says only
     # that none of the names it was ASKED about is defined, so it clears nothing until the
     # statement's own calls are known to be among them.
@@ -1030,7 +1723,8 @@ def check_unmodelled_calls(
         return _cannot_resolve(inventory)
 
     try:
-        called = called if called is not None else called_names(ast, *dialects)
+        called = ((called if called is not None else called_names(ast, *dialects)) | also
+                  | frozenset(oracle_called_part(kind) for kind in types))
     except UnreadableCalls:
         # Cannot enumerate, so cannot clear. The same verdict as shadowing, and for the same
         # reason -- an empty set read as "no calls" would clear all of them -- but its own
@@ -1042,6 +1736,10 @@ def check_unmodelled_calls(
         # about exactly these, so this is two renderings disagreeing, and an unasked name is
         # nothing ruled out. The same verdict as an unreadable statement, for the same reason.
         return _cannot_resolve(inventory, unreadable=True)
+
+    for kind in types:
+        if oracle_called_part(kind) in inventory.names | inventory.unresolvable:
+            return _unplaced_type(kind, defined=True)
 
     # UNRESOLVABLE FIRST, and with its own sentence. "Defined by this source itself" is false
     # of a synonym over a database link -- the source cannot see the target either -- and a
@@ -1058,16 +1756,55 @@ def check_unmodelled_calls(
         )
 
     for name in sorted(called & inventory.names):
+        # Oracle's own code the allow-list leaves out has its own sentence: "defined by this source itself" is false
+        # of UTL_HTTP.REQUEST, and a deployer told so will look for a function of theirs that is not there.
+        made = ("is Oracle's own code, which mnemiq does not allow" if name in inventory.oracle_code
+                else "is defined by this source itself")
         return Refusal(
             code=RefusalCode.UNMODELLED_CALL,
             message=(
-                f"{name}() is defined by this source itself, so this engine cannot confirm "
+                f"{name}() {made}, so this engine cannot confirm "
                 "what the query reads. Answer using only the listed tables and columns and "
                 "standard SQL functions."
             ),
             subject=name,
         )
+    # A call qualified by a schema or a package runs what the qualifier names, whatever builtin
+    # shares its bare name: decided only where the source placed it (`places_qualified`) at no
+    # code of a user's, and refused otherwise.
+    if inventory.asked_names is not None and not inventory.places_qualified:
+        for name in sorted(name for name in called if split_qualified(name)):
+            return _unplaced(name)
     return None
+
+
+def _executes_on_oracle(dialect) -> bool:
+    return isinstance(dialect, str) and dialect.lower() == "oracle"
+
+
+def _unplaced(name: str) -> Refusal:
+    """The refusal of a qualified call no source placed."""
+    return Refusal(
+        code=RefusalCode.UNMODELLED_CALL,
+        message=(
+            f"{name}() is qualified by a schema or a package, and this source could not "
+            "say what it runs, so this engine cannot confirm what the query reads. Answer "
+            "using only the listed tables and columns and standard SQL functions, unqualified."
+        ),
+        subject=name,
+    )
+
+
+def _unplaced_type(kind: str, *, defined: bool = False) -> Refusal:
+    """The refusal of a type the schema may define: Oracle runs its MAP or ORDER member to order or compare its
+    objects."""
+    why = "is a type this source defines" if defined else "is a type no source here could say is built in"
+    return Refusal(
+        code=RefusalCode.UNMODELLED_CALL,
+        message=(f"{kind} {why}, and reading a value as that type can run its code, so this engine cannot confirm what "
+                 "the query runs. Use a built-in type."),
+        subject=kind,
+    )
 
 
 def check_opaque_columns(ast: exp.Expression, opaque, dialect: str | None = None,
@@ -1087,6 +1824,12 @@ def check_opaque_columns(ast: exp.Expression, opaque, dialect: str | None = None
 
     REPAIRABLE, unlike the other arrivals at this code. Selecting a different column is a real
     rewrite, and the message names the one to avoid.
+
+    On Oracle (`dialect`, the engine that runs it) a column is the one Oracle reads, never a
+    spelling: a name Oracle binds to a column of a base table (`oracle_bound`) is that table's
+    column of that stored name, and any other name, and a join key, the stored name Oracle looks it
+    up by (`identifiers.reference_name`); each table and column is compared with `opaque`, which
+    Oracle's dictionary reports by the names it stores, as they are.
     """
     if isinstance(opaque, Unanswered):
         return _source_did_not_answer("which of its columns are computed", opaque.reason)
@@ -1104,7 +1847,8 @@ def check_opaque_columns(ast: exp.Expression, opaque, dialect: str | None = None
         )
     if not opaque:
         return None
-    referenced = {object_key(t) for t in base_tables(ast, dialect)}
+    tables = base_tables(ast, dialect)
+    referenced = {object_key(t) for t in tables}
     # Scope-aware, like `check_access` and `check_cls`. A flat alias map keyed on the written
     # case let `SELECT Q.leaked FROM vc_t Q` through while refusing the lowercase spelling, and
     # one alias meaning two tables across UNION branches changed the verdict with branch order.
@@ -1120,6 +1864,19 @@ def check_opaque_columns(ast: exp.Expression, opaque, dialect: str | None = None
         schema.setdefault(table, set()).add(name)
     named: set[int] = set()  # columns bound to a CTE's or derived table's own named projection
     resolved = column_tables(ast, dialect, schema, named=named)
+    oracle = (dialect or "").lower() == "oracle"
+    fold = (lambda name: name) if oracle else str.lower
+    computed = opaque
+    bound = oracle_bound(ast, columns or {}) if oracle else {}
+    # Each table by the name the engine reads it as: on Oracle the stored name its reference folds to (its name part,
+    # `engine_parts`), as the dictionary reports it; elsewhere folded.
+    read_as: dict[str, set[str]] = {}
+    for table in tables:
+        parts = engine_parts(table, dialect) if oracle else None
+        read_as.setdefault(object_key(table), set()).add(parts[-1] if parts else fold(object_key(table)))
+
+    def reads(table: str, name: str) -> bool:
+        return any((as_read, name) in computed for as_read in read_as.get(table, {fold(table)}))
 
     def refuse(name: str, why: str, repair: str) -> Refusal:
         return Refusal(
@@ -1139,9 +1896,9 @@ def check_opaque_columns(ast: exp.Expression, opaque, dialect: str | None = None
     # is the same channel one syntax over.
     for join in ast.find_all(exp.Join):
         for key in join.args.get("using") or ():
-            name = key.name.lower() if hasattr(key, "name") else str(key).lower()
+            name = fold(reference_name(key, dialect)) if hasattr(key, "name") else str(key).lower()
             for table in referenced:
-                if (table.lower(), name) in opaque:
+                if reads(table, name):
                     return refuse(name, "joining on it", "Join on a different column.")
         if (join.args.get("method") or "").upper() == "NATURAL":
             # It names no column, so there is nothing to check against: the keys are whatever the
@@ -1150,20 +1907,27 @@ def check_opaque_columns(ast: exp.Expression, opaque, dialect: str | None = None
             # lowercase from the adapter and an Oracle query naturally writes `FROM VC_T`, so
             # comparing raw let the uppercase spelling through -- the case that source actually
             # produces, while the lowercase one was refused.
-            lowered = {t.lower() for t in referenced}
+            lowered = {as_read for t in referenced for as_read in read_as.get(t, {fold(t)})}
             for table, column in sorted(opaque):
-                if table.lower() in lowered:
+                if fold(table) in lowered:
                     return refuse(column, "a NATURAL join on this table",
                                   "Join with an explicit ON or USING naming the columns.")
 
     for column in ast.find_all(exp.Column):
-        name = column.name.lower()
         # A qualifier names the table directly; without one, any table in scope could own it,
-        # and an opaque column anywhere in scope is one this statement may be reading.
-        owners = candidate_tables(column, resolved, referenced, named)
-        for table in owners:
-            if (table.lower(), name) in opaque:
-                return refuse(name, "reading it", "Answer without that column.")
+        # and an opaque column anywhere in scope is one this statement may be reading. On Oracle, for a
+        # name Oracle binds to a base table's column, that column by its stored name and the table the
+        # shared binding bound it to (`bound_tables`): where the two readings differ, both count.
+        name = fold(reference_name(column.this, dialect))
+        binding = bound.get(id(column))
+        if binding is not None and binding.kind == "column":
+            asked = [(table, name) for table in bound_tables(column, resolved, referenced, named)]
+            asked.append((binding.table, fold(binding.column)))
+        else:
+            asked = [(table, name) for table in candidate_tables(column, resolved, referenced, named)]
+        for table, read in asked:
+            if reads(table, read):
+                return refuse(read, "reading it", "Answer without that column.")
     return None
 
 

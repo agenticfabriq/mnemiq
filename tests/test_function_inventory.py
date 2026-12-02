@@ -1302,14 +1302,14 @@ def test_the_guard_catches_the_column_qualified_or_not():
 
     from mnemiq.sql.authz_guard import check_opaque_columns
 
-    opaque = frozenset({("vc_t", "leaked")})
+    opaque = frozenset({("VC_T", "LEAKED")})
     for sql in ("SELECT id, leaked FROM vc_t",
                 "SELECT vc_t.leaked FROM vc_t",
                 "SELECT t.leaked FROM vc_t AS t",
                 "SELECT id FROM vc_t WHERE leaked = 'x'"):
         refusal = check_opaque_columns(sqlglot.parse_one(sql, read="oracle"), opaque, "oracle")
         assert refusal is not None, sql
-        assert refusal.subject == "leaked"
+        assert refusal.subject == "LEAKED"
         assert refusal.repairable is True, "selecting another column is a real rewrite"
 
     clean = check_opaque_columns(
@@ -1334,9 +1334,9 @@ def test_a_join_key_reads_the_column_without_being_a_column_node(sql, why):
     from mnemiq.sql.authz_guard import check_opaque_columns
 
     refusal = check_opaque_columns(sqlglot.parse_one(sql, read="oracle"),
-                                   frozenset({("vc_t", "leaked")}), "oracle")
+                                   frozenset({("VC_T", "LEAKED")}), "oracle")
     assert refusal is not None, why
-    assert refusal.subject == "leaked"
+    assert refusal.subject == "LEAKED"
 
 
 def test_a_join_that_cannot_touch_the_opaque_column_still_answers():
@@ -1347,7 +1347,7 @@ def test_a_join_that_cannot_touch_the_opaque_column_still_answers():
 
     from mnemiq.sql.authz_guard import check_opaque_columns
 
-    opaque = frozenset({("vc_t", "leaked")})
+    opaque = frozenset({("VC_T", "LEAKED")})
     for sql in ("SELECT vc_t.id FROM vc_t JOIN other USING (id)",
                 # NATURAL over tables that do NOT include the opaque column's table.
                 "SELECT id FROM other NATURAL JOIN third"):
@@ -1363,14 +1363,13 @@ def test_a_join_that_cannot_touch_the_opaque_column_still_answers():
 
 
 def test_the_natural_arm_matches_the_case_an_oracle_query_actually_writes():
-    """`opaque` keys arrive lowercase from the adapter and an Oracle query naturally writes
-    `FROM VC_T`, so an un-lowercased comparison let the uppercase spelling through while
-    refusing the lowercase one -- the wrong way round from what the source produces."""
+    """Oracle's dictionary reports the table by its stored name, and an unquoted reference is read
+    as that name in either case: `FROM VC_T` and `FROM vc_t` are both refused."""
     import sqlglot
 
     from mnemiq.sql.authz_guard import check_opaque_columns
 
-    opaque = frozenset({("vc_t", "leaked")})
+    opaque = frozenset({("VC_T", "LEAKED")})
     for sql in ("SELECT id FROM VC_T NATURAL JOIN other",
                 "SELECT id FROM vc_t NATURAL JOIN other"):
         assert check_opaque_columns(sqlglot.parse_one(sql, read="oracle"),
@@ -1393,7 +1392,7 @@ def test_an_alias_cannot_spell_its_way_past_the_guard(sql):
     from mnemiq.sql.authz_guard import check_opaque_columns
 
     refusal = check_opaque_columns(sqlglot.parse_one(sql, read="oracle"),
-                                   frozenset({("vc_t", "leaked")}), "oracle")
+                                   frozenset({("VC_T", "LEAKED")}), "oracle")
     assert refusal is not None, sql
 
 

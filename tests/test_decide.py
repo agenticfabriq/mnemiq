@@ -136,7 +136,7 @@ def test_decide_flags_a_logic_lint_and_refuses():
     from mnemiq.sql.decide import decide
     from mnemiq.sql.verdict import Refusal, RefusalCode
 
-    visible = {"T": {"name", "score"}}  # as Oracle stores the unquoted `t` (M223)
+    visible = {"T": {"NAME", "SCORE"}}  # as Oracle stores the unquoted names
     # Oracle puts NULLs first descending, so a top-1 there can return a NULL (M161).
     verdict = decide("SELECT name FROM T ORDER BY score DESC FETCH FIRST 1 ROWS ONLY", visible,
                      adapter=None, dialect="oracle", target="oracle")
@@ -149,7 +149,7 @@ def test_decide_approves_the_guarded_form():
     from mnemiq.sql.decide import decide
     from mnemiq.sql.verdict import Approved
 
-    visible = {"T": {"name", "score"}}  # as Oracle stores the unquoted `t` (M223)
+    visible = {"T": {"NAME", "SCORE"}}  # as Oracle stores the unquoted names
     verdict = decide(
         "SELECT name FROM T ORDER BY score DESC NULLS LAST FETCH FIRST 1 ROWS ONLY", visible,
         adapter=None, dialect="oracle", target="oracle",

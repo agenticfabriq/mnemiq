@@ -19,7 +19,7 @@ from mnemiq.sql.decide import decide
 from mnemiq.sql.guard import check_shape
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.verdict import Approved, Refusal, RefusalCode
-from tests.stored_names import as_stored, keyed
+from tests.stored_names import as_stored, columns_stored, keyed, policy_columns_stored
 
 FULL = {"claim": {"id", "secret"}, "other": {"id", "note", "secret"}}
 VARIANTS = ["hidden", "denied", "masked"]
@@ -33,8 +33,10 @@ def _decide(sql, engine, variant):
         visible["claim"].discard("secret")
     elif variant in ("denied", "masked"):
         kinds[variant] = {(claim, "secret")}
-    return decide(as_stored(sql, engine, *FULL), keyed(visible, engine, *FULL), dialect=engine, target=engine,
-                  policy=AccessPolicy(**kinds, policy_schema=keyed(FULL, engine, *FULL)))
+    # On Oracle every name as Oracle stores it unquoted, so the statement's lowercase names read them.
+    return decide(as_stored(sql, engine, *FULL), columns_stored(keyed(visible, engine, *FULL), engine), dialect=engine,
+                  target=engine, policy=policy_columns_stored(AccessPolicy(**kinds, policy_schema=keyed(FULL, engine, *FULL)),
+                                                              engine))
 
 
 @pytest.fixture
@@ -53,7 +55,8 @@ def _withheld(verdict, variant):
     elif variant == "denied":
         assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.UNAUTHORIZED_COLUMN, verdict
     elif isinstance(verdict, Approved):
-        assert "NULL AS secret FROM claim" in verdict.target_sql.replace("CLAIM", "claim"), verdict.target_sql
+        assert "NULL AS secret FROM claim" in verdict.target_sql.replace("CLAIM", "claim").replace("SECRET", "secret"), (
+            verdict.target_sql)
     else:
         assert verdict.code is RefusalCode.MASKED_COLUMN_IN_PREDICATE, verdict
 

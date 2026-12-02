@@ -172,7 +172,7 @@ def outside_the_rewrite(text: str, engine: str | None, policy, narrowed,
     written = _write_target(tree)
     for table in base_tables(tree, engine):
         governed = names.get(object_key(table).lower())
-        if governed is None or table is written or _the_rewrites(table, governed, policy):
+        if governed is None or table is written or _the_rewrites(table, governed, policy, engine):
             continue
         return Refusal(code=RefusalCode.UNMODELLED_CALL,
                        message=(f"The statement as rendered for {engine_name(engine)} reads `{governed}` other than "
@@ -189,18 +189,27 @@ def _write_target(tree: exp.Expression) -> exp.Table | None:
     return target if isinstance(target, exp.Table) else None
 
 
-def _the_rewrites(table: exp.Table, governed: str, policy) -> bool:
-    """Whether `table` is read by the policy's derived table over it (`rls._derived_table`, as printed)."""
+def _the_rewrites(table: exp.Table, governed: str, policy, engine: str | None = None) -> bool:
+    """Whether `table` is read by the policy's derived table over it (`rls._derived_table`, as printed). On Oracle the
+    derived table reads the table exactly as the statement wrote it (`rls._as_written_on_oracle`), so the table may
+    carry the statement's own AS OF or SAMPLE clause, of literals alone as every table clause is (`guard`'s
+    `a_table_clause_not_literal`); and a table read for its rows alone projects the constant `1 AS MNEMIQ_ROW` (or
+    `MNEMIQ_ROW_<n>`, `rls._rows_only`) as its one column. No other clause, alias or projection."""
     source = table.parent
     select = source.parent if isinstance(source, exp.From) else None
     if not isinstance(select, exp.Select) or not isinstance(select.parent, exp.Subquery):
         return False
-    if any(_held(value) for key, value in table.args.items() if key not in ("this", "db", "catalog")):
+    oracle = (engine or "").lower() == "oracle"
+    kept = ("this", "db", "catalog", *(_ORACLE_TABLE_CLAUSES if oracle else ()))
+    if any(_held(value) for key, value in table.args.items() if key not in kept):
+        return False
+    if oracle and not all(_literals_only(table.args.get(key)) for key in _ORACLE_TABLE_CLAUSES):
         return False
     if any(_held(value) for key, value in select.args.items() if key not in _FILTER_CLAUSES):
         return False
+    rows_only = oracle and len(select.expressions) == 1 and _rows_only_constant(select.expressions[0])
     for projection in select.expressions:
-        if isinstance(projection, exp.Alias) and isinstance(projection.this, exp.Null):
+        if rows_only or (isinstance(projection, exp.Alias) and isinstance(projection.this, exp.Null)):
             continue
         if not (isinstance(projection, exp.Column) and isinstance(projection.this, exp.Identifier)
                 and not projection.table) or policy.masks(governed, projection.name):
@@ -211,6 +220,30 @@ def _the_rewrites(table: exp.Table, governed: str, policy) -> bool:
     if any(c not in held and not _a_fence(c) for c in conjuncts):
         return False
     return bool(held) or policy.row_filter_for(governed) is None
+
+
+# The clauses of a table reference the Oracle policy's derived table keeps as the statement wrote them: AS OF and SAMPLE.
+_ORACLE_TABLE_CLAUSES = ("version", "sample")
+# The constant the Oracle policy's derived table projects for a table read for its rows alone (`rls.ROWS_ONLY`).
+_ROWS_ONLY_NAME = re.compile(r"MNEMIQ_ROW(_[1-9]\d*)?")
+
+
+def _literals_only(value) -> bool:
+    """Whether a table clause holds literals alone, as the shape check holds every table clause (`guard`)."""
+    from mnemiq.sql.guard import _a_clause_literal  # guard reads this module's peers
+
+    if value is None:
+        return True
+    return all(_a_clause_literal(node) for part in (value if isinstance(value, list) else [value])
+               for node in part.walk())
+
+
+def _rows_only_constant(projection: exp.Expression) -> bool:
+    """`1 AS MNEMIQ_ROW` (or `MNEMIQ_ROW_<n>`), unquoted, as the Oracle policy's derived table writes it."""
+    return (isinstance(projection, exp.Alias) and isinstance(projection.this, exp.Literal)
+            and not projection.this.is_string and projection.this.name == "1"
+            and isinstance(projection.args.get("alias"), exp.Identifier)
+            and not projection.args["alias"].quoted and _ROWS_ONLY_NAME.fullmatch(projection.alias) is not None)
 
 
 def _conjuncts(node: exp.Expression) -> list[exp.Expression]:

@@ -47,15 +47,17 @@ def locatable_columns(snapshot: Snapshot, visible: dict[str, set[str]], policy: 
 
 def without_computed(pairs, adapter, snapshot: Snapshot) -> tuple[tuple[str, str], ...]:
     """`pairs` less every column the source reports computed on read, under the snapshot's table name or its source
-    binding's (the catalogue names the source's, a binding can rename it: Codex's review), case folded, as Oracle
-    reports them lower case; none at all when the source cannot say which those are. Every virtual column, not only
+    binding's (the catalogue names the source's, and a binding can rename it); none at all when the source
+    cannot say which those are. On Oracle by the names its dictionary stores, the snapshot's own, compared as they are;
+    elsewhere case folded, where dropping a case variant too only names fewer columns. Every virtual column, not only
     the ones whose expression calls a function: stricter, and it needs no function inventory."""
     if adapter is None or not hasattr(adapter, "virtual_columns"):
         return tuple(pairs)
+    fold = (lambda name: name) if getattr(adapter, "dialect", None) == "oracle" else str.lower
     try:
-        computed = {(t.lower(), c.lower()) for t, c, _ in adapter.virtual_columns()}
+        computed = {(fold(t), fold(c)) for t, c, _ in adapter.virtual_columns()}
     except Exception:  # noqa: BLE001 -- the catalogue could not say: nothing is located
         return ()
     physical = {b.object_id: b.source_object for b in snapshot.source_bindings}
     return tuple(pair for pair in pairs
-                 if not any((name.lower(), pair[1].lower()) in computed for name in (pair[0], physical.get(pair[0], pair[0]))))
+                 if not any((fold(name), fold(pair[1])) in computed for name in (pair[0], physical.get(pair[0], pair[0]))))

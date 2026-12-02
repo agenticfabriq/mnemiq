@@ -148,6 +148,15 @@ def tables_read_as_mnemiq(request: dict) -> dict:
     return {"too_large": True} if len(json.dumps(answer).encode()) > TABLES_READ_ANSWER_BYTES else answer
 
 
+def empty_catalogue(request: dict, *more) -> dict:
+    """What the extension's `catalogue_read` answers of a schema that defines no function, has no synonym reaching one
+    or a database link, and no virtual column: no rows, whatever the kind; and an empty request, its probe, refused.
+    The catalogue an Oracle adapter reads before it decides a statement (`mnemiq.superset.oracle_catalogue`)."""
+    if "kind" not in request:
+        return {"refused": "request", "field": "database_id"}
+    return {"rows": [], "more": False}
+
+
 def answering_dry_runs(handler: Callable) -> Callable:
     """`handler`, an `execute_sql` answer (a function of the request, and for `FakeSuperset` of its authorization too),
     with every dry run answered as Superset answers one of a statement it would run as sent (`dry_run_as_sent`): the
@@ -161,10 +170,13 @@ def as_superset_runs(answer: dict | Exception | Callable[[dict], dict]) -> Calla
     """`RecordingClient`'s `answer` for every statement run, with the calls an Oracle adapter makes before each
     statement answered as Superset and the extension answer them: a dry run as sent (`dry_run_as_sent`), `tables_read`
     with the tables mnemiq reads (`tables_read_as_mnemiq`; told from `execute_sql` by its request, which carries no
-    time limit), and `table_rules` with no row rule (`no_table_rule`). A PostgreSQL adapter makes none of them."""
+    time limit), and `table_rules` with no row rule (`no_table_rule`); and the catalogue it reads before it decides
+    one, `catalogue_read` (told by its `kind`), empty (`empty_catalogue`). A PostgreSQL adapter makes none of them."""
     def answering(request: dict):
         if request.get("dry_run"):
             return dry_run_as_sent(request)
+        if "kind" in request:
+            return empty_catalogue(request)
         if "sql" in request and "timeout" not in request:
             return tables_read_as_mnemiq(request)
         if "sql" not in request and ("tables" in request or request == {}):

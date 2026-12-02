@@ -19,7 +19,7 @@ from mnemiq.sql.decide import decide
 from mnemiq.sql.decide_write import decide_write
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.verdict import Approved, ApprovedWrite, Refusal, RefusalCode
-from tests.stored_names import as_stored, keyed
+from tests.stored_names import as_stored, columns_stored, keyed, policy_columns_stored
 
 FULL = {"claim": {"id", "secret"}, "other": {"id", "note", "secret"}, "wide": {"id", "note"},
         "sink": {"id", "note", "secret"}}
@@ -37,7 +37,9 @@ def _policy(variant, engine, table="claim"):
         visible[table].discard("secret")
     elif variant in ("denied", "masked"):
         kinds[variant] = {(stored, "secret")}
-    return keyed(visible, engine, *TABLES), AccessPolicy(**kinds, policy_schema=keyed(FULL, engine, *TABLES))
+    # On Oracle every name as Oracle stores it unquoted, so the statement's lowercase names read them.
+    return (columns_stored(keyed(visible, engine, *TABLES), engine),
+            policy_columns_stored(AccessPolicy(**kinds, policy_schema=keyed(FULL, engine, *TABLES)), engine))
 
 
 def _decide(sql, engine, variant):

@@ -19,7 +19,7 @@ from mnemiq.sql.decide_write import decide_write
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.verdict import Approved, ApprovedWrite, Refusal, RefusalCode
 from mnemiq.sql.views import ViewDefinition, check_views
-from tests.stored_names import as_stored, keyed, stored
+from tests.stored_names import as_stored, columns_stored, keyed, stored
 
 SCHEMA = {"orders": {"id", "store_id"}, "client": {"id"}, "ΚΟΣΜΟΣ": {"id"}, "stores": {"id"}, "v": {"id"}}
 
@@ -29,7 +29,8 @@ def _read_view(body: str, filtered: str, dialect: str = "oracle"):
     v = stored("v", dialect)
     policy = AccessPolicy(row_filters={filtered: "1 = 1"}, policy_schema=keyed(SCHEMA, dialect, "v"))
     views = {v: ViewDefinition(object_id=v, dialect=dialect, definition=body)}
-    return decide(f"SELECT id FROM {v}", {v: {"id"}}, dialect=dialect, target=dialect, policy=policy, views=views)
+    return decide(f"SELECT id FROM {v}", columns_stored({v: {"id"}}, dialect), dialect=dialect, target=dialect,
+                  policy=policy, views=views)
 
 
 @pytest.mark.parametrize("filtered", ["orders", "ORDERS"])
@@ -68,7 +69,8 @@ def _read_through_a_nested_view(spelled: str, dialect: str = "oracle"):
     policy = AccessPolicy(row_filters={"orders": "1 = 1"}, policy_schema=schema)
     views = {"sales": ViewDefinition(object_id="sales", dialect=dialect, definition="SELECT id FROM orders"),
              v: ViewDefinition(object_id=v, dialect=dialect, definition=f"SELECT id FROM {spelled}")}
-    return decide(f"SELECT id FROM {v}", {v: {"id"}}, dialect=dialect, target=dialect, policy=policy, views=views)
+    return decide(f"SELECT id FROM {v}", columns_stored({v: {"id"}}, dialect), dialect=dialect, target=dialect,
+                  policy=policy, views=views)
 
 
 @pytest.mark.parametrize("spelled", ["ſales", "app.ſales", "SALEſ", "(SELECT id FROM ſales) x"])
@@ -93,7 +95,7 @@ def test_every_view_a_fold_matches_is_walked_not_the_first(body):
              "APP.SALES": ViewDefinition(object_id="APP.SALES", dialect="oracle", definition="SELECT id FROM safe_table"),
              "V": ViewDefinition(object_id="V", dialect="oracle", definition=body)}
     policy = AccessPolicy(row_filters={"orders": "1 = 1"}, policy_schema=schema)
-    verdict = decide("SELECT id FROM V", {"V": {"id"}}, dialect="oracle", target="oracle", policy=policy, views=views)
+    verdict = decide("SELECT id FROM V", {"V": {"ID"}}, dialect="oracle", target="oracle", policy=policy, views=views)
     assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.UNGOVERNED_VIEW, (body, verdict)
 
 
@@ -106,7 +108,8 @@ def _over_twins(body: str, dialect: str, views: dict[str, str], visible=None, qu
         defs.setdefault(v, ViewDefinition(object_id=v, dialect=dialect, definition=body))
     schema = {"orders": {"id"}, "safe_table": {"id"}, **{k: {"id"} for k in defs}}
     policy = AccessPolicy(row_filters={"orders": "1 = 1"}, policy_schema=schema)
-    return decide(query.format(v=v), {k: {"id"} for k in (visible or (v,))}, dialect=dialect, target=dialect,
+    return decide(query.format(v=v), columns_stored({k: {"id"} for k in (visible or (v,))}, dialect), dialect=dialect,
+                  target=dialect,
                   policy=policy, views=defs)
 
 
@@ -204,7 +207,7 @@ def test_the_query_s_own_spelling_is_folded_as_its_engine_reads_it():
     schema = {"orders": {"id"}, "SALES": {"id"}, "ſALES": {"id"}}
     policy = AccessPolicy(row_filters={"orders": "1 = 1"}, policy_schema=schema)
     views = {"SALES": ViewDefinition(object_id="SALES", dialect="oracle", definition="SELECT id FROM orders")}
-    verdict = decide("SELECT id FROM ſALES", {"ſALES": {"id"}}, dialect="oracle", target="oracle",
+    verdict = decide("SELECT id FROM ſALES", {"ſALES": {"ID"}}, dialect="oracle", target="oracle",
                      policy=policy, views=views)
     # Refused at the grant check now, since the query reads another name than the one held (M223),
     # and by the view check asked alone, each naming only what the query wrote.
@@ -258,7 +261,7 @@ def test_letters_no_single_narrow_fold_joins_are_joined(filtered_is):
     defs = {k: ViewDefinition(object_id=k, dialect="oracle", definition=d) for k, d in body_views.items()}
     defs["V"] = ViewDefinition(object_id="V", dialect="oracle", definition="SELECT id FROM ᾀſ")
     policy = AccessPolicy(row_filters=filters, policy_schema=schema)
-    verdict = decide("SELECT id FROM V", {"V": {"id"}}, dialect="oracle", target="oracle", policy=policy, views=defs)
+    verdict = decide("SELECT id FROM V", {"V": {"ID"}}, dialect="oracle", target="oracle", policy=policy, views=defs)
     assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.UNGOVERNED_VIEW, verdict
 
 
@@ -290,11 +293,13 @@ def test_the_repair_names_a_filtered_table_only_where_the_caller_holds_that_one(
     schema = {v: {"id"}, "ä": {"id"}, "Ä": {"id"}}
     policy = AccessPolicy(row_filters={"Ä": "1 = 1"}, policy_schema=schema)
     views = {v: ViewDefinition(object_id=v, dialect=dialect, definition='SELECT id FROM "Ä"')}
-    verdict = decide(f"SELECT id FROM {v}", {v: {"id"}, "ä": {"id"}}, dialect=dialect, target=dialect,
+    verdict = decide(f"SELECT id FROM {v}", columns_stored({v: {"id"}, "ä": {"id"}}, dialect), dialect=dialect,
+                     target=dialect,
                      policy=policy, views=views)
     assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.UNGOVERNED_VIEW, verdict
     assert "Ä" not in verdict.message, verdict.message
-    held = decide(f"SELECT id FROM {v}", {v: {"id"}, "Ä": {"id"}}, dialect=dialect, target=dialect,
+    held = decide(f"SELECT id FROM {v}", columns_stored({v: {"id"}, "Ä": {"id"}}, dialect), dialect=dialect,
+                  target=dialect,
                   policy=policy, views=views)
     assert "Query 'Ä' directly." in held.message, held.message  # the control: held, it is offered
 
@@ -440,7 +445,8 @@ def _read_with_sales_view(query: str, dialect: str, view: str = "SALES", body: s
     schema = keyed({"safe_table": {"id"}, "orders": {"id"}, view: {"id"}, "v": {"id"}}, dialect, "safe_table")
     policy = AccessPolicy(row_filters={"orders": "1 = 1"}, policy_schema=schema)
     views = {view: ViewDefinition(object_id=view, dialect=dialect, definition=body)}
-    return decide(as_stored(query, dialect, "safe_table"), keyed(visible or {"safe_table": {"id"}}, dialect, "safe_table"),
+    return decide(as_stored(query, dialect, "safe_table"),
+                  columns_stored(keyed(visible or {"safe_table": {"id"}}, dialect, "safe_table"), dialect),
                   dialect=dialect, target=dialect, policy=policy, views=views)
 
 
@@ -472,7 +478,8 @@ def test_a_name_a_view_body_s_own_cte_binds_is_not_looked_up_as_a_view(dialect):
     views = {"SALES": ViewDefinition(object_id="SALES", dialect=dialect, definition="SELECT id FROM orders"),
              v: ViewDefinition(object_id=v, dialect=dialect,
                                definition="WITH sales AS (SELECT id FROM safe_table) SELECT id FROM sales")}
-    verdict = decide(f"SELECT id FROM {v}", {v: {"id"}}, dialect=dialect, target=dialect, policy=policy, views=views)
+    verdict = decide(f"SELECT id FROM {v}", columns_stored({v: {"id"}}, dialect), dialect=dialect, target=dialect,
+                     policy=policy, views=views)
     assert isinstance(verdict, Approved), verdict
 
 
@@ -486,14 +493,18 @@ def test_a_cte_oracle_folds_onto_the_name_read_binds_it_through_either_door(door
     views = {"SALES": ViewDefinition(object_id="SALES", dialect="oracle", definition="SELECT id FROM orders")}
     query = "WITH ſales AS (SELECT id FROM SAFE_TABLE) SELECT id FROM SALES"
     if door == "read":
-        verdict = decide(query, {"SAFE_TABLE": {"id"}}, dialect="oracle", target="oracle", policy=policy,
+        verdict = decide(query, {"SAFE_TABLE": {"ID"}}, dialect="oracle", target="oracle", policy=policy,
                          views=views)
         assert isinstance(verdict, Approved), verdict
     else:
-        visible = {"SAFE_TABLE": {"id"}, "SCRATCH": {"id"}}
+        # Every name as Oracle stores it unquoted: a write's names are read as Oracle folds them too.
+        visible = {"SAFE_TABLE": {"ID"}, "SCRATCH": {"ID"}}
         verdict = decide_write(f"INSERT INTO SCRATCH (id) {query}", visible,
                                GrantSet(frozenset(visible), writable=frozenset({"SCRATCH"})),
-                               dialect="oracle", target="oracle", writes_enabled=True, policy=policy, views=views)
+                               dialect="oracle", target="oracle", writes_enabled=True,
+                               policy=AccessPolicy(row_filters={"orders": "1 = 1"},
+                                                   policy_schema={**schema, "SAFE_TABLE": {"ID"}, "SCRATCH": {"ID"}}),
+                               views=views)
         assert isinstance(verdict, ApprovedWrite), verdict
 
 

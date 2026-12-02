@@ -24,6 +24,12 @@ def as_stored(text: str, engine: str | None, *names: str) -> str:
     return text
 
 
+def columns_stored(mapping: dict, engine: str | None) -> dict:
+    """`mapping`, table to column names, with every column name spelled as `engine` stores it unquoted: on Oracle a
+    column the grant lists `id` was created quoted, and an unquoted `id` reads ID."""
+    return {table: {stored(column, engine) for column in names} for table, names in mapping.items()}
+
+
 def keyed(mapping: dict, engine: str | None, *names: str) -> dict:
     """`mapping` with each key among `names` spelled as `engine` stores it unquoted."""
     return {stored(k, engine) if k in names else k: v for k, v in mapping.items()}
@@ -41,3 +47,15 @@ def policy_keyed(policy, engine: str | None, *names: str):
                    masked={(table(t), c) for t, c in policy.masked},
                    row_filters=keyed(policy.row_filters, engine, *names),
                    policy_schema=keyed(policy.policy_schema or {}, engine, *names))
+
+
+def policy_columns_stored(policy, engine: str | None, *columns: str):
+    """An `AccessPolicy` with every column name spelled as `engine` stores it unquoted, and each of `columns`, as a
+    whole word, spelled so in its row filters' texts."""
+    from dataclasses import replace
+
+    return replace(policy,
+                   denied={(t, stored(c, engine)) for t, c in policy.denied},
+                   masked={(t, stored(c, engine)) for t, c in policy.masked},
+                   row_filters={t: as_stored(f, engine, *columns) for t, f in policy.row_filters.items()},
+                   policy_schema=columns_stored(policy.policy_schema or {}, engine))

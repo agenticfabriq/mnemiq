@@ -24,16 +24,17 @@ from mnemiq.sql.decide import decide as _decide
 from mnemiq.sql.decide_write import decide_write
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.verdict import Approved, Refusal, RefusalCode
-from tests.stored_names import as_stored, keyed, policy_keyed, stored
+from tests.stored_names import as_stored, columns_stored, keyed, policy_columns_stored, policy_keyed, stored
 
 SCHEMA = {"claim": {"id", "region"}, "scratch": {"id", "region"}}
 
 
 def decide(sql, visible, *, dialect="duckdb", target="postgres", policy=None, **kwargs):
-    """`decide`, each table spelled as the target stores it unquoted (M223): on Oracle a grant
-    keys CLAIM, and a statement reads it as CLAIM."""
-    policy = policy_keyed(policy, target, *SCHEMA) if policy is not None else None
-    return _decide(as_stored(sql, target, *SCHEMA), keyed(visible, target, *SCHEMA),
+    """`decide`, each table and column spelled as the target stores it unquoted: on Oracle a grant
+    keys CLAIM and lists ID and REGION, and a statement reads them so; a filter's column names spelled so too."""
+    policy = (policy_columns_stored(policy_keyed(policy, target, *SCHEMA), target, "id", "region")
+              if policy is not None else None)
+    return _decide(as_stored(sql, target, *SCHEMA), columns_stored(keyed(visible, target, *SCHEMA), target),
                    dialect=dialect, target=target, policy=policy, **kwargs)
 # The reported case. sqlglot 30.12 prints both for SQLite as above; 30.29 prints both faithfully
 # (M228), so the defect's control is measured on drifts 30.12 and 30.29 print alike: SQLite's LIKE
@@ -84,7 +85,7 @@ def test_every_engine_decided_as_itself_applies_its_filter(engine):
     verdict = decide("SELECT id FROM claim", SCHEMA, dialect=engine, target=engine,
                      policy=_filtered("region = 'west'"))
     assert isinstance(verdict, Approved), (engine, verdict)
-    assert "region = 'west'" in verdict.target_sql, verdict.target_sql
+    assert as_stored("region = 'west'", engine, "region") in verdict.target_sql, verdict.target_sql
 
 
 def test_decide_s_default_pair_is_another_dialect():

@@ -74,7 +74,7 @@ ASK = " ".join(ASK_SCOPES)
 WRITE_TOOLS = ("create_dashboard", "create_dataset", "create_chart", "patch_chart", "add_saved_metric",
                "delete_dataset", "set_layout")
 READ_TOOLS = ("dataset_metrics", "editors_of", "get_layout", "row_rules", "table_rules", "tables_read",
-              "session_binding")
+              "session_binding", "catalogue_read")
 # The builder in most tests: Alpha and sql_lab, narrowed by no row rule.
 BUILDER = "analyst"
 MONTHLY = ("SELECT date_trunc('month', issued)::date AS month, count(*) FROM policy GROUP BY 1 ORDER BY 1")
@@ -1997,6 +1997,42 @@ def test_session_binding_refuses_a_database_that_is_not_oracle_and_finds_none_th
     assert session_binding(analyst, **asked) is SessionAnswer.NOT_ORACLE
     assert session_binding(as_user(live, "gamma_only", ASK), **asked) is SessionAnswer.NOT_SHOWN
     observe("session_binding", analyst=call(analyst, "session_binding", **asked))
+
+
+def test_catalogue_read_refuses_a_database_that_is_not_oracle_and_finds_none_the_caller_cannot_see(live, extension):
+    """`catalogue_read` finds the database as `session_binding` does, and reads a catalogue only on an Oracle one. The
+    live suite's database is PostgreSQL: analyst, who may see it, is answered `{refused: "backend"}`, and so is
+    `policy_only`, granted one dataset and not the database, whom no table access check stops short of the tool's own
+    (`execute_sql` refuses them the dictionary); `gamma_only`, who may see no table of it, and a database that does
+    not exist are answered `{not_found: "database"}`; a request naming a statement, a kind the tool does not read, the
+    synonyms without the names a statement calls, or names or qualified calls with a kind that takes none, is refused
+    as a request. mnemiq reads
+    the first as Superset not set up as it needs and the second as a database Superset does not show the person, each
+    a refusal that ends the request, never an empty catalogue. (On an Oracle database the tool's rows are the live
+    Oracle run's: this Superset has none.)"""
+    from mnemiq.superset.client import SupersetDenied
+    from mnemiq.superset.extension import CatalogueRefused, catalogue_read
+
+    asked = {"database_id": live.database_id, "schema": "PUBLIC", "kind": "functions"}
+    synonyms = {**asked, "kind": "synonyms", "names": ["add_days", "upper"]}
+    qualified = {**asked, "kind": "qualified", "calls": [["OTHER", "UPPER"]]}
+    analyst = as_user(live, BUILDER, ASK)
+    for request in (asked, synonyms, qualified):
+        assert call(analyst, "catalogue_read", **request) == {"refused": "backend"}
+        assert call(as_user(live, "policy_only", ASK), "catalogue_read", **request) == {"refused": "backend"}
+        assert call(as_user(live, "gamma_only", ASK), "catalogue_read", **request) == {"not_found": "database"}
+    assert call(analyst, "catalogue_read", **{**asked, "database_id": 2_000_000_000}) == {"not_found": "database"}
+    assert call(analyst, "catalogue_read", **asked, sql="SELECT 1") == {"refused": "request", "unknown": ["sql"]}
+    assert call(analyst, "catalogue_read", **{**asked, "kind": "tables"}) == {"refused": "request", "field": "kind"}
+    assert call(analyst, "catalogue_read", **{**synonyms, "names": None}) == {"refused": "request", "field": "names"}
+    assert call(analyst, "catalogue_read", **asked, names=["upper"]) == {"refused": "request", "field": "names"}
+    assert call(analyst, "catalogue_read", **asked, calls=[["OTHER", "UPPER"]]) == {"refused": "request",
+                                                                                   "field": "calls"}
+    with pytest.raises(CatalogueRefused):
+        catalogue_read(analyst, **asked)
+    with pytest.raises(SupersetDenied):
+        catalogue_read(as_user(live, "gamma_only", ASK), **asked)
+    observe("catalogue_read", analyst=call(analyst, "catalogue_read", **synonyms))
 
 
 def test_editors_of_names_editors_of_readable_objects_only(live, extension, policy_id):

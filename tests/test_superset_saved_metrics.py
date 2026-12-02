@@ -199,14 +199,16 @@ def test_require_extension_asks_once():
 @pytest.mark.parametrize("dialect", ["postgres", "oracle"])
 def test_require_build_tools_asks_for_every_tool_a_build_needs_on_its_dialect(dialect, request):
     """A build's plan check asks the extension's `table_rules` on either dialect, and on Oracle each statement a build
-    sends needs `tables_read` and the request needs `session_binding`: each is probed (an empty request, which the
-    extension refuses without touching Superset) before anything is planned, and an extension without one is older
-    than this mnemiq (`ExtensionOutdated`), naming the tool, never a build that runs and refuses its joins."""
+    sends needs `tables_read`, the request needs `session_binding`, and each statement it decides needs the function
+    inventory and the virtual columns `catalogue_read` reads: each is probed (an empty request, which the extension
+    refuses without touching Superset) before anything is planned, and an extension without one is older than this
+    mnemiq (`ExtensionOutdated`), naming the tool, never a build that runs and refuses its joins."""
     from mnemiq.superset.extension import ExtensionOutdated, require_build_tools
 
     if dialect == "oracle":
         request.getfixturevalue("superset_oracle")
-    needed = ["create_dataset", "table_rules"] + (["tables_read", "session_binding"] if dialect == "oracle" else [])
+    needed = ["create_dataset", "table_rules"] + (["tables_read", "session_binding", "catalogue_read"]
+                                                  if dialect == "oracle" else [])
     with FakeSuperset() as fake:
         for base in needed:
             fake.reply(TOOL_PREFIX + base, lambda request, authorization: {"refused": "request", "field": "x"})

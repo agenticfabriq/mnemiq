@@ -24,8 +24,8 @@ from mnemiq.sql.decide import decide
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.verdict import Approved, Refusal, RefusalCode
 
-VISIBLE = {"CLAIM": {"id", "amount"}}
-FILTERED = AccessPolicy(row_filters={"CLAIM": "id <= 10"}, policy_schema={"CLAIM": {"id", "amount"}})
+VISIBLE = {"CLAIM": {"ID", "AMOUNT"}}  # as Oracle stores the unquoted names
+FILTERED = AccessPolicy(row_filters={"CLAIM": "ID <= 10"}, policy_schema={"CLAIM": {"ID", "AMOUNT"}})
 ADVISED = "SELECT id FROM CLAIM ORDER BY amount DESC NULLS LAST FETCH FIRST 5 ROWS ONLY"
 
 
@@ -149,8 +149,8 @@ def test_quoted_otherwise_it_is_a_column_name_like_any_other(name):
 # M165 makes `c.payload."ROWID"` a field of `payload`, no longer a column the pass reads, and
 # under the row bound Oracle reads that field as ROWID (measured below). An alias or a deeper path
 # reads the key instead; refused all the same, by one rule, with how to read the key.
-JSON = {"CLAIM": {"id", "amount", "payload"}}
-JSON_FILTERED = AccessPolicy(row_filters={"CLAIM": "id <= 10"}, policy_schema=JSON)
+JSON = {"CLAIM": {"ID", "AMOUNT", "PAYLOAD"}}
+JSON_FILTERED = AccessPolicy(row_filters={"CLAIM": "ID <= 10"}, policy_schema=JSON)
 PSEUDO_FIELDS = [
     ('SELECT c.payload."ROWID" FROM CLAIM c', "JSON_VALUE(c.payload, '$.ROWID')"),
     ('SELECT c.payload."ROWID" AS k FROM CLAIM c', "JSON_VALUE(c.payload, '$.ROWID')"),

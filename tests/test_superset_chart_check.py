@@ -49,6 +49,7 @@ from tests.superset_fake import (
     FakeSuperset,
     answering_dry_runs,
     dry_run_as_sent,
+    empty_catalogue,
     no_table_rule,
     tables_read_as_mnemiq,
 )
@@ -166,10 +167,12 @@ def _serve(fake, *, form_data, chart, mnemiq=None, dataset=None, query=None, inf
             return EMPTY
         return mnemiq(request["sql"]) if callable(mnemiq) else mnemiq
 
-    # On Oracle each statement is dry-run first and its tables' row rules asked (`executed`): as sent, under none.
+    # On Oracle each statement is dry-run first and its tables' row rules asked (`executed`): as sent, under none; and
+    # the catalogue the deciders read is the extension's `catalogue_read`, empty.
     fake.reply("execute_sql", answering_dry_runs(execute))
     fake.reply(TABLE_RULES, lambda request, authorization: no_table_rule(request))
     fake.reply(TABLES_READ, lambda request, authorization: tables_read_as_mnemiq(request))
+    fake.reply(CATALOGUE_READ, empty_catalogue)
     if query is not None:
         fake.reply("query_dataset", lambda request, authorization: query)
 
@@ -1844,6 +1847,7 @@ MADE_SQL = "SELECT * FROM policy"
 ROW_RULES = "extensions.agenticfabriq.mnemiq.row_rules"
 TABLE_RULES = "extensions.agenticfabriq.mnemiq.table_rules"
 TABLES_READ = "extensions.agenticfabriq.mnemiq.tables_read"
+CATALOGUE_READ = "extensions.agenticfabriq.mnemiq.catalogue_read"
 SQL_CHANGED = ("the chart's dataset is one this build made, but its SQL is no longer the SQL the build made it with, "
                "so mnemiq does not check it with its own SQL")
 RULE_APPLIES = ("a row rule applies to you on the chart's dataset, and mnemiq's own SQL reads the tables beneath it, "

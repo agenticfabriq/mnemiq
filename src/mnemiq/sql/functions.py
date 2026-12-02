@@ -22,9 +22,27 @@ import logging
 import re
 from dataclasses import dataclass, field
 
+import sqlglot
 from sqlglot import exp
+from sqlglot.dialects.dialect import Dialect
+from sqlglot.tokens import TokenType
+
+from mnemiq.sql.identifiers import oracle_lower, resolve, resolve_exactly
 
 logger = logging.getLogger(__name__)
+
+
+class CalledFunctions(tuple):
+    """An adapter's `resolve_called_functions` answer: `(defined, unresolvable)`, unpacked as that pair, with the
+    defined names whose call runs Oracle's own code that mnemiq does not allow as `oracle_code`
+    (`FunctionInventory.oracle_code`)."""
+
+    oracle_code: frozenset[str]
+
+    def __new__(cls, defined, unresolvable, oracle_code=()):
+        answer = super().__new__(cls, (defined, unresolvable))
+        answer.oracle_code = frozenset(oracle_code)
+        return answer
 
 
 @dataclass(frozen=True)
@@ -148,6 +166,17 @@ class FunctionInventory:
     # of THEM is defined, not that the source defines nothing. Every reader goes through
     # `answers_for` first, and a name outside this set is unknown, which refuses.
     asked_names: frozenset[str] | None = None
+    # Whether a narrow answer (`asked_names`) also answers for the QUALIFIED calls it was asked about (`qualified_call`:
+    # `OTHER.UPPER(x)`, `PKG.MEMBER(x)`), placing each one in neither `names` nor `unresolvable` at no code of a
+    # user's. Measured on Oracle Free 23: a qualified call runs what its qualifier names, another schema's function
+    # named like a builtin included, so a qualified call is decided only where the source placed it. Defaults FALSE:
+    # an adapter that never said it answers for qualified calls places none, and each such call refuses.
+    places_qualified: bool = False
+    # The names in `names` whose call runs Oracle's own code that mnemiq does not allow (`ORACLE_ALLOWED` in
+    # `mnemiq.adapters.oracle`): a member of an Oracle package or type the list leaves out, or a function of an Oracle
+    # schema. Every control reads them in `names`; only the refusal's sentence reads this, which a source's own
+    # function would make false.
+    oracle_code: frozenset[str] = field(default_factory=frozenset)
 
     def __post_init__(self) -> None:
         # Normalised HERE, not only in `of()`. A dataclass hands out its plain constructor
@@ -163,18 +192,23 @@ class FunctionInventory:
         # which left the two constructors disagreeing about the same input.
         if isinstance(names, str):
             names = [names]
-        object.__setattr__(self, "names", frozenset(n.lower() for n in names))
+        object.__setattr__(self, "names", frozenset(fold_name(n) for n in names))
         # Same normalisation, same reasons: a bare string splayed into characters, and a
         # case-sensitive set reading a UDF as a builtin.
         unresolvable = self.unresolvable
         if isinstance(unresolvable, str):
             unresolvable = [unresolvable]
-        object.__setattr__(self, "unresolvable", frozenset(n.lower() for n in unresolvable))
+        object.__setattr__(self, "unresolvable", frozenset(fold_name(n) for n in unresolvable))
+        oracle_code = self.oracle_code
+        if isinstance(oracle_code, str):
+            oracle_code = [oracle_code]
+        # Only a name this answer defines: the sentence is never the reason a call is refused.
+        object.__setattr__(self, "oracle_code", frozenset(fold_name(n) for n in oracle_code) & self.names)
         asked = self.asked_names
         if asked is not None:
             if isinstance(asked, str):
                 asked = [asked]
-            object.__setattr__(self, "asked_names", frozenset(n.lower() for n in asked))
+            object.__setattr__(self, "asked_names", frozenset(fold_name(n) for n in asked))
         reachable = self.reachable
         if reachable is not None:
             if isinstance(reachable, str):
@@ -217,12 +251,12 @@ class FunctionInventory:
     def defines(self, name: str) -> bool:
         """True when THIS source is known to define `name` itself -- and, for an answer asked
         about other names (`asked_names`), True for this one, since nothing rules it out."""
-        return name.lower() in self.names or not self.answers_for([name])
+        return fold_name(name) in self.names or not self.answers_for([name])
 
     def answers_for(self, called) -> bool:
         """Whether `names` and `unresolvable` speak for every one of `called`: always, for a
         whole-source answer; for a narrow one (M101), only when it was asked about each."""
-        return self.asked_names is None or {n.lower() for n in called} <= self.asked_names
+        return self.asked_names is None or {fold_name(n) for n in called} <= self.asked_names
 
     @property
     def certain(self) -> bool:
@@ -350,9 +384,10 @@ def _inventory_for_names(adapter, called) -> FunctionInventory:
     column calling `upper` would otherwise be refused for want of a question. If they cannot be
     read here, `opaque_columns` reads them again and fails closed on its own.
     """
-    asked = frozenset(n.lower() for n in called) | _virtual_column_calls(adapter)
+    asked = frozenset(fold_name(n) for n in called) | _virtual_column_calls(adapter)
     try:
-        defined, unresolvable = adapter.resolve_called_functions(asked)
+        answer = adapter.resolve_called_functions(asked)
+        defined, unresolvable = answer
     except Exception as exc:
         # The TYPE, never the message, as for `user_functions` (M94).
         return _unanswered(adapter, exc)
@@ -365,16 +400,32 @@ def _inventory_for_names(adapter, called) -> FunctionInventory:
         builtins_asked=builtins_asked,
         binder_prefers_builtins=True,
         unresolvable=unresolvable,
+        places_qualified=getattr(adapter, "resolves_qualified_calls", False),
+        oracle_code=getattr(answer, "oracle_code", ()),
     )
 
 
 def _virtual_column_calls(adapter) -> frozenset[str]:
+    """What the source's virtual columns call, read as `opaque_columns` reads each, so a narrow answer is asked about
+    them; an expression that cannot be read is opaque there and asks nothing here."""
     if not hasattr(adapter, "virtual_columns"):
         return frozenset()
     try:
-        return frozenset().union(*(names_called_in(e) for _, _, e in adapter.virtual_columns()))
+        columns = adapter.virtual_columns()
     except Exception:
         return frozenset()
+    found: set[str] = set()
+    for _, _, expression in columns:
+        try:
+            found |= names_called_in(expression, _expression_dialect(adapter))
+        except UnreadableCalls:
+            continue
+    return frozenset(found)
+
+
+def _expression_dialect(adapter) -> str | None:
+    """The dialect a source's stored expressions are written in: the adapter's own, where it names one."""
+    return getattr(adapter, "dialect", None)
 
 
 def _reachable_from(adapter) -> frozenset[str] | None:
@@ -489,9 +540,12 @@ def opaque_columns(adapter, inventory: FunctionInventory) -> frozenset[tuple[str
         return None
     if not inventory.certain:
         return frozenset((t, c) for t, c, _ in columns)
-    return frozenset(
-        (table, column)
-        for table, column, expression in columns
+    def opaque(expression: str) -> bool:
+        try:
+            called = names_called_in(expression, _expression_dialect(adapter))
+        except UnreadableCalls:
+            return True  # its calls cannot be read, so none can be attributed
+        return bool(
         # BOTH sets. A link alias left `names` when M104 split the two categories, so a
         # virtual column whose stored expression reaches one stopped being flagged -- the
         # M100 route back, for that one shape, in the same diff that moved the name.
@@ -502,9 +556,13 @@ def opaque_columns(adapter, inventory: FunctionInventory) -> frozenset[tuple[str
         # column can exist on a default instance. But that error names a SETTING, so with
         # `global_names=TRUE` it may be permitted, and the union costs nothing where it is not.
         # And a name a narrow answer was not asked about (M101), which nothing has ruled out.
-        if names_called_in(expression) & (inventory.names | inventory.unresolvable)
-        or not inventory.answers_for(names_called_in(expression))
-    )
+            called & (inventory.names | inventory.unresolvable)
+            or not inventory.answers_for(called)
+            # A qualified call a narrow answer could not place (`places_qualified`) runs what its qualifier names.
+            or (inventory.asked_names is not None and not inventory.places_qualified
+                and any(split_qualified(name) for name in called)))
+
+    return frozenset((table, column) for table, column, expression in columns if opaque(expression))
 
 
 def calls_are_confirmable(inventory: FunctionInventory, *, in_view_body: bool,
@@ -549,61 +607,311 @@ def calls_are_confirmable(inventory: FunctionInventory, *, in_view_body: bool,
         return licensed and not inventory.names
     if called is None or not inventory.answers_for(called):
         return False
-    spelled = {n.lower() for n in called}
+    spelled = {fold_name(n) for n in called}
+    if not inventory.places_qualified and any(split_qualified(name) for name in called):
+        return False
     return licensed and not (spelled & (inventory.names | inventory.unresolvable))
 
 
-# An identifier immediately before an open paren. Deliberately crude: it over-collects, and
-# over-collecting is the safe direction for the one use it has. `FROM customer AS c(id, name)`
-# yields `c`, which costs nothing unless the source also defines a function called `c` -- in
-# which case refusing is right anyway. An earlier attempt used a scan like this to CLEAR calls
-# by counting them, where the same over-collection was a leak (M56).
-_CALLED = re.compile(r"([A-Za-z_][A-Za-z_0-9$]*)\s*\(")
+# One part of a name: quoted (as written, case and all) or not (folded), letters of any alphabet included.
+_PART = r'(?:"[^"]+"|[^\W\d][\w$#]*)'
+# A called name as `qualified_call` writes one: two parts or more.
+_QUALIFIED_NAME = re.compile(rf"^{_PART}(?:\.{_PART})+$")
+_PARTS = re.compile(_PART)
+# A node's whole rendering when it is a bare name, or a dotted run of them, with no call syntax: `SESSION_USER`, `WEEK`.
+_BARE_NAME = re.compile(rf"^\s*({_PART}(?:\s*\.\s*{_PART})*)\s*$")
+
+
+def oracle_called_part(text: str, quoted: bool = False) -> str:
+    """One part of a name a statement calls on Oracle, as a called name holds it: in double quotes, as written, where
+    the call quotes it; else Oracle's own fold of it (`identifiers.resolve`, a letter at a time, `ß` kept), in lower
+    case as Oracle's LOWER writes it (`oracle_called_bare`). Raises `UnreadableCalls` where the part holds a double
+    quote, which no name on Oracle holds; where that fold of the name is not measured (`resolve_exactly`); or where its
+    lower case does not fold back to it, so that the name asked of a source would be another than the one Oracle
+    reads."""
+    if '"' in text:
+        raise UnreadableCalls("a name holding a double quote")
+    if quoted:
+        return f'"{text}"'
+    folded = resolve_exactly(text, quoted=False, dialect="oracle")
+    lowered = None if folded is None else oracle_called_bare(folded, quoted=True)
+    if lowered is None or resolve(lowered, quoted=False, dialect="oracle") != folded:
+        raise UnreadableCalls("a name whose fold on Oracle is not known")
+    return lowered
+
+
+def oracle_called_bare(text: str, quoted: bool) -> str:
+    """A call's name without a qualifier, as a called name holds it and a source is asked about it: a quoted name as
+    written, an unquoted one folded (`oracle_called_part`), in lower case as Oracle's LOWER writes it
+    (`identifiers.oracle_lower`), which is the case a source compares it in (`lower(object_name)`). Raises
+    `UnreadableCalls` where the name holds a double quote, or where that lower case is not its own lower case in
+    Python, which the inventory compares names in, so that no name a source holds would match it."""
+    if not quoted:
+        return oracle_called_part(text)
+    if '"' in text:
+        raise UnreadableCalls("a name holding a double quote")
+    lowered = oracle_lower(text)
+    if lowered.lower() != lowered:
+        raise UnreadableCalls("a name Oracle's lower case keeps a capital of")
+    return lowered
+
+
+def qualified_call(*parts: tuple[str, bool]) -> str:
+    """A call's qualifier and name as one called name, its parts joined by dots, each `(text, quoted)` part as
+    `oracle_called_part` holds it. The form `called_names` and `names_called_in` give a qualified call, and
+    `split_qualified` reads back."""
+    return ".".join(oracle_called_part(text, quoted) for text, quoted in parts)
+
+
+def fold_name(name: str) -> str:
+    """A called name as the inventory compares it: folded to lower case, but for a qualified call's quoted part, which
+    names the object exactly as written (`qualified_call`)."""
+    if _QUALIFIED_NAME.match(name) is None:
+        return name.lower()
+    return ".".join(part if part.startswith('"') else part.lower() for part in _PARTS.findall(name))
+
+
+def split_qualified(text: str) -> tuple[str, ...] | None:
+    """The parts of a called name `qualified_call` wrote, each as Oracle stores the name a call spelling it reaches: a
+    bare part folded as Oracle folds it (`identifiers.resolve`: a letter at a time, `ß` kept), a quoted one as written.
+    None for a name with no qualifier."""
+    if _QUALIFIED_NAME.match(text) is None:
+        return None
+    return tuple(part[1:-1] if part.startswith('"') else resolve(part, quoted=False, dialect="oracle")
+                 for part in _PARTS.findall(text))
 
 
 class UnreadableCalls(Exception):
-    """The statement could not be rendered, so its call names could not be enumerated."""
+    """The statement's calls could not be read: it could not be rendered, or a call is qualified by something no name
+    reads."""
 
 
-def names_called_in(expression: str) -> frozenset[str]:
-    """Every name called in a stored expression, over-collected on purpose.
+def _parts_of(node: exp.Expression) -> list[tuple[str, bool]] | None:
+    """The names a qualifier is made of, `(text, quoted)` each, or None where any part is not a name."""
+    if isinstance(node, exp.Identifier):
+        return [(node.this, bool(node.args.get("quoted")))]
+    if isinstance(node, exp.Dot):
+        left, right = _parts_of(node.this), _parts_of(node.expression)
+        return None if left is None or right is None else left + right
+    if isinstance(node, exp.Column) and isinstance(node.this, exp.Identifier):
+        parts = [node.args.get(key) for key in ("catalog", "db", "table") if node.args.get(key) is not None]
+        found = [_parts_of(part) for part in [*parts, node.this]]
+        return None if any(part is None for part in found) else [item for part in found for item in part]
+    return None
 
-    The same crude scan `called_names` runs over a rendered statement, on a fragment the source
-    stored rather than one this engine rendered -- a virtual column's `DATA_DEFAULT`, which
-    arrives quoted: `"APPUSER"."VC_UDF"("ID")`. The quotes are stripped first, because an
-    identifier followed by `"` followed by `(` matches nothing otherwise, and a scan that
-    silently finds no calls in a fragment full of them is worse than no scan.
-    """
-    return frozenset(m.lower() for m in _CALLED.findall(expression.replace('"', "")))
+
+def qualified_call_nodes(ast: exp.Expression) -> dict[int, tuple[exp.Expression, list[tuple[str, bool]]]]:
+    """`id(call)` -> (the node that writes the call with its qualifier, the qualifier's parts) for every call the tree
+    writes with a qualifier: a `Dot` over a call, whatever wraps the call there (`IGNORE NULLS`), and a column whose
+    name is a call (`OTHER.PERCENTILE_CONT(...) WITHIN GROUP (...)`, which sqlglot reads as a column of `OTHER`). The
+    call is the outermost one the qualifier reaches. Raises `UnreadableCalls` where a call's qualifier is anything but
+    names."""
+    found: dict[int, tuple[exp.Expression, list[tuple[str, bool]]]] = {}
+    for dot in ast.find_all(exp.Dot):
+        call = dot.expression if isinstance(dot.expression, exp.Func) else dot.expression.find(exp.Func)
+        if call is None:
+            continue  # a dotted name, no call
+        parts = _parts_of(dot.this)
+        if parts is None:
+            raise UnreadableCalls("a call qualified by something other than names")
+        found[id(call)] = (dot, parts)
+    for column in ast.find_all(exp.Column):
+        if isinstance(column.this, (exp.Identifier, exp.Star)):
+            continue
+        call = column.this.find(exp.Func)
+        qualifier = [column.args.get(key) for key in ("catalog", "db", "table") if column.args.get(key) is not None]
+        parts = [part for node in qualifier for part in (_parts_of(node) or [None])]
+        if call is None or not qualifier or None in parts:
+            raise UnreadableCalls("a column named by an expression")
+        found[id(call)] = (column, parts)  # type: ignore[arg-type]
+    return found
+
+
+# The reading of every dialect but Oracle's, as it has always been: each name written immediately before an open
+# paren in the text. Deliberately crude: it over-collects, and over-collecting is the safe direction for the one use it
+# has. `FROM customer AS c(id, name)` yields `c`, which costs nothing unless the source also defines a function called
+# `c` -- in which case refusing is right anyway. An earlier attempt used a scan like this to CLEAR calls by counting
+# them, where the same over-collection was a leak.
+_CALLED = re.compile(r"([A-Za-z_][A-Za-z_0-9$]*)\s*\(")
+# A word a statement writes, quoted or not: a name, or a keyword, since a schema can define a function named by a word
+# Oracle does not reserve, and a word read that is no call can only over-collect.
+_WORD = re.compile(r"^[^\W\d][\w$#]*$")
+# The tokens that are literals, whose text is never a name, listed by name: a keyword whose name ends like one
+# (`LINESTRING`, `FIXEDSTRING`) is a word.
+_LITERALS = frozenset({TokenType.STRING, TokenType.NATIONAL_STRING, TokenType.RAW_STRING, TokenType.NATIONAL_RAW_STRING,
+                       TokenType.HEREDOC_STRING, TokenType.BIT_STRING, TokenType.HEX_STRING, TokenType.BYTE_STRING,
+                       TokenType.UNICODE_STRING, TokenType.NUMBER})
+
+
+def _is_oracle(dialect) -> bool:
+    return isinstance(dialect, str) and dialect.lower() == "oracle"
+
+
+def _word(token) -> tuple[str, bool] | None:
+    """`(text, quoted)` for a token that is a word, a quoted name or not; None for any other token."""
+    if token.token_type is TokenType.IDENTIFIER:
+        return token.text, True
+    if token.token_type in _LITERALS or _WORD.match(token.text) is None:
+        return None
+    return token.text, False
+
+
+def _calls_spelled(text: str, dialect: str) -> set[str]:
+    """Every name `text` calls as `dialect`'s tokenizer reads it, the one its parser reads with: each word, or dotted
+    run of words, immediately before an open parenthesis, read with its bare name and, where it is qualified, with every
+    part (`qualified_call`). A literal is one token, so its text is never a name. Raises `UnreadableCalls` where the
+    text does not tokenize, a call is qualified by anything but names, or named by a token no name is."""
+    try:
+        tokens = Dialect.get_or_raise(dialect).tokenize(text)
+    except Exception as exc:
+        raise UnreadableCalls("a statement its dialect cannot read") from exc
+    found: set[str] = set()
+    for at, token in enumerate(tokens):
+        if token.token_type is not TokenType.L_PAREN or at == 0:
+            continue
+        last = _word(tokens[at - 1])
+        if last is None:
+            if tokens[at - 1].token_type is TokenType.VAR:
+                raise UnreadableCalls("a call named by no name")  # `FN@LINK(x)`: a name and more
+            # A keyword of several words, one token here (`PRIMARY KEY`): Oracle reads its words one by one, and the
+            # last of them before the parenthesis as a call's name.
+            words = tokens[at - 1].text.split()
+            if tokens[at - 1].token_type not in _LITERALS and len(words) > 1 and all(map(_WORD.match, words)):
+                found.add(words[-1].lower())
+            continue
+        parts, first = [last], at - 1
+        while first >= 2 and tokens[first - 1].token_type is TokenType.DOT and (part := _word(tokens[first - 2])):
+            parts.insert(0, part)
+            first -= 2
+        if first >= 1 and tokens[first - 1].token_type is TokenType.DOT:
+            raise UnreadableCalls("a call qualified by something other than names")  # `(x).f()`
+        name, quoted = parts[-1]
+        found.add(oracle_called_bare(name, quoted))
+        if len(parts) > 1:
+            found.add(qualified_call(*parts))
+    return found
+
+
+def call_spellings(text: str, dialect: str | None) -> list[tuple[tuple[str, bool], ...]]:
+    """Every call `text` writes, as `dialect`'s tokenizer reads it: the `(text, quoted)` parts of each word, or dotted
+    run of words, immediately before an open parenthesis, as written. Read as `_calls_spelled` reads calls, skipping
+    what that refuses; [] where the text does not tokenize."""
+    try:
+        tokens = Dialect.get_or_raise(dialect).tokenize(text)
+    except Exception:  # noqa: BLE001 -- the statement's own reading refuses it
+        return []
+    found = []
+    for at, token in enumerate(tokens):
+        if token.token_type is not TokenType.L_PAREN or at == 0 or (last := _word(tokens[at - 1])) is None:
+            continue
+        parts, first = [last], at - 1
+        while first >= 2 and tokens[first - 1].token_type is TokenType.DOT and (part := _word(tokens[first - 2])):
+            parts.insert(0, part)
+            first -= 2
+        found.append(tuple(parts))
+    return found
+
+
+class UnrenderedForOracle(UnreadableCalls):
+    """The statement cannot be rendered for Oracle, so it is never sent there: the decider refuses a statement it
+    cannot print for its target, with that reason."""
+
+
+def as_oracle_receives(ast: exp.Expression) -> tuple[str, exp.Expression]:
+    """The statement as Oracle is sent it (rendered for Oracle) and that text read back by Oracle's parser: what the
+    guard reads names from on an Oracle target. Raises `UnrenderedForOracle` where it does not render, and
+    `UnreadableCalls` where the rendering cannot be read back."""
+    try:
+        text = ast.sql(dialect="oracle")
+    except Exception as exc:
+        raise UnrenderedForOracle("a statement that does not render for Oracle") from exc
+    try:
+        return text, sqlglot.parse_one(text, read="oracle")
+    except Exception as exc:
+        raise UnreadableCalls("a statement whose rendering for Oracle cannot be read back") from exc
+
+
+def _oracle_calls(ast: exp.Expression) -> set[str]:
+    """`called_names` on Oracle: the names the statement Oracle receives calls (`as_oracle_receives`, `_calls_spelled`),
+    and the word of each function node that renders as a bare name, which Oracle resolves as a function where no
+    column of the query has the name (measured on Oracle Free 23: `SESSION_USER()` is sent as `SESSION_USER`, and
+    `WEEK_START(x)` as `WEEK`, and each ran the schema's own function of that name)."""
+    text, _ = as_oracle_receives(ast)
+    found = _calls_spelled(text, "oracle")
+    for node in ast.find_all(exp.Func):
+        try:
+            bare = _BARE_NAME.match(node.sql(dialect="oracle"))
+        except Exception as exc:
+            raise UnreadableCalls("a call that does not render for Oracle") from exc
+        if bare is None:
+            continue
+        parts = [(part[1:-1], True) if part.startswith('"') else (part, False)
+                 for part in _PARTS.findall(bare.group(1))]
+        name, quoted = parts[-1]
+        found.add(oracle_called_bare(name, quoted))
+        if len(parts) > 1:
+            found.add(qualified_call(*parts))
+    return found
+
+
+def names_called_in(expression: str, dialect: str | None = None) -> frozenset[str]:
+    """Every name a stored expression calls: a virtual column's (`DATA_DEFAULT` on Oracle, `"APPUSER"."VC_UDF"("ID")`)
+    or a view's body, read in the dialect it is stored in.
+
+    On Oracle, read as Oracle reads the stored text, the expression itself and not sqlglot's rendering of it: by
+    `_calls_spelled`, each call's bare name and a qualified call with every part (`qualified_call`), three parts and
+    more included, and never a literal's text. `LEN(x)`, which sqlglot renders `LENGTH(x)`, calls a schema's own `len`.
+    Raises `UnreadableCalls` where the expression cannot be parsed or a call read.
+
+    Elsewhere, as it always was read: each name before an open paren in the text, over-collected on purpose, its quotes
+    stripped first, since an identifier followed by `"` followed by `(` matches nothing otherwise."""
+    if not _is_oracle(dialect):
+        return frozenset(m.lower() for m in _CALLED.findall(expression.replace('"', "")))
+    try:
+        sqlglot.parse_one(expression, read="oracle")
+    except Exception as exc:
+        raise UnreadableCalls("an expression that does not parse") from exc
+    return frozenset(_calls_spelled(expression, "oracle"))
 
 
 def called_names(ast: exp.Expression, *dialects: str) -> frozenset[str]:
     """Every function name the SOURCE will see when this statement runs.
 
-    Read off the RENDERED statement, not the tree and not the model's text, because rendering
-    is what the source is handed: `decide` approves an AST and `target_sql` is generated from
-    it. Three earlier attempts got this wrong in the other direction and each leaked an SSN --
-    the written spelling is not what executes, `len(name)` arrives as `LENGTH(name)`.
+    Read off the RENDERED statement, not the tree and not the model's text, because rendering is what the source is
+    handed: `decide` approves an AST and `target_sql` is generated from it. The written spelling is not what executes,
+    `len(name)` arrives as `LENGTH(name)`; and a node loses the word, `date_trunc(...)` parsing to
+    `exp.TimestampTrunc` and rendering back to `DATE_TRUNC(...)`. A weaker question than which name a call BINDS to,
+    and that is what makes it safe: a missing spelling can only over-refuse, and the binder's own renames (`COUNT(*)`
+    to `count_star`) are covered by `may_shadow_a_builtin`, because a rename can only ever land on a builtin's name.
 
-    Not the tree, because a node loses the word. `date_trunc(...)` parses to
-    `exp.TimestampTrunc`, whose declared names are `timestamp_trunc` and `trunc`, and renders
-    back to `DATE_TRUNC(...)`. Only the text has the name the binder will resolve.
+    On Oracle, from the statement as Oracle receives it (`_oracle_calls`): read back by Oracle's own tokenizer and
+    parser, so a call the renderer composes inside one node is read by each name it sends (`LOWER_HEX(x)` is sent as
+    `LOWER(HEX(x))`, and Oracle's parser reads that back as one node again, so the names come from its tokens), a node
+    that renders as a call without being a function node (`SCOPE_RESOLUTION(x)`) is read, a literal's text never is,
+    and a call carrying a qualifier (`OTHER.UPPER(x)`, `PKG.MEMBER(x)`, inside `WITHIN GROUP` or `IGNORE NULLS` too) is
+    read with every part it is sent with as well as its bare name. Raises `UnreadableCalls` where that statement cannot
+    be read back, or a call is qualified by anything but names.
 
-    A weaker question than the one those attempts failed at, and that is what makes it safe.
-    They asked which name a call BINDS to, so a missing spelling cleared a UDF. This asks which
-    names the source is asked for, so a missing spelling can only over-refuse -- and the one
-    thing text cannot show, the binder's own renames (`COUNT(*)` to `count_star`, `EXTRACT` to
-    `date_part`), is covered by `may_shadow_a_builtin` instead, because a rename can only ever
-    land on a builtin's name.
+    A statement that does not render for Oracle is never sent there, and is read as any dialect that does not render.
 
-    Rendered once per dialect given: the parse dialect and the execution target can spell the
-    same node differently, and more names can only over-refuse. Raises `UnreadableCalls` when
-    none of them renders, rather than returning an empty set -- a caller reading that as "no
-    calls" would clear every one of them.
+    Elsewhere (PostgreSQL, DuckDB), as it always was: each name before an open paren in the rendered text. That is how
+    a statement is read in every dialect given where its target, the last one, is not Oracle.
+
+    Read once per dialect given: the parse dialect and the execution target can spell the same node differently, and
+    more names can only over-refuse. Raises `UnreadableCalls` when none of them renders, rather than returning an empty
+    set -- a caller reading that as "no calls" would clear every one of them.
     """
     found: set[str] = set()
     rendered = False
-    for dialect in dialects or (None,):
+    target = dialects[-1] if dialects else None  # `decide` gives the parse dialect, then the target
+    for dialect in dict.fromkeys(dialects or (None,)):
+        if _is_oracle(dialect) and _is_oracle(target):
+            try:
+                found |= _oracle_calls(ast)
+            except UnrenderedForOracle:
+                continue  # never sent to Oracle, as a dialect that does not render
+            rendered = True
+            continue
         try:
             text = ast.sql(dialect=dialect) if dialect else ast.sql()
         except Exception:

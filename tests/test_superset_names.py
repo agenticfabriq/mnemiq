@@ -42,7 +42,13 @@ from mnemiq.superset.planner import BuildPlan, PlannedDataset
 from mnemiq.superset.superset_reads import superset_reads
 from mnemiq.sql.identifiers import resolve_identifier
 from mnemiq.sql.scope import base_tables
-from tests.superset_fake import answering_dry_runs, as_superset_runs, no_table_rule, tables_read_as_mnemiq
+from tests.superset_fake import (
+    answering_dry_runs,
+    as_superset_runs,
+    empty_catalogue,
+    no_table_rule,
+    tables_read_as_mnemiq,
+)
 
 # SQLAlchemy 2.0.52's Oracle dialect (Superset 7.0.0rc2's) on each name: `normalize_name` and `denormalize_name`, as it
 # answered them, not as this module computes them. `test_the_mapping_is_sqlalchemys_where_it_is_installed` asks it
@@ -1045,6 +1051,7 @@ def _checked(fake, monkeypatch, chart: dict, *, made: dict | None = None):
                                                  else answer))
     fake.reply(TOOL_PREFIX + "table_rules", lambda request, authorization: no_table_rule(request))
     fake.reply(TOOL_PREFIX + "tables_read", lambda request, authorization: tables_read_as_mnemiq(request))
+    fake.reply(TOOL_PREFIX + "catalogue_read", empty_catalogue)
     _rules(fake, _no_rule)
     decided: list[str] = []
     real = chart_check.run_decided

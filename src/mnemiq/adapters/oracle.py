@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import fnmatch
 import logging
 import re
 import threading
@@ -12,6 +13,7 @@ import pyarrow as pa
 
 from mnemiq.adapters.base import QueryCancelled, QueryTimedOut
 from mnemiq.adapters.dictionary import ColumnStatistics, DictionaryFacts, HistogramEndpoint, TableSize
+from mnemiq.sql.functions import CalledFunctions, split_qualified
 
 logger = logging.getLogger(__name__)
 
@@ -767,8 +769,14 @@ class OracleAdapter:
     # deployment into "refuse every query that calls anything".
     binder_prefers_builtins = True
 
+    # A call carrying a qualifier (`OTHER.UPPER(x)`, `PKG.MEMBER(x)`) is answered by its qualifier and name
+    # (`resolve_called_functions`), placed at a user's code, at none, or at nowhere this adapter can follow.
+    resolves_qualified_calls = True
+
     def user_functions(self) -> list[str]:
-        """Function names this schema defines itself, standalone and inside packages.
+        """Function names this schema defines itself, standalone and inside packages, and its object types and
+        operators: measured on Oracle Free 23, a type's constructor and an operator answer an unqualified call of
+        their name (`DATE_ADD(1, 2)` ran a type's own constructor, `TO_DAYS(1)` an operator's function).
 
         Both, because both are routes to a UDF even though only one is reachable unqualified.
         MEASURED: `SELECT pkg_fn(1) FROM dual` is ORA-00904 and `SELECT pkg1.pkg_fn(1) FROM dual`
@@ -804,7 +812,7 @@ class OracleAdapter:
         """
         direct = self._rows(
             "SELECT DISTINCT lower(object_name) AS name FROM all_objects "
-            "WHERE owner = :owner AND object_type = 'FUNCTION' "
+            "WHERE owner = :owner AND object_type IN ('FUNCTION', 'TYPE', 'OPERATOR') "
             "UNION "
             "SELECT DISTINCT lower(procedure_name) FROM all_procedures "
             "WHERE owner = :owner AND object_type = 'PACKAGE' "
@@ -814,9 +822,11 @@ class OracleAdapter:
         resolvable, _links = self._synonyms_reaching_functions()
         return sorted({r[0] for r in direct} | resolvable)
 
-    def resolve_called_functions(self, names) -> tuple[list[str], list[str]]:
+    def resolve_called_functions(self, names) -> CalledFunctions:
         """(defined, unresolvable) among `names`: what `user_functions` and `unresolvable_aliases`
         say of exactly these names, asked of them alone (M101).
+        With, as `oracle_code`, the qualified calls among the defined that run Oracle's own code
+        `ORACLE_ALLOWED` does not name.
 
         `user_functions` reads ALL_SYNONYMS whole, and that view costs its size however it is
         filtered. Measured on Oracle Free 23.26.2 with 107,886 synonyms, medians of five: 2,155 ms
@@ -839,25 +849,71 @@ class OracleAdapter:
         synonyms are found first and reported unasked, and a synonym that exists and still does not
         resolve is unresolvable too, never absent.
         """
-        wanted = sorted({str(n).lower() for n in names})
+        qualified = {str(n): pair for n in names if (pair := split_qualified(str(n))) is not None}
+        defined_qualified, unresolvable_qualified, oracle = self._resolve_qualified(qualified)
+        wanted = sorted({str(n).lower() for n in names if split_qualified(str(n)) is None})
         if not wanted:
-            return [], []
+            return CalledFunctions(defined_qualified, unresolvable_qualified, oracle)
+        defined_bare, unresolvable_bare = self._resolve_bare(wanted)
+        return CalledFunctions(sorted(set(defined_bare) | set(defined_qualified)),
+                               sorted(set(unresolvable_bare) | set(unresolvable_qualified)), oracle)
+
+    def _resolve_qualified(self, asked: dict[str, tuple[str, ...]]) -> tuple[list[str], list[str], list[str]]:
+        """(defined, unresolvable, oracle) among the qualified calls `asked`, each called name as `qualified_call` wrote
+        it with its (qualifier, name) as Oracle stores them, answered by the name as asked: `qualified_reaches` of each,
+        from CURRENT_SCHEMA, the login's own schema the one whose every object the dictionary lists. A call placed at
+        no code of a user's is in neither; one of Oracle's own code `ORACLE_ALLOWED` does not name is defined, and in
+        `oracle` too. No NAME_RESOLVE: a chain is followed a hop at a time in the dictionary, never over a link."""
+        defined: list[str] = []
+        unresolvable: list[str] = []
+        oracle: list[str] = []
+        maintained: list[set[str]] = []
+
+        def oracle_maintained() -> set[str]:
+            if not maintained:
+                maintained.append({r[0] for r in self._rows(_ORACLE_MAINTAINED_SQL)})
+            return maintained[0]
+
+        for written, parts in sorted(asked.items()):
+            if len(parts) > 3 or any(not part.strip() or len(part) > 128 for part in parts):
+                unresolvable.append(written)  # no name Oracle stores, or more parts than a call can have
+                continue
+            verdict = qualified_reaches(self._rows, self._schema, self._user, parts, oracle_maintained)
+            if verdict in ("function", "oracle"):
+                defined.append(written)
+                if verdict == "oracle":
+                    oracle.append(written)
+            elif verdict == "link":
+                unresolvable.append(written)
+        return sorted(defined), sorted(unresolvable), sorted(oracle)
+
+    def _oracle_maintained_stored(self) -> set[str]:
+        """The schemas Oracle maintains, as stored."""
+        return {r[0] for r in self._rows(_ORACLE_MAINTAINED_SQL)}
+
+    def _resolve_bare(self, wanted: list[str]) -> tuple[list[str], list[str]]:
+        """`resolve_called_functions` for the names without a qualifier."""
         defined: set[str] = set()
         candidates: set[tuple[str, str]] = set()
+        # Each synonym's name as Oracle lowers it, the name asked: `lower(object_name)` answers what Python's lower
+        # case cannot (a capital sigma is a medial sigma wherever it stands, measured on Oracle Free 23).
+        lowered: dict[tuple[str, str], str] = {}
         for chunk in _chunks(wanted, 900):
             binds = {f"n{i}": n for i, n in enumerate(chunk)}
             listed = ", ".join(f":{k}" for k in binds)
             defined.update(r[0] for r in self._rows(
                 "SELECT lower(object_name) FROM all_objects WHERE owner = :owner "
-                f"  AND object_type = 'FUNCTION' AND lower(object_name) IN ({listed}) "
+                f"  AND object_type IN ('FUNCTION', 'TYPE', 'OPERATOR') AND lower(object_name) IN ({listed}) "
                 "UNION "
                 "SELECT lower(procedure_name) FROM all_procedures WHERE owner = :owner "
                 f"  AND object_type = 'PACKAGE' AND lower(procedure_name) IN ({listed})",
                 owner=self._schema, **binds))
-            candidates.update(self._rows(
-                "SELECT owner, object_name FROM all_objects WHERE object_type = 'SYNONYM' "
-                f"  AND owner IN (:owner, 'PUBLIC') AND lower(object_name) IN ({listed})",
-                owner=self._schema, **binds))
+            for owner, stored, low in self._rows(
+                    "SELECT owner, object_name, lower(object_name) FROM all_objects WHERE object_type = 'SYNONYM' "
+                    f"  AND owner IN (:owner, 'PUBLIC') AND lower(object_name) IN ({listed})",
+                    owner=self._schema, **binds):
+                candidates.add((owner, stored))
+                lowered[(owner, stored)] = low
         if not candidates:
             return sorted(defined), []
         over_links = self._synonyms_reaching_a_link()
@@ -874,13 +930,19 @@ class OracleAdapter:
         unresolvable: set[str] = set()
         oracle_owned: set[str] | None = None
         for owner, stored in sorted(candidates):
-            name = stored.lower()
+            name = lowered[(owner, stored)]
             if (owner, stored) in over_links or stored in private_links | out_of_sight:
                 unresolvable.add(name)
                 continue
             resolved = self._name_resolve(stored)
             if resolved is _NOT_PLSQL:
-                continue  # it resolves, to a table or a view: no function behind the name
+                # Oracle's resolver answers a table, a view and an object type alike here, and a call of a type's
+                # name runs its constructor (measured on Oracle Free 23: a synonym of another schema's type answered
+                # `SELECT name(1)` with an object): the chain in the dictionary decides which.
+                if _unqualified_reaches(self._rows, self._schema, self._user, stored,
+                                        lambda: self._oracle_maintained_stored()) == "function":
+                    defined.add(name)
+                continue
             if resolved is _UNRESOLVED or resolved[1] is not None:
                 unresolvable.add(name)  # absent from the dictionary yet a synonym, or a link raced in
                 continue
@@ -1194,7 +1256,7 @@ class OracleAdapter:
                 (owner, name)
                 for owner, name in self._rows(
                     "SELECT lower(owner), lower(object_name) FROM all_objects "
-                    "WHERE object_type IN ('FUNCTION', 'PACKAGE') "
+                    "WHERE object_type IN ('FUNCTION', 'PACKAGE', 'TYPE', 'OPERATOR') "
                     f"  AND lower(owner) IN ({placeholders})",
                     **binds,
                 )
@@ -1255,7 +1317,8 @@ class OracleAdapter:
         return resolvable, links - resolvable
 
     def virtual_columns(self) -> list[tuple[str, str, str]]:
-        """(table, column, expression) for every VIRTUAL column in this schema.
+        """(table, column, expression) for every VIRTUAL column in this schema, the table's and the column's names as
+        Oracle stores them, the identity the decider binds a name to.
 
         A virtual column runs its expression on read, so it is a route to user code the
         statement never names. MEASURED: `leaked AS (vc_udf(id))` over a function reading
@@ -1277,7 +1340,7 @@ class OracleAdapter:
         return [
             (table, column, expression or "")
             for table, column, expression in self._rows(
-                "SELECT lower(table_name), lower(column_name), data_default "
+                "SELECT table_name, column_name, data_default "
                 "FROM all_tab_cols WHERE owner = :owner AND virtual_column = 'YES'",
                 owner=self._schema,
             )
@@ -1956,6 +2019,138 @@ _SYNONYM_DOES_NOT_RESOLVE = frozenset({6564, 980, 1775})
 _SHARED_NAMESPACE = ", ".join(f"'{t}'" for t in (
     "TABLE", "VIEW", "SEQUENCE", "PROCEDURE", "FUNCTION", "PACKAGE", "TYPE", "OPERATOR",
     "MATERIALIZED VIEW"))
+
+# One hop of a chain, by stored owner and name, and what a name names where a chain ends among the types of the
+# namespace a schema-level name resolves in: the statements Superset mode's extension runs for the same walk.
+_HOP_SQL = ("SELECT table_owner, table_name, db_link FROM all_synonyms "
+            "WHERE owner = :owner AND synonym_name = :name")
+_OBJECT_SQL = ("SELECT object_type FROM all_objects WHERE owner = :owner AND object_name = :name "
+               f"AND object_type IN ({_SHARED_NAMESPACE})")
+_ORACLE_MAINTAINED_SQL = "SELECT username FROM all_users WHERE oracle_maintained = 'Y'"
+# The types that hold no code a call could run, and those whose member a qualified call is.
+_DATA_TYPES = frozenset({"TABLE", "VIEW", "SEQUENCE", "MATERIALIZED VIEW"})
+_MEMBER_HOLDERS = frozenset({"PACKAGE", "TYPE"})
+
+# The members of Oracle's own packages a qualified call may reach, by the package's owner and name as the catalogue
+# resolves them: functions of their arguments alone, which read no table. DBMS_LOB's SUBSTR, INSTR and GETLENGTH read a
+# file on the database server where their argument is a BFILE; only a column the grant lists can be one there, since
+# BFILENAME, which makes one, is refused. Every other member of an Oracle-maintained package or type, and every function
+# of an Oracle-maintained schema, is refused. A `*` stands for any run of characters. The same list as Superset mode's
+# extension (its `reads.ORACLE_ALLOWED`).
+ORACLE_ALLOWED: dict[tuple[str, str], tuple[str, ...]] = {
+    ("SYS", "DBMS_LOB"): ("SUBSTR", "INSTR", "GETLENGTH", "COMPARE", "GETCHUNKSIZE", "ISTEMPORARY"),
+    ("SYS", "UTL_RAW"): ("CAST_TO_*", "CAST_FROM_*", "LENGTH", "SUBSTR", "CONCAT", "REVERSE", "COMPARE", "CONVERT",
+                         "TRANSLATE", "BIT_*"),
+    ("SYS", "UTL_ENCODE"): ("BASE64_ENCODE", "BASE64_DECODE"),
+    ("SYS", "UTL_I18N"): ("RAW_TO_CHAR", "STRING_TO_RAW", "*_REFERENCE"),
+    ("SYS", "DBMS_XMLGEN"): ("CONVERT",),
+    ("SYS", "DBMS_ASSERT"): ("ENQUOTE_*",),
+    ("SYS", "DBMS_CRYPTO"): ("HASH", "MAC"),
+    ("SYS", "DBMS_UTILITY"): ("GET_HASH_VALUE",),
+    ("SYS", "DBMS_RANDOM"): ("VALUE", "STRING"),
+}
+
+
+def oracle_member_allowed(owner: str, holder: str, member: str) -> bool:
+    """Whether `ORACLE_ALLOWED` names `member` of the package or type `holder` that `owner` owns, all as stored."""
+    return any(fnmatch.fnmatchcase(member, pattern) for pattern in ORACLE_ALLOWED.get((owner, holder), ()))
+
+
+def _walk(rows, login: str, owner: str, stored: str) -> tuple:
+    """Where the name `stored`, read in schema `owner` by a session whose user is `login`, ends, as Oracle resolves a
+    schema-level name: the schema's object or private synonym of it; each synonym followed to its target; and a name
+    the login's own schema holds nothing of (every object there is listed, so a name missing is missing) taken from
+    PUBLIC's synonym of it, as Oracle takes it. The same walk as Superset mode's extension (its `reads._walk`).
+
+    `("object", its owner, its name, its types, whether the chain went through PUBLIC)` where an object ends it;
+    `("nothing",)` where nothing answers the name at all, in `owner` or PUBLIC; `("link",)` where the chain cannot be
+    followed to its end: a hop over a database link, which is never resolved; a cycle; a synonym whose target nothing
+    answers; and a name in a schema other than the login's that the session's dictionary lists nothing for."""
+    at_owner, name, through_public, hopped, seen = owner, stored, None, False, set()
+    while (at_owner, name) not in seen:
+        seen.add((at_owner, name))
+        hop = rows(_HOP_SQL, owner=at_owner, name=name)
+        if hop:
+            target_owner, target, link = hop[0]
+            if link is not None:
+                return ("link",)
+            through_public = bool(through_public)
+            at_owner, name, hopped = target_owner or at_owner, target, True
+            continue
+        types = {r[0] for r in rows(_OBJECT_SQL, owner=at_owner, name=name)}
+        if types:
+            return ("object", at_owner, name, types, bool(through_public))
+        if at_owner == login:
+            through_public = True if through_public is None else through_public
+            at_owner = "PUBLIC"
+            continue
+        return ("nothing",) if at_owner == "PUBLIC" and not hopped else ("link",)
+    return ("link",)
+
+
+def _unqualified_reaches(rows, schema: str, login: str, stored: str, oracle_maintained) -> str | None:
+    """What an unqualified call of the name `stored` reaches from CURRENT_SCHEMA `schema` (`_walk`): `function` where it
+    ends at an object that is not data, outside Oracle's own schemas for a chain PUBLIC's synonym starts; None where it
+    ends at data, or at Oracle's own code through PUBLIC; `link` where it cannot be followed to its end."""
+    end = _walk(rows, login, schema, stored)
+    if end[0] != "object":
+        return "link"
+    _, at_owner, _, types, through_public = end
+    if types <= _DATA_TYPES:
+        return None
+    return None if through_public and at_owner in oracle_maintained() else "function"
+
+
+def _member_of(holder: tuple, member: str, oracle_maintained) -> str:
+    """What a call of `member` of the object `holder` (an `_walk` end) reaches: `placed` for a member of Oracle's own
+    package or type that `ORACLE_ALLOWED` names, `oracle` for any other member of Oracle's own, `function` for a member
+    of a user's, `link` for an object no member of which a call can name (a table, a function)."""
+    _, owner, name, types, _ = holder
+    if not types & _MEMBER_HOLDERS:
+        return "link"
+    if owner in oracle_maintained():
+        return "placed" if oracle_member_allowed(owner, name, member) else "oracle"
+    return "function"
+
+
+def qualified_reaches(rows, schema: str, login: str, parts: tuple[str, ...], oracle_maintained) -> str:
+    """What a call `parts[0].parts[1](...)` (or of three parts) reaches from a session whose current schema is
+    `schema` and whose user is `login`, every part as Oracle stores it, as Oracle reads a qualified call. The same
+    reading as Superset mode's extension (its `reads.qualified_reaches`).
+
+    Two parts: the qualifier first as a schema-level name (`_walk`), whose member the call is where it names a package
+    or an object type (`_member_of`); else, where nothing answers it, as a schema, the call being that schema's
+    function, type or operator. Three parts: a schema (a first part that names nothing else), its package or type, a
+    member. `function` where the call runs a user's code; `oracle` where it runs Oracle's own, other than what
+    `ORACLE_ALLOWED` names. `placed` where it runs none of that: an allowed member, data, or nothing at all in the
+    login's own schema. `link` where it cannot be placed: a chain over a database link or that cannot be followed to
+    its end, a qualifier naming anything else, a name in another schema the session's dictionary lists nothing for,
+    and a call of more parts."""
+    if len(parts) == 2:
+        qualifier, name = parts
+        holder = _walk(rows, login, schema, qualifier)
+        if holder[0] == "link":
+            return "link"
+        if holder[0] == "object":
+            return _member_of(holder, name, oracle_maintained)
+        end = _walk(rows, login, qualifier, name)
+        if end[0] == "link":
+            return "link"
+        if end[0] == "nothing" or end[3] <= _DATA_TYPES:
+            return "placed"
+        return "oracle" if end[1] in oracle_maintained() else "function"
+    if len(parts) == 3:
+        owner, holder_name, member = parts
+        if _walk(rows, login, schema, owner)[0] != "nothing":
+            return "link"
+        holder = _walk(rows, login, owner, holder_name)
+        if holder[0] == "link":
+            return "link"
+        if holder[0] == "nothing":
+            return "placed"
+        return _member_of(holder, member, oracle_maintained)
+    return "link"
+
 
 def _chunks(items, size: int):
     """`items` in slices of `size`: an Oracle IN list is capped at 1,000 (ORA-01795)."""

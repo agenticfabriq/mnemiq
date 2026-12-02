@@ -19,7 +19,7 @@ from mnemiq.sql.decide import decide
 from mnemiq.sql.functions import FunctionInventory, calls_are_confirmable, inventory_from
 from mnemiq.sql.verdict import Refusal, RefusalCode
 
-VISIBLE = {"CLAIM": {"id", "name"}}
+VISIBLE = {"CLAIM": {"ID", "NAME"}}  # as Oracle stores the unquoted names
 
 
 class _ByName:

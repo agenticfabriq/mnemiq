@@ -1,5 +1,5 @@
 """The extension's MCP tools: registration only. What each tool does is its function in `writes` (the seven that change
-Superset) or `reads` (the seven that only read).
+Superset) or `reads` (the eight that only read).
 
 Superset registers each under `extensions.agenticfabriq.mnemiq.<name>` (`superset/core/mcp/core_mcp_injection.py`,
 `create_tool_decorator`) and wraps it in `mcp_auth_hook`, which runs it as the caller its token names. Each is gated by
@@ -118,3 +118,12 @@ def tables_read(request: dict[str, Any]) -> dict[str, Any]:
                   "request: {database_id, service, schema}.")
 def session_binding(request: dict[str, Any]) -> dict[str, Any]:
     return reads.session_binding(request)
+
+
+@tool(name="catalogue_read", class_permission_name="Dataset", method_permission_name="read",
+      description="One kind of the Oracle data dictionary's catalogue of the schema the caller's session logs in as "
+                  "(its functions, what the names a statement calls reach through a synonym, what its qualified "
+                  "calls reach, or the virtual columns of the tables the caller may read), read by fixed statements, "
+                  "a page at a time. request: {database_id, schema, kind, names?, calls?, after?}.")
+def catalogue_read(request: dict[str, Any]) -> dict[str, Any]:
+    return reads.catalogue_read(request)

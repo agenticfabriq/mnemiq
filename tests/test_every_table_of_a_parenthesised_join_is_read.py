@@ -17,7 +17,7 @@ import pytest
 from mnemiq.sql.decide import decide
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.verdict import Approved, Refusal, RefusalCode
-from tests.stored_names import as_stored, keyed
+from tests.stored_names import as_stored, columns_stored, keyed, policy_columns_stored
 
 FULL = {"claim": {"id", "secret"}, "other": {"id", "note"}}
 ENGINES = ["duckdb", "postgres", "oracle"]
@@ -33,8 +33,10 @@ def _decide(sql, engine, variant, **policy):
         policy[variant] = {(claim, "secret")}
     if "row_filters" in policy:
         policy["row_filters"] = {claim: text for text in policy["row_filters"].values()}
-    return decide(as_stored(sql, engine, *FULL), keyed(visible, engine, *FULL), dialect=engine, target=engine,
-                  policy=AccessPolicy(**policy, policy_schema=keyed(FULL, engine, *FULL)))
+    # On Oracle every name as Oracle stores it unquoted, so the statement's lowercase names read them.
+    return decide(as_stored(sql, engine, *FULL), columns_stored(keyed(visible, engine, *FULL), engine), dialect=engine,
+                  target=engine, policy=policy_columns_stored(AccessPolicy(**policy, policy_schema=keyed(FULL, engine, *FULL)),
+                                                              engine, "id", "note", "secret"))
 
 
 @pytest.fixture
@@ -173,7 +175,7 @@ def test_a_row_filter_reaches_a_table_inside_a_parenthesised_join(con, engine):
     sql = "SELECT r.id FROM ((SELECT id FROM other) o JOIN claim r ON 1 = 1)"
     verdict = _decide(sql, engine, "none", row_filters={"claim": "id > 5"})
     assert isinstance(verdict, Approved), verdict
-    assert "id > 5" in verdict.target_sql
+    assert "id > 5" in verdict.target_sql.replace("ID", "id")
     if engine == "duckdb":
         assert con.execute(verdict.target_sql).fetchall() == [(9,)]
 

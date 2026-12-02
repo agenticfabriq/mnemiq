@@ -194,3 +194,18 @@ def test_a_bound_tables_computed_column_is_never_named_before_the_run():
                target="duckdb", values=index, repair_hints=True)
     assert gen.calls[1].endswith(" It does appear in logical.lane: if that column is the one meant, filter on it "
                                  "instead."), gen.calls[1]
+
+
+def test_on_oracle_a_computed_column_is_left_out_by_the_names_its_dictionary_stores():
+    """Oracle's dictionary reports a virtual column by its table's and its own stored names: the column of exactly
+    those names is left out, and one created quoted in lower case beside it is another column, kept."""
+    from mnemiq.sql.locatable import without_computed
+
+    class _Oracle(_Source):
+        dialect = "oracle"
+
+    snapshot = Snapshot(version="v1", source_id="src", created_at="2026-11-29T00:00:00Z",
+                        columns=[_col("T", "XSY"), _col("T", "xsy"), _col("T", "NOTE")])
+    pairs = [("T", "XSY"), ("T", "xsy"), ("T", "NOTE")]
+    assert without_computed(pairs, _Oracle([("T", "XSY", '"LEAKFN"("ID")')]), snapshot) == (("T", "xsy"), ("T", "NOTE"))
+    assert without_computed(pairs, _Source([("t", "xsy", "my_fn(note)")]), snapshot) == (("T", "NOTE"),)

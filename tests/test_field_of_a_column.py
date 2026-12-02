@@ -23,16 +23,17 @@ from mnemiq.sql.decide_write import decide_write
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.scope import fields_as_members
 from mnemiq.sql.verdict import Approved, ApprovedWrite, Refusal, RefusalCode
-from tests.stored_names import as_stored, keyed, policy_keyed
+from tests.stored_names import as_stored, columns_stored, keyed, policy_columns_stored, policy_keyed
 
 TABLES = ("claim", "other", "plain")
 
 
 def decide(sql, visible, *, dialect="duckdb", target="postgres", policy=None, **kwargs):
-    """`decide`, each table spelled as the target stores it unquoted (M223): on Oracle a grant
-    keys CLAIM, and a statement reads it as CLAIM."""
-    policy = policy_keyed(policy, target, *TABLES) if policy is not None else None
-    return _decide(as_stored(sql, target, *TABLES), keyed(visible, target, *TABLES),
+    """`decide`, each table and column spelled as the target stores it unquoted: on Oracle a grant
+    keys CLAIM and lists ID, and a statement reads them as CLAIM and ID."""
+    policy = (policy_columns_stored(policy_keyed(policy, target, *TABLES), target, "id")
+              if policy is not None else None)
+    return _decide(as_stored(sql, target, *TABLES), columns_stored(keyed(visible, target, *TABLES), target),
                    dialect=dialect, target=target, policy=policy, **kwargs)
 
 
@@ -76,16 +77,28 @@ def test_the_premise_duckdb_reads_each_as_a_field_of_secret(con):
 
 
 # Oracle reads a field only after a table alias (measured below), so there `secret.status` is
-# not one and is left as written.
+# not one and is left as written, and `claim.secret.status` names no source Oracle reads a field
+# through (`test_on_oracle_a_field_read_through_no_alias_is_refused_under_every_policy`).
 @pytest.mark.parametrize("engine, sql", [
     *(("duckdb", sql) for sql in FIELD_READS),
-    *(("oracle", sql) for sql in FIELD_READS if sql != "SELECT secret.status FROM claim"),
+    *(("oracle", sql) for sql in FIELD_READS
+      if sql not in ("SELECT secret.status FROM claim", "SELECT claim.secret.status FROM claim")),
 ])
 @pytest.mark.parametrize("visible, policy, code", WITHHELD, ids=["hidden", "denied", "masked"])
 def test_a_field_of_a_withheld_column_is_refused_as_that_column(sql, visible, policy, code, engine):
     verdict = decide(sql, visible, dialect=engine, target=engine, policy=policy)
     assert isinstance(verdict, Refusal) and verdict.code is code, verdict
     assert verdict.subject == "secret", verdict
+
+
+@pytest.mark.parametrize("visible, policy", [(HIDDEN, None), (GRANTED, DENIED), (GRANTED, MASKED), (GRANTED, None)],
+                         ids=["hidden", "denied", "masked", "granted"])
+def test_on_oracle_a_field_read_through_no_alias_is_refused_under_every_policy(visible, policy):
+    """Oracle reads an object column's field only through an alias (measured on Oracle Free 23: `t.p.x` with no alias
+    is ORA-00904, `o.p.x` through one reads the field), so `claim.secret.status` names no source it can read a field
+    through: refused whatever the grant, never read as the field."""
+    verdict = decide("SELECT claim.secret.status FROM claim", visible, dialect="oracle", target="oracle", policy=policy)
+    assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.UNKNOWN_COLUMN, verdict
 
 
 def test_a_masked_column_s_fields_are_refused_saying_so():
@@ -143,12 +156,12 @@ def test_a_field_through_a_qualifier_in_another_case_meets_the_deny(engine):
 @pytest.mark.parametrize("sql", ["SELECT secret.status FROM claim",
                                  "SELECT claim_seq.NEXTVAL FROM claim",
                                  "SELECT app.claim_seq.NEXTVAL FROM claim"])
-def test_on_oracle_a_reference_not_led_by_a_source_is_left_as_written(sql):
+def test_on_oracle_a_reference_not_led_by_a_source_is_left_as_written_and_refused(sql):
+    """Not read as a field of a column; and on Oracle a name qualified by no source of the query runs a function, a
+    package member or a sequence of that name, or is no column at all, so it is refused."""
     tree = sqlglot.parse_one(sql, read="oracle")
     fields_as_members(tree, "oracle")
     assert tree.find(exp.Dot) is None, tree
-    # Left as written, its qualifier names no source of the query, so the column is bound to none
-    # and refused (Oracle refuses the field reading, ORA-00904; a sequence is no column).
     verdict = decide(sql, HIDDEN, dialect="oracle", target="oracle")
     assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.UNKNOWN_COLUMN, verdict
 
