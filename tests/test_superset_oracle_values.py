@@ -145,15 +145,17 @@ def _wrapped(sql: str, ruled: set[str]) -> str:
 class RuledSuperset:
     """What `FakeSuperset` answers as a Superset whose database is Oracle's, where a row rule applies to the person on
     each table named in `ruled` (in Superset's spelling): the person's session bound, each dry run as Superset would
-    run the statement under those rules, every catalogue statement with no rows and every other with one count, the
-    extension's `tables_read` as mnemiq reads a statement, and `table_rules` answered by `rules`, which a test may
-    change, or replace with `answer`, a function of the names asked."""
+    run the statement under those rules, a statement asked afresh (`force_refresh`) with no rows and every other with
+    one count, the extension's `catalogue_read` with an empty catalogue (no function, synonym or virtual column), its
+    `tables_read` as mnemiq reads a statement, and `table_rules` answered by `rules`, which a test may change, or
+    replace with `answer`, a function of the names asked."""
 
     def __init__(self, fake: FakeSuperset, ruled: set[str]) -> None:
         self.ruled = set(ruled)
         self.answer = None
         fake.reply(BINDING, lambda request, authorization: {"bound": True})
         fake.reply("execute_sql", self._execute)
+        fake.reply(TOOL_PREFIX + "catalogue_read", lambda request, authorization: {"rows": [], "more": False})
         fake.reply(TOOL_PREFIX + "tables_read", lambda request, authorization: tables_read_as_mnemiq(request))
         fake.reply(TABLE_RULES, self._rules)
 

@@ -27,7 +27,7 @@ from mnemiq.superset.client import (
     SupersetUnavailable,
 )
 from mnemiq.superset.executor import SupersetCredentialMissing, SupersetReadOnly
-from mnemiq.superset.extension import ExtensionMissing, ExtensionOutdated
+from mnemiq.superset.extension import CatalogueRefused, ExtensionMissing, ExtensionOutdated
 from mnemiq.superset.grants import GRANTS_UNREADABLE, NOT_A_BUILDER, GrantsUnreadable, NotABuilder, SupersetMisconfigured
 from mnemiq.superset.payload import SupersetAccessRefused
 from mnemiq.superset.settings import SupersetSnapshotRefused
@@ -77,6 +77,8 @@ def superset_refusal(exc: BaseException) -> Refused | None:
         return Refused(403, ACCESS_REFUSED)
     if isinstance(exc, ConnectionNotBound):  # why the connection is not the snapshot's is in `.detail`, for the log
         return Refused(403, exc.message)
+    if isinstance(exc, CatalogueRefused):  # what the extension answered is in `.detail`, for the log
+        return Refused(503, str(exc))
     if isinstance(exc, SupersetRefusal):  # `SupersetDenied`, and any refusal not read above
         return Refused(403, DENIED)
     if isinstance(exc, SupersetMisconfigured):

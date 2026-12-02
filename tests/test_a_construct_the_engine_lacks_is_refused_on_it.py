@@ -13,7 +13,7 @@ from mnemiq.sql.decide import decide
 from mnemiq.sql.decide_write import decide_write
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.verdict import Approved, Refusal, RefusalCode
-from tests.stored_names import as_stored, keyed
+from tests.stored_names import as_stored, columns_stored, keyed
 
 FULL = {"claim": {"id", "secret", "parent"}, "other": {"id", "note", "secret"}, "sink": {"id", "note"}}
 TABLES = tuple(FULL)
@@ -21,8 +21,10 @@ NAMES = {"postgres": "PostgreSQL", "oracle": "Oracle", "duckdb": "DuckDB"}
 
 
 def _decide(sql, engine):
-    return decide(as_stored(sql, engine, *TABLES), keyed(FULL, engine, *TABLES), dialect=engine, target=engine,
-                  policy=AccessPolicy(policy_schema=keyed(FULL, engine, *TABLES)))
+    # On Oracle every name as Oracle stores it unquoted, so the statement's lowercase names read them.
+    schema = columns_stored(keyed(FULL, engine, *TABLES), engine)
+    return decide(as_stored(sql, engine, *TABLES), schema, dialect=engine, target=engine,
+                  policy=AccessPolicy(policy_schema=schema))
 
 
 LACKED = [

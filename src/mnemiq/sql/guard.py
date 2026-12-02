@@ -8,7 +8,7 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.tokens import TokenType
 
-from mnemiq.sql.identifiers import engine_name, resolve_identifier, resolve_name
+from mnemiq.sql.identifiers import engine_name, entry_name, resolve_identifier, resolve_name
 from mnemiq.sql.qualify import object_key
 from mnemiq.sql.reading import as_duckdb_reads, dotted_map_keys, unprintable
 from mnemiq.sql.verdict import Refusal, RefusalCode
@@ -1517,13 +1517,11 @@ def _a_group(node: exp.Expression) -> bool:
 
 
 def _entry_name(entry: exp.Expression, dialect: str | None) -> str | None:
-    """The name a FROM item is read by, as the engine resolves it (`identifiers`): its alias as
-    written, quoted or not, else a table's own name; None for an item with neither. On PostgreSQL
-    `"O"` and `o` are two names, on Oracle `"o"` and `O`, and on DuckDB each pair is one."""
-    alias = entry.args.get("alias")
-    if alias is not None and alias.this is not None:
-        return resolve_identifier(alias, dialect)
-    return resolve_identifier(entry.this, dialect) if isinstance(entry, exp.Table) else None
+    """The name a FROM item is read by, as the engine resolves it (`identifiers.entry_name`, the binder's reading
+    too): a pivoted item's PIVOT or UNPIVOT alias, else its alias as written, quoted or not, else a table's own
+    name; None for an item with neither. On PostgreSQL `"O"` and `o` are two names, on Oracle `"o"` and `O`, and
+    on DuckDB each pair is one."""
+    return entry_name(entry, dialect)
 
 
 def _named_once(entry: exp.Expression, entries: list[exp.Expression], dialect: str | None) -> bool:

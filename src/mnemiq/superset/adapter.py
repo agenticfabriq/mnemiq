@@ -13,7 +13,10 @@ source as it is now.
 
 The source's catalogue is read the same way, from Postgres's `pg_catalog` (`mnemiq.superset.pg_catalog`), each part of
 it once per adapter, and each statement with `force_refresh`, so Superset runs it afresh rather than answer from its
-result cache.
+result cache. On Oracle the function inventory and the virtual columns, the parts a request reads, are read through the
+extension's `catalogue_read` instead (`mnemiq.superset.oracle_catalogue`), the inventory for the names each statement
+calls, each part once per adapter, on Oracle's data dictionary as the person, and never through `execute_sql`, whose
+access check refuses the dictionary to a person granted datasets rather than the database.
 
 On Oracle a statement is sent only as Superset would run it (`mnemiq.superset.executed`): before anything reaches
 `execute_sql` the adapter asks the extension's `tables_read` which tables Superset's own access check reads in the
@@ -64,7 +67,9 @@ from mnemiq.superset.extension import (
     PRESENCE_PROBE,
     TOOL_PREFIX,
     ExtensionMissing,
+    CatalogueRefused,
     TablesRead,
+    catalogue_read,
     require_table_rules,
     require_tables_read,
     table_rules_apply,
@@ -77,7 +82,8 @@ from mnemiq.superset.payload import (
     read_execute_prefix,
     read_execute_response,
 )
-from mnemiq.superset.names import RefusedStatement, UnreadableStatement, for_superset
+from mnemiq.superset.names import RefusedStatement, UnreadableStatement, for_superset, stored_name
+from mnemiq.superset.oracle_catalogue import OracleCatalogue
 from mnemiq.superset.pg_catalog import PostgresCatalogue
 from mnemiq.superset.settings import superset_dialect
 
@@ -141,7 +147,9 @@ class SupersetSqlAdapter:
     Each catalogue method reads its part of the catalogue from the database on the first call, never from Superset's
     result cache, and answers every later call with a copy of what it read: `decide` reads the function inventory on
     every decision, and one adapter serves one request, so the inventory is read live once per request. A read that
-    raises is not remembered, and the next call asks again."""
+    raises is not remembered, and the next call asks again. On Oracle the function inventory, asked for the names a
+    statement calls (`resolve_called_functions`), and the virtual columns are read through the extension's
+    `catalogue_read` (`OracleCatalogue`), and no table catalogue is read."""
 
     def __init__(self, client: SupersetMcp, *, database_id: int, schema: str, dialect: str | None = None,
                  timeout_s: float = 30.0, refresh_every_statement: bool = False, held: bool = False) -> None:
@@ -183,6 +191,20 @@ class SupersetSqlAdapter:
         to try again. A refusal of the caller outranks the others, since signing in again is the one thing the person
         can do that might help. One adapter serves one request, so what it remembers is never another person's."""
         return self._terminal_refusal
+
+    @property
+    def resolves_qualified_calls(self) -> bool:
+        """Whether the per-name answer (`resolve_called_functions`) also answers for calls carrying a qualifier,
+        placing each at a user's code, at none, or at nowhere it can follow: on Oracle (`OracleCatalogue`); never asked
+        elsewhere."""
+        return self.dialect == "oracle"
+
+    @property
+    def binder_prefers_builtins(self) -> bool:
+        """Whether the database resolves a builtin before a schema function of the same name, so no call can reach a
+        user function under a builtin's name: Oracle's does, as direct mode measured (`OracleAdapter`); on PostgreSQL
+        False, the conservative answer the function inventory takes where an adapter says nothing."""
+        return self.dialect == "oracle"
 
     @property
     def unaggregatable_types(self) -> frozenset[str]:
@@ -342,12 +364,50 @@ class SupersetSqlAdapter:
     def reachable_user_functions(self) -> list[str]:
         return list(self._reachable_user_functions)
 
+    def unresolvable_aliases(self) -> list[str]:
+        """None on PostgreSQL, where nothing is read for it: a name there is a function or it is not. On Oracle the
+        whole inventory is not read, and this raises (`OracleCatalogue`): the names a statement calls are asked by
+        name instead (`resolve_called_functions`)."""
+        return list(self._unresolvable_aliases) if self.dialect == "oracle" else []
+
+    def resolve_called_functions(self, names) -> tuple[list[str], list[str]]:
+        """On Oracle, (defined, unresolvable) among `names`, Oracle's own code mnemiq does not allow among the defined
+        as `oracle_code` (`CalledFunctions`), the names a statement calls, as the extension's
+        `catalogue_read` reads them for these names alone (`OracleCatalogue.resolve_called_functions`): what the
+        function inventory asks of an adapter whose binder takes a builtin first (`binder_prefers_builtins`), on every
+        decision, instead of the whole inventory. Never asked on PostgreSQL, where it raises."""
+        if self.dialect != "oracle":
+            raise SupersetQueryFailed("the functions a statement calls are asked by name only on Oracle")
+        return self._catalogue.resolve_called_functions(names)
+
     def virtual_columns(self) -> list[tuple[str, str, str]]:
         return list(self._virtual_columns)
 
     @cached_property
-    def _catalogue(self) -> PostgresCatalogue:
+    def _catalogue(self) -> PostgresCatalogue | OracleCatalogue:
+        """The catalogue by the adapter's dialect: on Oracle the function inventory and the virtual columns, read
+        through the extension's `catalogue_read` (`_catalogue_page`); else Postgres's, through `execute_sql`."""
+        if self.dialect == "oracle":
+            return OracleCatalogue(self._catalogue_page)
         return PostgresCatalogue(self._catalogue_rows, self._schema)
+
+    def _catalogue_page(self, kind: str, after: tuple[str, ...] | None,
+                        asked: list | None) -> tuple[list[tuple[str, ...]], bool]:
+        """One page of `kind` of the Oracle schema's catalogue (for the synonyms, of the names `asked`; for the
+        qualified calls, of the calls `asked`), as the extension's
+        `catalogue_read` reads it as the person whose token the client carries, through the adapter's client, so not
+        before a held adapter is bound: the schema as Oracle stores it (`stored_name`), as the snapshot's job records
+        it. What no retry changes ends the request (`terminal_refusal`), as `_tables_read` keeps it: an extension
+        without the tool, or none, a refusal of the caller, a session the tool finds not logged in as the schema, and an
+        answer of the tool's that stays the same (`CatalogueRefused`)."""
+        try:
+            return catalogue_read(self.client, database_id=self._database_id,
+                                  schema=stored_name(self._schema, dialect=self.dialect), kind=kind, after=after,
+                                  names=asked if kind != "qualified" else None,
+                                  calls=asked if kind == "qualified" else None)
+        except (*TERMINAL_REFUSALS, ExtensionMissing, ConnectionNotBound, CatalogueRefused) as exc:
+            self._remember(exc)
+            raise
 
     def _catalogue_rows(self, sql: str) -> list[tuple]:
         """A catalogue statement's rows as the database has them now. Superset answers a statement it has run before
@@ -391,6 +451,10 @@ class SupersetSqlAdapter:
     @cached_property
     def _virtual_columns(self) -> tuple[tuple[str, str, str], ...]:
         return tuple(self._catalogue.virtual_columns())
+
+    @cached_property
+    def _unresolvable_aliases(self) -> tuple[str, ...]:
+        return tuple(self._catalogue.unresolvable_aliases())
 
     def _result(self, sql: str, timeout_s: float | None, *, force_refresh: bool = False) -> pa.Table:
         """The table `sql` returns, read from `execute_sql`'s payload; a result too large to send raises `ResultCut`."""

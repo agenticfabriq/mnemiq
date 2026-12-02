@@ -13,6 +13,12 @@ A build needs more than an extension: it needs one that makes every object a bui
 (`ExtensionOutdated`), and `require_table_rules` and
 `require_tables_read` ask for the extension's `table_rules` and `tables_read`, which every statement Superset mode
 sends on Oracle needs.
+
+On Oracle the catalogue the guards read live on every request, the functions a schema defines, what the names a
+statement calls reach through a synonym, and its virtual columns, is read through the extension's `catalogue_read`
+(`catalogue_read` here), never through `execute_sql`: Superset's access check refuses Oracle's data dictionary views to a person granted
+datasets rather than the database, since no dataset of theirs names them, and the tool runs fixed statements on the
+connection `execute_sql` opens for the person, taking no statement from the caller.
 """
 
 from __future__ import annotations
@@ -22,13 +28,15 @@ from collections.abc import Callable, Sequence
 from enum import Enum
 from typing import NamedTuple
 
-from mnemiq.superset.client import SupersetToolError, SupersetUnavailable
+from mnemiq.superset.binding import ConnectionNotBound
+from mnemiq.superset.client import SupersetDenied, SupersetRefusal, SupersetToolError, SupersetUnavailable
 from mnemiq.superset.settings import superset_dialect
 
-__all__ = ["DATASET_METRICS_BATCH", "EXTENSION_TOOLS", "PRESENCE_PROBE", "ExtensionMissing", "ExtensionOutdated",
-           "SessionAnswer", "TABLE_RULES_BATCH", "TABLES_READ_ANSWER_BYTES", "TOOL_PREFIX", "call_tool", "dashboard_editorship", "dataset_metrics", "require_build_tools",
-           "require_extension", "require_table_rules", "require_tables_read", "row_rule_applies",
-           "session_binding", "table_rules_apply", "tables_read", "TablesRead"]
+__all__ = ["CATALOGUE_KINDS", "CatalogueUnread", "DATASET_METRICS_BATCH", "EXTENSION_TOOLS", "PRESENCE_PROBE",
+           "ExtensionMissing", "ExtensionOutdated", "SessionAnswer", "TABLE_RULES_BATCH", "TABLES_READ_ANSWER_BYTES",
+           "TOOL_PREFIX", "call_tool", "catalogue_read", "dashboard_editorship", "dataset_metrics",
+           "require_build_tools", "require_extension", "require_table_rules", "require_tables_read",
+           "row_rule_applies", "session_binding", "table_rules_apply", "tables_read", "TablesRead"]
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +45,7 @@ TOOL_PREFIX = "extensions.agenticfabriq.mnemiq."
 # The base name of every tool the extension offers; the single source the client and the test fake build names from.
 EXTENSION_TOOLS = ("create_dashboard", "create_dataset", "create_chart", "patch_chart", "add_saved_metric",
                    "delete_dataset", "set_layout", "dataset_metrics", "editors_of", "get_layout", "row_rules",
-                   "table_rules", "tables_read", "session_binding")
+                   "table_rules", "tables_read", "session_binding", "catalogue_read")
 
 # The most dataset ids one `dataset_metrics` call takes: the extension refuses a request naming more
 # (`reads.MAX_DATASETS` in the extension).
@@ -48,6 +56,18 @@ TABLE_RULES_BATCH = 50
 # The most bytes of JSON text `tables_read` answers in; a larger answer is answered `{"too_large": true}`
 # (`reads.MAX_ANSWER_BYTES` in the extension).
 TABLES_READ_ANSWER_BYTES = 40_000
+# The kinds of catalogue the extension's `catalogue_read` reads, each with the width of its rows (`reads.CATALOGUE_KINDS`
+# in the extension): a schema's functions (a name), what a name asked reaches through a synonym (the name, and
+# `function`, or `link` for one a call naming it is refused for), what a qualified call asked reaches (its two or three
+# parts as Oracle stores them, a third left empty for a call of two, and `function`, `oracle`, `link` or `placed`), and
+# its virtual columns (a table and a column, each as Oracle stores it, and its expression).
+CATALOGUE_KINDS = {"functions": 1, "synonyms": 2, "qualified": 4, "stored_virtual_columns": 3}
+# What a synonym row says it reaches, and what a qualified call's does: `oracle` Oracle's own code that mnemiq does not
+# allow, `placed` no code a call is refused for.
+_REACHES = frozenset({"function", "link"})
+_QUALIFIED_REACHES = frozenset({"function", "oracle", "link", "placed"})
+# The most names one `catalogue_read` of the synonyms takes (`reads.MAX_CALLED_NAMES` in the extension).
+MAX_CALLED_NAMES = 100
 
 # The probe, which the installed extension answers with an empty list and never fails on, without touching Superset.
 PRESENCE_PROBE = ("dataset_metrics", {"dataset_ids": []})
@@ -104,9 +124,10 @@ def require_extension(client) -> None:
 
 # The extension's tools a build calls, probed before it is planned (`require_build_tools`): its creates (probed by
 # `create_dataset`) and the plan check's `table_rules`, on either dialect; on Oracle also `tables_read`, which every
-# statement sent there is held to, and `session_binding`, which every request asks first.
+# statement sent there is held to, `session_binding`, which every request asks first, and `catalogue_read`, which the
+# guards read the functions and virtual columns through for every statement a build decides.
 _BUILD_TOOLS = (_BUILD_PROBE, "table_rules")
-_ORACLE_BUILD_TOOLS = ("tables_read", "session_binding")
+_ORACLE_BUILD_TOOLS = ("tables_read", "session_binding", "catalogue_read")
 
 
 def require_build_tools(client, *, dialect: str | None = None) -> None:
@@ -350,3 +371,116 @@ def session_binding(client, *, database_id: int, service: str, schema: str) -> S
             return kind
     logger.warning("the extension's session_binding answered %s", str(answer)[:200])
     return None
+
+
+class CatalogueRefused(SupersetRefusal):
+    """An answer of the extension's `catalogue_read` that no retry changes: the database is not an Oracle database in
+    Superset, a row of the catalogue is larger than one answer holds, or an answer this mnemiq cannot read. Read as a
+    refusal, so the decider reads the source as one it could not ask, never a statement to rewrite, and the request
+    ends as it (`SupersetSqlAdapter.terminal_refusal`). The message is mnemiq's sentence; what the tool answered is in
+    `.detail`, for the log."""
+
+
+# mnemiq's sentence for each answer of `catalogue_read` that no retry changes.
+_CATALOGUE_NOT_ORACLE = ("Superset is not set up as mnemiq needs: the database MNEMIQ_SUPERSET_DATABASE_ID names is not "
+                         "an Oracle database in Superset, so the functions its statements may call cannot be read")
+_CATALOGUE_TOO_LARGE = ("an entry of the Oracle schema's catalogue is larger than one answer of Superset's mnemiq "
+                        "extension holds, so the functions its statements may call cannot be read")
+_CATALOGUE_UNREADABLE = ("Superset's mnemiq extension gave an answer this mnemiq cannot read about the Oracle schema's "
+                         "catalogue: an operator checks that the extension and mnemiq are the same release")
+
+
+class CatalogueUnread(SupersetUnavailable):
+    """The extension could not read the catalogue asked (`{"unread": true}`), or its `catalogue_read` failed for its own
+    reason: Superset not answering, read as such, so the request is refused and the next one asks again. What failed is
+    in the extension's log; `.detail` holds what Superset said, where it said anything."""
+
+
+# A row of the catalogue as `catalogue_read` answers it: its values, each a text, as wide as its kind's rows.
+CatalogueRow = tuple[str, ...]
+
+
+def catalogue_read(client, *, database_id: int, schema: str, kind: str, after: CatalogueRow | None = None,
+                   names: Sequence[str] | None = None,
+                   calls: Sequence[Sequence[str]] | None = None) -> tuple[list[CatalogueRow], bool]:
+    """One page of the catalogue the extension's `catalogue_read` reads of `schema` (as Oracle stores it) on the
+    database, as the client's caller, of one of `CATALOGUE_KINDS`: its rows, after the row `after` where it is given,
+    and whether rows are left after them. The request names the database, the schema, the kind, the row a page
+    continues after, for the synonyms the names asked about, and for the qualified calls their two or three parts as
+    Oracle stores them (at most `MAX_CALLED_NAMES` of either); never a statement.
+
+    Read strictly: the answer must be exactly `{"rows": [...], "more": <a boolean>}`, each row a list of texts as wide
+    as the kind's rows, the rows strictly in order and after `after`, and at least one where more are left; a
+    synonym's row names one of the names asked and says it reaches a function or a link, and a qualified call's names
+    one of the calls asked and says it reaches a function, Oracle's own code mnemiq does not allow (`oracle`), a link or
+    no code a call is refused for (`placed`). `{"unread": true}` raises
+    `CatalogueUnread`. Every other answer stays the same for any later call, and raises as the refusal it is: a
+    session that does not log in as the schema is the person not bound (`ConnectionNotBound`), a database Superset
+    does not show them `SupersetDenied`, and one that is not Oracle, a row too large to send, or an answer mnemiq cannot
+    read `CatalogueRefused`. A masked failure of the call is settled as `session_binding` settles one: an extension
+    without the tool raises `ExtensionOutdated` (needed by Superset mode on Oracle) and a Superset without the extension
+    `ExtensionMissing`; the tool that is there and failed for its own reason, and any other tool error, raise
+    `CatalogueUnread`. Superset not answering (`SupersetUnavailable`) and a refusal of the caller are raised, as the
+    client raises them. So a catalogue that could not be read is never answered as an empty one."""
+    tool = TOOL_PREFIX + "catalogue_read"
+    request: dict = {"database_id": database_id, "schema": schema, "kind": kind}
+    if after is not None:
+        request["after"] = list(after)
+    if names is not None:
+        request["names"] = list(names)
+    if calls is not None:
+        request["calls"] = [list(call) for call in calls]
+    try:
+        answer = client.call(tool, request)
+    except SupersetToolError as failure:
+        logger.warning("the extension's catalogue_read failed: %s %s", failure, failure.detail)
+        if _is_not_offered(tool, failure):
+            _require_tool(client, "catalogue_read", needed_by="Superset mode on Oracle")
+        raise CatalogueUnread(f"Superset's mnemiq extension could not read the {kind} of the schema",
+                              detail=failure.detail) from failure
+    if answer == {"unread": True} and answer["unread"] is True:
+        raise CatalogueUnread(f"Superset's mnemiq extension could not read the {kind} of the schema")
+    page = _catalogue_page(answer, kind, after, names, calls)
+    if page is not None:
+        return page
+    logger.warning("the extension's catalogue_read answered %s", str(answer)[:200])
+    detail = str(answer)[:200]
+    if answer == {"refused": "schema"}:
+        raise ConnectionNotBound(f"Superset's session for this person on database {database_id} does not log in as "
+                                 f"{schema!r}, as the extension's catalogue_read found")
+    if answer == {"not_found": "database"}:
+        raise SupersetDenied("Superset did not show this person the database Superset mode answers from",
+                             detail=f"database {database_id} not found for this person")
+    if answer == {"refused": "backend"}:
+        raise CatalogueRefused(_CATALOGUE_NOT_ORACLE, detail=detail)
+    if answer == {"too_large": True} and answer["too_large"] is True:
+        raise CatalogueRefused(_CATALOGUE_TOO_LARGE, detail=detail)
+    raise CatalogueRefused(_CATALOGUE_UNREADABLE, detail=detail)
+
+
+def _catalogue_page(answer, kind: str, after: CatalogueRow | None, names: Sequence[str] | None,
+                    calls: Sequence[Sequence[str]] | None = None) -> tuple[list[CatalogueRow], bool] | None:
+    """`answer` as one page of `catalogue_read`'s rows of `kind` after `after`, read as `catalogue_read` reads it, or
+    None for anything else: a synonym's row names one of `names` and says it reaches a function or a link, and nothing
+    else."""
+    width = CATALOGUE_KINDS[kind]
+    if not isinstance(answer, dict) or set(answer) != {"rows", "more"} or not isinstance(answer["more"], bool) \
+            or not isinstance(answer["rows"], list):
+        return None
+    rows: list[CatalogueRow] = []
+    for row in answer["rows"]:
+        if not isinstance(row, list) or len(row) != width or not all(isinstance(value, str) for value in row):
+            return None
+        rows.append(tuple(row))
+    if any(later <= earlier for earlier, later in zip(rows, rows[1:])):
+        return None
+    if rows and after is not None and rows[0] <= tuple(after):
+        return None
+    if answer["more"] and not rows:
+        return None
+    if kind == "synonyms" and any(reaches not in _REACHES or name not in set(names or ()) for name, reaches in rows):
+        return None
+    asked_calls = {(*call, *[""] * (3 - len(call))) for call in map(tuple, calls or ())}
+    if kind == "qualified" and any(row[3] not in _QUALIFIED_REACHES or row[:3] not in asked_calls for row in rows):
+        return None
+    return rows, answer["more"]

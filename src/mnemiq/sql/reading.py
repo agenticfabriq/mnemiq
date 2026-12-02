@@ -554,3 +554,23 @@ def _types_as_written(tree: exp.Expression, read: str) -> exp.Expression:
             return again
         node.replace(again)
     return tree
+
+
+def _unset(value) -> bool:
+    return value is None or value is False or value == [] or value == ""
+
+
+def same_tree(a, b) -> bool:
+    """Whether two trees are the same node for node: the same class at every node, the same arguments set, and every
+    leaf equal exactly, a name's case and quoting and a literal's kind included. An argument left unset and one set to
+    nothing (None, False, an empty list or text) are the same; comments and positions are not compared."""
+    if type(a) is not type(b):
+        return _unset(a) and _unset(b)
+    if isinstance(a, exp.Expression):
+        keys = {key for key, value in a.args.items() if not _unset(value)}
+        if keys != {key for key, value in b.args.items() if not _unset(value)}:
+            return False
+        return all(same_tree(a.args[key], b.args[key]) for key in keys)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(same_tree(x, y) for x, y in zip(a, b))
+    return a == b

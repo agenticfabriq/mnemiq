@@ -26,6 +26,7 @@ from mnemiq.sql.decide import decide
 from mnemiq.sql.decide_write import decide_write
 from mnemiq.sql.policy import build_access_policy
 from mnemiq.sql.verdict import Approved, Refusal, RefusalCode
+from tests.stored_names import as_stored, columns_stored
 
 _FILTER = "region = 'west'"
 
@@ -105,10 +106,11 @@ def test_on_a_federated_snapshot_the_catalog_is_part_of_the_name(key, refused):
 
 
 class _Values:
-    """A value index holding `claim.region` = west and east, unfiltered as the real one is."""
+    """A value index holding `claim.region` = west and east, unfiltered as the real one is, under either engine's
+    spelling of the column (REGION as Oracle stores it)."""
 
     def has(self, object_id, column):
-        return (object_id, column) == ("CLAIM", "region")
+        return object_id == "CLAIM" and column in ("region", "REGION")
 
     def contains(self, object_id, column, literal):
         return literal in {"west", "east"}
@@ -125,7 +127,9 @@ def test_no_refusal_lists_a_value_while_a_key_is_unknown(target):
     `claim` key withholds. The control is the same query under the correct key."""
     def read(key):
         grants = GrantSet(frozenset({"CLAIM"}), row_filters={key: _FILTER})
-        return decide("SELECT id FROM CLAIM WHERE region = 'nope'", _VISIBLE,
+        # The columns as the target stores them unquoted, in the grant and in the statement.
+        return decide(as_stored("SELECT id FROM CLAIM WHERE region = 'nope'", target, "id", "region"),
+                      columns_stored(_VISIBLE, target),
                       policy=build_access_policy(_snapshot(), grants), target=target,
                       values=_Values())
 

@@ -57,7 +57,7 @@ class _OracleSource:
 
 def test_the_decider_records_trunc_as_it_records_round():
     def unresolved(sql):
-        verdict = decide(sql, {"CLAIM": {"id", "created", "amount"}}, adapter=_OracleSource(),
+        verdict = decide(sql, {"CLAIM": {"ID", "CREATED", "AMOUNT"}}, adapter=_OracleSource(),
                          dialect="oracle", target="oracle")
         return verdict.lineage.unresolved
 
@@ -109,10 +109,12 @@ def test_a_qualified_trunc_is_not_the_builtin():
                                    FunctionInventory.of(())).unresolved
 
 
-def test_a_quoted_trunc_is_left_to_the_question_put_to_the_source():
-    """sqlglot drops the quotes from a builtin-named call in Oracle, so `"trunc"(d)` reaches lineage
-    as `trunc` and `_PURE` cannot tell it apart. The decider still asks the source about it, and a
-    source defining `trunc` under any case refuses the statement before lineage is recorded."""
-    verdict = decide('SELECT "trunc"(created) AS d FROM CLAIM', {"CLAIM": {"id", "created"}},
-                     adapter=_OracleSource(defined={"trunc"}), dialect="oracle", target="oracle")
-    assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.UNMODELLED_CALL, verdict
+def test_a_quoted_trunc_is_refused_before_lineage_is_recorded():
+    """sqlglot writes a quoted builtin-named call for Oracle without its quotes, so `"trunc"(d)` would be sent as
+    `TRUNC(d)`, which Oracle reads as another name than the one written: refused as such, before lineage is
+    recorded, whatever the source defines."""
+    for defined in ({"trunc"}, set()):
+        verdict = decide('SELECT "trunc"(created) AS d FROM CLAIM', {"CLAIM": {"ID", "CREATED"}},
+                         adapter=_OracleSource(defined=defined), dialect="oracle", target="oracle")
+        assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.UNPRINTABLE_FOR_TARGET, verdict
+        assert verdict.subject == "trunc", verdict

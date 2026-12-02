@@ -20,7 +20,7 @@ from mnemiq.sql.decide import decide
 from mnemiq.sql.decide_write import decide_write
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.verdict import Refusal, RefusalCode
-from tests.stored_names import as_stored, keyed
+from tests.stored_names import as_stored, columns_stored, keyed, policy_columns_stored
 
 SCHEMA = {"claim": {"amount"}, "scratch": {"amount"}}
 FILTERED = AccessPolicy(row_filters={"claim": "amount > 10"}, policy_schema=SCHEMA)
@@ -46,8 +46,9 @@ def test_the_engines_the_rule_holds_for_are_decided_as_before(target):
     """Decided, not only spared POLICY_TARGET_UNSUPPORTED: spelled as the engine stores the tables (M223),
     since on oracle a lowercase claim names another table, and the UNKNOWN_TABLE that came back passed a
     check for any code but that one (Codex, reviewing M285)."""
-    schema = keyed(SCHEMA, target, "claim", "scratch")
-    policy = AccessPolicy(row_filters=keyed({"claim": "amount > 10"}, target, "claim"), policy_schema=schema)
+    schema = columns_stored(keyed(SCHEMA, target, "claim", "scratch"), target)  # and columns, as Oracle reads them
+    policy = policy_columns_stored(AccessPolicy(row_filters=keyed({"claim": "amount > 10"}, target, "claim"),
+                                                policy_schema=schema), target, "amount")
     verdict = decide(as_stored(FORWARD, target, "claim"), schema, dialect=target, target=target, policy=policy)
     assert not isinstance(verdict, Refusal), verdict
 
@@ -87,9 +88,9 @@ M150_CONTROL = "WITH foo AS (SELECT amount FROM m150_claim) SELECT amount FROM f
 
 
 def _decide_on_oracle(sql: str):
-    schema = keyed({"m150_claim": {"amount"}}, "oracle", "m150_claim")
-    policy = AccessPolicy(row_filters=keyed({"m150_claim": "amount > 10"}, "oracle", "m150_claim"),
-                          policy_schema=schema)
+    schema = columns_stored(keyed({"m150_claim": {"amount"}}, "oracle", "m150_claim"), "oracle")
+    policy = policy_columns_stored(AccessPolicy(row_filters=keyed({"m150_claim": "amount > 10"}, "oracle", "m150_claim"),
+                                                policy_schema=schema), "oracle", "amount")
     return decide(as_stored(sql, "oracle", "m150_claim"), schema, dialect="oracle", target="oracle", policy=policy)
 
 
@@ -99,7 +100,7 @@ def test_both_oracle_shapes_and_the_control_reach_oracle_under_the_row_filter():
     for sql in (*M150_CASES.values(), M150_CONTROL):
         verdict = _decide_on_oracle(sql)
         assert not isinstance(verdict, Refusal), (sql, verdict)
-        assert "amount > 10" in verdict.target_sql, "the row filter applied"
+        assert "AMOUNT > 10" in verdict.target_sql, "the row filter applied"
 
 
 ORACLE_DSN = os.environ.get("MNEMIQ_ORACLE_TEST_DSN")

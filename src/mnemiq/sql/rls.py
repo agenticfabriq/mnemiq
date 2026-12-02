@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import json
 import logging
@@ -11,7 +12,9 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.tokens import TokenType
 
+from mnemiq.sql.authz_guard import OCCURRENCE, POLICYS, oracle_bound
 from mnemiq.sql.deadline import paused
+from mnemiq.sql.identifiers import reference_name, resolve_exactly
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.qualify import expand_tables, names_one_object, object_key
 from mnemiq.sql.reading import as_duckdb_reads, dotted_map_keys, is_lambda_parameter, map_struct
@@ -2713,13 +2716,16 @@ def _spelled_table(table: str, engine: str | None) -> exp.Table:
 
 def _derived_table(
     table: str, alias: str | exp.Identifier, cols: set[str], masked_cols: set[str], filt: exp.Expression | None,
-    fence: bool = False, engine: str | None = None,
+    fence: bool = False, engine: str | None = None, rows_only: str = "",
 ) -> exp.Subquery:
-    """(SELECT <cols, masked->NULL AS c> FROM table [WHERE filt [AND ROWNUM > 0]]) AS alias.
+    """(SELECT <cols, masked->NULL AS c> FROM table [WHERE filt [AND ROWNUM > 0]]) AS alias; on Oracle, with no column
+    to project, a constant named `rows_only`, for a table read for its rows alone none of whose columns may be read.
 
     `fence` only where there is a filter: a mask removes no row, and a merged mask still reads
     NULL, so only a filter has rows for the outer predicates to reach first (`_FENCED`)."""
     projections: list[exp.Expression] = []
+    if not cols and (engine or "").lower() == "oracle":
+        projections.append(exp.alias_(exp.Literal.number(1), rows_only or ROWS_ONLY))
     # Folded on both sides: `cols` carries the snapshot's column spelling and `masked_cols` the
     # policy's, and a mask that matches the table but not the column name nulls nothing.
     folded_masked = {m.lower() for m in masked_cols}
@@ -2734,6 +2740,72 @@ def _derived_table(
         if fence:
             inner = inner.where(exp.GT(this=exp.column("ROWNUM"), expression=exp.Literal.number(0)))
     return exp.Subquery(this=inner, alias=exp.TableAlias(this=_spelled_name(alias, engine)))
+
+
+# The name of the constant the policy's derived table projects for a table it may project no column of, where the
+# statement uses no name of it (`_rows_only`).
+ROWS_ONLY = "MNEMIQ_ROW"
+
+
+def _rows_only(ast: exp.Expression) -> str:
+    """`ROWS_ONLY`, or `ROWS_ONLY_<n>` for the least n, so that no name the statement writes is it, as written or as
+    Oracle folds it."""
+    taken = {name for identifier in ast.find_all(exp.Identifier)
+             for name in (identifier.name, resolve_exactly(identifier.name, quoted=bool(identifier.args.get("quoted")),
+                                                           dialect="oracle"))}
+    name, n = ROWS_ONLY, 0
+    while name in taken:
+        n += 1
+        name = f"{ROWS_ONLY}_{n}"
+    return name
+
+
+def _projected_on_oracle(ast: exp.Expression, bound: dict, visible: dict[str, set[str]], policy: AccessPolicy,
+                         computed: frozenset) -> Callable[[str], set[str]]:
+    """What the policy's derived table over a table projects on Oracle: the columns the statement reads of it, each name
+    by the column Oracle binds it to (`oracle_bound`), and each USING key; every column, where a star or a NATURAL
+    join reads the table; and of them never one the policy denies or the source computes on read (`computed`, the
+    names Oracle stores). A table read for its rows alone projects one column of its own the policy lets it, unmasked
+    where one is: no name of the statement binds to the table, so none can bind to the column instead of what it
+    reads; and none, where there is no such column."""
+    read: dict[str, set[str]] = {}
+    for binding in bound.values():
+        if binding.kind == "column":
+            read.setdefault(binding.table, set()).add(binding.column)
+    whole: set[str] = set()
+
+    def direct(select: exp.Expression | None) -> list[str]:
+        if not isinstance(select, exp.Select):
+            return []
+        sources = [select.args["from_"].this] if select.args.get("from_") is not None else []
+        sources += [join.this for join in select.args.get("joins") or ()]
+        return [object_key(source) for source in sources if isinstance(source, exp.Table)]
+
+    for select in ast.find_all(exp.Select):
+        if any(isinstance(projection, exp.Star) or (isinstance(projection, exp.Column)
+                                                    and isinstance(projection.this, exp.Star))
+               for projection in select.expressions):
+            whole.update(direct(select))
+    for join in ast.find_all(exp.Join):
+        keys = [reference_name(key, "oracle") for key in join.args.get("using") or () if hasattr(key, "name")]
+        natural = (join.args.get("method") or "").upper() == "NATURAL"
+        for table in direct(join.find_ancestor(exp.Select)):
+            if natural:
+                whole.add(table)
+            read.setdefault(table, set()).update(key for key in keys if key in visible.get(table, ()))
+
+    def projected(table: str) -> set[str]:
+        allowed = {column for column in visible[table]
+                   if not policy.denies(table, column) and (table, column) not in computed}
+        if table in whole:
+            return allowed
+        chosen = read.get(table, set()) & allowed
+        if not chosen and allowed:
+            unmasked = sorted(column for column in allowed if not policy.masks(table, column))
+            chosen = {(unmasked or sorted(allowed))[0]}
+        return chosen
+
+    return projected
 
 
 @dataclass(frozen=True)
@@ -2882,10 +2954,16 @@ def apply_row_and_mask(
     exclude: exp.Expression | None = None,
     executes_as: str | None = None,
     live: dict | None = None,
+    computed: frozenset = frozenset(),
 ) -> tuple[exp.Expression | Refusal, list[Narrowing]]:
     """Wrap each base table that has a row filter or a referenced masked column in a derived
     table that applies the filter and NULLs masked columns AT THE SOURCE. Returns the rewritten
     AST, or a Refusal for a policy-invalid filter.
+
+    On Oracle a name is placed on the column Oracle binds it to (`oracle_bound`), and the derived
+    table of a SELECT projects only what the statement reads of the table, never a column the policy
+    denies or one the source computes on read (`computed`, as Oracle stores their names;
+    `_projected_on_oracle`).
 
     `exclude` skips ONE node, by identity. It exists for the target of an UPDATE/DELETE, which is
     the single position where a derived table is not SQL -- there is nothing to mutate through
@@ -2932,17 +3010,31 @@ def apply_row_and_mask(
     # out, where which source the engine reads depends on what each position of a FROM can see,
     # keeps every table masking that name masked, so a binding of that walk that differs from the
     # engine's never leaves the table the engine reads unmasked.
+    #
+    # Each name by the column it reads (`identifiers.reference_name`): on Oracle the stored name
+    # Oracle looks it up by, so a spelling Oracle folds onto a masked column's name masks it; and a
+    # name Oracle binds to a base table's column (`oracle_bound`) masks that table too.
+    engine = executes_as or dialect
+    oracle = (engine or "").lower() == "oracle"
+    schema = known_columns(visible, policy)
     own: set[int] = set()
-    owners = column_tables(ast, executes_as or dialect, known_columns(visible, policy), bound_here=own)
+    owners = column_tables(ast, engine, schema, bound_here=own)
+    bound = oracle_bound(ast, schema) if oracle else {}
+    projected = (_projected_on_oracle(ast, bound, visible, policy, computed)
+                 if oracle and isinstance(ast, exp.Query) else None)
+    rows_only = _rows_only(ast) if projected is not None else ROWS_ONLY
     referenced_masked: set[str] = set()
     for column in ast.find_all(exp.Column):
         owner = None if owners is None else owners.get(id(column))
+        name = reference_name(column.this, engine).lower()
+        binding = bound.get(id(column))
         for tbl, cols in masked_by_table.items():
-            if column.name.lower() not in cols:
-                continue
-            if (owner is None or owner in (AMBIGUOUS_SOURCE, UNBOUND_SOURCE, INVISIBLE_SOURCE)
-                    or owner.lower() == tbl or id(column) not in own):
+            if name in cols and (owner is None or owner in (AMBIGUOUS_SOURCE, UNBOUND_SOURCE, INVISIBLE_SOURCE)
+                                 or owner.lower() == tbl or id(column) not in own):
                 referenced_masked.add(tbl)  # a qualifier two sources go by: either may be read
+            elif binding is not None and binding.kind == "column" and binding.table.lower() == tbl \
+                    and binding.column.lower() in cols:
+                referenced_masked.add(tbl)  # the column Oracle binds it to
 
     # Resolved before the loop mutates the tree: `replace` invalidates the scope it was read from.
     for table_node in base_tables(ast, executes_as or dialect):
@@ -2977,12 +3069,12 @@ def apply_row_and_mask(
             lost = _lost_names(policy.row_filter_for(name), name, dialect)
             if lost is not None:
                 return lost, []
-            bound = _a_word_read_as_a_column(policy.row_filter_for(name), name, dialect, policy,
-                                             visible[name], executes_as, outer=_names_in(ast), live=live)
-            if bound is not None:
-                return bound, []
+            read_as_column = _a_word_read_as_a_column(policy.row_filter_for(name), name, dialect, policy,
+                                                      visible[name], executes_as, outer=_names_in(ast), live=live)
+            if read_as_column is not None:
+                return read_as_column, []
         derived = _derived_table(
-            name, _known_as(table_node), visible[name],
+            name, _known_as(table_node), visible[name] if projected is None else projected(name),
             # `.lower()`: this dict is keyed folded and `name` is the QUERY's spelling.
             # Missing it left `needs_mask` correctly true while the column set handed to
             # the projection was EMPTY, so the masked column was emitted as its real
@@ -2992,10 +3084,34 @@ def apply_row_and_mask(
             # and the engine decides which reserved table/alias names must be quoted (M233).
             fence=(executes_as or dialect).lower() in _FENCED,
             engine=(executes_as or dialect),
+            rows_only=rows_only,
         )
+        if (executes_as or dialect).lower() == "oracle":
+            _as_written_on_oracle(derived, table_node)
+            # The derived table is the occurrence of the table it replaces, and the table it reads none of the
+            # statement's (`authz_guard.mark_decided`).
+            derived.meta[POLICYS] = name
+            if OCCURRENCE in table_node.meta:
+                derived.meta[OCCURRENCE] = table_node.meta[OCCURRENCE]
+            derived.this.args["from_"].this.meta.pop(OCCURRENCE, None)
         table_node.replace(derived)
         _record(narrowed, Narrowing(object=name, rows=needs_filter, columns=needs_mask))
     return ast, narrowed
+
+
+def _as_written_on_oracle(derived: exp.Subquery, table_node: exp.Table) -> None:
+    """On Oracle the derived table reads the table exactly as the statement writes it, quotes included (it is known by
+    the name the statement gives it, as on every engine: `_known_as`); and each column it projects is written so that
+    Oracle reads it as the name the grant lists: unquoted where Oracle's fold of the name is measured to be itself
+    (`resolve_exactly`), else quoted."""
+    table = table_node.copy()
+    table.set("alias", None)
+    derived.this.args["from_"].set("this", table)
+    for projection in derived.this.expressions:
+        identifier = projection.args.get("alias") if isinstance(projection, exp.Alias) else projection.this
+        if isinstance(identifier, exp.Identifier) and not identifier.args.get("quoted") \
+                and resolve_exactly(identifier.name, quoted=False, dialect="oracle") != identifier.name:
+            identifier.set("quoted", True)
 
 
 def apply_row_filters_to_write(

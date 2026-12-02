@@ -17,7 +17,7 @@ import pytest
 from mnemiq.sql.decide import decide
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.verdict import Approved, Refusal, RefusalCode
-from tests.stored_names import as_stored, keyed
+from tests.stored_names import as_stored, columns_stored, keyed
 
 VISIBLE = {"claim": {"id", "v"}}
 SHAPES = {
@@ -51,7 +51,8 @@ READS = {
 
 
 def _decide(sql, dialect, policy=None):
-    return decide(as_stored(sql, dialect, "claim"), keyed(VISIBLE, dialect, "claim"),
+    # The table and its columns as each engine stores them unquoted: CLAIM, ID and V on Oracle.
+    return decide(as_stored(sql, dialect, "claim"), columns_stored(keyed(VISIBLE, dialect, "claim"), dialect),
                   dialect=dialect, target=dialect, policy=policy)
 
 

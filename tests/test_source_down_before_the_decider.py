@@ -27,7 +27,7 @@ from mnemiq.sql.functions import inventory_from
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.verdict import Refusal, RefusalCode
 
-VISIBLE = {"CLAIM": {"id", "amount"}}
+VISIBLE = {"CLAIM": {"ID", "AMOUNT"}}  # as Oracle stores the unquoted names
 
 
 def _down(tmp_path, name="s") -> DuckDBAdapter:
@@ -141,7 +141,7 @@ def test_on_oracle_a_statement_calling_nothing_meets_the_outage_at_the_computed_
     assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.SOURCE_UNAVAILABLE, verdict
     assert not verdict.repairable and verdict.source_detail == "ConnectionError", verdict
     grants = GrantSet(frozenset(VISIBLE), writable=frozenset(VISIBLE))
-    write = decide_write("UPDATE CLAIM SET amount = 0 WHERE id = 1", VISIBLE, grants, policy=AccessPolicy(),
+    write = decide_write("UPDATE CLAIM SET AMOUNT = 0 WHERE ID = 1", VISIBLE, grants, policy=AccessPolicy(),
                          adapter=_oracle_down(), dialect="oracle", target="oracle", writes_enabled=True)
     assert isinstance(write, Refusal) and write.code is RefusalCode.SOURCE_UNAVAILABLE, write
 

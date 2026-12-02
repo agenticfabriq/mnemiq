@@ -20,7 +20,7 @@ from mnemiq.sql.decide import decide
 from mnemiq.sql.guard import MAX_ROWS, check_shape
 from mnemiq.sql.verdict import Approved, Refusal, RefusalCode
 
-VISIBLE = {"CLAIM": {"id", "amount"}}
+VISIBLE = {"CLAIM": {"ID", "AMOUNT"}}  # as Oracle stores the unquoted names
 
 
 def _decide(sql, engine):

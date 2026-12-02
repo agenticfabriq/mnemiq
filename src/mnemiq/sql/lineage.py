@@ -257,7 +257,7 @@ def lineage_for(ast, tables, views, *, scope_resolved: bool = True, functions=No
     """
 
 
-    from mnemiq.sql.functions import FunctionInventory, calls_are_confirmable, names_called_in
+    from mnemiq.sql.functions import FunctionInventory, UnreadableCalls, calls_are_confirmable, names_called_in
     from mnemiq.sql.qualify import object_key
     from mnemiq.sql.scope import base_tables
     from mnemiq.sql.views import body_of, spellings, unrecognised_source
@@ -405,8 +405,13 @@ def lineage_for(ast, tables, views, *, scope_resolved: bool = True, functions=No
         # Postgres view body runs server-side, where the adapter's catalogue does not reach.
         # A body's calls are judged by the VIEW licence: a Postgres body runs server-side,
         # where the adapter's catalogue never looked.
-        if body_saw_call and not calls_are_confirmable(
-                inventory, in_view_body=True, called=names_called_in(view.definition)):
+        # Read in the body's own dialect, as its source stores it; a body whose calls cannot be read leaves them
+        # unconfirmed (`called=None`), never raises.
+        try:
+            body_calls = names_called_in(view.definition, view.dialect)
+        except UnreadableCalls:
+            body_calls = None
+        if body_saw_call and not calls_are_confirmable(inventory, in_view_body=True, called=body_calls):
             unconfirmed_calls.append(f"view-body:{name}")
         if reaches_past_the_list:
             _add(reaching_views, name)

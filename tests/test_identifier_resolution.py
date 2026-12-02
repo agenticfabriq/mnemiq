@@ -17,7 +17,7 @@ from sqlglot import exp
 from mnemiq.sql.decide import decide
 from mnemiq.sql.identifiers import resolve, resolve_name, resolve_stored, rules_for
 from mnemiq.sql.scope import base_tables
-from tests.stored_names import as_stored, keyed
+from tests.stored_names import as_stored, columns_stored, keyed
 
 _VISIBLE = {"policy": {"id"}}
 
@@ -29,9 +29,9 @@ _ORACLE_ONLY = 'WITH "claim" AS (SELECT id FROM policy) SELECT id FROM claim'
 
 
 def _verdict(sql, engine):
-    # The granted base table spelled as the engine stores it unquoted (M223): Oracle's is POLICY.
-    # The CTE names stay as written: how each engine reads them is what these tests measure.
-    return type(decide(as_stored(sql, engine, "policy"), keyed(_VISIBLE, engine, "policy"),
+    # The granted base table and its column spelled as the engine stores them unquoted: Oracle's are POLICY
+    # and ID. The CTE names stay as written: how each engine reads them is what these tests measure.
+    return type(decide(as_stored(sql, engine, "policy"), columns_stored(keyed(_VISIBLE, engine, "policy"), engine),
                        target=engine, dialect=engine)).__name__
 
 
@@ -387,3 +387,15 @@ def test_every_non_table_binding_resolves_a_definer():
     # Counted on the pinned sqlglot only. `pyproject` declares `>=25.34.1` with no ceiling and
     # this repo already records that scope internals differ across that span, so a version binding
     # these differently fails the count rather than the property it stands for.
+
+
+def test_oracles_lower_case_is_each_code_points_own_but_for_three_and_writes_no_final_sigma():
+    """Measured on Oracle Free 23 (AL32UTF8), `LOWER` of every code point as VARCHAR2, the type the dictionary stores
+    names in: the lower case of each code point, but U+0130, lowered to i alone, and U+023A and U+023E, kept; and a
+    capital sigma is lowered to a medial sigma wherever it stands."""
+    from mnemiq.sql.identifiers import oracle_lower
+
+    apart = {"\u0130": "i", "\u023a": "\u023a", "\u023e": "\u023e"}
+    every = "".join(chr(point) for point in range(1, 0x110000) if not 0xD800 <= point <= 0xDFFF)
+    assert oracle_lower(every) == "".join(apart.get(point, point.lower()) for point in every)
+    assert oracle_lower("\u0391\u03a3_T") == "\u03b1\u03c3_t" and oracle_lower("T\u03a3") == "t\u03c3"

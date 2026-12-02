@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections import Counter
 from dataclasses import replace
 
 import sqlglot
@@ -20,9 +21,15 @@ from mnemiq.sql.functions import (
 )
 from mnemiq.sql.authz_guard import (
     check_access,
+    check_bound_as_written,
     check_opaque_columns,
+    check_oracle_received,
+    check_oracle_sent,
     check_unmodelled_calls,
     check_unmodelled_source,
+    mark_decided,
+    oracle_called_names,
+    unsent_calls,
 )
 from mnemiq.sql.cls import check_cls
 from mnemiq.sql.day_bounds import close_day_bounds
@@ -36,7 +43,7 @@ from mnemiq.sql.qualify import expand_tables, object_key
 from mnemiq.sql.lineage import lineage_for
 from mnemiq.sql.scope import (base_tables, check_policy_target, fields_as_members, known_columns,
                               scope_resolved)
-from mnemiq.sql.reading import rendered_for, unprintable
+from mnemiq.sql.reading import UNSUPPORTED_RAISES, _types_as_written, rendered_for, same_tree, unprintable
 from mnemiq.sql.rls import (apply_row_and_mask, as_written, check_filter_targets, unplaceable_policy,
                             with_filters_held)
 from mnemiq.sql.values_check import check_values, ground_values
@@ -58,33 +65,122 @@ def _render_target(tree: exp.Expression, dialect: str, target: str, *, policys: 
         return unprintable(target, exc, policys=policys, tree=tree)
 
 
-def _without_computed(locatable, computed_columns) -> tuple[tuple[str, str], ...] | None:
+# What a decided tree carries that its rendering does not: the row cap the guard imposed, and whether the statement
+# bounded itself or wrote the first sort key's null order.
+_SHAPE_MARKS = ("row_cap", "wrote_limit", "null_order_written")
+
+
+def _as_oracle_receives(shaped: exp.Expression, columns, sql: str, dialect: str) -> exp.Expression | Refusal:
+    """The statement Oracle will be sent, as the tree every check and rewrite runs on: `shaped` rendered for Oracle by
+    Oracle's printer alone (no comments, a construct Oracle's printer lacks raising; read in another dialect, each data
+    type first read as that dialect writes it, as `reading.rendered_for` renders a statement for another engine) and
+    read back by Oracle's parser, refused where it does not render or read back, and where, read back, it fails
+    `check_oracle_received` against `sql`, the text as written in `dialect`. Carries `shaped`'s marks."""
+    rendering = shaped if (dialect or "").lower() == "oracle" else _types_as_written(shaped.copy(), dialect)
+    try:
+        text = rendering.sql(dialect="oracle", comments=False, **UNSUPPORTED_RAISES)
+    except (ValueError, sqlglot.errors.SqlglotError) as exc:
+        return unprintable("oracle", exc, policys=False, tree=shaped)
+    try:
+        received = sqlglot.parse_one(text, read="oracle")
+    except Exception:  # noqa: BLE001 -- what cannot be read back cannot be decided
+        return Refusal(
+            code=RefusalCode.UNRESOLVABLE_CALLS,
+            message=("This query could not be read back as Oracle would receive it, so this engine cannot confirm what "
+                     "each name in it reads. Answer using only the listed tables and columns and standard SQL."),
+            repairable_override=True,
+        )
+    refused = check_oracle_received(received, shaped, columns, sent=text, sql=sql, dialect=dialect)
+    if refused is not None:
+        return as_rendered(refused, "oracle")  # the statement as rendered for Oracle, decided against the one written
+    received.meta.update({mark: shaped.meta[mark] for mark in _SHAPE_MARKS if mark in shaped.meta})
+    return received
+
+
+def _sent_as_decided(tree: exp.Expression, columns, *, policys: bool) -> str | Refusal:
+    """`tree` rendered for Oracle, where Oracle's parser reads that text back as `tree` node for node (`same_tree`),
+    read as the decider reads a statement before deciding it: each dotted name led by an alias read as a field of the
+    column (`fields_as_members`), which renders as the dotted name. Refused otherwise, as a statement that cannot be
+    sent as decided: the policy's (`policys`) where it is the governed rewrite, else the statement's."""
+    try:
+        text = tree.sql(dialect="oracle", comments=False, **UNSUPPORTED_RAISES)
+    except (ValueError, sqlglot.errors.SqlglotError) as exc:
+        return unprintable("oracle", exc, policys=policys, tree=tree)
+    try:
+        back = sqlglot.parse_one(text, read="oracle")
+        sent = fields_as_members(back, "oracle", columns) is None and same_tree(back, tree)
+    except Exception:  # noqa: BLE001 -- a text that cannot be read back is not sent
+        sent = False
+    if sent:
+        return text
+    logger.warning("the statement's rendering for Oracle reads back as another statement; not sent")
+    if policys:
+        return Refusal(code=RefusalCode.POLICY_TARGET_UNSUPPORTED,
+                       message=("The access policy's rewrite of this statement, written for Oracle, does not read back "
+                                "as the statement decided, so it cannot be sent as decided; the policy, not the "
+                                "statement, needs another spelling."),
+                       subject="oracle")
+    return Refusal(code=RefusalCode.UNPRINTABLE_FOR_TARGET,
+                   message=("Written for Oracle, this statement does not read back as the statement decided, so it "
+                            "cannot be sent as decided. Spell it as Oracle reads it, with plain names and standard SQL."),
+                   subject="oracle")
+
+
+def _call_nodes(tree: exp.Expression) -> Counter:
+    """Every call node of `tree`, by its class and, for a call sqlglot does not model, its name as written: an AND or
+    an OR, which sqlglot models as a function too, is no call."""
+    return Counter((type(node).__name__, node.name if isinstance(node, exp.Anonymous) else "")
+                   for node in tree.find_all(exp.Func) if not isinstance(node, exp.Connector))
+
+
+def _calls_as_decided(tree: exp.Expression, decided: exp.Expression, *, policys: bool) -> Refusal | None:
+    """The calls of the statement as it is sent (`tree`): refused where it holds a call node the statement as decided
+    (`decided`) does not, as the policy's (`policys`), else as the statement's. What a rewrite adds is a derived table
+    of columns and NULLs and a row filter held out of the tree, so it adds no call."""
+    added = sorted(name or kind for kind, name in _call_nodes(tree) - _call_nodes(decided))
+    if not added:
+        return None
+    return Refusal(code=RefusalCode.POLICY_TARGET_UNSUPPORTED if policys else RefusalCode.UNRESOLVABLE_CALLS,
+                   message=("Sent to Oracle, this statement would call what the statement as decided does not, so it is "
+                            "not sent." + (" This is the policy's rewrite, not the statement." if policys else "")),
+                   subject=added[0],
+                   repairable_override=None if policys else True)
+
+
+def _without_computed(locatable, computed_columns, target: str | None = None) -> tuple[tuple[str, str], ...] | None:
     """`locatable` less the columns the source computes on read. Only a set of them answers; None or Unanswered (the
-    catalogue could not say) leaves nothing to locate, never "nothing is computed" (`opaque_columns`). Compared case
-    folded: Oracle's catalogue reports them lower case where the snapshot keeps its upper-case names (Codex's review),
-    and dropping a case variant too only names fewer columns."""
+    catalogue could not say) leaves nothing to locate, never "nothing is computed" (`opaque_columns`). On Oracle
+    (`target`) by the names Oracle's dictionary stores, the snapshot's own, compared as they are; elsewhere case folded,
+    where dropping a case variant too only names fewer columns."""
     if locatable is None:
         return None
     if not isinstance(computed_columns, frozenset):
         return ()
-    computed = {(table.lower(), column.lower()) for table, column in computed_columns}
+    fold = (lambda name: name) if (target or "").lower() == "oracle" else str.lower
+    computed = {(fold(table), fold(column)) for table, column in computed_columns}
 
     def keep(pairs) -> tuple[tuple[str, str], ...]:
-        return tuple(pair for pair in pairs if (pair[0].lower(), pair[1].lower()) not in computed)
+        return tuple(pair for pair in pairs if (fold(pair[0]), fold(pair[1])) not in computed)
 
     return (lambda: keep(locatable())) if callable(locatable) else keep(locatable)
 
 
 def _checked(shaped: exp.Expression, sql: str, visible: dict[str, set[str]], adapter, dialect: str, target: str,
              policy: AccessPolicy, registry: dict[str, str] | None, views: dict[str, ViewDefinition] | None,
-             repair_hints: bool, *, rendered: bool = False, facts: SourceFacts | None = None) -> SourceFacts | Refusal:
+             repair_hints: bool, *, rendered: bool = False, facts: SourceFacts | None = None,
+             as_written: exp.Expression | None = None) -> SourceFacts | Refusal:
     """Every check that binds the statement's names and holds each read to the grant and the policy, in order, on
     the tree `check_shape` returned: the first refusal, or what the checks read from the source. `decide` asks it of
     the statement as written and of the statement as rendered for the engine (`decide_as_rendered`), where `sql` is
     that rendering (`rendered`: the statement as asked, before the policy's rewrite and without the row cap; the text
     that runs is read back separately, `as_sent.outside_the_rewrite`), the words the engine binds and the calls it is
     asked for are read off it, and the source is read again only where `facts`, what the first decision read from
-    it, do not answer."""
+    it, do not answer.
+
+    On Oracle `shaped` is the statement as Oracle receives it (`_as_oracle_receives`): every name is bound as Oracle
+    binds it too (`check_access`'s `as_received`), and `as_written`, the statement as written where Oracle's printer
+    changed its shape, is held to the shared binding as well (`check_bound_as_written`)."""
+    oracle = target.lower() == "oracle"
     # A name inside a lambda the engine binds as a column is held to the column rules below; a name the engine may
     # bind otherwise, or a lambda the target does not run as one, is refused (`lambdas`).
     lambdas = check_lambdas(shaped, target, known_columns(visible, policy))
@@ -116,7 +212,10 @@ def _checked(shaped: exp.Expression, sql: str, visible: dict[str, set[str]], ada
         return unsupported
 
     refusal = check_access(shaped, visible, target, columns=known_columns(visible, policy),
-                           registry=registry)
+                           registry=registry, as_received=oracle)
+    if refusal is None and oracle and as_written is not None:
+        # The statement as written is held to the shared binding too, where Oracle's printer changed its shape.
+        refusal = check_bound_as_written(as_written, known_columns(visible, policy), target)
     if refusal is not None:
         # The words only, never the verdict: a date part the writer wrote as another dialect's unit is named as one
         # (`date_units`), where the plain refusal calls it a column no table has.
@@ -141,15 +240,20 @@ def _checked(shaped: exp.Expression, sql: str, visible: dict[str, set[str]], ada
     # Asked about the names this statement calls, where per-name is sound (M101): reading a
     # whole Oracle dictionary cost 4.8 s a decision at 107,886 synonyms. A statement whose calls
     # cannot be read gets the whole-source answer, so the guard decides it as it always did.
+    # On Oracle also each type the schema may define (`oracle_called_names`), and each call the text as written writes
+    # that the rendering sends under another name, which Oracle would run as written (`unsent_calls`).
     try:
-        called = called_in(sql) if rendered else called_names(shaped, dialect, target)
+        also = (oracle_called_names(shaped) | unsent_calls(sql, dialect, shaped.sql(dialect="oracle"))
+                if oracle else frozenset())
+        called = (called_in(sql) if rendered else called_names(shaped, dialect, target)) | also
     except UnreadableCalls:
-        called = None
+        also, called = frozenset(), None
     functions = (facts.inventory_for(called) if facts is not None else None) or inventory_from(adapter, called=called)
     # Both dialects, because `called_names` renders to find what the tree does not carry, and
     # more spellings can only over-refuse. `dialect` is what this was parsed as, `target` what
     # will run it.
-    opaque = check_unmodelled_calls(shaped, functions, dialect, target, called=called if rendered else None)
+    opaque = check_unmodelled_calls(shaped, functions, dialect, target, called=called if rendered else None,
+                                    also=also)
     if opaque is not None:
         return opaque
 
@@ -188,12 +292,25 @@ def decide_as_rendered(asked: exp.Expression, dialect: str, target: str, visible
     refuses, where the rendering does not read back, or where it reads what `asked` does not read or what the policy's
     rewrite of `asked` (`narrowed`) does not cover (`as_sent.sent_as_decided`); None where it reads what was decided.
     `facts` are what the decision of `asked` read from the source, read again here. The decision made here renders
-    nothing again."""
+    nothing again.
+
+    On Oracle `asked` is the statement as Oracle receives it, rendered by Oracle's printer alone (`_sent_as_decided`):
+    that rendering, without the row cap, is first held to read back as `asked` node for node, and only then decided
+    again. Where the policy rewrites nothing, that is the text sent, less its row cap. Where it does, the text sent is
+    the rewrite's, which `decide` holds to the statement decided after this: each name bound as decided
+    (`check_oracle_sent`), and every read of a governed table the rewrite's own (`as_sent.outside_the_rewrite`)."""
     columns = known_columns(visible, policy)
-    try:
-        text = read_back(asked, dialect, target)
-    except (ValueError, sqlglot.errors.SqlglotError) as exc:
-        return unprintable(target, exc, policys=False, tree=asked)
+    if target.lower() == "oracle":
+        uncapped = asked.copy()
+        uncapped.set("limit", None)
+        text = _sent_as_decided(uncapped, columns, policys=False)
+        if isinstance(text, Refusal):
+            return text
+    else:
+        try:
+            text = read_back(asked, dialect, target)
+        except (ValueError, sqlglot.errors.SqlglotError) as exc:
+            return unprintable(target, exc, policys=False, tree=asked)
     back = check_shape(text, dialect=target, max_rows=max_rows, executes_as=target, columns=columns,
                        reread=reader_for(target))
     if isinstance(back, Refusal):
@@ -253,7 +370,20 @@ def decide(
     if isinstance(shaped, Refusal):
         return shaped
     row_cap = shaped.meta.get("row_cap")  # read now: the rewrites below build new trees
-    checked = _checked(shaped, sql, visible, adapter, dialect, target, policy, registry, views, repair_hints)
+    # On Oracle the statement decided is the one Oracle is sent: rendered for Oracle and read back by Oracle's parser.
+    # Every check and every rewrite below runs on that tree, and what is sent is its rendering, only where that reads
+    # back as the tree decided (`_sent_as_decided`). A lambda, which Oracle does not run, is refused first, as written.
+    oracle = target.lower() == "oracle"
+    as_written_tree = shaped
+    if oracle:
+        lambdas = check_lambdas(shaped, target, known_columns(visible, policy))
+        if lambdas is not None:
+            return lambdas
+        shaped = _as_oracle_receives(shaped, known_columns(visible, policy), sql, dialect)
+        if isinstance(shaped, Refusal):
+            return shaped
+    checked = _checked(shaped, sql, visible, adapter, dialect, target, policy, registry, views, repair_hints,
+                       as_written=as_written_tree if oracle else None)
     if isinstance(checked, Refusal):
         return checked
     live, called, functions, computed_columns = checked
@@ -281,7 +411,7 @@ def decide(
         # refusal must know which tables this identity only sees a slice of.
         grounding = check_values(shaped, visible, values, row_filtered=set(policy.row_filters),
                                  masks=policy.masks, dialect=target, hints=repair_hints,
-                                 locatable=_without_computed(locatable, computed_columns))
+                                 locatable=_without_computed(locatable, computed_columns, target))
         if grounding is not None:
             return grounding
 
@@ -366,9 +496,12 @@ def decide(
     unplaceable = unplaceable_policy(shaped, policy, target)
     if unplaceable is not None:
         return unplaceable
+    if oracle:
+        # Every rewrite below is held to what each name of the statement binds to here (`check_oracle_sent`).
+        mark_decided(shaped, known_columns(visible, policy))
     if not policy.empty:
         shaped, narrowed = apply_row_and_mask(shaped, policy, visible, dialect=dialect,
-                                              executes_as=target, live=live)
+                                              executes_as=target, live=live, computed=computed_columns)
         if isinstance(shaped, Refusal):
             return shaped
     # The statement as rendered for the engine is decided again, and approved only where it reads what this
@@ -386,7 +519,8 @@ def decide(
     # the statement prints is the policy's refusal, not the model's. Each is rendered for the target
     # from its tree; the plan in the dialect it was read in is what a caller is shown, never run.
     asked_plan = asked.sql(dialect=dialect)
-    asked_sql = _render_target(asked, dialect, target)
+    asked_sql = (_sent_as_decided(asked, known_columns(visible, policy), policys=False) if oracle
+                 else _render_target(asked, dialect, target))
     if isinstance(asked_sql, Refusal):
         return asked_sql
     # Each row filter printed as its operator wrote it, never from its parse (M222): held out of the
@@ -396,8 +530,15 @@ def decide(
     except ValueError as exc:
         return unprintable(target, exc, policys=True, tree=shaped)
     plan_sql = held.sql(dialect=dialect)
-    target_sql = (asked_sql if asked_plan == plan_sql
-                  else _render_target(held, dialect, target, policys=True))
+    if oracle:
+        # The statement as it is sent, bound again: what the rewrite added reads only granted columns, unmasked.
+        resent = (check_oracle_sent(held, asked, visible, policy, known_columns(visible, policy), written,
+                                    policys=not policy.empty, computed=computed_columns)
+                  or _calls_as_decided(held, asked, policys=not policy.empty))
+        target_sql = resent or _sent_as_decided(held, known_columns(visible, policy), policys=not policy.empty)
+    else:
+        target_sql = (asked_sql if asked_plan == plan_sql
+                      else _render_target(held, dialect, target, policys=True))
     if isinstance(target_sql, Refusal):
         return target_sql
     # The text that runs reads each table the policy narrowed through the policy's own derived table over it, every

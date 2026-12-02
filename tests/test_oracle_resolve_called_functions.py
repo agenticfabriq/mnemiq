@@ -19,6 +19,7 @@ import pytest
 
 from mnemiq.adapters import oracle as module
 from mnemiq.adapters.oracle import OracleAdapter
+from mnemiq.sql.identifiers import oracle_lower
 
 
 class _Dictionary:
@@ -51,12 +52,14 @@ class _Dictionary:
             kinds.update({(o, n): "SYNONYM" for o, n, *_ in self.synonyms})
             kinds.update(self.objects)
             kind = kinds.get(key) if key not in self.hidden else None
-            return [(1,)] if kind is not None and f"'{kind}'" in sql else []
+            if kind is None or f"'{kind}'" not in sql:
+                return []
+            return [(kind,)] if sql.startswith("SELECT object_type") else [(1,)]
         if "all_procedures" in sql:
             return [(n,) for n in self.own if n in values]
-        if "object_type = 'SYNONYM'" in sql:
-            return [(o, n) for o, n, *_ in self._shown()
-                    if o in (binds["owner"], "PUBLIC") and n.lower() in values]
+        if "object_type = 'SYNONYM'" in sql:  # by `lower(object_name)`, Oracle's lower case, as it answers it
+            found = [(o, n) for o, n, *_ in self._shown() if o in (binds["owner"], "PUBLIC") and oracle_lower(n) in values]
+            return [(o, n, oracle_lower(n)) for o, n in found] if "lower(object_name) FROM" in sql else found
         if "db_link IS NOT NULL" in sql:
             return [(o, n) for o, n, _, _, link in self._shown() if link]
         if "(table_owner, table_name) IN" in sql:
@@ -129,7 +132,7 @@ def test_a_cycle_through_a_link_terminates():
     (("APP2", "RACED"), ([], ["s"])),    # a link that appeared after the link scan
 ])
 def test_what_the_resolver_says_decides_a_synonym(outcome, expected):
-    d = _Dictionary(synonyms=[("APP", "S", "APP2", "T", None)])
+    d = _Dictionary(synonyms=[("APP", "S", "APP2", "T", None)], objects={("APP2", "T"): "TABLE"})
     assert _adapter(d, {"S": outcome}).resolve_called_functions(["s"]) == expected
 
 
@@ -268,3 +271,12 @@ def test_an_object_in_the_shared_namespace_ends_the_chain():
                     hidden={("OTHER", "HOP")}, objects={("APP", "X"): "TABLE"})
     # This schema's table X is what Oracle reads X as: NOT_PLSQL, no function behind the name.
     assert _adapter(d, {"X": module._NOT_PLSQL}).resolve_called_functions(["x"]) == ([], [])
+
+
+def test_a_synonym_named_with_a_capital_sigma_is_answered_by_oracles_lower_case_of_its_name():
+    """Oracle's `lower(object_name)` of a synonym \u0391\u03a3_T is \u03b1\u03c3_t, where Python writes a final sigma
+    (measured on Oracle Free 23): the name answered is the one asked, defined where the synonym reaches a type."""
+    d = _Dictionary(synonyms=[("APP", "\u0391\u03a3_T", "OTHER", "\u0391\u03a3_T", None)], objects={("OTHER", "\u0391\u03a3_T"): "TYPE"})
+    a = _adapter(d, {"\u0391\u03a3_T": module._NOT_PLSQL})
+    a._oracle_maintained_stored = lambda: set()
+    assert a.resolve_called_functions(["\u03b1\u03c3_t"]) == (["\u03b1\u03c3_t"], [])

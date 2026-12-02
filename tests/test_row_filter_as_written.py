@@ -12,6 +12,8 @@ and closed on a new line, and sqlglot's parse of it is what the validators read 
 
 from __future__ import annotations
 
+import re
+
 import sqlite3
 
 import duckdb
@@ -24,7 +26,7 @@ from mnemiq.sql.decide_write import decide_write
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.rls import as_written
 from mnemiq.sql.verdict import Approved, ApprovedWrite, Refusal, RefusalCode
-from tests.stored_names import keyed, policy_keyed, stored
+from tests.stored_names import columns_stored, keyed, policy_columns_stored, policy_keyed, stored
 
 SCHEMA = {"claim": {"id", "region"}, "scratch": {"id", "region"}}
 ROWS = ("CREATE TABLE claim (id INT, region VARCHAR); CREATE TABLE scratch (id INT, region VARCHAR);"
@@ -87,11 +89,12 @@ def test_a_filter_s_or_stays_inside_its_parentheses():
     verdict = decide("SELECT id FROM claim WHERE id = 2", SCHEMA, dialect="duckdb", target="duckdb", policy=policy)
     assert isinstance(verdict, Approved), verdict
     assert _duck().execute(verdict.target_sql).fetchall() == []
-    # Oracle stores the unquoted `claim` as CLAIM, and decides the table only as stored (M223).
-    fenced = decide("SELECT id FROM CLAIM", keyed(SCHEMA, "oracle", "claim", "scratch"), dialect="oracle",
-                    target="oracle", policy=policy_keyed(policy, "oracle", "claim", "scratch"))
+    # Oracle stores the unquoted `claim` as CLAIM, and its columns as ID and REGION.
+    fenced = decide("SELECT id FROM CLAIM", columns_stored(keyed(SCHEMA, "oracle", "claim", "scratch"), "oracle"),
+                    dialect="oracle", target="oracle",
+                    policy=policy_columns_stored(policy_keyed(policy, "oracle", "claim", "scratch"), "oracle", "region"))
     # sqlglot's own parentheses round the OR, and the text's inside them.
-    assert "((region = 'west' OR region = 'east'\n)) AND ROWNUM > 0" in fenced.target_sql, fenced.target_sql
+    assert "((REGION = 'west' OR REGION = 'east'\n)) AND ROWNUM > 0" in fenced.target_sql, fenced.target_sql
 
 
 @pytest.mark.parametrize("engine", ["duckdb", "sqlite"])
@@ -269,10 +272,12 @@ def test_a_name_the_parse_does_not_read_as_a_column_or_a_table_refuses_the_filte
     ("duckdb", "\"upper\"(region) = 'WEST'"),
 ])
 def test_names_the_parse_accounts_for_pass(dialect, filt):
-    # The filtered table as the engine stores it unquoted (M223); the filter's own names as it
-    # writes them, which is how its validator reads them.
+    # The filtered table and the columns as the engine stores them unquoted; the filter's column names spelled
+    # so too, as its validator reads them as written.
     claim = stored("claim", dialect)
-    schema = {claim: {"id", "region", "d"}, "entitlement": {"id", "who"}}
+    schema = columns_stored({claim: {"id", "region", "d"}, "entitlement": {"id", "who"}}, dialect)
+    for name in ("id", "region", "d", "who"):  # a qualified one too (`e.id`)
+        filt = re.sub(rf"(?<![\w\"']){name}(?![\w\"'])", stored(name, dialect), filt)
     verdict = decide(f"SELECT id FROM {claim}", {claim: schema[claim]}, dialect=dialect, target=dialect,
                      policy=AccessPolicy(row_filters={claim: filt}, policy_schema=schema))
     assert isinstance(verdict, Approved), (dialect, filt, verdict)
@@ -517,11 +522,12 @@ def test_a_quoted_name_is_held_only_by_a_quoted_name_in_the_parse():
 def test_an_oracle_write_reading_a_filtered_table_holds_its_filter_as_oracle():
     # The write path held its filters as DuckDB, which cannot read Oracle's MINUS: the decider
     # raised on a filter the read path approves (Codex's ninth review of #193).
-    # The statement's tables as Oracle stores them unquoted (M223).
-    schema = {"CLAIM": {"id"}, "SCRATCH": {"id"}, "entitlement": {"id"}}
-    filt = "id IN (SELECT id FROM entitlement MINUS SELECT id FROM entitlement)"
+    # The statement's tables and columns as Oracle stores them unquoted: a write's names are read as Oracle folds them
+    # too.
+    schema = {"CLAIM": {"ID"}, "SCRATCH": {"ID"}, "entitlement": {"ID"}}
+    filt = "ID IN (SELECT ID FROM entitlement MINUS SELECT ID FROM entitlement)"
     policy = AccessPolicy(row_filters={"CLAIM": filt}, policy_schema=schema)
-    visible = {"CLAIM": {"id"}, "SCRATCH": {"id"}}
+    visible = {"CLAIM": {"ID"}, "SCRATCH": {"ID"}}
     verdict = decide_write("INSERT INTO SCRATCH (id) SELECT id FROM CLAIM", visible,
                            GrantSet(frozenset(visible), writable=frozenset({"SCRATCH"})),
                            policy=policy, dialect="oracle", writes_enabled=True)
@@ -578,13 +584,13 @@ def test_on_oracle_a_dropped_word_it_does_not_reserve_is_refused():
     # Oracle does not reserve BOTH (V$RESERVED_WORDS, Oracle Free 23), so the word sqlglot drops
     # from `TRIM(BOTH FROM region)` may be a column there: refused, where DuckDB and Postgres,
     # which reserve it, pass. Every name here is in the schema, so only the name check refuses.
-    schema = {"CLAIM": {"id", "region"}}
+    schema = {"CLAIM": {"ID", "REGION"}}  # as Oracle stores the unquoted names
     verdict = decide("SELECT id FROM CLAIM", schema, dialect="oracle", target="oracle",
-                     policy=AccessPolicy(row_filters={"CLAIM": "TRIM(BOTH FROM region) = 'west'"},
+                     policy=AccessPolicy(row_filters={"CLAIM": "TRIM(BOTH FROM REGION) = 'west'"},
                                          policy_schema=schema))
     assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.INVALID_ROW_FILTER, verdict
     control = decide("SELECT id FROM CLAIM", schema, dialect="oracle", target="oracle",
-                     policy=AccessPolicy(row_filters={"CLAIM": "TRIM(region) = 'west'"}, policy_schema=schema))
+                     policy=AccessPolicy(row_filters={"CLAIM": "TRIM(REGION) = 'west'"}, policy_schema=schema))
     assert isinstance(control, Approved), control
 
 

@@ -20,7 +20,7 @@ import sqlglot
 from mnemiq.sql.decide import decide
 from mnemiq.sql.verdict import Approved, Refusal, RefusalCode
 
-VISIBLE = {"CLAIM": {"id", "name"}}
+VISIBLE = {"CLAIM": {"ID", "NAME"}}  # as Oracle stores the unquoted names; the other engines fold them alike
 THREE = "SELECT 1 AS x UNION ALL SELECT NULL UNION ALL SELECT 2"
 
 

@@ -32,7 +32,7 @@ from mnemiq.sql.decide_write import decide_write
 from mnemiq.sql.policy import build_access_policy
 from mnemiq.sql.schema import visible_schema
 from mnemiq.sql.verdict import Approved, Refusal, RefusalCode
-from tests.stored_names import stored
+from tests.stored_names import as_stored, stored
 
 TYPES = {("claim", "id"): "INTEGER", ("claim", "region"): "VARCHAR", ("claim", "amount"): "INTEGER",
          ("claim", "big"): "BIGINT", ("claim", "attrs"): "JSON", ("claim", "d"): "DATE",
@@ -43,15 +43,19 @@ def _snapshot(types=TYPES, oracle=False):
     if oracle:
         types = {k: {"VARCHAR": "VARCHAR2(30)", "INTEGER": "NUMBER", "BIGINT": "NUMBER",
                      "JSON": "VARCHAR2(4000)", "DATE": "DATE"}[v] for k, v in types.items()}
-        types = {(stored(t, "oracle"), c): ty for (t, c), ty in types.items()}  # as Oracle stores them (M223)
+        types = {(stored(t, "oracle"), stored(c, "oracle")): ty for (t, c), ty in types.items()}  # as stored
     return Snapshot(version="v1", source_id="s", created_at="2026-10-15T00:00:00Z",
                     columns=[Column(id=f"{t}.{c}", object_id=t, name=c, data_type=ty)
                              for (t, c), ty in types.items()])
 
 
+_NAMES = ("id", "region", "amount", "big", "attrs", "d", "who", "entitlement")
+
+
 def _decide(row_filter, engine="duckdb", snapshot=None):
     snapshot = snapshot or _snapshot(oracle=engine == "oracle")
     claim = stored("claim", engine)
+    row_filter = as_stored(row_filter, engine, *_NAMES) if engine == "oracle" else row_filter  # as stored
     grants = GrantSet(frozenset({claim}), row_filters={claim: row_filter})
     return decide(f"SELECT id FROM {claim}", visible_schema(snapshot, grants), dialect=engine,
                   target=engine, policy=build_access_policy(snapshot, grants))
@@ -954,7 +958,8 @@ def test_a_conversion_that_can_raise_is_refused_naming_the_engine_s_safe_form(en
     safe = {"duckdb": "TRY_CAST(value AS type)",
             "oracle": "DEFAULT NULL ON CONVERSION ERROR"}[engine]
     assert safe in verdict.message
-    assert row_filter.split(" ")[0] not in verdict.message, "the policy's text is the operator's"
+    written = as_stored(row_filter, engine, *_NAMES) if engine == "oracle" else row_filter  # as `_decide` writes it
+    assert written.split(" ")[0] not in verdict.message, "the policy's text is the operator's"
     assert "(M159)" in caplog.text, "the operator's log names the conversion"
 
 
@@ -1659,7 +1664,7 @@ def test_a_row_filter_the_target_cannot_print_is_the_policys_refusal():
     grants = GrantSet(frozenset({"claim"}), row_filters={"claim": "MAP {region: 1}[region] = 1"})
     for engine in ("postgres", "oracle"):
         claim = stored("claim", engine)
-        snapshot = _snapshot({(stored(t, engine), c): ty for (t, c), ty in types.items()})
+        snapshot = _snapshot({(stored(t, engine), stored(c, engine)): ty for (t, c), ty in types.items()})
         held = GrantSet(frozenset({claim}), row_filters={claim: grants.row_filters["claim"]})
         verdict = decide(f"SELECT id FROM {claim}", visible_schema(snapshot, held), dialect="duckdb",
                         target=engine, policy=build_access_policy(snapshot, held))
@@ -1803,13 +1808,14 @@ def test_a_raising_filter_the_target_cannot_print_is_still_refused_not_raised():
     for engine in ("duckdb", "postgres", "oracle", "mysql", "sqlite"):
         code = RefusalCode.INVALID_ROW_FILTER if engine == "duckdb" else RefusalCode.POLICY_TARGET_UNSUPPORTED
         claim = stored("claim", engine)
-        snapshot = _snapshot({(stored(t, engine), c): ty for (t, c), ty in types.items()})
+        snapshot = _snapshot({(stored(t, engine), stored(c, engine)): ty for (t, c), ty in types.items()})
         held = GrantSet(frozenset({claim}), writable=frozenset({claim}),
                         row_filters={claim: grants.row_filters["claim"]})
         verdict = decide(f"SELECT id FROM {claim}", visible_schema(snapshot, held), dialect="duckdb",
                         target=engine, policy=build_access_policy(snapshot, held))
         assert isinstance(verdict, Refusal) and verdict.code is code, (engine, verdict)
-        verdict = decide_write(f"INSERT INTO {claim} (id) SELECT id FROM {claim}", visible_schema(snapshot, held), held,
+        id_ = stored("id", engine)
+        verdict = decide_write(f"INSERT INTO {claim} ({id_}) SELECT {id_} FROM {claim}", visible_schema(snapshot, held), held,
                                policy=build_access_policy(snapshot, held), dialect="duckdb", target=engine,
                                writes_enabled=True)
         assert isinstance(verdict, Refusal) and verdict.code is code, (engine, verdict)

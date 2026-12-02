@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from sqlglot import exp
 
+from mnemiq.sql.authz_guard import oracle_bound
+from mnemiq.sql.identifiers import reference_name
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.qualify import object_key
-from mnemiq.sql.scope import base_tables, candidate_tables, column_tables, known_columns
+from mnemiq.sql.scope import base_tables, bound_tables, candidate_tables, column_tables, known_columns
 from mnemiq.sql.verdict import Refusal, RefusalCode
 
 
@@ -30,6 +32,13 @@ def check_cls(ast: exp.Expression, policy: AccessPolicy,
     policy's columns together, from `known_columns`, so `SELECT d.secret FROM (SELECT * FROM
     claim) d` is claim's denied secret and a table the policy does not list cannot take the name
     first (the review gate's case, a star over `wide JOIN claim`); without it, the policy's.
+
+    On Oracle (`dialect`, the engine that runs it) the policy is asked about the column Oracle
+    reads, never about a spelling: a name Oracle binds to a column of a base table
+    (`authz_guard.oracle_bound`) by that table and the column's stored name, as well as every table
+    the shared binding reads it from; any other name, and a join key, by the stored name Oracle looks
+    it up by (`identifiers.reference_name`), so a name spelled with a letter Oracle folds onto
+    another (`ſſN` for SSN) is the column it reads.
     """
     if not policy.denied and not policy.masked:
         return None
@@ -37,9 +46,9 @@ def check_cls(ast: exp.Expression, policy: AccessPolicy,
     tables = base_tables(ast, dialect)
     referenced = {object_key(t) for t in tables}
     named: set[int] = set()  # columns bound to a CTE's or derived table's own named projection
-    resolved = column_tables(ast, dialect,
-                             columns if columns is not None else known_columns(None, policy),
-                             named=named)
+    schema = columns if columns is not None else known_columns(None, policy)
+    resolved = column_tables(ast, dialect, schema, named=named)
+    bound = oracle_bound(ast, schema) if (dialect or "").lower() == "oracle" else {}
 
     # A JOIN KEY is not an `exp.Column`, and it reads the column all the same. Measured with
     # `denied={("claim","ssn")}`: `ON c.ssn = p.ssn` was refused and both `USING (ssn)` and
@@ -48,7 +57,8 @@ def check_cls(ast: exp.Expression, policy: AccessPolicy,
     # hole `check_opaque_columns` was written around; found there and then looked for here.
     for join in ast.find_all(exp.Join):
         for key in join.args.get("using") or ():
-            name = key.name if hasattr(key, "name") else str(key)
+            spelled = key.name if hasattr(key, "name") else str(key)
+            name = reference_name(key, dialect) if hasattr(key, "name") else spelled
             # DENY across every candidate table before MASK, the order the column loop below
             # uses. Asking both per table inside one loop made the verdict depend on set
             # iteration order: with one table masking `ssn` and another denying it, the same
@@ -57,17 +67,17 @@ def check_cls(ast: exp.Expression, policy: AccessPolicy,
             if any(policy.denies(table, name) for table in referenced):
                 return Refusal(
                     code=RefusalCode.UNAUTHORIZED_COLUMN,
-                    message=f"You may not read the column {name!r}.",
-                    subject=name,
+                    message=f"You may not read the column {spelled!r}.",
+                    subject=spelled,
                 )
             if any(policy.masks(table, name) for table in referenced):
                 return Refusal(
                     code=RefusalCode.MASKED_COLUMN_IN_PREDICATE,
                     message=(
-                        f"{name!r} is masked for you; joining on it is a filter, so it may "
+                        f"{spelled!r} is masked for you; joining on it is a filter, so it may "
                         "only be selected."
                     ),
-                    subject=name,
+                    subject=spelled,
                 )
         if (join.args.get("method") or "").upper() == "NATURAL":
             # It names no column: the keys are whatever the tables share, so any denied or
@@ -86,23 +96,31 @@ def check_cls(ast: exp.Expression, policy: AccessPolicy,
                         )
 
     for column in ast.find_all(exp.Column):
-        cands = candidate_tables(column, resolved, referenced, named)
-        name = column.name
-        if any(policy.denies(t, name) for t in cands):
+        # Each table the shared binding may read it from, by the name it is looked up by; on Oracle, for a name Oracle
+        # binds to a base table's column, that column by its stored name and the table the shared binding bound it to
+        # (`bound_tables`): where the two readings differ, both are asked.
+        spelled, binding = column.name, bound.get(id(column))
+        name = reference_name(column.this, dialect)
+        if binding is not None and binding.kind == "column":
+            asked = [(table, name) for table in bound_tables(column, resolved, referenced, named)]
+            asked.append((binding.table, binding.column))
+        else:
+            asked = [(table, name) for table in candidate_tables(column, resolved, referenced, named)]
+        if any(policy.denies(t, n) for t, n in asked):
             return Refusal(
                 code=RefusalCode.UNAUTHORIZED_COLUMN,
-                message=f"You may not read the column {name!r}.",
-                subject=name,
+                message=f"You may not read the column {spelled!r}.",
+                subject=spelled,
             )
-        if any(policy.masks(t, name) for t in cands) and not _is_bare_projection(column):
+        if any(policy.masks(t, n) for t, n in asked) and not _is_bare_projection(column):
             if isinstance(column.parent, exp.Dot):
                 # A field of it (M165): the mask replaces the whole value, so no field of the
                 # value the caller may not see is readable either.
-                message = (f"{name!r} is masked for you, so its fields cannot be read either. "
+                message = (f"{spelled!r} is masked for you, so its fields cannot be read either. "
                            "Leave them out.")
             else:
-                message = (f"{name!r} is masked for you; it may only be selected, not used in a "
+                message = (f"{spelled!r} is masked for you; it may only be selected, not used in a "
                            "filter, join, grouping, ordering, or aggregate.")
             return Refusal(code=RefusalCode.MASKED_COLUMN_IN_PREDICATE, message=message,
-                           subject=name)
+                           subject=spelled)
     return None

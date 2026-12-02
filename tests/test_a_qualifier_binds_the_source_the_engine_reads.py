@@ -19,7 +19,7 @@ from mnemiq.sql.decide import decide
 from mnemiq.sql.guard import check_shape
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.verdict import Approved, Refusal, RefusalCode
-from tests.stored_names import as_stored, keyed
+from tests.stored_names import as_stored, columns_stored, keyed, policy_columns_stored
 
 FULL = {"claim": {"id", "secret"}, "other": {"id", "note", "secret"}}
 ENGINES = ["duckdb", "postgres", "oracle"]
@@ -40,11 +40,12 @@ def _policy(variant, engine):
         stored = "CLAIM"
         policy.denied = {(stored, c) for _, c in policy.denied}
         policy.masked = {(stored, c) for _, c in policy.masked}
-    return policy
+    return policy_columns_stored(policy, engine)
 
 
 def _decide(sql, engine, variant):
-    return decide(as_stored(sql, engine, *FULL), keyed(_visible(variant), engine, *FULL),
+    # On Oracle every name as Oracle stores it unquoted, so the statement's lowercase names read them.
+    return decide(as_stored(sql, engine, *FULL), columns_stored(keyed(_visible(variant), engine, *FULL), engine),
                   dialect=engine, target=engine, policy=_policy(variant, engine))
 
 
@@ -66,7 +67,7 @@ def _withheld(verdict, variant, alias_as_written):
         assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.UNAUTHORIZED_COLUMN, verdict
     elif isinstance(verdict, Approved):
         sql = verdict.target_sql
-        assert "NULL AS secret" in sql, sql
+        assert "NULL AS secret" in sql.replace("SECRET", "secret"), sql
         assert f") AS {alias_as_written} " in sql or f") {alias_as_written} " in sql, sql
     else:
         assert verdict.code is RefusalCode.MASKED_COLUMN_IN_PREDICATE, verdict

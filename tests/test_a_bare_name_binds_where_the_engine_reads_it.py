@@ -16,7 +16,7 @@ import pytest
 from mnemiq.sql.decide import decide
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.verdict import Approved, Refusal, RefusalCode
-from tests.stored_names import as_stored, keyed
+from tests.stored_names import as_stored, columns_stored, keyed, policy_columns_stored
 
 FULL = {"claim": {"id", "secret"}, "other": {"id", "note", "secret"}, "wide": {"id", "note"}}
 ENGINES = ["duckdb", "postgres", "oracle"]
@@ -32,8 +32,10 @@ def _decide(sql, engine, variant):
         visible["claim"].discard("secret")
     elif variant in ("denied", "masked"):
         kinds[variant] = {(claim, "secret")}
-    return decide(as_stored(sql, engine, *FULL), keyed(visible, engine, *FULL), dialect=engine, target=engine,
-                  policy=AccessPolicy(**kinds, policy_schema=keyed(FULL, engine, *FULL)))
+    # On Oracle every name as Oracle stores it unquoted, so the statement's lowercase names read them.
+    return decide(as_stored(sql, engine, *FULL), columns_stored(keyed(visible, engine, *FULL), engine), dialect=engine,
+                  target=engine, policy=policy_columns_stored(AccessPolicy(**kinds, policy_schema=keyed(FULL, engine, *FULL)),
+                                                              engine))
 
 
 @pytest.fixture

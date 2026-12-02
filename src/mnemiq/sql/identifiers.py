@@ -88,6 +88,19 @@ def _oracle_unmeasured(c: str) -> bool:
             and (not c.isalpha() or 0x1F80 <= ord(c) <= 0x1FFF))
 
 
+# The code points Oracle's LOWER does not lower as Python lowers each of them: U+0130 is lowered to `i` alone, and
+# U+023A and U+023E are kept (measured on Oracle Free 23, AL32UTF8, `LOWER` of every code point as VARCHAR2).
+_ORACLE_LOWER_APART = {"\u0130": "i", "\u023a": "\u023a", "\u023e": "\u023e"}
+
+
+def oracle_lower(text: str) -> str:
+    """`text` in lower case as Oracle's `LOWER` writes it, the case Oracle's dictionary reports a name in where it is
+    asked for `lower(object_name)`: a code point at a time, so that a capital sigma is a medial sigma wherever it
+    stands (Python's lower case writes a final one at the end of a word), and the code points `_ORACLE_LOWER_APART`
+    lists as Oracle lowers them."""
+    return "".join(_ORACLE_LOWER_APART.get(c) or c.lower() for c in text)
+
+
 _RULES: dict[str, IdentifierRules] = {
     "postgres": IdentifierRules(ascii_lower, True),
     "oracle": IdentifierRules(_oracle_upper, True, _oracle_unmeasured),
@@ -132,6 +145,27 @@ def resolve_identifier(node: exp.Expression | None, dialect: str | None) -> str 
     return resolve(node.name, quoted=bool(node.args.get("quoted")), dialect=dialect)
 
 
+def entry_name(entry: exp.Expression, dialect: str | None) -> str | None:
+    """The name a FROM item is read by, as the engine resolves it: a pivoted item's PIVOT or UNPIVOT alias, else
+    its own alias as written, quoted or not, else a table's own name; None for an item with neither. On PostgreSQL
+    `"O"` and `o` are two names, on Oracle `"o"` and `O`, and on DuckDB, which folds quoted names, each pair is one.
+    The one reading of an item's name, for the binder and the shape check alike."""
+    pivots = entry.args.get("pivots") or []
+    alias = pivots[-1].args.get("alias") if pivots else entry.args.get("alias")
+    if alias is not None and alias.this is not None:
+        return resolve_identifier(alias, dialect)
+    return resolve_identifier(entry.this, dialect) if isinstance(entry, exp.Table) else None
+
+
+def reference_name(node: exp.Expression, dialect: str | None) -> str:
+    """The name a check asks a policy about for a reference written `node`: on Oracle the stored name Oracle looks an
+    identifier up by (`resolve_identifier`, an unquoted one folded), never its spelling; on every other engine its name
+    as written, which each check folds as it does."""
+    if (dialect or "").lower() == "oracle" and isinstance(node, exp.Identifier):
+        return resolve_identifier(node, dialect)
+    return node.name
+
+
 def resolve_name(node: exp.Expression, dialect: str | None) -> str | None:
     """Resolve the name a node is KNOWN BY.
 
@@ -162,8 +196,11 @@ def resolve_stored(name: str, dialect: str | None) -> str:
     decides a table reference only there and otherwise says how to write it
     (`authz_guard.not_read_as_written`, M223). This paragraph once said the as-typed comparison
     could only refuse; on Oracle, with a quoted `sales` granted beside SALES, it approved the
-    unquoted spelling, which reads SALES. Column names on Postgres and Oracle are still compared
+    unquoted spelling, which reads SALES. Column names on Postgres are still compared
     as typed, which refuses `id` for a stored `ID` (the register's M170 remainder).
+    On Oracle each name of a SELECT is bound as Oracle binds it, by its fold to the stored name
+    (`scope.oracle_bindings`), and the grant, the deny, the mask and the computed-column check
+    are asked about the column it binds to.
     """
     return resolve(name, quoted=False, dialect=dialect)
 
