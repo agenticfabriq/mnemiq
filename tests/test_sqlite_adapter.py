@@ -95,3 +95,34 @@ def test_a_runaway_query_is_interrupted(db):
     with pytest.raises(Exception) as exc:
         SQLiteAdapter(db).execute_arrow(runaway, timeout_s=0.5)
     assert "interrupt" in str(exc.value).lower() or "timed out" in str(exc.value).lower()
+
+
+def test_a_mixed_type_sqlite_column_is_read_as_text(tmp_path):
+    # SQLite lets one column hold values of several types; pyarrow refuses to build such a column (M299).
+    path = tmp_path / "mixed.sqlite"
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE t (v)")
+    con.executemany("INSERT INTO t VALUES (?)", [(1,), ("a",), (None,)])
+    con.commit()
+    con.close()
+    table = SQLiteAdapter(str(path)).execute_arrow("SELECT v FROM t ORDER BY rowid")
+    assert table.column("v").to_pylist() == ["1", "a", None]
+
+
+def test_a_datetime_column_read_natively_matches_its_duckdb_reading(tmp_path):
+    # The gold runs on DuckDB, which types a DATETIME column a timestamp; a native answer returns SQLite's text.
+    from mnemiq.adapters.resolve import adapter_for
+    from mnemiq.config import SourceSpec
+    from mnemiq.eval.grade import results_match
+
+    path = tmp_path / "when.sqlite"
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE events (id INTEGER PRIMARY KEY, happened DATETIME)")
+    con.execute("INSERT INTO events VALUES (1, '2020-01-02 03:04:05')")
+    con.commit()
+    con.close()
+    duck = adapter_for(SourceSpec(id="when", kind="sqlite", target=str(path), catalog="src", schema="main"))
+    gold = duck.execute_arrow("SELECT happened FROM events")
+    candidate = SQLiteAdapter(str(path)).execute_arrow("SELECT happened FROM events")
+    assert type(gold.column(0).to_pylist()[0]).__name__ == "datetime"   # the premise: DuckDB reads a timestamp
+    assert results_match(gold, candidate)
