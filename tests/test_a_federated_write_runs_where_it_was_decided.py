@@ -18,7 +18,7 @@ from mnemiq.authz.grants import GrantSet
 from mnemiq.sql.decide import decide
 from mnemiq.sql.decide_write import decide_write
 from mnemiq.sql.policy import AccessPolicy
-from mnemiq.sql.verdict import Approved, ApprovedWrite
+from mnemiq.sql.verdict import Approved, ApprovedWrite, RefusalCode
 
 REGISTRY = {"pg": "allowed"}
 SCHEMA = {"pg.claim": {"id", "region"}, "pg.sink": {"id", "region"}, "pg.ent": {"id"}}
@@ -81,15 +81,18 @@ def test_a_federated_write_changes_only_the_registered_schema(sql, table, after)
 
 def test_a_row_filter_on_a_federated_write_reads_the_registered_schema():
     # The filter's own text names `pg.ent`, printed as written (M222): it is expanded too, so the
-    # write keeps to the row the registered `ent` allows (1), not the default schema's (2).
+    # write reads only the row the registered `ent` allows (1), not the default schema's (2).
     policy = AccessPolicy(policy_schema=SCHEMA, row_filters={"pg.claim": "id IN (SELECT id FROM pg.ent)"})
-    verdict = _write("DELETE FROM pg.claim WHERE id > 0", policy)
+    verdict = _write("INSERT INTO pg.sink (id, region) SELECT id, region FROM pg.claim", policy)
     assert isinstance(verdict, ApprovedWrite), verdict
     con = _federation()
     con.execute(verdict.target_sql)
-    rows = _rows(con, "claim")
-    assert rows["allowed"] == [(2, "allowed")], rows
-    assert rows["main"] == [(1, "main"), (2, "main")], rows
+    rows = _rows(con, "sink")
+    assert rows["allowed"] == [(1, "allowed")], rows
+    assert rows["main"] == [], rows
+    # An UPDATE or DELETE of the filtered table is refused on DuckDB, federated or not.
+    refused = _write("DELETE FROM pg.claim WHERE id > 0", policy)
+    assert getattr(refused, "code", None) is RefusalCode.POLICY_TARGET_UNSUPPORTED, refused
 
 
 def test_the_approved_write_keeps_the_qualified_ids_it_was_decided_on():

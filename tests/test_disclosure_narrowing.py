@@ -72,17 +72,17 @@ def test_the_WRITE_TARGETS_own_filter_is_reported():
     would ship silent.
 
     An UPDATE/DELETE target cannot be wrapped in a derived table, so it is EXCLUDED from the loop
-    that records narrowings and its filter is conjoined afterwards. Wire up the read path only and
+    that records narrowings and its filter is applied afterwards. Wire up the read path only and
     a governed DELETE narrowed from forty-seven rows to three reports nothing.
     """
     ast = _ast("DELETE FROM claim WHERE id = 1")
     target = _target_node(ast)
     out, narrowed = apply_row_filters_to_write(
-        ast, AccessPolicy(row_filters={"claim": "amount > 0"}), _VISIBLE, target, "duckdb")
+        ast, AccessPolicy(row_filters={"claim": "amount > 0"}), _VISIBLE, target, "postgres")
     assert not isinstance(out, Refusal)
     assert Narrowing(object="claim", rows=True, columns=False) in narrowed, (
         f"the DELETE target's own row filter was applied and not reported: {narrowed}")
-    assert "amount > 0" in out.sql(dialect="duckdb").lower()
+    assert "amount > 0" in out.sql(dialect="postgres").lower()
 
 
 def test_the_narrowing_names_no_predicate_and_no_policy():
@@ -110,12 +110,12 @@ def test_one_OBJECT_yields_one_record_however_often_it_is_referenced():
 
 
 def test_a_write_whose_WHERE_reads_its_own_target_reports_it_once():
-    """Two paths reach `claim`: the loop wraps the inner read, and the target is conjoined after
-    it. Before merging, that emitted the same object twice from two different code paths."""
+    """Two paths reach `claim`: the loop wraps the inner read, and the target is keyed after it.
+    Before merging, that emitted the same object twice from two different code paths."""
     ast = _ast("DELETE FROM claim WHERE id IN (SELECT id FROM claim)")
     target = _target_node(ast)
     _, narrowed = apply_row_filters_to_write(
-        ast, AccessPolicy(row_filters={"claim": "amount > 0"}), _VISIBLE, target, "duckdb")
+        ast, AccessPolicy(row_filters={"claim": "amount > 0"}), _VISIBLE, target, "postgres")
     assert [n.object for n in narrowed] == ["claim"], narrowed
 
 
@@ -132,7 +132,7 @@ def test_merging_a_write_target_does_not_DROP_the_mask_the_read_loop_found():
     """The merge ORs; last-write-wins would silently unmask.
 
     On a governed write whose target is both filtered and masked, two records arrive for one
-    object from two code paths: the read loop first with `columns=True`, then the conjoined target
+    object from two code paths: the read loop first with `columns=True`, then the keyed target
     with `columns=False`. Replacing rather than ORing keeps the second and reports the masking as
     absent — the same "reporting one hides the other" failure the unmerged case is guarded for,
     reintroduced by the fix for duplicates.
@@ -142,7 +142,7 @@ def test_merging_a_write_target_does_not_DROP_the_mask_the_read_loop_found():
     out, narrowed = apply_row_filters_to_write(
         ast,
         AccessPolicy(row_filters={"claim": "amount > 0"}, masked={("claim", "ssn")}),
-        _VISIBLE, target, "duckdb")
+        _VISIBLE, target, "postgres")
     assert not isinstance(out, Refusal), out   # else `len(narrowed) == 1` fails for the wrong reason
     assert len(narrowed) == 1, narrowed
     assert narrowed[0].rows and narrowed[0].columns, (

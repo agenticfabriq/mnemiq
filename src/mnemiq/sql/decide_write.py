@@ -32,7 +32,7 @@ from mnemiq.sql.qualify import expand_tables, object_key
 from mnemiq.sql.reading import as_duckdb_reads, dotted_map_keys, rendered_for, unprintable
 from mnemiq.sql.scope import base_tables, check_policy_target, fields_as_members, known_columns
 from mnemiq.sql.rls import (apply_row_filters_to_write, as_written, check_filter_targets,
-                            unplaceable_policy, with_filters_held)
+                            check_filtered_insert, unplaceable_policy, with_filters_held)
 from mnemiq.sql.verdict import ApprovedWrite, Refusal, RefusalCode
 from mnemiq.sql.views import check_views
 
@@ -427,6 +427,11 @@ def _checked_write(shaped: exp.Expression, sql: str, visible: dict[str, set[str]
             message=f"You may not write to {tgt!r}.",
             subject=tgt,
         )
+    # An INSERT that reads the rows already in a row-filtered table, refused; after the grant check, so a caller who
+    # may not write the table is told only that. Here, so the write as rendered is held to it too.
+    reads_its_rows = check_filtered_insert(shaped, policy, _target_node(shaped), target)
+    if reads_its_rows is not None:
+        return reads_its_rows
 
     # Ordered AFTER the grant check, and that ordering is the finding. Mirroring `decide`
     # (access -> CLS -> views) is wrong on this path: an INSERT's target is not a base table, so
@@ -569,7 +574,8 @@ def decide_write(
     # only the table being WRITTEN -- so every table a write READ was ungoverned (M30), and the
     # filter was spliced in without validation (M7). Both are one defect: there were two
     # implementations and the second was wrong. `apply_row_filters_to_write` wraps the reads and
-    # conjoins the target, using the same `_validate_filter` the read decider uses.
+    # keys the target to the rows its filter admits, using the same `_validate_filter` the read
+    # decider uses.
     # Codex's review of #111: not where the read list fell back, where the rewrite would filter a
     # CTE named like a filtered table as if it were the table.
     # M50, at the same point as on the read path and for the same reason.

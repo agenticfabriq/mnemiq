@@ -454,7 +454,8 @@ def test_through_both_deciders_a_closed_source_is_unavailable_not_the_model_s(tm
     assert isinstance(read, Refusal) and read.code is RefusalCode.SOURCE_UNAVAILABLE, read
     assert not read.repairable
     adapter = _closed_source(tmp_path, "w")  # its own source: the first one's connection is gone
-    write = decide_write("UPDATE CLAIM SET amount = 0 WHERE id = 1",
+    # A plain INSERT reading the filtered table: on DuckDB an UPDATE of it is refused before any proof.
+    write = decide_write("INSERT INTO CLAIM (id, amount) SELECT id, amount FROM CLAIM",
                          visible_schema(snapshot, grants), grants,
                          policy=build_access_policy(snapshot, grants), adapter=adapter,
                          dialect="duckdb", target="duckdb", writes_enabled=True)

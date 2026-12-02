@@ -66,13 +66,16 @@ def test_a_governed_read_runs_the_filter_as_written():
 
 @pytest.mark.parametrize("sql", [
     "INSERT INTO scratch (id, region) SELECT id, region FROM claim",  # the filter on a read
-    "DELETE FROM claim WHERE id > 0",  # the filter conjoined to the target
+    "DELETE FROM claim WHERE id > 0",  # refused: the target is filtered, on DuckDB
     "UPDATE claim SET region = 'south' WHERE id > 0",
 ])
 def test_a_governed_write_reaches_no_row_the_filter_keeps_out(sql):
     grants = GrantSet(frozenset(SCHEMA), writable=frozenset(SCHEMA), row_filters={"claim": LOSSY})
     verdict = decide_write(sql, SCHEMA, grants, dialect="duckdb", target="duckdb",
                            policy=_filtered(LOSSY), writes_enabled=True)
+    if not sql.startswith("INSERT"):  # an UPDATE or DELETE of a filtered table is refused on DuckDB
+        assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.POLICY_TARGET_UNSUPPORTED, verdict
+        return
     assert isinstance(verdict, ApprovedWrite), verdict
     assert f"({LOSSY}\n)" in verdict.target_sql, verdict.target_sql
     con = _duck()
@@ -286,7 +289,7 @@ def test_names_the_parse_accounts_for_pass(dialect, filt):
 @pytest.mark.parametrize("name", ["secret", "comment", "values"])
 @pytest.mark.parametrize("sql", ["DELETE FROM claim WHERE id > 0", "UPDATE claim SET d = NULL WHERE id > 0"])
 def test_a_write_target_s_filter_is_held_to_the_same_names(sql, name):
-    # The target's filter is conjoined, not wrapped, and checked on its own path.
+    # The target's filter is not wrapped in a derived table, and is checked on its own path.
     schema = {"claim": {"id", "d"}}
     filt = f"date_diff({name}, DATE '2020-01-01', DATE '2021-01-01') = 1"
     grants = GrantSet(frozenset(schema), writable=frozenset(schema), row_filters={"claim": filt})
@@ -332,6 +335,9 @@ def test_a_column_spelled_like_a_quoted_date_part_passes(sql):
     else:
         grants = GrantSet(frozenset(schema), writable=frozenset(schema), row_filters={"claim": filt})
         verdict = decide_write(sql, schema, grants, dialect="duckdb", target="duckdb", writes_enabled=True, policy=policy)
+        # the filter is valid; a filtered DELETE is refused on this engine whatever its filter
+        assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.POLICY_TARGET_UNSUPPORTED, verdict
+        return
     assert isinstance(verdict, (Approved, ApprovedWrite)), verdict
 
 
@@ -358,6 +364,9 @@ def test_isnull_passes(dialect, sql):
     else:
         grants = GrantSet(frozenset(schema), writable=frozenset(schema), row_filters={"claim": filt})
         verdict = decide_write(sql, schema, grants, dialect=dialect, target=dialect, writes_enabled=True, policy=policy)
+        if dialect in ("duckdb", "sqlite"):  # the filter is valid; a filtered DELETE is refused there whatever it is
+            assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.POLICY_TARGET_UNSUPPORTED, verdict
+            return
     assert isinstance(verdict, (Approved, ApprovedWrite)), verdict
 
 
@@ -618,6 +627,9 @@ def test_a_collation_name_is_no_date_part(engine, statement):
     else:
         verdict = decide_write(statement, schema, GrantSet(frozenset(schema), writable=frozenset(schema)),
                                policy=policy, dialect=engine, writes_enabled=True)
+        if engine in ("duckdb", "sqlite"):  # the filter is valid; a filtered DELETE is refused there whatever it is
+            assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.POLICY_TARGET_UNSUPPORTED, verdict
+            return
         assert isinstance(verdict, ApprovedWrite), verdict
 
 
