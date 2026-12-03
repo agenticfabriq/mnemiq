@@ -23,7 +23,8 @@ import gzip
 import re
 import urllib.request
 import zlib
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 
 import duckdb
@@ -65,6 +66,39 @@ def connect_duckdb(database: str = ":memory:", *, local_only: bool) -> duckdb.Du
     config = ({"autoinstall_known_extensions": False, "autoload_known_extensions": False}
               if local_only else {})
     return duckdb.connect(database, config=config)
+
+
+@contextmanager
+def statement_cursor(con: duckdb.DuckDBPyConnection, setup: Sequence[str] = (), *,
+                     transaction: bool = False) -> Iterator[duckdb.DuckDBPyConnection]:
+    """A cursor of `con` for one call, closed after it: the call runs its statement and reads its result on a
+    connection of its own on `con`'s database, the way DuckDB documents for using one database from several threads.
+    The server answers requests on worker threads that share a source adapter's connection and the store's, and every
+    call they make on either runs on one of these, so calls run side by side and an interrupt reaches the call's own
+    statement.
+
+    A cursor shares the database: its attached catalogs, its loaded extensions and every setting of GLOBAL scope, the
+    extension switches and `lock_configuration` among them (measured on DuckDB 1.5.4). What a connection keeps for
+    itself starts afresh on a cursor: `USE`'s catalog, schema and search path, and every setting of LOCAL scope. So
+    `setup`, the statements that set that state on `con`, run on the cursor first, and a statement binds and runs on
+    every call as it does on `con`.
+
+    With `transaction`, the call is one transaction, its setup included, committed when it ends; one a fault leaves
+    open is rolled back when the cursor closes. A connection with a pooled source attached (PostgreSQL) asks for it:
+    the pooled connection is the transaction's, so a call takes one and holds it to the end -- measured, a `USE` and
+    the statement after it took one connection each in turn, and a call queued behind another for each (4.03 s where
+    one connection held throughout took 2.01 s). Without one, each statement runs alone, at no cost of its own."""
+    cursor = con.cursor()
+    try:
+        if transaction:
+            cursor.execute("BEGIN")
+        for statement in setup:
+            cursor.execute(statement)
+        yield cursor
+        if transaction:
+            cursor.execute("COMMIT")
+    finally:
+        cursor.close()
 
 
 class ExtensionNotInstalled(RuntimeError):
@@ -223,6 +257,8 @@ def lock_configuration(con: duckdb.DuckDBPyConnection, *, local_only: bool) -> N
     Measured on DuckDB 1.5.4: after it 158 of the 160 settings refuse a `SET`, unlocking
     included; `schema` and `search_path` still take one, and `LOAD`, `ATTACH` and `USE` still run --
     so the deciders' refusal of those stays the guard for them.
+    The setting is the database's, not the connection's: it holds on every cursor of `con` too, which
+    is where an adapter runs each statement (`statement_cursor`; measured).
     Last, because `load_extension` runs a `SET` of its own. Not the store's connection: its build
     sets `hnsw_enable_experimental_persistence`, and it runs no model-written SQL."""
     if local_only:

@@ -4,6 +4,7 @@ import duckdb
 
 from mnemiq.contract import Snapshot
 from mnemiq.semantic.textmatch import similarity
+from mnemiq.store.bootstrap import store_cursor
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS ontology_concept (
@@ -53,7 +54,8 @@ class OntologyIndex:
 
     def __init__(self, con: duckdb.DuckDBPyConnection) -> None:
         self._con = con
-        con.execute(_DDL)
+        with store_cursor(con) as cursor:
+            cursor.execute(_DDL)
 
     def nearest(self, scheme_id: str, text: str, k: int = 5,
                 floor: float = 0.25) -> list[tuple[str, str]]:
@@ -62,9 +64,10 @@ class OntologyIndex:
         The floor sits BELOW the binder's affinity gate on purpose: a miss here costs one
         missing hint, whereas a wrong bind corrupts every answer for that column.
         """
-        rows = self._con.execute(
-            "SELECT notation, label FROM ontology_concept WHERE scheme_id = ?", [scheme_id]
-        ).fetchall()
+        with store_cursor(self._con) as cursor:  # a request's own: requests share the store's connection
+            rows = cursor.execute(
+                "SELECT notation, label FROM ontology_concept WHERE scheme_id = ?", [scheme_id]
+            ).fetchall()
 
         scored = []
         for notation, label in rows:

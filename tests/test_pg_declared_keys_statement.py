@@ -39,6 +39,12 @@ class _Recording:
         self.key_error = key_error
         self._rows: list[tuple] = []
 
+    def cursor(self) -> _Recording:  # the adapter reads on a cursor of its connection: this one records alike
+        return self
+
+    def close(self) -> None:
+        pass
+
     def execute(self, sql: str, params: list | None = None):
         self.sent.append(sql)
         self.params.append(params)

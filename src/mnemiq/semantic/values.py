@@ -5,6 +5,7 @@ import duckdb
 from mnemiq.catalog import is_key_like, is_sensitive_name
 from mnemiq.contract import Snapshot
 from mnemiq.semantic.textmatch import similarity
+from mnemiq.store.bootstrap import store_cursor
 
 # Personal-data levels the semantic pass assigns -- never indexed. Mirrors
 # enrichment.semantic._SENSITIVE; the deterministic first line is is_sensitive_name.
@@ -138,7 +139,8 @@ class ValueIndex:
     def __init__(self, con: duckdb.DuckDBPyConnection, source_id: str | None = None) -> None:
         self._con = con
         self._source_id = source_id
-        con.execute(_DDL)
+        with store_cursor(con) as cursor:
+            cursor.execute(_DDL)
 
     @property
     def source_id(self) -> str | None:
@@ -146,10 +148,12 @@ class ValueIndex:
         return self._source_id
 
     def _rows(self, query: str, params: list, tail: str = "") -> list[tuple]:
-        """`query`'s rows, `tail` after its conditions, the rows held to `source_id` where one was given."""
+        """`query`'s rows, `tail` after its conditions, the rows held to `source_id` where one was given. Read on a store
+        cursor of its own (`store_cursor`): requests read the index from worker threads that share its connection."""
         if self._source_id is not None:
             query, params = f"{query} AND source_id = ?", [*params, self._source_id]
-        return self._con.execute(query + tail, params).fetchall()
+        with store_cursor(self._con) as cursor:
+            return cursor.execute(query + tail, params).fetchall()
 
     def has(self, object_id: str, column: str) -> bool:
         return bool(self._rows("SELECT 1 FROM value_index WHERE object_id = ? AND column_name = ?",

@@ -130,6 +130,12 @@ class _RecordingCon:
     def interrupt(self):  # the timer's target; without it the timer's own AttributeError, which
         pass              # names "interrupt", would pass the timeout test for the wrong reason
 
+    def cursor(self):  # each call runs on a cursor of the adapter's connection: this one records alike
+        return self
+
+    def close(self):
+        pass
+
 
 def _attaches(monkeypatch, module, build, limit="0"):
     """The ATTACH and DETACH statements an adapter issues, so the bound is checked where it is

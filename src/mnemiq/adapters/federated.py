@@ -3,7 +3,11 @@ from __future__ import annotations
 import pyarrow as pa
 
 from mnemiq.adapters.duckdb import (
+    PG_POOL_MAX,
+    UNBOUNDED,
+    Admission,
     UnparseableDSN,
+    admitted_cursor,
     attach_literal,
     attach_postgres,
     duckdb_builtin_functions,
@@ -36,10 +40,12 @@ class FederatedAdapter:
     Used only when >=2 sources are configured; a single source keeps the DuckDBAdapter path."""
 
     dialect = "duckdb"
+    # Who may run at once (`Admission`): each attached Postgres source's pooled connections; any number otherwise.
+    _admission = UNBOUNDED
 
     def __init__(
         self, specs: list[SourceSpec], read_only: bool = True, *, local_only: bool = False,
-        statement_timeout_s: float | None = None,
+        statement_timeout_s: float | None = None, pg_pool_max: int = PG_POOL_MAX,
     ) -> None:
         self.registry: dict[str, str] = {s.catalog: s.schema for s in specs}
         self.catalogs = frozenset(self.registry)
@@ -67,12 +73,17 @@ class FederatedAdapter:
             if attach_type == "POSTGRES":
                 try:
                     attach_postgres(self._con, spec.target, spec.catalog, clause,
-                                    statement_timeout_s)
+                                    statement_timeout_s, pg_pool_max)
                 except UnparseableDSN as exc:  # name the source, as the single-source door does
                     raise UnparseableDSN(f"source {spec.id!r}: {exc}") from None
             else:
                 self._con.execute(f"ATTACH {attach_literal(spec.target)} AS {spec.catalog} {clause}")
-        # No single USE: every query is catalog-qualified (catalog.schema.table).
+        if any(spec.kind == "postgres" for spec in specs):
+            # One slot per pooled connection: a call takes one from each Postgres source it reads, each pool this size.
+            self._admission = Admission(pg_pool_max, statement_timeout_s)
+        # No single USE: every query is catalog-qualified (catalog.schema.table). So nothing sets
+        # this connection's own state, and each call's cursor (`statement_cursor`) needs none: it
+        # reads the attached catalogs as this connection does.
         lock_configuration(self._con, local_only=local_only)
 
     # The same three catalogue reads the single-source DuckDB path uses, on the same kind of
@@ -85,13 +96,16 @@ class FederatedAdapter:
     # schema is not on the search path and its macros answer only to a spelled qualification --
     # which `called_names` reads off the rendered statement.
     def user_functions(self) -> list[str]:
-        return duckdb_user_functions(self._con)
+        with admitted_cursor(self._con, (), self._admission) as cur:
+            return duckdb_user_functions(cur)
 
     def builtin_functions(self) -> list[str]:
-        return duckdb_builtin_functions(self._con)
+        with admitted_cursor(self._con, (), self._admission) as cur:
+            return duckdb_builtin_functions(cur)
 
     def reachable_user_functions(self) -> list[str]:
-        return duckdb_reachable_user_functions(self._con)
+        with admitted_cursor(self._con, (), self._admission) as cur:
+            return duckdb_reachable_user_functions(cur)
 
     def list_columns(self) -> list[tuple[str, str, str]]:
         """Every column of every attached source, keyed `catalog.table` as `object_key` keys a
@@ -99,9 +113,10 @@ class FederatedAdapter:
         and the federated adapter is that source. Over the one connection, across all attached
         catalogs; DuckDB's information_schema lists generated columns. Restricted to the registry's
         catalogs, so DuckDB's own `system`/`temp` catalogs do not enter the set."""
-        rows = self._con.execute(
-            "SELECT table_catalog, table_schema, table_name, column_name, data_type FROM information_schema.columns"
-        ).fetchall()
+        with admitted_cursor(self._con, (), self._admission) as cur:
+            rows = cur.execute(
+                "SELECT table_catalog, table_schema, table_name, column_name, data_type FROM information_schema.columns"
+            ).fetchall()
         # Only each catalog's registered schema, the one expansion reads: a same-named table in another
         # schema of the catalog lent its columns to catalog.table (Codex's third review). Matched as
         # DuckDB matches identifiers, without regard to case: a registry naming `PUBLIC` dropped every
@@ -112,10 +127,10 @@ class FederatedAdapter:
                 if registered.get(cat.casefold()) == sch.casefold()]
 
     def execute(self, sql: str, timeout_s: float | None = None) -> list[tuple]:
-        return execute_rows_bounded(self._con, sql, timeout_s)
+        return execute_rows_bounded(self._con, sql, timeout_s, admission=self._admission)
 
     def execute_arrow(self, sql: str, timeout_s: float | None = None) -> pa.Table:
-        return execute_bounded(self._con, sql, timeout_s)
+        return execute_bounded(self._con, sql, timeout_s, admission=self._admission)
 
     def source_unavailable(self, exc: BaseException) -> bool:
         """The proof seam's question, answered as DuckDB's: one connection runs every source."""

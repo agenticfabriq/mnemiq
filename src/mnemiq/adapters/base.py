@@ -27,6 +27,12 @@ class QueryCancelled(RuntimeError):
     again."""
 
 
+class NoConnectionInTime(ConnectionError):
+    """An adapter's own word that no connection to the source came free within the time the call may wait for one: the
+    source was not asked, so nothing ran and nothing was written. A `ConnectionError`, which the proof seam and the
+    runner read as the source not answering, never as a fault of the statement."""
+
+
 class SourceAdapter(Protocol):
     # The SQL dialect this adapter actually executes. The engine transpiles its plan
     # (written in duckdb) to this before running -- so a SQLite source receives SQLite,

@@ -133,6 +133,12 @@ def test_a_federated_source_s_cancellation_reaches_the_model_as_a_timeout():
         def interrupt(self):
             pass
 
+        def cursor(self):  # each call runs on a cursor of the adapter's connection
+            return self
+
+        def close(self):
+            pass
+
     adapter = FederatedAdapter.__new__(FederatedAdapter)
     adapter._con = _Cancelling()
     with pytest.raises(ExecutionError) as caught:
