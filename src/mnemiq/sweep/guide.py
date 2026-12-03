@@ -14,7 +14,8 @@ import types
 import typing
 from dataclasses import asdict, dataclass
 from datetime import date
-from pathlib import Path, PurePosixPath, PureWindowsPath
+import re
+from pathlib import Path
 
 from annotated_types import Ge, Gt, Le, Lt
 
@@ -25,12 +26,16 @@ from mnemiq.profiles import flattened_entry, starter_names, starter_path
 from mnemiq.settings_reference import (
     NO_TECHNIQUE, reference_text, rows, section, shown, techniques, worth_trying,
 )
-from mnemiq.sweep.config import SweepConfig, sweep_record
+from mnemiq.sweep.config import SweepConfig, start_profile, start_starter, sweep_record
 from mnemiq.sweep.report import kept_values, printed_p, report, report_repeats
 from mnemiq.sweep.starters import Counts, read_evidence
 
 # The start a sweep with no [start] runs from.
 DEFAULTS = "defaults"
+# What the page says when no count of runs is decided yet. The guide's own words, never the engine's message, which
+# can name a profile file or a reason a shared page should not carry.
+ONE_RUN_NOTE = ("No count of runs is decided yet, so each arm is read at one run, as mnemiq sweep report reads it "
+                "until one is.")
 # A run's counts the page shows, as the report and the evidence name them.
 _COUNTED = ("valid", "cases", "right", "wrong", "declined", "made_up")
 
@@ -175,20 +180,32 @@ def starter_results(folder: Path | None = None) -> list[dict]:
 
 
 def public_model_id(model: str) -> str:
-    """A model's id as a page that may be sent on shows it: a server's path to its weights keeps its last part only."""
-    if model.startswith(("/", "~")) or PureWindowsPath(model).drive:
-        return (PureWindowsPath(model) if PureWindowsPath(model).drive else PurePosixPath(model)).name
-    return model
+    """A model's id as a page that may be sent on shows it: its last part. An id can be the path a server loaded its
+    weights from, relative or not, and a repository's owner is no part of what the build is called."""
+    return re.split(r"[\\/]", model.rstrip("/\\"))[-1] or model
 
 
-def _run(run: dict) -> dict:
-    return {"run": run["run"], **{key: run[key] for key in _COUNTED}}
+def start_description(cfg: SweepConfig, model: str) -> str:
+    """What `model` starts from, in words a shared page may carry: a starter or a profile by name, never its file."""
+    path, name = start_profile(cfg, model)
+    if path is None:
+        return "the engine's defaults"
+    if name == start_starter(cfg, model) and Path(path).name == f"{name}.toml":
+        return f"the starter {name}"
+    return f"the profile {name}"
+
+
+def _run(run: dict, pair: dict | None = None) -> dict:
+    """A run's counts, and the pair against the start's same run with the p the report prints, or None unpaired."""
+    shown_pair = None if pair is None else {"only": pair["only"], "other": pair["other"],
+                                            "p": printed_p(pair, one_sided=True)}
+    return {"run": run["run"], **{key: run[key] for key in _COUNTED}, "pair": shown_pair}
 
 
 def screen_results(records: list[dict], kept: dict[tuple[str, str], dict[str, list]]) -> list[dict]:
     """The screen's records, per model and mode in the order they come: the start's runs, and each arm that changes
-    one setting and is valid in every run, with its runs, its p as the report prints it (one-sided, the screen's) and
-    whether the screen kept it."""
+    one setting and is valid in every run, with each run's counts and its pair against the start's same run (the p as
+    the report prints it, one-sided, the screen's), and whether the screen kept it."""
     groups: dict[tuple[str, str], dict] = {}
     for record in records:
         if record["control"] is not None or (record["round"] != "screen" and record["arm"] != "start"):
@@ -201,12 +218,13 @@ def screen_results(records: list[dict], kept: dict[tuple[str, str], dict[str, li
         if not record["valid"] or len(record["changes"]) != 1:
             continue
         ((changed, value),) = record["changes"].items()
-        setting = changed.rpartition(".")[2]   # a mode setting may be named with its mode
+        pairs = {pair["run"]: pair for pair in record["pairs"]}
         group["arms"].append({
-            "setting": setting, "value": value, "shown": shown(value), "label": record["label"],
-            "runs": [_run(run) for run in record["runs"]],
-            "p": [printed_p(pair, one_sided=True) for pair in sorted(record["pairs"], key=lambda p: p["run"])],
-            "kept": any(_same(value, each) for each in kept.get(key, {}).get(setting, [])),
+            "setting": changed.rpartition(".")[2],   # a mode setting's change is named with its mode
+            "value": value, "shown": shown(value), "label": record["label"],
+            "runs": [_run(run, pairs.get(run["run"])) for run in record["runs"]],
+            # the screen's kept values are keyed by the change's own name, the mode's included
+            "kept": any(_same(value, each) for each in kept.get(key, {}).get(changed, [])),
         })
     return list(groups.values())
 
@@ -218,7 +236,8 @@ def sweep_results(cfg: SweepConfig, dataset: str | None) -> dict:
     repeats, note = report_repeats(cfg)
     _, records = report(cfg, "screen", repeats=repeats, controls=False)
     return {
-        "name": cfg.sweep.name, "dataset": dataset, "repeats": repeats, "note": note,
+        "name": cfg.sweep.name, "dataset": dataset, "repeats": repeats, "note": None if note is None else ONE_RUN_NOTE,
+        "strategy": cfg.search.strategy, "starts": {name: start_description(cfg, name) for name in cfg.models},
         "partial": not sweep_record(cfg).get("finished"),
         "models": {name: public_model_id(entry.llm_model) for name, entry in cfg.models.items()},
         "groups": screen_results(records, kept_values(cfg, records)),

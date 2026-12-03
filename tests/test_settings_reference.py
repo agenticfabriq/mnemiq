@@ -1,6 +1,9 @@
 """The settings reference (docs/settings.md) ships inside the engine, so an installed engine, which has no docs folder,
 reads the same text a checkout does, through one module: the doc's own test and the sweep guide both read it there."""
 
+import tomllib
+from pathlib import Path
+
 import pytest
 
 from mnemiq import settings_reference
@@ -47,3 +50,11 @@ def test_values_worth_trying_are_the_cells_literals_or_none():
     assert worth_trying('`"ddl"`, `"bare"`') == ['"ddl"', '"bare"']
     with pytest.raises(ValueError, match="worth trying"):
         worth_trying("16, 36")   # a literal is always in backticks
+
+
+def test_the_wheel_puts_the_reference_where_the_module_reads_it():
+    pyproject = tomllib.loads((Path(__file__).resolve().parents[1] / "pyproject.toml").read_text())
+    mapping = pyproject["tool"]["hatch"]["build"]["targets"]["wheel"]["force-include"]
+    assert mapping == {"docs/settings.md": "mnemiq/_reference/settings.md"}
+    assert Path(str(settings_reference._packaged())).parts[-3:] == ("mnemiq", "_reference", "settings.md")
+    assert settings_reference._checkout().parts[-2:] == ("docs", "settings.md")

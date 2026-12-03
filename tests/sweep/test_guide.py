@@ -19,7 +19,10 @@ from mnemiq.sweep.config import load_config, sweep_record
 from mnemiq.sweep.report import kept_values, report
 from mnemiq.sweep.starters import read_evidence
 
-from .conftest import KEY_ENV, STUB_KEY, finished_search, starter_with_evidence, tiny_dataset, write_config
+from .conftest import (
+    KEY_ENV, STARTER_NAME, STUB_KEY, finished_search, start_refused_in_instant, start_that_differs,
+    starter_with_evidence, tiny_dataset, write_config,
+)
 from .test_report import sweep_with_rows
 
 SHIPPED = "qwen2.5-coder-32b-instruct-awq"
@@ -117,6 +120,8 @@ def test_a_sweeps_screen_arms_match_the_report(tmp_path, capsys):
     arms = {arm["setting"]: arm for arm in group["arms"]}
     assert set(arms) == {"writer_rules", "guided_sql"}
     assert (arms["writer_rules"]["kept"], arms["guided_sql"]["kept"]) == (True, False)
+    assert [run["pair"] for run in arms["writer_rules"]["runs"]] == [{"only": 4, "other": 0, "p": "0.0625"}]
+    assert data["starts"] == {"m": "the engine's defaults"} and data["strategy"] == "screen-then-grid"
     for record in records:
         if record["arm"] == "start":
             assert [{k: run[k] for k in COUNTED} for run in record["runs"]] == [
@@ -130,7 +135,7 @@ def test_a_sweeps_screen_arms_match_the_report(tmp_path, capsys):
     printed = capsys.readouterr().out
     for arm in group["arms"]:
         (line,) = [line for line in printed.splitlines() if line.startswith(f"| {arm['label']} |")]
-        assert f"| {arm['p'][0]} |" in line and arm["p"] == ["0.0625"]
+        assert f"| {arm['runs'][0]['pair']['p']} |" in line
 
 
 def test_a_sweeps_arms_are_kept_apart_by_model_and_mode(tmp_path):
@@ -152,10 +157,15 @@ def test_a_sweep_page_names_no_endpoint_or_path(tmp_path, monkeypatch):
     assert json.loads(said)["models"] == {"m": "stub-model"}
 
 
-def test_a_model_id_that_is_a_path_shows_its_last_part_only():
-    assert guide.public_model_id("/srv/models/qwen-32b") == "qwen-32b"
-    assert guide.public_model_id("~/models/qwen-32b") == "qwen-32b"
-    assert guide.public_model_id("Qwen/Qwen2.5-Coder-32B-Instruct-AWQ") == "Qwen/Qwen2.5-Coder-32B-Instruct-AWQ"
+@pytest.mark.parametrize("model, shown", [
+    ("/srv/models/qwen-32b", "qwen-32b"), ("~/models/qwen-32b", "qwen-32b"), ("../private/customer/model", "model"),
+    ("./models/weights", "weights"), ("models/customer/weights", "weights"), ("models\\customer\\weights", "weights"),
+    ("C:\\models\\qwen", "qwen"), ("Qwen/Qwen2.5-Coder-32B-Instruct-AWQ", "Qwen2.5-Coder-32B-Instruct-AWQ"),
+    ("stub-model", "stub-model"),
+])
+def test_a_model_id_shows_its_last_part_only(model, shown):
+    # an id can be a path to the weights, relative or not, and the page may be sent on
+    assert guide.public_model_id(model) == shown
 
 
 def test_an_unfinished_sweep_is_partial(tmp_path):
@@ -175,7 +185,7 @@ def test_a_finished_sweep_is_not_partial(tmp_path, monkeypatch, stub_model):
 def test_before_auto_decides_the_sweep_is_read_at_one_run_with_the_reports_note(tmp_path):
     cfg = load_config(write_config(tmp_path))
     data = guide.sweep_results(cfg, None)
-    assert data["repeats"] == 1 and data["note"].startswith('[sweep] repeats is "auto"') and data["partial"] is True
+    assert data["repeats"] == 1 and data["note"] == guide.ONE_RUN_NOTE and data["partial"] is True
     assert data["groups"] == []
 
 
@@ -187,3 +197,43 @@ def test_reading_a_sweep_opens_no_source(tmp_path, monkeypatch):
     cfg = sweep_with_rows(tmp_path, arms={"writer_rules=none": dict(only=4, other=0)}, control=control)
     monkeypatch.setattr("mnemiq.sweep.report.source_adapter", lambda *a, **k: pytest.fail("a source was opened"))
     assert guide.sweep_results(cfg, None)["groups"][0]["arms"]
+
+
+def test_a_kept_mode_setting_reads_kept(tmp_path):
+    # a mode setting's arm names its change with its mode (instant.corrector), as the screen's kept values do
+    cfg = sweep_with_rows(tmp_path, arms={"corrector=true": dict(only=4, other=0)})
+    (arm,) = guide.sweep_results(cfg, None)["groups"][0]["arms"]
+    assert (arm["setting"], arm["value"], arm["kept"]) == ("corrector", True, True)
+
+
+def test_each_runs_pair_is_read_against_that_run(tmp_path):
+    cfg = sweep_with_rows(tmp_path, arms={"writer_rules=none": dict(only=4, other=0)})
+    _, records = report(cfg, "screen", repeats=1, controls=False)
+    arm = next(r for r in records if r["arm"] != "start")
+    two = arm["runs"][0] | {"run": 2}
+    later = [r if r is not arm else r | {"runs": [r["runs"][0], two], "pairs": [r["pairs"][0] | {"run": 2}]}
+             for r in records]   # the start has no run 1 pair here: only run 2 was paired
+    (group,) = guide.screen_results(later, kept_values(cfg, records))
+    assert [run["pair"] for run in group["arms"][0]["runs"]] == [None, {"only": 4, "other": 0, "p": "0.0625"}]
+
+
+def test_a_sweep_names_each_models_start_never_its_file(tmp_path, monkeypatch):
+    for name in "abc":
+        (tmp_path / name).mkdir()
+    profile = load_config(write_config(tmp_path / "a", start=start_that_differs(tmp_path / "a")))
+    assert guide.start_description(profile, "m").startswith("the profile ") and "/" not in guide.start_description(
+        profile, "m")
+    starter_with_evidence(tmp_path / "b", monkeypatch)
+    starter = load_config(write_config(tmp_path / "b", start={"starter": STARTER_NAME}))
+    assert guide.start_description(starter, "m") == f"the starter {STARTER_NAME}"
+    assert guide.start_description(load_config(write_config(tmp_path / "c")), "m") == "the engine's defaults"
+
+
+def test_the_sweeps_note_is_the_guides_own_words(tmp_path, stub_model):
+    cfg_path = write_config(tmp_path, model=stub_model(gold=True), arms_in_screen=1,
+                            start=start_refused_in_instant(tmp_path))   # the engine refuses the start: no count decided
+    assert main(["sweep", "run", "--config", str(cfg_path)]) == 0
+    data = guide.sweep_results(load_config(cfg_path), None)
+    assert data["note"] == guide.ONE_RUN_NOTE
+    said = json.dumps(data)
+    assert "min_agreement" not in said and str(tmp_path) not in said

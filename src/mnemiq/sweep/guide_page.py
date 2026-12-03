@@ -25,7 +25,7 @@ HEADER = ("# A sweep written by the mnemiq sweep guide. Fill in [dataset] and [m
           "# which prices the sweep and lists any arm the engine refuses before anything runs.")
 SWEEP_BLOCK = '[sweep]\nname = "first-sweep"\nout = "sweeps/first-sweep"'
 DATASET_PLACEHOLDER = ("[dataset]\n"
-                       'questions = "questions.jsonl"   # your questions, each with its gold SQL\n'
+                       'questions = "questions.json"    # your questions, one JSON list, each with its gold SQL\n'
                        'env = ".env"                    # the env file of the deployment to sweep\n'
                        "split_seed = 7\n\n"
                        "[dataset.identity]\n"
@@ -34,6 +34,9 @@ MODELS_PLACEHOLDER = ("[models.m]\n"
                       'llm_model = "your-model-id"\n'
                       'llm_base_url = "http://localhost:8000/v1"\n'
                       'api_key_env = "MODEL_API_KEY"   # the name of the variable that holds the key, never the key')
+STRATEGY_NOTE = ("It uses the default strategy: a screen tries each ticked value alone against the start, then a grid "
+                 "combines the values the screen kept. To compare one profile with the engine's defaults instead, with "
+                 'no search, start from it and set strategy = "check" under [search].')
 REFUSED_NOTE = ("Some values are refused in some modes or from some starts. mnemiq sweep plan lists those arms and "
                 "skips them before anything runs.")
 NOT_ON_ITS_OWN = "Not yet measured on its own in the evidence this page read."
@@ -42,7 +45,10 @@ NOT_ON_ITS_OWN = "Not yet measured on its own in the evidence this page read."
 def config_text(ticks: Mapping[str, Mapping[str, Sequence[str]]], start: str, modes: Sequence[str], *,
                 dataset: str | None = None, models: str | None = None) -> str:
     """The sweep config the planner writes: `ticks` maps `profile` and each mode to each setting's ticked literals.
-    `dataset` and `models` replace the placeholders (the tests fill them; the page never does)."""
+    `dataset` and `models` replace the placeholders (the tests fill them; the page never does). A sweep runs at least
+    one mode, so a config with none is refused rather than written."""
+    if not modes:
+        raise ValueError("a sweep runs at least one mode: pick one")
     parts = [HEADER, "modes = [" + ", ".join(json.dumps(mode) for mode in modes) + "]", SWEEP_BLOCK,
              dataset or DATASET_PLACEHOLDER, models or MODELS_PLACEHOLDER]
     if start != DEFAULTS:
@@ -58,6 +64,7 @@ _SCRIPT = r"""
 const data = JSON.parse(document.getElementById('guide-data').textContent);
 // configText:start
 function configText(ticks, start, modes, p) {
+  if (!modes.length) throw new Error('a sweep runs at least one mode: pick one');
   const parts = [p.header, 'modes = [' + modes.map(m => JSON.stringify(m)).join(', ') + ']', p.sweep, p.dataset, p.models];
   if (start !== 'defaults') parts.push('[start]\nstarter = ' + JSON.stringify(start));
   const places = [['profile', '[space]']].concat(p.modes.filter(m => modes.includes(m)).map(m => [m, '[space.' + m + ']']));
@@ -90,20 +97,26 @@ function update() {
     ((ticks[place] = ticks[place] || {})[box.dataset.name] = ticks[place][box.dataset.name] || []).push(box.dataset.literal);
     ticked += 1; if (!same.includes(box.dataset.literal)) arms += 1;
   }
+  const exportable = modes.length > 0;
+  document.getElementById('copy').disabled = !exportable; document.getElementById('download').disabled = !exportable;
+  if (!exportable) { out.textContent = ''; count.textContent = 'Pick at least one mode to sweep: a sweep runs one or more.'; return; }
   out.textContent = configText(ticks, start, modes, data.pieces);
   count.textContent = ticked === 0 ? 'Nothing ticked yet.' :
     `${ticked} value${ticked === 1 ? '' : 's'} ticked, ${arms} of them ${arms === 1 ? 'an arm' : 'arms'} the screen will try.`;
 }
+// literalOf:start
 function literalOf(s, text) {
   const t = text.trim();
   if (s.kind === 'int' ? !/^-?\d+$/.test(t) : !/^-?(\d+\.?\d*|\.\d+)([eE][-+]?\d+)?$/.test(t)) return null;
   const v = Number(t), b = s.bounds;
-  if (!Number.isFinite(v)) return null;
+  // a whole number past 2^53 would be written rounded, or as a float the engine refuses
+  if (!Number.isFinite(v) || (s.kind === 'int' && !Number.isSafeInteger(v))) return null;
   if (('ge' in b && v < b.ge) || ('gt' in b && v <= b.gt) || ('le' in b && v > b.le) || ('lt' in b && v >= b.lt)) return null;
   if (s.kind === 'int') return String(v);
   const f = String(v);
   return /[.eE]/.test(f) ? f : f + '.0';
 }
+// literalOf:end
 document.querySelectorAll('form.add').forEach(form => form.addEventListener('submit', e => {
   e.preventDefault();
   const s = settings[form.dataset.name], input = form.querySelector('input'), why = form.querySelector('.why');
@@ -175,7 +188,7 @@ form.add button, .planner button { font: inherit; border: 1px solid var(--accent
   border-radius: 4px; padding: .1rem .6rem; cursor: pointer; }
 form.add .why { color: #9a2b23; font-size: .85rem; }
 .measured { margin: .5rem 0 0; color: var(--muted); font-size: .92rem; }
-.measured.has { color: var(--ink); }
+.measured.has { color: var(--ink); overflow-x: auto; }
 table { border-collapse: collapse; font-size: .9rem; margin: .4rem 0 .8rem; }
 th, td { text-align: left; padding: .25rem .7rem .25rem 0; border-bottom: 1px solid var(--rule); vertical-align: top; }
 th { font-weight: 600; }
@@ -255,12 +268,14 @@ def _measured(setting: Mapping, data: Mapping) -> str:
         for arm in group["arms"]:
             if arm["setting"] != setting["name"]:
                 continue
-            for run, p in zip(arm["runs"], arm["p"] + [None] * len(arm["runs"])):
-                start = start_runs.get(run["run"])
+            for run in arm["runs"]:
+                start, pair = start_runs.get(run["run"]), run["pair"]
                 rows.append(
-                    f"<tr><td>{_e(group['model'])}</td><td>{_e(group['mode'])}</td><td><code>{_e(arm['shown'])}"
-                    f"</code></td><td class=\"n\">{_e(run['run'])}</td>{_counts_cells(run, True)}"
-                    f"<td class=\"n\">{_e(start['right']) if start else '-'}</td><td class=\"n\">{_e(p or '-')}</td>"
+                    f"<tr><td>{_e(group['model'])}</td><td>{_e(group['mode'])}</td><td>{_inline(arm['shown'])}"
+                    f"</td><td class=\"n\">{_e(run['run'])}</td><td class=\"n\">{_e(run['cases'])}</td>"
+                    f"{_counts_cells(run, True)}<td class=\"n\">{_e(start['right']) if start else '-'}</td>"
+                    f"<td class=\"n\">{_e(f'{pair['only']}/{pair['other']}') if pair else '-'}</td>"
+                    f"<td class=\"n\">{_e(pair['p']) if pair else '-'}</td>"
                     f"<td>{'<span class=kept>kept</span>' if arm['kept'] else 'dropped'}</td></tr>")
     notes = []
     for starter in data["starters"]:
@@ -272,11 +287,13 @@ def _measured(setting: Mapping, data: Mapping) -> str:
                              f'settings (<a href="#starters">the starters</a>).')
     if not rows:
         return f'<p class="measured">{_e(NOT_ON_ITS_OWN)}{" " + " ".join(notes) if notes else ""}</p>'
-    head = ("<tr><th>Model</th><th>Mode</th><th>Value</th><th class=n>Run</th><th class=n>Right</th>"
-            "<th class=n>Wrong</th><th class=n>Declined</th><th class=n>Made up</th><th class=n>Start right</th>"
-            "<th class=n>p (one-sided)</th><th>Screen</th></tr>")
+    head = ("<tr><th>Model</th><th>Mode</th><th>Value</th><th class=n>Run</th><th class=n>Questions</th>"
+            "<th class=n>Right</th><th class=n>Wrong</th><th class=n>Declined</th><th class=n>Made up</th>"
+            "<th class=n>Start right</th><th class=n>Only/other</th><th class=n>p (one-sided)</th><th>Screen</th></tr>")
+    starts = "; ".join(f"{_e(model)} against its start, {_e(start)}" for model, start in sweep["starts"].items())
     return (f'<div class="measured has"><p>Measured on its own in the sweep <code>{_e(sweep["name"])}</code>'
-            f'{"" if sweep["dataset"] is None else " on " + _e(sweep["dataset"])}:</p>'
+            f'{"" if sweep["dataset"] is None else " on " + _e(sweep["dataset"])}: {starts}. Only/other counts the '
+            "questions this value got right where the start did not, and the reverse.</p>"
             f"<table>{head}{''.join(rows)}</table>{''.join(f'<p>{note}</p>' for note in notes)}</div>")
 
 
@@ -320,8 +337,8 @@ def _starters(data: Mapping) -> str:
         return ('<section id="starters"><h2>Starters</h2><p class="caveat">This engine ships no starter evidence, so '
                 "this page holds no measured result of one.</p></section>")
     parts = ['<section id="starters"><h2>Starters</h2><p class="prose">A starter is a profile the engine ships for '
-             "one model build, with the evidence it was checked on. Its results are its settings together against "
-             "the engine's defaults, not any one setting's effect.</p>"]
+             "one model build, with the evidence it was made from. Where its evidence holds check results, they are its "
+             "settings together against the engine's defaults, not any one setting's effect.</p>"]
     for starter in data["starters"]:
         build, dataset, rule = starter["model_build"], starter["dataset"], starter["rule"]
         changes = "; ".join(
@@ -335,8 +352,10 @@ def _starters(data: Mapping) -> str:
             f"{_e(build['server_version'])} on {_e(build['gpu'])}</dd>"
             f"<dt>Questions</dt><dd>{_e(dataset['name'])}"
             f"{'' if str(dataset['questions']) in dataset['name'] else f', {dataset['questions']} questions'}</dd>"
-            f"<dt>Checked</dt><dd>{_e(rule['repeats'])} runs, against the engine's defaults, published "
-            f"{_e(starter['published'])}</dd><dt>Changes</dt><dd>{changes}</dd>"
+            + (f"<dt>Checked</dt><dd>Checked against the engine's defaults, {_e(rule['repeats'])} runs"
+               if starter["safe_by"] == "check" else
+               "<dt>Found</dt><dd>Found by a search from the engine's defaults, confirmed on held-out questions")
+            + f", published {_e(starter['published'])}</dd><dt>Changes</dt><dd>{changes}</dd>"
             + (f"<dt>Left unset</dt><dd>{', '.join(f'<code>{_e(n)}</code>' for n in starter['held_unset'])}</dd>"
                if starter["held_unset"] else "") + "</dl>")
         if starter["check"] is None:
@@ -368,12 +387,19 @@ def _sweep(data: Mapping) -> str:
     models = ", ".join(f"<code>{_e(name)}</code> ({_e(model)})" for name, model in sweep["models"].items())
     state = "partial: the sweep has not finished its rounds" if sweep["partial"] else "finished"
     note = f'<p class="caveat">{_e(sweep["note"])}</p>' if sweep["note"] else ""
+    starts = ", ".join(f"<code>{_e(name)}</code> from {_e(start)}" for name, start in sweep["starts"].items())
+    if sweep["strategy"] == "screen-then-grid":
+        how = ("<p>Each setting below shows the screen's arms that changed it alone, each run with the questions it "
+               "was graded on. The p is the one-sided p the screen keeps an arm by, as <code>mnemiq sweep report</code>"
+               " prints it.</p>")
+    else:
+        how = (f"<p>This sweep's strategy, {_e(sweep['strategy'])}, runs no screen, so no setting is measured on its "
+               "own here; <code>mnemiq sweep report</code> shows what it measured.</p>")
     return (f'<section id="sweep"><h2>The sweep <code>{_e(sweep["name"])}</code></h2><div class="sweep">'
             f'<dl class="facts"><dt>Questions</dt><dd>{_e(sweep["dataset"] or "not named")}</dd>'
-            f"<dt>Models</dt><dd>{models}</dd><dt>Runs</dt><dd>{_e(sweep['repeats'])} per arm</dd>"
-            f"<dt>State</dt><dd>{_e(state)}</dd></dl>{note}<p>Each setting below shows the screen's arms that changed "
-            "it alone. The p is the one-sided p the screen keeps an arm by, as <code>mnemiq sweep report</code> prints "
-            "it.</p></div></section>")
+            f"<dt>Models</dt><dd>{models}</dd><dt>Starts</dt><dd>{starts}</dd>"
+            f"<dt>Runs</dt><dd>{_e(sweep['repeats'])} per arm</dd>"
+            f"<dt>State</dt><dd>{_e(state)}</dd></dl>{note}{how}</div></section>")
 
 
 def _planner(data: Mapping) -> str:
@@ -384,7 +410,8 @@ def _planner(data: Mapping) -> str:
     return (f'<aside class="planner" aria-label="Your sweep"><h2>Your sweep</h2><p>Tick the values worth trying '
             "beside each setting, and this writes the sweep config that measures them on your own questions.</p>"
             f'<label>Start from <select id="start">{starts}</select></label><fieldset><legend>Modes to sweep'
-            f'</legend>{modes}</fieldset><p id="count">Nothing ticked yet.</p><p class="note">{_e(REFUSED_NOTE)}</p>'
+            f'</legend>{modes}</fieldset><p id="count">Nothing ticked yet.</p><p class="note">{_e(STRATEGY_NOTE)}</p>'
+            f'<p class="note">{_e(REFUSED_NOTE)}</p>'
             f'<pre id="config">{_e(config_text({}, DEFAULTS, ["instant"]))}</pre>'
             '<p><button id="copy" type="button">Copy</button> <button id="download" type="button">Download sweep.toml'
             "</button></p><p>Then fill in <code>[dataset]</code> and <code>[models]</code> and run "
