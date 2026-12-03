@@ -73,3 +73,16 @@ def techniques(text: str) -> dict[str, str]:
     """Each `### ` technique under `## Techniques`, in the doc's order, to its prose up to the next heading."""
     parts = re.split(r"^### (.+)$", section(text, "Techniques"), flags=re.M)
     return {name: prose.strip() for name, prose in zip(parts[1::2], parts[2::2])}
+
+
+_LITERALS = re.compile(r"`[^`]+`(?:, `[^`]+`)*")
+
+
+def worth_trying(cell: str) -> list[str] | None:
+    """A Worth trying cell's values, each a TOML literal as a sweep config spells it; None for `-`, a setting the guide
+    explains without offering."""
+    if cell == "-":
+        return None
+    if not _LITERALS.fullmatch(cell):
+        raise ValueError(f"{cell!r} is not a list of values worth trying, each in backticks, or -")
+    return re.findall(r"`([^`]+)`", cell)

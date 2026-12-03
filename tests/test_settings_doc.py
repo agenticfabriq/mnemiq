@@ -11,7 +11,7 @@ from mnemiq.agent.modes import MODES
 from mnemiq.config import ModeSettings, Settings
 from mnemiq import settings_reference
 from mnemiq.profiles import DEPLOYMENT_SETTINGS, PROFILE_SETTINGS
-from mnemiq.settings_reference import NO_TECHNIQUE, reference_text, rows, section, shown
+from mnemiq.settings_reference import NO_TECHNIQUE, reference_text, rows, section, shown, worth_trying
 
 @pytest.fixture(scope="module")
 def doc() -> str:
@@ -36,7 +36,7 @@ def test_every_profile_setting_has_one_row_with_its_default_and_technique(doc, d
     table = rows(section(doc, "Profile settings"))
     assert set(table) == PROFILE_SETTINGS
     named = techniques(doc)
-    for name, (default, technique, _what) in table.items():
+    for name, (default, technique, _worth, _what) in table.items():
         assert default == shown(getattr(defaults, name)), name
         assert technique == NO_TECHNIQUE or technique in named, (name, technique)
 
@@ -46,7 +46,7 @@ def test_every_per_mode_setting_has_one_row_with_each_modes_own_value(doc):
     assert set(table) == set(ModeSettings.model_fields)
     assert list(MODES) == ["instant", "thinking", "deep"]
     named = techniques(doc)
-    for name, (instant, thinking, deep, technique, _what) in table.items():
+    for name, (instant, thinking, deep, technique, _worth, _what) in table.items():
         assert [instant, thinking, deep] == [shown(getattr(MODES[m], name)) for m in MODES], name
         assert technique == NO_TECHNIQUE or technique in named, (name, technique)
 
@@ -75,3 +75,14 @@ def test_every_technique_has_a_setting_that_names_it(doc):
     used = {cells[1] for cells in rows(section(doc, "Profile settings")).values()}
     used |= {cells[3] for cells in rows(section(doc, "Per-mode settings")).values()}
     assert techniques(doc) <= used
+
+
+def test_every_setting_says_which_values_are_worth_trying(doc):
+    """The column after Technique: values a first sweep should try, or `-` for a setting the guide explains without
+    offering (a plain parameter always)."""
+    for heading, technique_at in (("Profile settings", 1), ("Per-mode settings", 3)):
+        for name, cells in rows(section(doc, heading)).items():
+            offered = worth_trying(cells[technique_at + 1])
+            assert offered is None or offered, (name, cells[technique_at + 1])
+            if cells[technique_at] == NO_TECHNIQUE:
+                assert offered is None, name

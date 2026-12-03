@@ -184,54 +184,56 @@ markdown lists and tables when the result has structure.
 
 ## Profile settings
 
-The settings a profile may change: how a question is answered, never who may see what.
+The settings a profile may change: how a question is answered, never who may see what. **Worth trying** lists the
+values a first sweep might try for a setting, spelled as a sweep config spells them: guidance, not measurements.
+`-` marks a setting the sweep guide explains without offering, as for every plain parameter.
 
-| Setting | Default | Technique | What it does |
-|---|---|---|---|
-| `llm_base_url` | unset | plain parameter | The chat model's OpenAI-compatible endpoint. A profile that moves it must name its own key variable. |
-| `llm_model` | `"openai.gpt-5.5"` | plain parameter | The chat model's id. |
-| `llm_seed` | unset | Repeatable sampling | A sampling seed sent on every call. Deep mode adds each candidate's index. |
-| `llm_context_window` | unset | plain parameter | The chat server's context window in tokens, for a server that does not report it (Ollama). vLLM reports its own. |
-| `llm_prompt_cut_check` | `true` | plain parameter | Refuses an answer when the server cut the prompt to fit its window without an error. Off only for a server whose token counts leave out cached tokens. |
-| `llm_window_check` | `true` | plain parameter | At boot, warns when the longest prompt this store can produce, plus the reply, would not fit the server's window. A warning, never a refusal. |
-| `card_style` | `"cards"` | Schema form | `cards`, `ddl` or `bare`: what the writer is shown about each table. |
-| `retrieval_k` | `24` | Schema retrieval | How many schema cards go into the writer's prompt. |
-| `writer_reasoning` | `"none"` | Reasoning before the SQL | `none`, or `before_sql` to let the writer reason before its JSON answer. |
-| `writer_rules` | `"full"` | A plain prompt | `full` carries the engine's rule text in the writer's prompt; `none` leaves it out. |
-| `prompt_layout` | `"question_first"` | Prompt layout | `question_first` or `question_last`: where the question sits in the writer's prompt. |
-| `assertive_sql` | `false` | Attempting rather than declining | Tells the writer to attempt an answer instead of declining. |
-| `guided_sql` | `false` | Guided decoding | Asks for the reply in the JSON schema with a non-empty `sql`: enforced by vLLM, best effort elsewhere. |
-| `writer_temperature` | unset | Repeatable sampling | The writer's sampling temperature; unset sends none. |
-| `guard_fanout` | unset | Refusing risky SQL shapes | Refuses an aggregate over rows a join multiplied. Unset: on when partitions were profiled. |
-| `guard_undefined_terms` | `false` | Refusing risky SQL shapes | Refuses a business term with no certified definition. Not recommended. |
-| `verify_sanity` | `true` | Checking the result | The deterministic check on empty and null results, in every mode that verifies. |
-| `verify_grounding` | `false` | Checking the result | Declines when a quoted phrase or year in the question is missing from the SQL. |
-| `verify_threshold` | `0.5` | Checking the result | The judge's confidence below which an answer is declined. |
-| `verify_base_url` | unset | Checking the result | The judge's endpoint; unset uses the chat endpoint. |
-| `verify_model` | unset | Checking the result | The judge's model; unset uses the chat model. |
-| `answer_markdown` | `false` | The answer's form | Lets the sentence use markdown when the result has structure. |
+| Setting | Default | Technique | Worth trying | What it does |
+|---|---|---|---|---|
+| `llm_base_url` | unset | plain parameter | - | The chat model's OpenAI-compatible endpoint. A profile that moves it must name its own key variable. |
+| `llm_model` | `"openai.gpt-5.5"` | plain parameter | - | The chat model's id. |
+| `llm_seed` | unset | Repeatable sampling | `1` | A sampling seed sent on every call. Deep mode adds each candidate's index. |
+| `llm_context_window` | unset | plain parameter | - | The chat server's context window in tokens, for a server that does not report it (Ollama). vLLM reports its own. |
+| `llm_prompt_cut_check` | `true` | plain parameter | - | Refuses an answer when the server cut the prompt to fit its window without an error. Off only for a server whose token counts leave out cached tokens. |
+| `llm_window_check` | `true` | plain parameter | - | At boot, warns when the longest prompt this store can produce, plus the reply, would not fit the server's window. A warning, never a refusal. |
+| `card_style` | `"cards"` | Schema form | `"ddl"`, `"bare"` | `cards`, `ddl` or `bare`: what the writer is shown about each table. |
+| `retrieval_k` | `24` | Schema retrieval | `16`, `36` | How many schema cards go into the writer's prompt. |
+| `writer_reasoning` | `"none"` | Reasoning before the SQL | `"before_sql"` | `none`, or `before_sql` to let the writer reason before its JSON answer. |
+| `writer_rules` | `"full"` | A plain prompt | `"none"` | `full` carries the engine's rule text in the writer's prompt; `none` leaves it out. |
+| `prompt_layout` | `"question_first"` | Prompt layout | `"question_last"` | `question_first` or `question_last`: where the question sits in the writer's prompt. |
+| `assertive_sql` | `false` | Attempting rather than declining | `true` | Tells the writer to attempt an answer instead of declining. |
+| `guided_sql` | `false` | Guided decoding | `true` | Asks for the reply in the JSON schema with a non-empty `sql`: enforced by vLLM, best effort elsewhere. |
+| `writer_temperature` | unset | Repeatable sampling | `0.0` | The writer's sampling temperature; unset sends none. |
+| `guard_fanout` | unset | Refusing risky SQL shapes | `true`, `false` | Refuses an aggregate over rows a join multiplied. Unset: on when partitions were profiled. |
+| `guard_undefined_terms` | `false` | Refusing risky SQL shapes | - | Refuses a business term with no certified definition. Not recommended. |
+| `verify_sanity` | `true` | Checking the result | `false` | The deterministic check on empty and null results, in every mode that verifies. |
+| `verify_grounding` | `false` | Checking the result | `true` | Declines when a quoted phrase or year in the question is missing from the SQL. |
+| `verify_threshold` | `0.5` | Checking the result | `0.3`, `0.7` | The judge's confidence below which an answer is declined. |
+| `verify_base_url` | unset | Checking the result | - | The judge's endpoint; unset uses the chat endpoint. |
+| `verify_model` | unset | Checking the result | - | The judge's model; unset uses the chat model. |
+| `answer_markdown` | `false` | The answer's form | - | Lets the sentence use markdown when the result has structure. |
 
 ## Per-mode settings
 
 Each mode's own values. A profile changes them in its mode section; without a profiles file,
 `MNEMIQ_MODE_SETTINGS` does.
 
-| Setting | instant | thinking | deep | Technique | What it does |
-|---|---|---|---|---|---|
-| `card_style` | unset | unset | unset | Schema form | The schema form for this mode; unset uses the profile's `card_style`. |
-| `candidates` | `1` | `1` | `5` | Several candidates | How many candidate statements to write and run. |
-| `corrector` | `false` | `true` | `true` | Repair from feedback | One targeted edit for a statement the decider refuses as wrong but runnable. |
-| `judge` | `false` | `false` | `true` | Several candidates | A model call picks among the candidates' results when they do not agree. |
-| `min_agreement` | unset | unset | `0.6` | Several candidates | The share of candidates that must agree, or the question is declined; unset: no gate. When no candidate runs, the single path answers instead. |
-| `budget_s` | `30.0` | `120.0` | `300.0` | plain parameter | A soft time budget in seconds. Nothing is cut off when it passes; the sentence is then written as an out-of-budget answer from the rows in hand. |
-| `max_attempts` | `1` | `3` | `3` | Repair from feedback | Tries after the database rejects a statement. |
-| `verify` | `"sanity"` | `"full"` | `"full"` | Checking the result | The verifier's level: `off`, `sanity` or `full`. |
-| `plan_attempts` | `3` | `3` | `3` | Repair from feedback | Writer calls spent on statements the decider refuses (each deep candidate gets one). |
-| `prose` | `true` | `true` | `true` | The answer's form | A model call turns the rows into sentences; off, the rows are the answer. |
-| `empty_retries` | `0` | `0` | `0` | Repair from feedback | Writer calls an empty result may buy, the writer told it was empty and why. Refused on a mode with several candidates. |
-| `retry_answered_empties` | `false` | `false` | `false` | Repair from feedback | Also retries an empty result whose every filter value was found. Needs `empty_retries` above 0. |
-| `repair_hints` | `false` | `false` | `false` | Repair from feedback | Refusals and declined empty results name the likely fix: a date unit written as another SQL dialect writes it, a query sent again unchanged, a value found in another column. Refused on a mode with several candidates. |
-| `short_vote` | `"decline"` | `"decline"` | `"decline"` | Several candidates | What a vote does about candidates that did not run: `decline` (left to `min_agreement`), `fallback` (the single path answers where the gate would decline) or `reask` (each candidate the model declined is asked once more, with or without a gate) ([Several candidates](#several-candidates)). Refused on a mode with one candidate. |
+| Setting | instant | thinking | deep | Technique | Worth trying | What it does |
+|---|---|---|---|---|---|---|
+| `card_style` | unset | unset | unset | Schema form | - | The schema form for this mode; unset uses the profile's `card_style`. |
+| `candidates` | `1` | `1` | `5` | Several candidates | `3`, `5` | How many candidate statements to write and run. |
+| `corrector` | `false` | `true` | `true` | Repair from feedback | `true`, `false` | One targeted edit for a statement the decider refuses as wrong but runnable. |
+| `judge` | `false` | `false` | `true` | Several candidates | `true`, `false` | A model call picks among the candidates' results when they do not agree. |
+| `min_agreement` | unset | unset | `0.6` | Several candidates | `0.4`, `0.8` | The share of candidates that must agree, or the question is declined; unset: no gate. When no candidate runs, the single path answers instead. |
+| `budget_s` | `30.0` | `120.0` | `300.0` | plain parameter | - | A soft time budget in seconds. Nothing is cut off when it passes; the sentence is then written as an out-of-budget answer from the rows in hand. |
+| `max_attempts` | `1` | `3` | `3` | Repair from feedback | `1`, `3` | Tries after the database rejects a statement. |
+| `verify` | `"sanity"` | `"full"` | `"full"` | Checking the result | `"off"`, `"sanity"`, `"full"` | The verifier's level: `off`, `sanity` or `full`. |
+| `plan_attempts` | `3` | `3` | `3` | Repair from feedback | `1`, `5` | Writer calls spent on statements the decider refuses (each deep candidate gets one). |
+| `prose` | `true` | `true` | `true` | The answer's form | `false` | A model call turns the rows into sentences; off, the rows are the answer. |
+| `empty_retries` | `0` | `0` | `0` | Repair from feedback | `1` | Writer calls an empty result may buy, the writer told it was empty and why. Refused on a mode with several candidates. |
+| `retry_answered_empties` | `false` | `false` | `false` | Repair from feedback | `true` | Also retries an empty result whose every filter value was found. Needs `empty_retries` above 0. |
+| `repair_hints` | `false` | `false` | `false` | Repair from feedback | `true` | Refusals and declined empty results name the likely fix: a date unit written as another SQL dialect writes it, a query sent again unchanged, a value found in another column. Refused on a mode with several candidates. |
+| `short_vote` | `"decline"` | `"decline"` | `"decline"` | Several candidates | `"fallback"`, `"reask"` | What a vote does about candidates that did not run: `decline` (left to `min_agreement`), `fallback` (the single path answers where the gate would decline) or `reask` (each candidate the model declined is asked once more, with or without a gate) ([Several candidates](#several-candidates)). Refused on a mode with one candidate. |
 
 ## Deployment settings
 

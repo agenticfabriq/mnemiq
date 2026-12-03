@@ -4,7 +4,7 @@ reads the same text a checkout does, through one module: the doc's own test and 
 import pytest
 
 from mnemiq import settings_reference
-from mnemiq.settings_reference import reference_text, rows, section, techniques
+from mnemiq.settings_reference import reference_text, rows, section, techniques, worth_trying
 
 
 def test_techniques_are_the_reference_sections_in_order():
@@ -39,3 +39,11 @@ def test_a_missing_section_and_a_setting_twice_are_refused_without_asserts():
         section("## Here\n", "Nowhere")
     with pytest.raises(ValueError, match="retrieval_k has two rows"):
         rows("| `retrieval_k` | `24` |\n| `retrieval_k` | `36` |\n")
+
+
+def test_values_worth_trying_are_the_cells_literals_or_none():
+    assert worth_trying("-") is None
+    assert worth_trying("`16`, `36`") == ["16", "36"]
+    assert worth_trying('`"ddl"`, `"bare"`') == ['"ddl"', '"bare"']
+    with pytest.raises(ValueError, match="worth trying"):
+        worth_trying("16, 36")   # a literal is always in backticks
