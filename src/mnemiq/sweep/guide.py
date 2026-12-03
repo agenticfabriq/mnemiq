@@ -17,8 +17,6 @@ from datetime import date
 import re
 from pathlib import Path
 
-from annotated_types import Ge, Gt, Le, Lt
-
 import mnemiq
 from mnemiq.agent.modes import MODES
 from mnemiq.config import ModeSettings, Settings
@@ -84,11 +82,13 @@ def _kind(annotation) -> tuple[str, list]:
 
 
 def _bounds(metadata) -> dict[str, float]:
+    """The limits a field declares (`Field(ge=1)` and the like), read by name: each limit pydantic records carries its
+    own, and the guide imports no library of pydantic's to tell them apart."""
     found: dict[str, float] = {}
     for limit in metadata:
-        for kind, name in ((Ge, "ge"), (Gt, "gt"), (Le, "le"), (Lt, "lt")):
-            if isinstance(limit, kind):
-                found[name] = getattr(limit, name)
+        for name in ("ge", "gt", "le", "lt"):
+            if (value := getattr(limit, name, None)) is not None:
+                found[name] = value
     return found
 
 
