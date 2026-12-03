@@ -517,6 +517,12 @@ def load_config(path: str | os.PathLike) -> SweepConfig:
     return cfg
 
 
+def sweep_record(cfg: SweepConfig) -> dict:
+    """The sweep's record, `sweep.json` in its out folder, or an empty record before a run has started the sweep."""
+    path = Path(cfg.sweep.out) / SWEEP
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+
+
 def control_answers(control: Control, case_ids: Collection[str]) -> list[dict]:
     """A control's answers, refused unless its file is a non-empty JSON list in which each answer is `{id, sql}`, with
     SQL, or `{id, declined: true}`, and names a case of `case_ids` once. `load_config` reads them, so a control that

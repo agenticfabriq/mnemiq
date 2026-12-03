@@ -40,7 +40,7 @@ from mnemiq.runtime import source_adapter
 from mnemiq.sweep.arms import ROUNDS, arm_from_profile, start_settings
 from mnemiq.sweep.config import (
     SWEEP, Control, SweepConfig, SweepConfigError, control_answers, deployment_settings, fingerprint, load_questions,
-    scrub_credentials, start_profile,
+    scrub_credentials, start_profile, sweep_record,
 )
 from mnemiq.sweep.plan import TIMING_CASES
 from mnemiq.sweep.run import INVALID, PROFILE, ROWS, VOTE_FIELDS, _identity, _rows_so_far
@@ -385,6 +385,27 @@ def decided_repeats(cfg: SweepConfig, state: dict | None = None) -> int:
                      "pass repeats=, or run the first round to its end")
 
 
+def report_repeats(cfg: SweepConfig) -> tuple[int, str | None]:
+    """How many runs a report reads each arm at, and the note that says why when it is not a decided count: the
+    config's own count, else the count the first round recorded in `sweep.json`. Before anything has decided one (the
+    first round has not ended, or no start ran), each arm is read at one run, and the note says so. A `sweep.json`
+    written under another config is refused whatever the count."""
+    state = sweep_record(cfg)
+    if state and state.get("fingerprint") != fingerprint(cfg):
+        raise SweepConfigError(f"{cfg.sweep.out}/{SWEEP}: this sweep was run under another config, so its rows are "
+                               "not this config's to read. Put the config back, or report on another out folder.")
+    if isinstance(cfg.sweep.repeats, int):
+        return cfg.sweep.repeats, None
+    try:
+        return decided_repeats(cfg, state), None
+    except SweepConfigError as exc:  # no start ran: the engine refused every one, and the message says why
+        why = str(exc)
+        return 1, f"{why[:1].upper()}{why[1:]}. With no count of runs decided, each arm is read at one run."
+    except ValueError:
+        return 1, ('[sweep] repeats is "auto", and the first round has not yet decided how many runs each arm owes, '
+                   "so each arm is read at one run.")
+
+
 def _against(pairs: dict[int, Pair], tallies: Mapping[int, Tally], start: Mapping[int, Tally]) -> list[dict]:
     """Each run's pair with the start, and how many more wrong and made-up answers it gave than that run of the
     start."""
@@ -465,6 +486,14 @@ def _seconds(ms: float | None) -> str:
     return "-" if ms is None else f"{ms / 1000:.1f}"
 
 
+def printed_p(pair: Mapping, *, one_sided: bool) -> str:
+    """A pair's p as the report prints it: the screen's one-sided p, which it keeps arms by, worked out from the pair's
+    counts, or the two-sided p the record holds. The sweep guide shows a p only through this, so the two never
+    differ."""
+    p = mcnemar_p_one_sided(pair["only"], pair["other"]) if one_sided else pair["p"]
+    return f"{p:.3g}"
+
+
 def _cells(record: dict, repeats: int, *, kept: str | None, one_sided: bool) -> list[str]:
     """A record's row of the table. `kept` is its Kept cell, None in a round with no such column; `one_sided` shows each
     run's one-sided p in place of the two-sided one."""
@@ -482,8 +511,7 @@ def _cells(record: dict, repeats: int, *, kept: str | None, one_sided: bool) -> 
         if found is None:
             cells += ["-", "-"]
             continue
-        p = mcnemar_p_one_sided(found["only"], found["other"]) if one_sided else found["p"]
-        cells += [f"{found['only']}/{found['other']}", f"{p:.3g}"]
+        cells += [f"{found['only']}/{found['other']}", printed_p(found, one_sided=one_sided)]
     return cells
 
 

@@ -129,6 +129,18 @@ def _add_sweep(sub) -> None:
         parsers[name] = actions.add_parser(name, help=text, description=text[:1].upper() + text[1:] + ".",
                                            epilog=epilogs.get(name))
         parsers[name].add_argument("--config", required=True, help="the sweep's config file (TOML)")
+    # The one action whose config is optional: with none, the page teaches from the reference and the starters alone.
+    guide = actions.add_parser(
+        "guide", help="write a page that teaches the settings, shows what was measured, and writes a sweep config to "
+                      "try them; runs nothing",
+        description="Write one self-contained HTML page: each setting by technique, what the shipped starters and, "
+                    "with --config, a finished sweep measured, and a planner that writes a sweep config. Runs nothing "
+                    "and calls no model.",
+        epilog="Exit status: 0 once the page is written (its path is printed); 1 for a sweep the report refuses or a "
+               "page that cannot be written. See docs/sweeps.md.")
+    guide.add_argument("--out", required=True, metavar="PATH", help="the page to write (HTML)")
+    guide.add_argument("--config", help="a sweep's config file (TOML), to show its screen's results")
+    guide.add_argument("--dataset", metavar="LABEL", help="what the page calls that sweep's questions")
     parsers["run"].add_argument("--until", choices=ROUNDS, metavar="ROUND",
                                 help="stop after this round: one the strategy runs, of " + ", ".join(ROUNDS))
     parsers["run"].add_argument("--smoke", type=int, metavar="N",
@@ -166,6 +178,8 @@ def _cmd_sweep(args) -> int:
     from mnemiq.sweep.config import SweepConfigError, load_config
 
     try:
+        if args.sweep_command == "guide":
+            return _sweep_guide(args)
         cfg = load_config(args.config)
         if args.sweep_command == "plan":
             from mnemiq.sweep.plan import measured_tokens, render
@@ -185,18 +199,30 @@ def _cmd_sweep(args) -> int:
     return 0
 
 
-def _sweep_record(cfg) -> dict:
-    """The sweep's `sweep.json`, or an empty record before a run has started the sweep."""
-    import json
+def _sweep_guide(args) -> int:
+    """The guide page, written to `--out`. A sweep it is given is read as `report` reads it, so a sweep run under
+    another config is refused (`SweepConfigError`, which the caller prints)."""
     from pathlib import Path
 
-    from mnemiq.sweep.config import SWEEP
+    from mnemiq.sweep.config import load_config
+    from mnemiq.sweep.guide import guide_data
+    from mnemiq.sweep.guide_page import render_guide
 
-    record = Path(cfg.sweep.out) / SWEEP
-    return json.loads(record.read_text(encoding="utf-8")) if record.exists() else {}
+    if args.dataset is not None and args.config is None:
+        print("--dataset names a sweep's questions, so it needs --config", file=sys.stderr)
+        return 1
+    page = render_guide(guide_data(load_config(args.config) if args.config else None, args.dataset))
+    try:
+        Path(args.out).write_text(page, encoding="utf-8")
+    except OSError as exc:
+        print(f"cannot write {args.out}: {exc.strerror}", file=sys.stderr)
+        return 1
+    print(args.out)
+    return 0
 
 
 def _sweep_run(cfg, args) -> int:
+    from mnemiq.sweep.config import sweep_record
     from mnemiq.sweep.run import run
 
     try:
@@ -206,7 +232,7 @@ def _sweep_run(cfg, args) -> int:
             return exc.code or 0
         print(exc.code, file=sys.stderr)
         return 1
-    state = _sweep_record(cfg)
+    state = sweep_record(cfg)
     if args.smoke is not None:
         print(f"The smoke ran each arm of the first round on its first {args.smoke} questions to tune on, in "
               f"{cfg.sweep.out}/smoke, which nothing else reads.")
@@ -223,38 +249,16 @@ def _sweep_run(cfg, args) -> int:
     return 0
 
 
-def _report_repeats(cfg) -> int:
-    """How many runs `report` reads each arm at: the config's own count, else the count the first round recorded in
-    `sweep.json`. Before anything has decided one (the first round has not ended, or no start ran), each arm is read at
-    one run, and that is said. A `sweep.json` written under another config is refused whatever the count."""
-    from mnemiq.sweep.config import SWEEP, SweepConfigError, fingerprint
-    from mnemiq.sweep.report import decided_repeats
-
-    state = _sweep_record(cfg)
-    if state and state.get("fingerprint") != fingerprint(cfg):
-        raise SweepConfigError(f"{cfg.sweep.out}/{SWEEP}: this sweep was run under another config, so its rows are "
-                               "not this config's to read. Put the config back, or report on another out folder.")
-    if isinstance(cfg.sweep.repeats, int):
-        return cfg.sweep.repeats
-    try:
-        return decided_repeats(cfg, state)
-    except SweepConfigError as exc:  # no start ran: the engine refused every one, and the message says why
-        why = str(exc)
-        print(f"{why[:1].upper()}{why[1:]}. With no count of runs decided, each arm is read at one run.\n")
-    except ValueError:
-        print('[sweep] repeats is "auto", and the first round has not yet decided how many runs each arm owes, so '
-              "each arm is read at one run.\n")
-    return 1
-
-
 def _sweep_report(cfg, args) -> None:
     """The round asked for, or every round the strategy runs that has run an arm of its own: a grid that follows a
     screen shows the screen's start, and with nothing kept to combine that is all it would show."""
     from mnemiq.sweep.plan import rounds_of
-    from mnemiq.sweep.report import graded_controls, report
+    from mnemiq.sweep.report import graded_controls, report, report_repeats
 
     rounds = [args.round] if args.round else list(rounds_of(cfg.search.strategy))
-    repeats = _report_repeats(cfg)
+    repeats, note = report_repeats(cfg)
+    if note is not None:
+        print(f"{note}\n")
     controls = graded_controls(cfg)   # once, for every round
     tables = []
     for round in rounds:

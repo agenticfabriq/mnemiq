@@ -102,6 +102,10 @@ packages = ["src/mnemiq"]
 # hidden name until it is moved into place. `packages` ships what .gitignore ignores, so they are excluded here too.
 exclude = ["src/mnemiq/starter_profiles/.publish.lock", "src/mnemiq/starter_profiles/.*.tmp"]
 
+[tool.hatch.build.targets.wheel.force-include]
+# The settings reference, which the sweep guide renders: an installed engine has no docs folder.
+"docs/settings.md" = "mnemiq/_reference/settings.md"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = [".", "src"]

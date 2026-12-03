@@ -12,10 +12,10 @@ from pathlib import Path
 import pytest
 
 from mnemiq.sweep.arms import grid_arms
-from mnemiq.sweep.config import SweepConfigError, load_config
-from mnemiq.sweep.report import grade_control, kept_values, pair, pair_runs, report, tally
+from mnemiq.sweep.config import SweepConfigError, load_config, sweep_record
+from mnemiq.sweep.report import grade_control, kept_values, pair, pair_runs, printed_p, report, report_repeats, tally
 from mnemiq.sweep.run import arm_folder
-from mnemiq.sweep.stats import mcnemar_p
+from mnemiq.sweep.stats import mcnemar_p, mcnemar_p_one_sided
 
 from .conftest import (
     answers_file, arm_with, cancel_gold_once, graded_sweep, read_rows, row, start_of, start_that_differs, tiny_dataset,
@@ -424,3 +424,29 @@ def test_a_start_profile_file_that_is_gone_is_named_as_the_start_not_as_an_arm(t
     with pytest.raises(SweepConfigError, match="the start profile file of model 'm'") as refused:
         report(cfg, "screen", repeats=1, controls=False)
     assert str(start_file) in str(refused.value) and "of an arm that ran" not in str(refused.value)
+
+
+def test_printed_p_is_what_the_report_prints():
+    found = {"only": 4, "other": 0, "p": 0.125}
+    assert printed_p(found, one_sided=True) == f"{mcnemar_p_one_sided(4, 0):.3g}" == "0.0625"
+    assert printed_p(found, one_sided=False) == "0.125"
+
+
+def test_report_repeats_reads_one_run_before_auto_decides(tmp_path):
+    cfg = load_config(write_config(tmp_path))
+    assert cfg.sweep.repeats == "auto" and sweep_record(cfg) == {}
+    count, note = report_repeats(cfg)
+    assert count == 1 and note.startswith('[sweep] repeats is "auto"') and not note.endswith("\n")
+
+
+def test_report_repeats_takes_the_configs_own_count_without_a_note(tmp_path):
+    assert report_repeats(load_config(write_config(tmp_path, sweep={"repeats": 3}))) == (3, None)
+
+
+def test_report_repeats_refuses_another_configs_sweep(tmp_path, stub_model):
+    cfg = load_config(write_config(tmp_path, model=stub_model(gold=True)))   # a store, so the config has a fingerprint
+    Path(cfg.sweep.out).mkdir(parents=True)
+    (Path(cfg.sweep.out) / "sweep.json").write_text(json.dumps({"fingerprint": "another config's"}))
+    assert sweep_record(cfg) == {"fingerprint": "another config's"}
+    with pytest.raises(SweepConfigError, match="run under another config"):
+        report_repeats(cfg)
