@@ -170,6 +170,9 @@ Deployments are numbered in it, never named. The dataset label is the publisher'
   sweep of one.
 - `measured_versions`: when each mode was measured with a profile of its own, the version each mode's rows were stamped
   with, by deployment, numbered as in `versions`. Null when one profile was measured in every mode.
+- `screen`: present only when the search the starter came from has its screen evidence published beside it
+  ([screen evidence](#screen-evidence)): that file's name, the sha256 of its bytes when the starter was published, and
+  the search's fingerprint. A record of where the starter came from: nothing reads it to load or refuse a starter.
 
 ## What a starter overrides, cannot clear, and never reaches
 
