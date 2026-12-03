@@ -1,0 +1,154 @@
+{
+  "success": true,
+  "rows": [
+    {
+      "ID": 24,
+      "PREMIUM": 988.12,
+      "ISSUED": "2024-06-17T00:00:00",
+      "ISSUED_AT": "2024-06-17T09:30:00",
+      "ISSUED_UTC": "2024-06-17T09:30:00",
+      "DOC": {
+        "channel": "web",
+        "riders": 0
+      },
+      "NOTHING": null,
+      "COUNTED": 300
+    },
+    {
+      "ID": 25,
+      "PREMIUM": 125.25,
+      "ISSUED": "2024-06-24T00:00:00",
+      "ISSUED_AT": "2024-06-24T09:30:00",
+      "ISSUED_UTC": "2024-06-24T09:30:00",
+      "DOC": null,
+      "NOTHING": null,
+      "COUNTED": 300
+    }
+  ],
+  "columns": [
+    {
+      "name": "ID",
+      "type": "int64",
+      "is_nullable": null
+    },
+    {
+      "name": "PREMIUM",
+      "type": "object",
+      "is_nullable": null
+    },
+    {
+      "name": "ISSUED",
+      "type": "datetime64[us]",
+      "is_nullable": null
+    },
+    {
+      "name": "ISSUED_AT",
+      "type": "datetime64[us]",
+      "is_nullable": null
+    },
+    {
+      "name": "ISSUED_UTC",
+      "type": "datetime64[us]",
+      "is_nullable": null
+    },
+    {
+      "name": "DOC",
+      "type": "object",
+      "is_nullable": null
+    },
+    {
+      "name": "NOTHING",
+      "type": "object",
+      "is_nullable": null
+    },
+    {
+      "name": "COUNTED",
+      "type": "int64",
+      "is_nullable": null
+    }
+  ],
+  "row_count": 2,
+  "affected_rows": null,
+  "execution_time": 0.07862091064453125,
+  "error": null,
+  "error_type": null,
+  "statements": [
+    {
+      "original_sql": "SELECT\n  id,\n  premium,\n  issued,\n  CAST(issued AS TIMESTAMP) + INTERVAL '0 09:30:00' DAY TO SECOND AS issued_at,\n  FROM_TZ(CAST(issued AS TIMESTAMP) + INTERVAL '0 09:30:00' DAY TO SECOND, '+00:00') AS issued_utc,\n  doc,\n  CAST(NULL AS VARCHAR2(10)) AS nothing,\n  (\n    SELECT\n      COUNT(*)\n    FROM policy\n  ) AS counted\nFROM policy\nWHERE\n  id IN (24, 25)\nORDER BY\n  id",
+      "executed_sql": "SELECT\n  id,\n  premium,\n  issued,\n  CAST(issued AS TIMESTAMP) + INTERVAL '0 09:30:00' DAY TO SECOND AS issued_at,\n  FROM_TZ(CAST(issued AS TIMESTAMP) + INTERVAL '0 09:30:00' DAY TO SECOND, '+00:00') AS issued_utc,\n  doc,\n  CAST(NULL AS VARCHAR2(10)) AS nothing,\n  (\n    SELECT\n      COUNT(*)\n    FROM policy\n  ) AS counted\nFROM policy\nWHERE\n  id IN (24, 25)\nORDER BY\n  id",
+      "row_count": 2,
+      "execution_time_ms": 2.2301673889160156,
+      "data": {
+        "rows": [
+          {
+            "ID": 24,
+            "PREMIUM": 988.12,
+            "ISSUED": "2024-06-17T00:00:00",
+            "ISSUED_AT": "2024-06-17T09:30:00",
+            "ISSUED_UTC": "2024-06-17T09:30:00",
+            "DOC": {
+              "channel": "web",
+              "riders": 0
+            },
+            "NOTHING": null,
+            "COUNTED": 300
+          },
+          {
+            "ID": 25,
+            "PREMIUM": 125.25,
+            "ISSUED": "2024-06-24T00:00:00",
+            "ISSUED_AT": "2024-06-24T09:30:00",
+            "ISSUED_UTC": "2024-06-24T09:30:00",
+            "DOC": null,
+            "NOTHING": null,
+            "COUNTED": 300
+          }
+        ],
+        "columns": [
+          {
+            "name": "ID",
+            "type": "int64",
+            "is_nullable": null
+          },
+          {
+            "name": "PREMIUM",
+            "type": "object",
+            "is_nullable": null
+          },
+          {
+            "name": "ISSUED",
+            "type": "datetime64[us]",
+            "is_nullable": null
+          },
+          {
+            "name": "ISSUED_AT",
+            "type": "datetime64[us]",
+            "is_nullable": null
+          },
+          {
+            "name": "ISSUED_UTC",
+            "type": "datetime64[us]",
+            "is_nullable": null
+          },
+          {
+            "name": "DOC",
+            "type": "object",
+            "is_nullable": null
+          },
+          {
+            "name": "NOTHING",
+            "type": "object",
+            "is_nullable": null
+          },
+          {
+            "name": "COUNTED",
+            "type": "int64",
+            "is_nullable": null
+          }
+        ]
+      }
+    }
+  ],
+  "multi_statement_warning": null,
+  "template_warning": null
+}

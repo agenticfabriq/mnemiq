@@ -102,6 +102,12 @@ _SUPERSET_TIMEOUT_RANGE = (1, 300)
 # would end the turn telling the person to try again.
 TRANSPORT_MARGIN_S = 15.0
 
+# Oracle's refusal of a name that stands for two columns: what `SELECT *` over a subquery whose result holds two columns
+# of one name raises, though Oracle runs the statement itself (`SupersetSqlAdapter.validate`). Read from the error's own
+# code, as Superset sends it ("oracle error: ORA-00918: ..."), never from a code a literal quotes: an answer worded
+# otherwise keeps the first probe's refusal.
+_TWO_OF_ONE_NAME = re.compile(r"^\w+ error: ORA-00918:")
+
 # What a result too large to send reads as. Superset's MCP service sends a result past its response size cut, where
 # dropping rows brings it under that size, and otherwise sends an error in its place (`_handle_oversized_response` in
 # `superset/mcp_service/middleware.py`). Either way the rows are not all there: every read but an answer's raises
@@ -302,10 +308,22 @@ class SupersetSqlAdapter:
         resolves every table and column in it without returning a row. Raises what the statement would.
 
         Written in the adapter's dialect: Oracle refuses `AS` before a table alias, so there the alias follows the
-        subquery bare."""
+        subquery bare. Oracle also refuses `SELECT *` over a subquery whose result holds two columns of one name
+        (ORA-00918), as a statement it runs may (`SELECT p.ID, c.ID FROM ...`). Then, and only then, the probe is sent
+        again selecting a constant, and its answer decides. Oracle still resolves every table and name of the statement
+        for that one (a name the statement itself leaves ambiguous is ORA-00918 again), and checks its grouping and its
+        set operations; a column the constant probe does not select may go unchecked for its type, unless the statement
+        ends in a row limit, as each statement mnemiq decides does (measured), and the statement's run checks it."""
         body = sql.strip().rstrip(";").rstrip()
-        alias = "mnemiq_probe" if self.dialect == "oracle" else "AS mnemiq_probe"
-        read_execute_response(self._execute_sql(f"SELECT * FROM ({body}) {alias} WHERE 1 = 0", None))
+        if self.dialect != "oracle":
+            read_execute_response(self._execute_sql(f"SELECT * FROM ({body}) AS mnemiq_probe WHERE 1 = 0", None))
+            return
+        try:
+            read_execute_response(self._execute_sql(f"SELECT * FROM ({body}) mnemiq_probe WHERE 1 = 0", None))
+        except SupersetQueryFailed as exc:
+            if not _TWO_OF_ONE_NAME.search(str(exc)):
+                raise
+            read_execute_response(self._execute_sql(f"SELECT 1 FROM ({body}) mnemiq_probe WHERE 1 = 0", None))
 
     def dry_run(self, sql: str) -> None:
         """Have Superset check `sql` and prepare it without running it. A refusal raises what the same refusal raises

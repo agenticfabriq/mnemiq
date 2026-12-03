@@ -179,9 +179,14 @@ def dialect(request):
     return request.param
 
 
-# The probe each dialect is sent: Oracle refuses `AS` before a table alias, PostgreSQL's stays as it was.
+# The probe each dialect is sent: Oracle refuses `AS` before a table alias; PostgreSQL's stays as it was.
 PROBES = {"postgres": f"SELECT * FROM ({SQL}) AS mnemiq_probe WHERE 1 = 0",
           "oracle": f"SELECT * FROM ({SQL}) mnemiq_probe WHERE 1 = 0"}
+# Oracle's probe again, selecting a constant: sent only where Oracle refused the first for a result holding two columns
+# of one name (ORA-00918), which `SELECT *` over the subquery cannot read and a statement Oracle runs may hold.
+CONSTANT_PROBE = f"SELECT 1 FROM ({SQL}) mnemiq_probe WHERE 1 = 0"
+# Oracle's words for two columns of one name, as Superset sends them (measured live).
+TWO_NAMED_ID = "oracle error: ORA-00918: ID: column ambiguously specified - appears in  and"
 
 
 def test_validate_probe_has_no_as_before_its_alias(dialect):
@@ -200,6 +205,61 @@ def test_the_probe_follows_the_adapters_own_dialect():
     adapter = _adapter(_answer_with_no_rows(), dialect="oracle", oracle_checks=True)
     adapter.validate(SQL)
     assert [call.request["sql"] for call in _runs(adapter)] == [PROBES["oracle"]]
+
+
+def _on_oracle(sql: str) -> str:
+    """`sql` as an Oracle adapter sends it: the table aliased by its stored name (`names.for_superset`)."""
+    return sql.replace("FROM policies", 'FROM policies "POLICIES"')
+
+
+def test_an_oracle_probe_refused_for_two_columns_of_one_name_is_sent_again_selecting_a_constant(superset_oracle):
+    """Oracle refuses `SELECT *` over a subquery whose result holds two columns of one name (ORA-00918), though it runs
+    the statement: the probe is sent again selecting a constant, and the statement is proven by that answer."""
+    adapter = _adapter([_failed("failed", TWO_NAMED_ID), _answer_with_no_rows()], oracle_checks=True)
+    assert adapter.validate(SQL) is None
+    assert [call.request["sql"] for call in _runs(adapter)] == [_on_oracle(PROBES["oracle"]),
+                                                               _on_oracle(CONSTANT_PROBE)]
+
+
+def test_an_oracle_statement_whose_own_name_is_ambiguous_is_refused_by_the_second_probe_too(superset_oracle):
+    """A name the statement itself leaves ambiguous is ORA-00918 for the constant probe too: refused, with Oracle's
+    words, after the two probes."""
+    adapter = _adapter([_failed("failed", TWO_NAMED_ID), _failed("failed", TWO_NAMED_ID)], oracle_checks=True)
+    with pytest.raises(SupersetQueryFailed) as caught:
+        adapter.validate(SQL)
+    assert str(caught.value) == TWO_NAMED_ID
+    assert len(_runs(adapter)) == 2
+
+
+@pytest.mark.parametrize("error", ["oracle error: ORA-00932: expression ('n/a') is of data type CHAR, which is "
+                                   "incompatible with expected data type NUMBER",
+                                   'oracle error: ORA-00904: "REGOIN": invalid identifier'])
+def test_an_oracle_probe_refused_for_anything_else_is_not_sent_again(superset_oracle, error):
+    """Any other refusal of the probe, a type error in any column included, is the statement's: raised, with no
+    second probe."""
+    adapter = _adapter([_failed("failed", error)], oracle_checks=True)
+    with pytest.raises(SupersetQueryFailed) as caught:
+        adapter.validate(SQL)
+    assert str(caught.value) == error
+    assert [call.request["sql"] for call in _runs(adapter)] == [_on_oracle(PROBES["oracle"])]
+
+
+def test_an_oracle_refusal_that_only_quotes_ora_00918_is_not_sent_again(superset_oracle):
+    """Only Oracle's own code for the refusal sends the probe again: a type error whose text quotes `ORA-00918` in a
+    literal of the statement is the statement's, raised with no second probe."""
+    error = "oracle error: ORA-00932: expression ('ORA-00918:') is of data type CHAR, which is incompatible"
+    adapter = _adapter([_failed("failed", error)], oracle_checks=True)
+    with pytest.raises(SupersetQueryFailed) as caught:
+        adapter.validate(SQL)
+    assert str(caught.value) == error
+    assert [call.request["sql"] for call in _runs(adapter)] == [_on_oracle(PROBES["oracle"])]
+
+
+def test_a_postgres_probe_is_sent_once_whatever_the_refusal():
+    adapter = _adapter([_failed("failed", TWO_NAMED_ID)])
+    with pytest.raises(SupersetQueryFailed):
+        adapter.validate(SQL)
+    assert [call.request["sql"] for call in _runs(adapter)] == [PROBES["postgres"]]
 
 
 def test_validate_raises_what_superset_refuses():

@@ -104,8 +104,9 @@ function Ready({ api, starters }: { api: PanelApi; starters: string[] }) {
     useSyncExternalStore(subscribe, getSnapshot);
   const { token } = theme.useToken();
   useEffect(() => driver.attach(api), [api]);
-  // After the panel's own Reload: the conversation it was in, reopened from mnemiq. The fragment is read at the first
-  // opening after the reload, before anything can be on screen.
+  // After the panel's own Reload: the conversation it was in, reopened from mnemiq. Its id was read from the URL when
+  // the extension activated (`reload.ts`), and is taken here by the first panel that is ready on this page, however
+  // long readiness took and whenever the panel was opened, before anything can be on screen.
   useEffect(() => {
     const reopened = takeReloaded();
     if (reopened !== null) void reopenConversation(api, reopened);

@@ -1,7 +1,12 @@
 // The panel's "Reload to see the changes": the page reloaded so Superset draws what a build or a change wrote, and
 // the conversation on screen reopened after it. Its id rides in the URL's fragment, which the browser never sends to
-// a server, and is read once, and cleared, when the panel next opens: nothing reaches browser storage, and a reload of
-// the browser's own starts empty, as it always has.
+// a server. Superset rewrites the URL of a page it loads and drops the fragment (a dashboard's, with its filter
+// state's key, as it settles), which can come before the panel's readiness answers, and before a closed panel is
+// opened at all. So the fragment is read, and cleared, once, when the extension activates, the earliest it runs
+// (`holdReloaded`, which the entry runs as Superset's loader evaluates it), and the id is held in the page's memory
+// for the first panel that is ready on this page to reopen (`takeReloaded`). Nothing orders the activation before
+// Superset's rewrite: should the rewrite come first, the fragment is gone and the panel opens with no conversation.
+// Nothing reaches browser storage, and a reload of the browser's own starts empty, as it always has.
 
 const KEY = "mnemiq-conversation";
 // mnemiq's conversation ids are UUIDs (Postgres's `uuid`); anything else in the fragment is no conversation to open.
@@ -19,9 +24,23 @@ export function reloadKeeping(conversationId: string | null): void {
   page.reload();
 }
 
-/** The conversation a panel Reload carried, read once: the fragment is cleared whether or not it names one. Any other
- * fragment is left as it is. */
+// The conversation this page's load carried, until a ready panel takes it.
+let held: string | null = null;
+
+/** At the extension's activation: holds the conversation a panel Reload carried in the URL's fragment. The fragment is
+ * cleared whether or not it names one; any other fragment is left as it is. */
+export function holdReloaded(): void {
+  held = readFragment();
+}
+
+/** The conversation this page's load carried, given once: to the first panel that is ready on this page. */
 export function takeReloaded(): string | null {
+  const id = held;
+  held = null;
+  return id;
+}
+
+function readFragment(): string | null {
   const { hash, pathname, search } = window.location;
   const prefix = `#${KEY}=`;
   if (!hash.startsWith(prefix)) return null;

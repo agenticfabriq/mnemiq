@@ -103,7 +103,8 @@ def _one_kpi(policy_id: int) -> BuildPlan:
 
 @pytest.fixture(scope="module")
 def policy_id(live) -> int:
-    (row,) = metadata("SELECT id FROM tables WHERE table_name = 'policy'")
+    """The `policy` dataset of the database the suite answers from: the Oracle database has one of its own too."""
+    (row,) = metadata("SELECT id FROM tables WHERE table_name = 'policy' AND database_id = %s", (live.database_id,))
     return row[0]
 
 

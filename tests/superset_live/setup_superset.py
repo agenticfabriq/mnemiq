@@ -8,9 +8,14 @@ it reads):
     python setup_superset.py extension     before Superset starts: mnemiq's Superset extension, built from this
                                            checkout into `MNEMIQ_TEST_SUPERSET_EXTENSION_DIR`, which every process
                                            loads; run `superset init` once it is in place, so roles hold its route
+    python setup_superset.py oracle        with `MNEMIQ_TEST_SUPERSET_ORACLE_DSN` set, as the Oracle database's
+                                           administrator (`MNEMIQ_TEST_SUPERSET_ORACLE_ADMIN_USER` and
+                                           `MNEMIQ_TEST_SUPERSET_ORACLE_ADMIN_PASSWORD`, read by this step alone): the
+                                           second source database's accounts and its seed (`seed_oracle.sql`)
     python setup_superset.py               once `superset db upgrade` and `superset init` have run: the source
-                                           database, the users, roles and row rules, the users' passwords, and the
-                                           service user's API key
+                                           database (and the Oracle one, with `MNEMIQ_TEST_SUPERSET_ORACLE_DSN` set),
+                                           the users, roles and row rules, the users' passwords, and the service
+                                           user's API key
     python setup_superset.py narrow west   narrows west's row rule to west's active policies
     python setup_superset.py widen west    puts it back to all of west's policies
     python setup_superset.py filter-and-report DASHBOARD USER
@@ -41,6 +46,21 @@ What it makes, against the database `MNEMIQ_TEST_SUPERSET_PG_DSN` names (seeded 
 - a password for each of those users, random per install, kept in `passwords.json` in the keys directory, readable by
   its owner alone and never printed: the suite signs in to the web server with it to call the extension's token route.
   Every other call reaches Superset with a token or an API key.
+
+With `MNEMIQ_TEST_SUPERSET_ORACLE_DSN` set (`host:port/service`, no credential), the suite runs its contract and
+builder suites against an Oracle database too, and the setup makes, on that service, the following. Superset's
+interpreter needs `oracledb`, Superset's own `oracle` extra, for the `oracle` step and for Superset to reach the
+database:
+
+- `oracle`: the schema owner `MNEMIQ_LIVE`, which holds `seed_oracle.sql`'s tables and which Superset's connection logs
+  in as, since Superset mode on Oracle answers only through a connection logged in as the schema's owner; the
+  enrichment login `MNEMIQ_LIVE_READER`, granted CREATE SESSION and SELECT on each table and view of the seed and
+  nothing else, which `mnemiq enrich --for-superset` reads the schema through; and the schema `MNEMIQ_LIVE_OTHER`,
+  holding `median`, a function outside the owner's schema, which the owner may run. Each login's password is random
+  per install, kept in `oracle.json` in the keys directory, readable by its owner alone and never printed;
+- in Superset: the database `mnemiq_live_oracle`, logging in as the owner, and a dataset for its `policy` in schema
+  `mnemiq_live` (Superset's spelling of `MNEMIQ_LIVE`), which west's and east's rules filter as they filter the
+  first database's `policy`, and which `policy_reader` may read.
 """
 
 from __future__ import annotations
@@ -67,6 +87,13 @@ KEY_ID = "live-1"
 TENANT = "live"
 # Everyone `provision` makes, who signs in with a password from `passwords.json`.
 USERS = ("west", "east", "analyst", "gamma_only", "policy_only", "svc")
+# The Oracle database, when `MNEMIQ_TEST_SUPERSET_ORACLE_DSN` names one: its name in Superset, and its logins as Oracle
+# stores them, keyed as `oracle.json` keeps their passwords.
+ORACLE_DSN = "MNEMIQ_TEST_SUPERSET_ORACLE_DSN"
+ORACLE_DATABASE_NAME = "mnemiq_live_oracle"
+ORACLE_LOGINS = {"owner": "MNEMIQ_LIVE", "reader": "MNEMIQ_LIVE_READER", "other": "MNEMIQ_LIVE_OTHER"}
+# The owner's schema as Superset shows it: SQLAlchemy's Oracle dialect writes an all-upper name in lower case.
+ORACLE_SCHEMA = "mnemiq_live"
 
 
 def _keys_dir() -> Path:
@@ -134,6 +161,119 @@ def _passwords() -> dict[str, str]:
     return found
 
 
+def _oracle_passwords() -> dict[str, str]:
+    """Each Oracle login's password, made once per install and kept in `oracle.json`, readable by its owner alone. A
+    letter first and hex digits after, so Oracle and a SQLAlchemy URI each read it as written."""
+    path = _keys_dir() / "oracle.json"
+    found = json.loads(path.read_text()) if path.exists() else {}
+    if all(role in found for role in ORACLE_LOGINS):
+        return found
+    found = {**{role: f"Lv{secrets.token_hex(12)}" for role in ORACLE_LOGINS}, **found}
+    staged = path.with_name("oracle.json.new")
+    staged.unlink(missing_ok=True)
+    _write_private(staged, json.dumps(found, indent=2).encode())
+    staged.replace(path)
+    return found
+
+
+def _oracle_statements(script: str) -> list[str]:
+    """`script`'s statements, each ended by a line holding `/` alone, with whole-line comments left out."""
+    statements, lines = [], []
+    for line in script.splitlines():
+        if line.strip() == "/":
+            if "\n".join(lines).strip():
+                statements.append("\n".join(lines).strip())
+            lines = []
+        elif not line.lstrip().startswith("--"):
+            lines.append(line)
+    if "\n".join(lines).strip():
+        sys.exit("seed_oracle.sql ends with a statement no `/` line ends")
+    return statements
+
+
+# Each table `seed_oracle.sql` makes, as Oracle stores its name, with the rows it holds once the seed has loaded, in
+# the order the tables can be dropped in (each before a table its keys reference); and its one view.
+ORACLE_SEED_ROWS = {"COVERAGE_CLAIM": 120, "Policy Lines": 450, "PARTY": 600, "COVERAGE": 600, "POLICY": 300}
+ORACLE_SEED_VIEW = "POLICY_BY_REGION"
+
+
+def _oracle_seed_missing(cursor) -> list[str]:
+    """What the owner's schema lacks of the seed: each table absent or not holding the seed's rows, and the view if it
+    is absent. Empty once the seed has loaded whole."""
+    cursor.execute("SELECT table_name FROM user_tables UNION ALL SELECT view_name FROM user_views")
+    present = {row[0] for row in cursor.fetchall()}
+    missing = [] if ORACLE_SEED_VIEW in present else [ORACLE_SEED_VIEW]
+    for table, rows in ORACLE_SEED_ROWS.items():
+        if table not in present:
+            missing.append(table)
+            continue
+        cursor.execute(f'SELECT COUNT(*) FROM "{table}"')
+        if cursor.fetchone() != (rows,):
+            missing.append(table)
+    return missing
+
+
+def oracle() -> None:
+    """As the Oracle database's administrator: the owner, the enrichment login and the other schema, each made once and
+    given the password `oracle.json` keeps; the other schema's `median`, which the owner may run; the seed loaded as
+    the owner; and the enrichment login granted SELECT on each table and view the owner holds.
+
+    The seed is loaded where the owner's schema does not hold it whole (`_oracle_seed_missing`): each of the seed's own
+    objects already there is dropped first, so a seed a failed run left part of is loaded again whole, and a schema
+    holding the whole seed is left as it is. Nothing but the seed's own objects is dropped."""
+    import oracledb
+
+    dsn = os.environ[ORACLE_DSN].strip()
+    passwords = _oracle_passwords()
+    owner, reader, other = (ORACLE_LOGINS[role] for role in ("owner", "reader", "other"))
+    with oracledb.connect(user=os.environ["MNEMIQ_TEST_SUPERSET_ORACLE_ADMIN_USER"],
+                          password=os.environ["MNEMIQ_TEST_SUPERSET_ORACLE_ADMIN_PASSWORD"], dsn=dsn) as admin:
+        cursor = admin.cursor()
+        cursor.execute("SELECT username FROM all_users")
+        existing = {row[0] for row in cursor}
+        for role, login in ORACLE_LOGINS.items():
+            verb = "ALTER" if login in existing else "CREATE"
+            cursor.execute(f'{verb} USER {login} IDENTIFIED BY "{passwords[role]}" QUOTA UNLIMITED ON USERS')
+        cursor.execute(f"GRANT CREATE SESSION, CREATE TABLE, CREATE VIEW, CREATE PROCEDURE TO {owner}")
+        cursor.execute(f"GRANT CREATE SESSION TO {reader}")
+        cursor.execute(f"CREATE OR REPLACE FUNCTION {other}.median(value NUMBER) RETURN NUMBER DETERMINISTIC IS "
+                       "BEGIN RETURN value; END;")
+        cursor.execute(f"GRANT EXECUTE ON {other}.median TO {owner}")
+    with oracledb.connect(user=owner, password=passwords["owner"], dsn=dsn) as con:
+        cursor = con.cursor()
+        if missing := _oracle_seed_missing(cursor):
+            print(f"oracle seed incomplete ({', '.join(missing)}): loading it whole")
+            cursor.execute("SELECT table_name FROM user_tables UNION ALL SELECT view_name FROM user_views")
+            present = {row[0] for row in cursor.fetchall()}
+            if ORACLE_SEED_VIEW in present:
+                cursor.execute(f'DROP VIEW "{ORACLE_SEED_VIEW}"')
+            for table in [table for table in ORACLE_SEED_ROWS if table in present]:
+                cursor.execute(f'DROP TABLE "{table}" CASCADE CONSTRAINTS PURGE')
+            for statement in _oracle_statements((Path(__file__).parent / "seed_oracle.sql").read_text()):
+                cursor.execute(statement)
+            if still := _oracle_seed_missing(cursor):
+                sys.exit(f"seed_oracle.sql did not load whole: {', '.join(still)}")
+        cursor.execute("SELECT table_name FROM user_tables UNION ALL SELECT view_name FROM user_views")
+        for (name,) in cursor.fetchall():
+            cursor.execute(f'GRANT SELECT ON "{name}" TO {reader}')
+        cursor.execute("SELECT (SELECT COUNT(*) FROM policy), (SELECT COUNT(*) FROM party), "
+                       '(SELECT COUNT(*) FROM "Policy Lines"), (SELECT COUNT(*) FROM coverage) FROM DUAL')
+        policies, parties, lines, coverages = cursor.fetchone()
+    print(f"oracle seeded: {policies} policies, {parties} parties, {lines} policy lines, {coverages} coverages")
+
+
+def _oracle_uri() -> str:
+    """The SQLAlchemy URI of Superset's Oracle database: the owner's login on the service
+    `MNEMIQ_TEST_SUPERSET_ORACLE_DSN` names."""
+    from sqlalchemy.engine import URL
+
+    address, _, service = os.environ[ORACLE_DSN].strip().partition("/")
+    host, _, port = address.partition(":")
+    return URL.create("oracle+oracledb", username=ORACLE_LOGINS["owner"], password=_oracle_passwords()["owner"],
+                      host=host, port=int(port or 1521), query={"service_name": service}).render_as_string(
+        hide_password=False)
+
+
 def _b64_uint(value: int) -> str:
     raw = value.to_bytes((value.bit_length() + 7) // 8, "big")
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
@@ -152,9 +292,12 @@ def provision() -> None:
             sys.exit("no admin user: run `superset fab create-admin` first")
         with override_user(admin):
             database = _database()
-            policy = _policy_dataset(database)
-            rule_roles = {region: _rule_role(region, policy) for region in REGIONS}
-            reader = _reader_role(policy)
+            policy = _policy_dataset(database, SCHEMA)
+            policies = [policy]
+            if os.environ.get(ORACLE_DSN, "").strip():
+                policies.append(_policy_dataset(_oracle_database(), ORACLE_SCHEMA))
+            rule_roles = {region: _rule_role(region, policies) for region in REGIONS}
+            reader = _reader_role(policies)
         alpha, gamma, sql_lab = (security_manager.find_role(name) for name in ("Alpha", "Gamma", "sql_lab"))
         passwords = _passwords()
         for region in REGIONS:
@@ -165,7 +308,7 @@ def provision() -> None:
         svc = _user("svc", [alpha, sql_lab], passwords["svc"])
         _service_key(svc)
         db.session.commit()
-        _report(database, policy)
+        _report(database, policies)
 
 
 def _database():
@@ -181,44 +324,64 @@ def _database():
                                   "expose_in_sqllab": True}).run()
 
 
-def _policy_dataset(database):
+def _oracle_database():
+    """The database `mnemiq_live_oracle`, logging in to Oracle as the schema's owner."""
+    from superset import db
+    from superset.commands.database.create import CreateDatabaseCommand
+    from superset.models.core import Database
+
+    found = db.session.query(Database).filter_by(database_name=ORACLE_DATABASE_NAME).one_or_none()
+    if found is not None:
+        return found
+    return CreateDatabaseCommand({"database_name": ORACLE_DATABASE_NAME, "sqlalchemy_uri": _oracle_uri(),
+                                  "expose_in_sqllab": True}).run()
+
+
+def _policy_dataset(database, schema: str):
     from superset import db
     from superset.commands.dataset.create import CreateDatasetCommand
     from superset.connectors.sqla.models import SqlaTable
 
     found = (db.session.query(SqlaTable)
-             .filter_by(table_name="policy", schema=SCHEMA, database_id=database.id).one_or_none())
+             .filter_by(table_name="policy", schema=schema, database_id=database.id).one_or_none())
     if found is not None:
         return found
-    return CreateDatasetCommand({"database": database.id, "schema": SCHEMA, "table_name": "policy"}).run()
+    return CreateDatasetCommand({"database": database.id, "schema": schema, "table_name": "policy"}).run()
 
 
-def _rule_role(region: str, policy):
-    """The role whose members west's (or east's) Regular rule on `policy` filters, with that rule."""
+def _rule_role(region: str, policies: list):
+    """The role whose members west's (or east's) Regular rule filters, with that rule, on each database's `policy`
+    dataset in `policies`: a rule made before the Oracle database was is given its dataset too."""
     from superset import db, security_manager
     from superset.commands.security.create import CreateRLSRuleCommand
+    from superset.commands.security.update import UpdateRLSRuleCommand
     from superset.connectors.sqla.models import RowLevelSecurityFilter
     from superset.subjects.utils import get_or_create_role_subject
 
     role = security_manager.find_role(f"{region}_rls") or security_manager.add_role(f"{region}_rls")
     name = _rule_name(region)
-    if db.session.query(RowLevelSecurityFilter).filter_by(name=name).one_or_none() is None:
+    rule = db.session.query(RowLevelSecurityFilter).filter_by(name=name).one_or_none()
+    if rule is None:
         subject = get_or_create_role_subject(role.id)
         db.session.commit()
-        CreateRLSRuleCommand({"name": name, "filter_type": "Regular", "clause": _clause(region), "tables": [policy.id],
-                              "subjects": [subject.id], "description": "mnemiq live contract suite"}).run()
+        CreateRLSRuleCommand({"name": name, "filter_type": "Regular", "clause": _clause(region),
+                              "tables": [policy.id for policy in policies], "subjects": [subject.id],
+                              "description": "mnemiq live contract suite"}).run()
+    elif missing := [policy.id for policy in policies if policy.id not in {table.id for table in rule.tables}]:
+        UpdateRLSRuleCommand(rule.id, {"tables": [table.id for table in rule.tables] + missing}).run()
     return role
 
 
-def _reader_role(policy):
-    """The role that may read the `policy` dataset and nothing else."""
+def _reader_role(policies: list):
+    """The role that may read each database's `policy` dataset and nothing else."""
     from superset import security_manager
 
     role = security_manager.find_role("policy_reader") or security_manager.add_role("policy_reader")
-    access = security_manager.find_permission_view_menu("datasource_access", policy.perm)
-    if access is None:
-        sys.exit(f"no datasource_access permission for {policy.perm}")
-    security_manager.add_permission_role(role, access)
+    for policy in policies:
+        access = security_manager.find_permission_view_menu("datasource_access", policy.perm)
+        if access is None:
+            sys.exit(f"no datasource_access permission for {policy.perm}")
+        security_manager.add_permission_role(role, access)
     return role
 
 
@@ -392,11 +555,13 @@ def set_sql(dataset_id: int, sql: str) -> None:
         print(f"dataset {dataset_id}: sql replaced")
 
 
-def _report(database, policy) -> None:
+def _report(database, policies: list) -> None:
     from superset import db, security_manager
     from superset.connectors.sqla.models import RowLevelSecurityFilter
 
-    print(f"database {database.database_name} id {database.id}; dataset policy id {policy.id} catalog {policy.catalog}")
+    for policy in policies:
+        print(f"database {policy.database.database_name} id {policy.database.id}; dataset policy id {policy.id} "
+              f"schema {policy.schema} catalog {policy.catalog}")
     for rule in db.session.query(RowLevelSecurityFilter).all():
         print(f"rule {rule.name!r}: {rule.filter_type} {rule.clause} on {[table.table_name for table in rule.tables]}")
     for username in (*REGIONS, "analyst", "gamma_only", "policy_only", "svc"):
@@ -411,6 +576,8 @@ def main(argv: list[str]) -> None:
         keys()
     elif argv == ["extension"]:
         extension()
+    elif argv == ["oracle"]:
+        oracle()
     elif len(argv) == 3 and argv[0] == "filter-and-report":
         filter_and_report(int(argv[1]), argv[2])
     elif len(argv) == 3 and argv[0] == "drop-metric":

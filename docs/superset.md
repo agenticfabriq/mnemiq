@@ -3,12 +3,13 @@
 In Superset mode mnemiq answers each builder's questions through [Apache Superset](https://superset.apache.org)'s MCP
 service, as that builder. A builder is anyone who asks mnemiq questions. Every statement runs with the token the
 builder's request carries, so Superset's roles and row rules decide what it reads, and mnemiq holds no database
-credential of its own. Enrichment reads the source offline through Superset too, as a service user whose API key only
-the command line reads. This page covers what each side needs, what mnemiq refuses, and what each refusal tells the
-person asking.
+credential of its own. Enrichment reads the source offline: on PostgreSQL through Superset too, as a service user whose
+API key only the command line reads; on Oracle directly, through a SELECT-only login the server does not need
+([Superset mode on Oracle](#superset-mode-on-oracle)). This page covers what each side needs, what mnemiq refuses, and
+what each refusal tells the person asking.
 
-It was checked with **Superset 7.0.0rc2** on PostgreSQL 16, by the contract suite in
-[`tests/superset_live`](../tests/superset_live). That suite's
+It was checked with **Superset 7.0.0rc2** on PostgreSQL 16 and on Oracle Database Free 23.26, by the contract and
+builder suites in [`tests/superset_live`](../tests/superset_live), which run each test against both. Those suites'
 [`superset_config.py`](../tests/superset_live/superset_config.py) is a working Superset configuration, except that it
 leaves Superset's response size guard at its default on purpose, so that the suite meets a result the guard cuts;
 change that setting as [What Superset needs](#what-superset-needs) says. Where this page says "measured", the fact was
@@ -41,8 +42,9 @@ measured against that Superset.
 ## What Superset needs
 
 - **Superset 7.0.0rc2.**
-- **A PostgreSQL database, version 12 or later.** Superset mode reads PostgreSQL only, and reads
-  `pg_attribute.attgenerated`, which PostgreSQL 12 added.
+- **A PostgreSQL database, version 12 or later, or an Oracle database, 23ai or later.** On PostgreSQL mnemiq reads
+  `pg_attribute.attgenerated`, which PostgreSQL 12 added. Oracle needs more of Superset: see
+  [Superset mode on Oracle](#superset-mode-on-oracle).
 - **MCP auth on, verifying your identity provider's tokens with RS256.** One token serves both sides: mnemiq's door
   checks it, then passes it on, so Superset must accept the issuer and audience mnemiq does.
 
@@ -54,10 +56,10 @@ measured against that Superset.
   | `MCP_JWT_ISSUER` | the same as `MNEMIQ_OIDC_ISSUER` |
   | `MCP_JWT_AUDIENCE` | the same as `MNEMIQ_OIDC_AUDIENCE` |
 
-- **API keys on** (`FAB_API_KEY_ENABLED = True`), for the service user enrichment reads as. The MCP service accepts
-  API keys while this is on, unless `MCP_API_KEY_ENABLED` says otherwise.
-- **The tools mnemiq calls left on.** `execute_sql`, `list_datasets` and `get_database_info` must not be in
-  `MCP_DISABLED_TOOLS`. Tool search (`MCP_TOOL_SEARCH_CONFIG`) may stay on: Superset 7.0.0rc2 serves a tool called by
+- **On PostgreSQL, API keys on** (`FAB_API_KEY_ENABLED = True`), for the service user enrichment reads as. The MCP
+  service accepts API keys while this is on, unless `MCP_API_KEY_ENABLED` says otherwise.
+- **The tools mnemiq calls left on.** `execute_sql`, `list_datasets` and, on PostgreSQL, `get_database_info` must not be
+  in `MCP_DISABLED_TOOLS`. Tool search (`MCP_TOOL_SEARCH_CONFIG`) may stay on: Superset 7.0.0rc2 serves a tool called by
   name either way (measured).
 - **Results that fit one response.** Superset's response size guard (`MCP_RESPONSE_SIZE_CONFIG`, 50,000 bytes by
   default) cuts a larger `execute_sql` result by dropping rows, or refuses it when no cut fits. An answer to a question
@@ -128,12 +130,17 @@ requests these scopes too. Open WebUI's own endpoint is not served in Superset m
 
 - **Builders need Superset's Alpha and sql_lab roles.** Alpha gives access to every database, and mnemiq needs access
   to the whole database it answers from. A builder without sql_lab, or without the scopes above, reads: "Superset
-  refused this user's queries. Building with mnemiq needs Superset's Alpha and sql_lab roles."
-- **A builder granted only datasets, not the database, cannot ask yet.** Superset does not give them PostgreSQL's
-  catalogue, so mnemiq cannot read which functions the database defines, and cannot prove any statement free of a
-  function call. It declines every question, running nothing, with: "This source could not say which functions it
-  defines, so this engine cannot confirm what this query executes against it." Asking with access to datasets alone is
-  not supported yet.
+  refused this user's queries. Building with mnemiq needs Superset's Alpha and sql_lab roles." On Oracle the first
+  thing asked is whether the builder's session is the snapshot's, so a builder Superset does not show the database at
+  all, one with Gamma alone say, reads "Superset refused this request and did not say why; its log records the
+  reason." instead (measured).
+- **On PostgreSQL, a builder granted only datasets, not the database, cannot ask yet.** Superset does not give them
+  PostgreSQL's catalogue, so mnemiq cannot read which functions the database defines, and cannot prove any statement
+  free of a function call. It declines every question, running nothing, with: "This source could not say which
+  functions it defines, so this engine cannot confirm what this query executes against it." On Oracle they can ask:
+  mnemiq reads the schema's catalogue (its functions, where a name a statement calls leads through a synonym, the
+  qualified calls, and its virtual columns) through the extension's `catalogue_read`, on the connection Superset opens
+  for them, and answers from the tables their datasets cover (measured).
 - **The service user** enrichment reads as has **Alpha** and **sql_lab**, and **no row rules**. What enrichment
   measures (counts, and which keys are unique) must hold for every builder, and each builder sees the service user's
   rows or fewer.
@@ -164,17 +171,17 @@ requests these scopes too. Open WebUI's own endpoint is not served in Superset m
 | `MNEMIQ_SUPERSET_SCHEMA` | The schema mnemiq reads in that database, its name as Superset shows it: on PostgreSQL as stored, on Oracle a name stored in upper case in lower case (`SHOP` as `shop`); `public` by default. |
 | `MNEMIQ_OIDC_ISSUER`, `MNEMIQ_OIDC_AUDIENCE` | Your provider's issuer, and the audience a builder's token carries. Superset's `MCP_JWT_ISSUER` and `MCP_JWT_AUDIENCE` hold the same values. |
 | `MNEMIQ_TENANT` | The tenant every token must carry. |
-| `MNEMIQ_SUPERSET_SERVICE_KEY_FILE` | For `mnemiq enrich` and `mnemiq refresh` only: the file holding the service user's API key. Not a server setting. |
+| `MNEMIQ_SUPERSET_SERVICE_KEY_FILE` | On PostgreSQL, for `mnemiq enrich` and `mnemiq refresh` only: the file holding the service user's API key. Not a server setting. |
 
-mnemiq needs no database credential: it opens no connection to the source in this mode. An http
+The server needs no database credential: it opens no connection to the source in this mode. An http
 `MNEMIQ_SUPERSET_MCP_URL` to a host other than this machine starts with a warning, since each builder's token then
 crosses the network unencrypted. That suits a private network, such as a Compose stack's own; anywhere else, use
 https. [Settings](settings.md#the-data-source) has the rules each one is held to.
 
 ## The service key
 
-Enrichment builds the snapshot offline, before anyone asks anything, so it reads the source as a Superset user of its
-own: the service user.
+On PostgreSQL, enrichment builds the snapshot offline, before anyone asks anything, so it reads the source as a
+Superset user of its own: the service user. On Oracle it needs none ([Enriching from Oracle](#enriching-from-oracle)).
 
 1. **Create the service user** in Superset, with the roles above.
 2. **Create an API key for it**, with API keys on. A key made with scopes is held to them as a token is, so it needs
@@ -202,7 +209,8 @@ mnemiq build
 ```
 
 - **PostgreSQL only.** Before it reads anything, enrichment asks Superset (`get_database_info`) which backend the
-  database is, and refuses anything but PostgreSQL.
+  database is, and refuses anything but PostgreSQL. An Oracle database is enriched directly
+  ([Enriching from Oracle](#enriching-from-oracle)).
 - **No values.** It reads the catalogue and the counts, and harvests no column values: no samples, no value index, no
   codes read from the data, and no binding suggestions. Explicit concept bindings in your ontology records still
   apply, since they read nothing from the source. It clears the value index and the stored examples for its source,
@@ -218,7 +226,10 @@ mnemiq build
 
 `mnemiq refresh` reads the catalogue through Superset the same way, and enriches and builds again when the catalogue
 changed. It also does so when the stored snapshot is one this deployment would not serve, even with the catalogue
-unchanged.
+unchanged. On Oracle it runs where enrichment does, outside Superset mode: it reads the catalogue directly, and
+enriches and builds again, with `--for-superset`, only when the catalogue changed. A snapshot this deployment would not
+serve is enriched again with `mnemiq enrich --for-superset`, then `mnemiq build`
+([Enriching from Oracle](#enriching-from-oracle)).
 
 ## Serving
 
@@ -247,16 +258,108 @@ As it builds the runtime, it also refuses to start when:
 
 - `MNEMIQ_MODE=deep`: `deep` is not offered. A request asking for it is refused: `/v1/ask` answers 422, naming the
   modes this deployment offers;
-- the snapshot was not enriched through Superset from the configured database and schema, or its enrichment did not
-  finish. The message says which, and what makes one it serves: `mnemiq enrich` in Superset mode, then `mnemiq build`.
+- the snapshot was not enriched through Superset from the configured database and schema, or, on Oracle, directly
+  from Oracle for Superset mode from the schema `MNEMIQ_SUPERSET_SCHEMA` names; or its enrichment did not finish. The
+  message says which, and what makes one it serves: `mnemiq enrich` in Superset mode (on Oracle,
+  `mnemiq enrich --for-superset`), then `mnemiq build`.
 
 With a control database (`MNEMIQ_CONTROL_DSN`), a newer snapshot published later is held to the same rule. If this
 deployment would not serve it, every question and every `/v1/schema` request is answered 503 until one it serves is
-published; its log says why, and `mnemiq refresh` enriches it again.
+published; its log says why, and `mnemiq refresh` enriches it again (on Oracle, `mnemiq enrich --for-superset`, then
+`mnemiq build`).
 
 **Commands that answer as one identity refuse Superset mode:** `mnemiq ask` and MCP over stdio (`mnemiq serve`
 without `--http`) name `mnemiq serve --http` instead, and `mnemiq write` says Superset mode is read-only. Anything else
 that would open mnemiq's own connection to the source, `mnemiq eval` among them, refuses too.
+
+## Superset mode on Oracle
+
+Superset mode answers from an Oracle database, 23ai or later, as it does from PostgreSQL: every statement goes through
+Superset as the builder, under Superset's roles and row rules. It was checked on Oracle Database Free 23.26; where the
+version matters, this says which.
+
+### What Superset needs for Oracle
+
+- **The mnemiq extension of this release (0.3.0),** for asking as well as building: before it sends a statement,
+  mnemiq asks it whether the person's session is the snapshot's (`session_binding`), what the schema's catalogue holds
+  for the functions the statement calls (`catalogue_read`), which tables Superset reads in the statement
+  (`tables_read`), and whether a row rule applies to the person on each of them (`table_rules`). Without it every
+  question is answered 503, "This Superset does not have the mnemiq extension
+  installed."; with an older one, "This Superset's mnemiq extension is older than this mnemiq; update the extension in
+  Superset."
+- **The `oracledb` driver in Superset's own interpreter,** Superset's `oracle` extra (python-oracledb 4.x for
+  Superset 7.0.0rc2). Superset reaches an Oracle database through it.
+- **A database whose connection logs in as the schema's owner.** mnemiq answers from one schema,
+  `MNEMIQ_SUPERSET_SCHEMA`, named as Superset shows it (`SHOP` as `shop`). Give Superset's database that owner's login
+  and the service the snapshot was read from (`oracle+oracledb://SHOP:<password>@<host>:1521/?service_name=<service>`).
+  For each request mnemiq asks the extension, as the person, whether the session Superset opens for them logs in as
+  that owner, keeps that schema as its current schema, and reaches that service, and sends nothing else until it is
+  shown so. Where Superset impersonates its users, nobody but the owner is served: a login Oracle refuses is answered
+  503, "Superset could not say whether its connection to Oracle runs your statements as the schema this deployment
+  answers from, ...", and a session Oracle accepts as another user 403
+  ([What each refusal returns](#what-each-refusal-returns)); neither was measured. The connection logs in as the
+  schema's owner, so keep the database's Allow DML setting off in Superset.
+
+### Enriching from Oracle
+
+Enrichment through Superset reads PostgreSQL only. A snapshot for Superset mode on Oracle is enriched directly from
+Oracle, offline, through a login of its own, with `--for-superset`, `MNEMIQ_ORACLE_USER` and
+`MNEMIQ_ORACLE_PASSWORD` set to that login, and built with the same settings:
+
+```bash
+MNEMIQ_SOURCES_PATH=sources.json MNEMIQ_SOURCE_ID=shop mnemiq enrich --for-superset   # the manifest, its source's id
+MNEMIQ_SOURCES_PATH=sources.json MNEMIQ_SOURCE_ID=shop mnemiq build
+```
+
+- **The manifest** names one Oracle source, its schema as Oracle stores it (`"schema": "SHOP"`), and an `id` that is
+  the `MNEMIQ_SOURCE_ID` the server answers with. [Oracle deployment](oracle-deployment.md) covers the connection.
+- **Grant the enrichment login CREATE SESSION and SELECT on the schema's tables and views,** and nothing more: mnemiq
+  reports other privileges it finds, but does not refuse them. Enrichment reads in read-only transactions. Set the
+  login only where enrichment runs: the server needs no Oracle credential and opens no connection to Oracle (measured:
+  over asks by three people, it opened none).
+- **What the snapshot records:** the service and the current schema the login's session reports, whether values were
+  harvested, and how the tables were profiled. The server serves it only where `MNEMIQ_SUPERSET_SCHEMA` names that
+  schema, and checks each person's session against both.
+- **Refused:** `--for-superset` in Superset mode (unset `MNEMIQ_SUPERSET_MCP_URL` where it runs) and for a source
+  that is not Oracle.
+
+### Harvested values
+
+Enrichment reads the schema past every Superset row rule, so a value it harvested is used only where no rule narrows
+it. For each request mnemiq asks Superset, as the person, whether a row rule applies to them on each table (the
+extension's `table_rules`). A table where one does, or where Superset cannot say, has its values, and what the model
+wrote from them, withheld from that request. Measured: asked by a builder whose rule applies to `policy`, no prompt
+held a value harvested from it; asked by one no rule narrows, a prompt did.
+
+### Names
+
+mnemiq matches each table and column exactly as the snapshot lists it, which is as Oracle stores it, and the model is
+shown names so. Even an unquoted `policy`, which Oracle reads as `POLICY`, is refused: "policy names the table listed as
+'POLICY'. Write it as listed: POLICY.", and the model is asked to write it again (measured). Superset shows an Oracle
+dataset's columns as Oracle stores them (`REGION`), and a result's columns come back so.
+
+### What was measured, and what was not
+
+- **A question that needs no table** is answered with a SELECT without FROM, which Oracle runs (measured:
+  `SELECT MEDIAN(1) AS M` answered 1). mnemiq reads no `DUAL`, a table no grant names: the same statement written
+  `FROM DUAL` is answered "Answering this would require access to 'DUAL', which you do not have." (measured).
+- **TIMESTAMP WITH TIME ZONE.** Superset's Oracle driver (python-oracledb 4.0.2, in thin mode) returns such a value
+  without its zone (measured with a zero offset): a person sees a date and time, and not which zone it is in. A value
+  with a named zone (`'UTC'`, measured) cannot be fetched: Superset refuses a statement whose result holds one
+  ("DPY-3022: named time zones are not supported in thin mode"), so such a column cannot be shown in an answer. A
+  statement that only filters or counts on the column returns no such value.
+- **One statement shape is proved with a weaker check.** Before it answers, mnemiq has the database prove each
+  statement, as a subquery that returns no rows and selects every column. Oracle refuses that for a statement whose
+  result holds two columns of one name (`SELECT p.ID, c.ID ...`, ORA-00918), though it runs the statement. For that
+  statement alone, the proof is asked again selecting a constant, which may leave a column's type unchecked; the
+  statement's run still checks it.
+- **Superset answers an Oracle statement past its time limit as timed out at the limit,** where on PostgreSQL it
+  answers only once the statement has ended (measured: at a 1 s limit, about 1.5 to 1.6 s, and 2.7 to 2.8 s on a
+  heavily loaded machine, for a statement that runs several seconds, about 6 s run directly). Oracle stops running
+  the statement then: it does not run to its end, and the next statement runs on a new connection (checked on Oracle
+  Database Free 23.26).
+- **Not checked:** a Superset database URI naming the Oracle database by SID rather than by service name. The session
+  check compares the service the session reports with the one enrichment recorded.
 
 ## Building
 
@@ -563,8 +666,12 @@ mnemiq's address.
   open card or section. Nothing is written to browser storage.
 - **Reload to see the changes.** A finished build or change offers it, so Superset draws what was written. It carries
   the conversation on screen to the reloaded page in the address's fragment (`#mnemiq-conversation=<id>`, which the
-  browser never sends to a server), and the panel reopens that conversation from mnemiq when it next opens, then
-  clears the fragment. A reload of the browser's own starts the panel empty, as before.
+  browser never sends to a server). The extension reads the fragment and clears it as soon as it loads, and the panel
+  reopens that conversation from mnemiq the first time it is ready on that page, however long mnemiq takes to say so
+  and whether the panel was open or closed at the reload. Superset drops the fragment when it rewrites a dashboard's
+  address as the dashboard settles. In our measurements the extension loaded before that rewrite; should it ever load
+  after, the panel opens with no conversation, and the conversation is still under Conversations. A reload of the
+  browser's own starts the panel empty, as before.
 
 The forwarder is configured in Superset's `superset_config.py`, beside the token settings the extension's README lists
 (it mints each request's token with them):
@@ -594,6 +701,12 @@ the builder can do about it, or that nothing they can do is known to help. None 
 | Superset does not answer in time, or answers in a way mnemiq cannot read, while mnemiq asks what the builder may read. That is the first thing mnemiq asks Superset for a question or a `/v1/schema` request, so an MCP service that is down or unreachable is answered this way | 503 | "Superset's answer about what this user may read could not be read, so nothing was answered; mnemiq's log records why." |
 | A newer snapshot was not enriched from this database and schema | 503 | "This deployment's knowledge is not the one enriched for the Superset database it answers from, so nothing is answered until an operator enriches it through Superset; mnemiq's log records why." |
 | The same, on a deployment that answers from Oracle | 503 | "This deployment's knowledge is not the one enriched for the Oracle database it answers from, so nothing is answered until an operator enriches it directly from Oracle for Superset mode (`mnemiq enrich --for-superset`); mnemiq's log records why." |
+| On Oracle, the session Superset opens for the person was not shown to log in as the schema's owner, keep that schema and reach the snapshot's service | 403 | "Superset's connection to Oracle was not shown to run your statements as the schema this deployment answers from, so nothing is answered for you until an operator has Superset log in to Oracle as that schema's owner; mnemiq's log records why." |
+| On Oracle, Superset could not say whether it does | 503 | "Superset could not say whether its connection to Oracle runs your statements as the schema this deployment answers from, so nothing was answered; try again, and if it persists, an operator can see why in mnemiq's log." |
+| On Oracle, the database `MNEMIQ_SUPERSET_DATABASE_ID` names is not an Oracle database in Superset | 503 | "Superset is not set up as mnemiq needs: the database MNEMIQ_SUPERSET_DATABASE_ID names is not an Oracle database in Superset, and this deployment answers from Oracle; an operator sets MNEMIQ_SUPERSET_DATABASE_ID to the id Superset gives its Oracle database." |
+| On Oracle, Superset's mnemiq extension answers about the person's session in a way mnemiq cannot read | 503 | "Superset's mnemiq extension gave an answer this mnemiq cannot read about the connection Superset runs your statements on, so nothing was answered; an operator checks that the extension and mnemiq are the same release." |
+| On Oracle, the catalogue cannot be read: the database is not an Oracle database in Superset, an entry is larger than one answer holds, or the answer cannot be read | 503 | "Superset is not set up as mnemiq needs: the database MNEMIQ_SUPERSET_DATABASE_ID names is not an Oracle database in Superset, so the functions its statements may call cannot be read", "an entry of the Oracle schema's catalogue is larger than one answer of Superset's mnemiq extension holds, so the functions its statements may call cannot be read", or "Superset's mnemiq extension gave an answer this mnemiq cannot read about the Oracle schema's catalogue: an operator checks that the extension and mnemiq are the same release" |
+| On Oracle, Superset has no mnemiq extension, or an older one | 503 | "This Superset does not have the mnemiq extension installed." or "This Superset's mnemiq extension is older than this mnemiq; update the extension in Superset." |
 | A request with no token | 401 | the door's own refusal, as on every `/v1` route, before Superset is asked anything |
 
 - **Once the answer has started, an outage is not a 503.** A tool error is the model's to repair, like a rejected
@@ -623,16 +736,20 @@ the builder can do about it, or that nothing they can do is known to help. None 
 - **Each question makes several calls.** mnemiq opens an MCP session for each call. A question costs the dry run for
   its grants, the catalogue reads for the function inventory, which are read afresh for every request, the statement's
   proof and the statement itself, and more when the model repairs one. Measured: twelve calls for one question on the
-  contract suite's small database.
+  contract suite's small database. On Oracle fifteen (measured): one asking whether the person's session is the
+  snapshot's (`session_binding`), three reading the schema's catalogue (`catalogue_read`), three asking
+  which tables Superset reads in each statement (`tables_read`) and three whether a row rule applies to the person on
+  them (`table_rules`), and five `execute_sql` calls, each statement's dry run among them.
 
 ## What Superset mode does not do
 
-- **No sample values.** A snapshot enriched through Superset holds no column values, and the server serves no value
-  index and no stored examples, whatever the store holds. A value a question names is checked against the source only
-  by the statements that run as the builder, never against values stored ahead of time.
+- **No sample values on PostgreSQL.** A snapshot enriched through Superset holds no column values, and the server
+  serves no value index and no stored examples, whatever the store holds. A value a question names is checked against
+  the source only by the statements that run as the builder, never against values stored ahead of time. On Oracle,
+  values are harvested and used only where no row rule applies ([Harvested values](#harvested-values)).
 - **No policy file and no column masks of mnemiq's own.** Superset's roles and row rules govern, and Superset has no
   column rules for SQL.
-- **No asking with access to datasets alone** (see [Roles in Superset](#roles-in-superset)).
+- **No asking with access to datasets alone on PostgreSQL** (see [Roles in Superset](#roles-in-superset)).
 - **A row rule attached only to a virtual dataset** applies through that dataset, not to the tables beneath it, so a
   chart on one is not checked against mnemiq's own SQL, except on a dataset the build made, where no rule applies to
   the builder (see [Row rules](#row-rules)).
