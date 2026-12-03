@@ -129,6 +129,18 @@ def _add_sweep(sub) -> None:
         parsers[name] = actions.add_parser(name, help=text, description=text[:1].upper() + text[1:] + ".",
                                            epilog=epilogs.get(name))
         parsers[name].add_argument("--config", required=True, help="the sweep's config file (TOML)")
+    # The one action whose config is optional: with none, the page teaches from the reference and the starters alone.
+    guide = actions.add_parser(
+        "guide", help="write a page that teaches the settings, shows what was measured, and writes a sweep config to "
+                      "try them; runs nothing",
+        description="Write one self-contained HTML page: each setting by technique, what the shipped starters and, "
+                    "with --config, a finished sweep measured, and a planner that writes a sweep config. Runs nothing "
+                    "and calls no model.",
+        epilog="Exit status: 0 once the page is written (its path is printed); 1 for a sweep the report refuses or a "
+               "page that cannot be written. See docs/sweeps.md.")
+    guide.add_argument("--out", required=True, metavar="PATH", help="the page to write (HTML)")
+    guide.add_argument("--config", help="a sweep's config file (TOML), to show its screen's results")
+    guide.add_argument("--dataset", metavar="LABEL", help="what the page calls that sweep's questions")
     parsers["run"].add_argument("--until", choices=ROUNDS, metavar="ROUND",
                                 help="stop after this round: one the strategy runs, of " + ", ".join(ROUNDS))
     parsers["run"].add_argument("--smoke", type=int, metavar="N",
@@ -166,6 +178,8 @@ def _cmd_sweep(args) -> int:
     from mnemiq.sweep.config import SweepConfigError, load_config
 
     try:
+        if args.sweep_command == "guide":
+            return _sweep_guide(args)
         cfg = load_config(args.config)
         if args.sweep_command == "plan":
             from mnemiq.sweep.plan import measured_tokens, render
@@ -182,6 +196,28 @@ def _cmd_sweep(args) -> int:
     except SweepConfigError as exc:
         print(str(exc), file=sys.stderr)
         return 1
+    return 0
+
+
+def _sweep_guide(args) -> int:
+    """The guide page, written to `--out`. A sweep it is given is read as `report` reads it, so a sweep run under
+    another config is refused (`SweepConfigError`, which the caller prints)."""
+    from pathlib import Path
+
+    from mnemiq.sweep.config import load_config
+    from mnemiq.sweep.guide import guide_data
+    from mnemiq.sweep.guide_page import render_guide
+
+    if args.dataset is not None and args.config is None:
+        print("--dataset names a sweep's questions, so it needs --config", file=sys.stderr)
+        return 1
+    page = render_guide(guide_data(load_config(args.config) if args.config else None, args.dataset))
+    try:
+        Path(args.out).write_text(page, encoding="utf-8")
+    except OSError as exc:
+        print(f"cannot write {args.out}: {exc.strerror}", file=sys.stderr)
+        return 1
+    print(args.out)
     return 0
 
 

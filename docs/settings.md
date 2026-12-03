@@ -186,7 +186,8 @@ markdown lists and tables when the result has structure.
 
 The settings a profile may change: how a question is answered, never who may see what. **Worth trying** lists the
 values a first sweep might try for a setting, spelled as a sweep config spells them: guidance, not measurements.
-`-` marks a setting the sweep guide explains without offering, as for every plain parameter.
+`-` marks a setting the sweep guide explains without offering, as for every plain parameter. The guide
+(`mnemiq sweep guide`, [sweeps.md](sweeps.md#the-guide)) renders this reference as a page.
 
 | Setting | Default | Technique | Worth trying | What it does |
 |---|---|---|---|---|

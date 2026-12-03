@@ -57,7 +57,7 @@ settings.
 
 ## The commands
 
-Each action takes `--config`, the sweep's config file.
+Each action takes `--config`, the sweep's config file; for `guide` it is optional.
 
 | Command | What it does |
 |---|---|
@@ -66,6 +66,7 @@ Each action takes `--config`, the sweep's config file.
 | `mnemiq sweep report` | Prints a table for each model and mode of every round that has run, or of one with `--round ROUND`. |
 | `mnemiq sweep propose` | Applies the config's rule to the finished sweep and writes each model's proposed profile and its evidence. `--choose ARM` writes a person's pick instead: an arm's label as the report shows it, `start`, or in check mode `defaults`. One pick applies to every model, and must name an arm that ran and is valid in every run there; in a mode the arm did not run in, the profile holds the start, which must be valid there too. |
 | `mnemiq sweep starter` | Writes a starter profile and its evidence into the engine's starters folder from finished sweeps whose rule found it safe over the engine's defaults: `--model` and `--dataset`, with `--search` for the search a check started from. See [starters.md](starters.md). |
+| `mnemiq sweep guide` | Writes one HTML page that teaches each setting, shows what was measured, and writes a sweep config from the values a reader ticks: `--out PATH`, and `--config` (with `--dataset LABEL`) to show a sweep's results ([the guide](#the-guide)). Runs nothing and calls no model. |
 
 A command exits 0 when it did what it was asked. It exits 1 with the reason, and no traceback, when the config or
 the sweep's files refuse it, and when `run` stopped because an endpoint stopped answering or a worker died. A `run`
@@ -75,6 +76,36 @@ again, and the sweep resumes where it stopped.
 Under `repeats = "auto"`, `report` reads each arm at the number of runs the first round decided, which the sweep
 records. Before that is decided, or when no start ran, it reads each arm at one run and says so. Whatever `repeats`
 says, `report` refuses an out folder whose sweep ran under another config.
+
+## The guide
+
+`mnemiq sweep guide --out guide.html` writes one page for a team meeting the engine's settings for the first time.
+It opens from a file with no network, so it can be sent on, and it is printable. It teaches each setting a profile or a
+mode can change, under its technique as [settings.md](settings.md) groups them: what it does, its default in each
+mode, the values it takes, and the values worth trying, which are the reference's guidance, not measurements.
+
+What it shows as measured is only what it read, with the conditions:
+
+- **The starters the engine ships.** Each starter's model build, questions and runs, what it changes from the engine's
+  defaults, and its check results: its settings together against the defaults, never one setting's effect. A made-up
+  count appears only where the evidence measured one, and a mode the evidence did not measure has no result.
+- **A sweep, with `--config`.** Its screen, read as `report` reads it: each arm that changed one setting from the start
+  and is valid in every run, its counts per run, the one-sided p the screen keeps an arm by, as `report` prints it,
+  and whether the screen kept it. Controls are left out, since grading one opens its source. A sweep whose record does
+  not say it finished is marked partial. The config must be the one the sweep ran under, on the machine it ran on, as
+  for `report`. `--dataset LABEL` names its questions on the page, which shows the sweep's name and each model's id
+  (a path-shaped id by its last part), never an endpoint, a path or a key.
+
+Only a sweep measures a setting on its own; without one, each setting says so, and names a starter that changes it.
+
+Beside the settings, a planner writes a sweep config: pick the start (the engine's defaults or a shipped starter) and
+the modes, tick values, or type another number, which is checked against the setting's limits. It writes `modes`,
+`[start]` and the `[space]` tables, and leaves `[dataset]` and `[models]` as placeholders to fill in. A value equal to
+the start's is marked, since it adds no arm. Some values are refused in some modes or from some starts: `plan` lists
+those arms and skips them before anything runs.
+
+The command exits 0 once the page is written, printing its path, and 1 with the reason for a sweep `report` would
+refuse or a page it cannot write.
 
 ## The question file
 
