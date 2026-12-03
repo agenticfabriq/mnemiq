@@ -53,7 +53,7 @@ def test_the_fixtures_were_made_by_superset_7_0_0rc2_and_its_sqlglot():
     "one table under its rule", "one table with no rule", "a join, one table ruled", "a CTE, a subquery and a schema",
     "a column qualified by its table's name", "a sampled table", "a table read twice", "a quoted table",
     "Superset's limit", "Superset's limit after an offset", "a subquery's own limit", "a statement's own limit",
-    "the proof's probe",
+    "the proof's probe", "the proof's probe selecting a constant",
 ])
 def test_a_statement_superset_would_run_as_sent_passes(name):
     """rc2's own wrap of each table under its rule, and its limit in place of the statement's, read as the statement
@@ -71,7 +71,8 @@ SENDABLE = ["one table under its rule", "one table with no rule", "a join, one t
             "a CTE, a subquery and a schema", "a column qualified by its table's name", "a sampled table",
             "a table read twice", "a quoted table", "Superset's limit", "Superset's limit after an offset",
             "a subquery's own limit", "a statement's own limit", "the proof's probe",
-            "IS NOT NULL compared, as mnemiq prints it", "a table read in a query and its subquery"]
+            "the proof's probe selecting a constant", "IS NOT NULL compared, as mnemiq prints it",
+            "a table read in a query and its subquery"]
 
 
 def _everywhere(sent: str) -> dict[str, bool]:

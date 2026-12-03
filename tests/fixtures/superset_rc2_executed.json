@@ -119,6 +119,16 @@
    "executed": "SELECT\n  *\nFROM (\n  SELECT\n    o.region,\n    COUNT(*) AS n\n  FROM (\n    SELECT\n      *\n    FROM orders\n    WHERE\n      region = 'west'\n  ) \"O\"\n  GROUP BY\n    o.region\n) mnemiq_probe\nWHERE\n  1 = 0",
    "placeholder": "SELECT\n  *\nFROM (\n  SELECT\n    o.region,\n    COUNT(*) AS n\n  FROM (\n    SELECT\n      *\n    FROM orders\n    WHERE\n      1 = 1\n  ) \"O\"\n  GROUP BY\n    o.region\n) mnemiq_probe\nWHERE\n  1 = 0"
   },
+  "the proof's probe selecting a constant": {
+   "sent": "SELECT 1 FROM (SELECT o.id, l.id FROM orders \"O\" JOIN lines \"L\" ON l.order_id = o.id) mnemiq_probe WHERE 1 = 0",
+   "ruled": [
+    "lines",
+    "orders"
+   ],
+   "limit": null,
+   "executed": "SELECT\n  1\nFROM (\n  SELECT\n    o.id,\n    l.id\n  FROM (\n    SELECT\n      *\n    FROM orders\n    WHERE\n      region = 'west'\n  ) \"O\"\n  JOIN (\n    SELECT\n      *\n    FROM lines\n    WHERE\n      region = 'west'\n  ) \"L\"\n    ON l.order_id = o.id\n) mnemiq_probe\nWHERE\n  1 = 0",
+   "placeholder": "SELECT\n  1\nFROM (\n  SELECT\n    o.id,\n    l.id\n  FROM (\n    SELECT\n      *\n    FROM orders\n    WHERE\n      1 = 1\n  ) \"O\"\n  JOIN (\n    SELECT\n      *\n    FROM lines\n    WHERE\n      1 = 1\n  ) \"L\"\n    ON l.order_id = o.id\n) mnemiq_probe\nWHERE\n  1 = 0"
+  },
   "CROSS APPLY": {
    "sent": "SELECT o.id, x.n FROM orders \"O\" CROSS APPLY (SELECT COUNT(*) AS n FROM lines \"L\" WHERE l.order_id = o.id) x",
    "ruled": [],

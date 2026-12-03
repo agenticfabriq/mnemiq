@@ -56,6 +56,9 @@ CASES = {
     "the proof's probe": (
         'SELECT * FROM (SELECT o.region, COUNT(*) AS n FROM orders "O" GROUP BY o.region) mnemiq_probe WHERE 1 = 0',
         ["*"], None),
+    "the proof's probe selecting a constant": (
+        'SELECT 1 FROM (SELECT o.id, l.id FROM orders "O" JOIN lines "L" ON l.order_id = o.id) mnemiq_probe '
+        'WHERE 1 = 0', ["*"], None),
     # Shapes rc2 may render otherwise than they were sent: each is refused, or shown to read alike.
     "CROSS APPLY": ('SELECT o.id, x.n FROM orders "O" CROSS APPLY '
                     '(SELECT COUNT(*) AS n FROM lines "L" WHERE l.order_id = o.id) x', [], None),
