@@ -118,6 +118,8 @@ def _add_sweep(sub) -> None:
         "propose": "apply the config's rule to the finished sweep and write each model's profile and evidence",
         "starter": "write a starter profile and its evidence from finished sweeps that found it safe over the engine's "
                    "defaults",
+        "publish-screen": "write a search's screen, each value it tried against the engine's defaults, as the build's "
+                          "screen evidence beside the starters, which the guide shows",
     }
     epilogs = {"run": "Exit status: 0 once the rounds asked for have run; 3 when the budget stopped the sweep before "
                       "an arm it could not cover (raise the budget in [search] and run again: it resumes); 1 for a "
@@ -162,6 +164,11 @@ def _add_sweep(sub) -> None:
     parsers["starter"].add_argument("--name",
                                     help="the starter's name, which must be the build's: the part of "
                                          "[models.<model>.build] model after the /, lowercased (the default)")
+    parsers["publish-screen"].add_argument("--model", required=True,
+                                           help="the model in [models] whose build the screen evidence is for")
+    parsers["publish-screen"].add_argument("--dataset", required=True, metavar="NAME",
+                                           help="the question set's label, as the evidence gives it: 1 to 80 printable "
+                                                "ASCII characters, with no / or \\")
     parsers["starter"].add_argument("--search", metavar="CONFIG",
                                     help="the config file of the search whose proposal the check started from, whose "
                                          "evidence joins the starter's")
@@ -193,6 +200,10 @@ def _cmd_sweep(args) -> int:
             _sweep_propose(cfg, args)
         elif args.sweep_command == "starter":
             _sweep_starter(cfg, args)
+        elif args.sweep_command == "publish-screen":
+            from mnemiq.sweep.screen_evidence import publish_screen
+
+            print(publish_screen(cfg, args.model, args.dataset))
     except SweepConfigError as exc:
         print(str(exc), file=sys.stderr)
         return 1

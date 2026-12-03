@@ -197,6 +197,50 @@ profile-wide settings, which were never measured there. `unmeasured_modes` names
 The temperature deep sends each of its candidates is in [settings.md](settings.md#several-candidates), under
 "Several candidates".
 
+## Screen evidence
+
+A starter's evidence says how its settings did together. A build's screen evidence says what each value did on its
+own: a search from the engine's defaults tries each value it was given alone, against those defaults, in its screen
+round ([the rounds](sweeps.md#the-rounds)), and `mnemiq sweep publish-screen` writes what that round measured beside
+the starters as `<build>.screen.json`, one file per model build, which the sweep guide shows under each setting
+([the guide](sweeps.md#the-guide)). It is not a starter: no profile is loaded from it.
+
+```bash
+mnemiq sweep publish-screen --config search.toml --model <model> --dataset "<the question set's name>"
+```
+
+Publishing reads the screen as `mnemiq sweep report` reads it, controls left out, once the screen has ended: every
+arm it planned has each of its runs complete or marked invalid. The search's later rounds need not have run. Like a
+starter, it is published from a checkout at the sweep's commit, so the file names the engine it measured, and it is
+refused when the search did not start from the engine's defaults, has no screen (`strategy` other than
+`screen-then-grid`), or let an arm add any wrong or made-up answers (`[propose]` bounds other than 0), and for the same
+labels, builds and servers a starter is refused for. It holds no question, case id, path or endpoint:
+
+- `build`: the build's name, as a starter's is (`build_name`).
+- `published`: the local date it was written.
+- `fingerprint`: the search's config fingerprint, as its `sweep.json` records it.
+- `dataset`: the label `--dataset` gave the questions, how many there are, and how many have an answer.
+- `tuning`: how many questions the screen ran on (the part to tune on), and how many of those have an answer.
+- `made_up_measured`: whether those questions hold one with no answer, which a made-up answer needs.
+- `model_build` and `engine_build`: as in a starter's evidence.
+- `rule`: what decided "kept": `screen_alpha`, both bounds (0), `max_errors` and the runs each arm was read at.
+- `start`: always `defaults`.
+- `modes_measured`: instant, thinking or both; deep is never screened.
+- `unmeasured_modes`: a mode the search ran out of room in (`no_room`), or whose start the engine refused
+  (`start_refused`), with no numbers.
+- `measured`: per measured mode, the start's runs; the start's value of each screened setting, the engine's default
+  then (`unset` where it held none); each value tried, with its runs' counts, its pair per run against the start's same
+  run (right only with the value, right only with the start, and the wrong and made-up answers beyond the start's),
+  whether it was valid in every run and whether the screen kept it; and each value the engine refused there, with no
+  numbers and not the engine's message.
+- `versions`: the start's version per measured mode, by deployment, numbered as a starter's are.
+
+A starter published from the same search records the file in its evidence (`screen`), and publishing a screen again
+is refused while a shipped starter points to the file: that starter would name numbers that no longer exist. Screen
+evidence is not re-run at each tagged version, since a screen takes days on one GPU. The guide names the engine each
+file was measured on, says when it is an earlier one than the guide's own, and says when a setting's default has
+changed since the screen measured against it.
+
 ## Re-sweeps at each tagged version
 
 A starter was measured on one engine, and an engine change can change what it does. A release is a tagged version,

@@ -242,3 +242,25 @@ def test_a_file_a_starter_points_to_is_not_replaced(tmp_path, monkeypatch, stub_
     with pytest.raises(SweepConfigError, match=f"starter '{BUILD}' points to {BUILD}.screen.json"):
         publish_screen(cfg, "m", "the tiny set, again")
     assert (profiles.starters_folder() / f"{BUILD}.screen.json").read_bytes() == first
+
+
+def test_publish_screen_command_writes_and_prints_the_path(tmp_path, monkeypatch, stub_model, capsys):
+    from mnemiq.cli import main
+
+    finished_search(tmp_path, monkeypatch, stub_model)
+    capsys.readouterr()   # the search's own run output
+    assert main(["sweep", "publish-screen", "--config", str(tmp_path / "sweep.toml"), "--model", "m",
+                 "--dataset", "the tiny set"]) == 0
+    path = profiles.starters_folder() / f"{BUILD}.screen.json"
+    assert capsys.readouterr().out.strip() == str(path) and read_screen_evidence(BUILD).dataset.name == "the tiny set"
+
+
+def test_publish_screen_command_refuses_with_no_traceback(tmp_path, monkeypatch, stub_model, capsys):
+    from mnemiq.cli import main
+
+    finished_search(tmp_path, monkeypatch, stub_model, start=True)
+    assert main(["sweep", "publish-screen", "--config", str(tmp_path / "sweep.toml"), "--model", "m",
+                 "--dataset", "the tiny set"]) == 1
+    said = capsys.readouterr().err
+    assert "started from the engine's defaults" in said and "Traceback" not in said
+    assert _shipped(profiles.starters_folder()) == []

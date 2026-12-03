@@ -113,3 +113,11 @@ def test_screen_builds_lists_files_only(tmp_path):
     (folder / f"linked{SCREEN_SUFFIX}").symlink_to(folder / f"fixture-2.5-build{SCREEN_SUFFIX}")
     (folder / f"a-folder{SCREEN_SUFFIX}").mkdir()
     assert screen_builds(folder) == ["fixture-2.5-build"]
+
+
+def test_the_doc_names_every_screen_evidence_field():
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parents[2] / "docs" / "starters.md").read_text()
+    section = text[text.index("## Screen evidence"):]
+    assert all(f"`{field}`" in section for field in ScreenEvidence.model_fields)
