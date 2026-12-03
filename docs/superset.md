@@ -666,8 +666,12 @@ mnemiq's address.
   open card or section. Nothing is written to browser storage.
 - **Reload to see the changes.** A finished build or change offers it, so Superset draws what was written. It carries
   the conversation on screen to the reloaded page in the address's fragment (`#mnemiq-conversation=<id>`, which the
-  browser never sends to a server), and the panel reopens that conversation from mnemiq when it next opens, then
-  clears the fragment. A reload of the browser's own starts the panel empty, as before.
+  browser never sends to a server). The extension reads the fragment and clears it as soon as it loads, and the panel
+  reopens that conversation from mnemiq the first time it is ready on that page, however long mnemiq takes to say so
+  and whether the panel was open or closed at the reload. Superset drops the fragment when it rewrites a dashboard's
+  address as the dashboard settles. In our measurements the extension loaded before that rewrite; should it ever load
+  after, the panel opens with no conversation, and the conversation is still under Conversations. A reload of the
+  browser's own starts the panel empty, as before.
 
 The forwarder is configured in Superset's `superset_config.py`, beside the token settings the extension's README lists
 (it mints each request's token with them):

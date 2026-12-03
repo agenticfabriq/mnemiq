@@ -7,7 +7,7 @@ import { resetBuilds } from "./build";
 import type { Message } from "./conversation";
 import { REASONS } from "./shared";
 import { getSnapshot, resetStore } from "./store";
-import { page } from "./reload";
+import { holdReloaded, page, takeReloaded } from "./reload";
 import { resetTalk } from "./talk";
 import { resetDismissed } from "./views/Unfinished";
 
@@ -121,6 +121,8 @@ beforeEach(() => {
   resetTalk();
   resetBuilds();
   resetDismissed();
+  // Each test a page of its own: what an earlier test held and no panel took is dropped (`reload.ts`).
+  takeReloaded();
   history.replaceState(null, "", "/superset/welcome/");
 });
 
@@ -576,10 +578,11 @@ describe("conversations kept apart, and confirms sent from where the person is",
     expect(reload).toHaveBeenCalledTimes(1);
     expect(window.location.hash).toBe(`#mnemiq-conversation=${OTHER}`);
     expect(window.location.pathname).toBe("/dashboard/7/");
-    // The reload: the page's memory gone, the URL kept.
+    // The reload: the page's memory gone, the URL kept, and the extension activated again (`index.tsx`).
     cleanup();
     resetStore();
     resetTalk();
+    holdReloaded();
     await opened();
     await screen.findByText("bookings as bars");
     expect(getSnapshot().conversationId).toBe(OTHER);
@@ -599,6 +602,7 @@ describe("conversations kept apart, and confirms sent from where the person is",
     const { hold, release } = held();
     wrapFetch([{ match: new RegExp(`/superset/conversations/${OTHER}$`), hold }]);
     history.replaceState(null, "", `/superset/welcome/#mnemiq-conversation=${OTHER}`);
+    holdReloaded();
     const box = await opened();
     await waitFor(() => expect(getSnapshot().sending).toBe(true));
     fireEvent.change(box, { target: { value: "too soon" } });
@@ -614,6 +618,7 @@ describe("conversations kept apart, and confirms sent from where the person is",
   it("a reloaded page's fragment that names no conversation of this person opens nothing and is cleared", async () => {
     const { calls } = mnemiq(() => []);
     history.replaceState(null, "", "/superset/welcome/#mnemiq-conversation=not%20an%20id");
+    holdReloaded();
     await opened();
     expect(window.location.hash).toBe("");
     expect(getSnapshot().conversationId).toBeNull();
@@ -621,6 +626,7 @@ describe("conversations kept apart, and confirms sent from where the person is",
     expect(calls.filter((c) => c.path.startsWith("/superset/conversations/"))).toEqual([]);
     cleanup();
     history.replaceState(null, "", "/superset/welcome/#CHART-abc");
+    holdReloaded();
     await opened();
     expect(window.location.hash).toBe("#CHART-abc");
   });
