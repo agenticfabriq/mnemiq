@@ -3,6 +3,7 @@ on the product path; and `docs/sweeps.md`, checked against the code it describes
 
 from __future__ import annotations
 
+import json
 import multiprocessing
 import re
 import tomllib
@@ -15,7 +16,7 @@ from mnemiq.cli import SWEEP_BUDGET_STOP, main
 from mnemiq.sweep import propose as proposal
 from mnemiq.sweep.config import Control, Search, SweepConfig, SweepConfigError, fingerprint, load_config
 from mnemiq.sweep.propose import _agrees, _versions
-from mnemiq.sweep.report import report
+from mnemiq.sweep.report import decided_repeats, report
 from mnemiq.sweep.stats import detectable_gain
 
 from .conftest import (
@@ -192,7 +193,8 @@ def test_a_report_before_any_decision_reads_each_arm_at_one_run(tmp_path, capsys
     cfg_path = write_config(tmp_path)
     assert main(["sweep", "report", "--config", str(cfg_path)]) == 0
     said = capsys.readouterr().out
-    assert "one run" in said and "Nothing has run" in said
+    assert said == ('[sweep] repeats is "auto", and the first round has not yet decided how many runs each arm owes, so '
+                    "each arm is read at one run.\n\nNothing has run in any round of this sweep yet.\n")
 
 
 def test_a_report_says_why_when_the_engine_refused_every_start(tmp_path, stub_model, capsys):
@@ -203,6 +205,11 @@ def test_a_report_says_why_when_the_engine_refused_every_start(tmp_path, stub_mo
     assert main(["sweep", "report", "--config", str(cfg_path), "--round", "screen"]) == 0
     said = capsys.readouterr().out
     assert "No start ran" in said and "one run" in said and "min_agreement" in said
+    cfg = load_config(cfg_path)
+    with pytest.raises(SweepConfigError) as refused:
+        decided_repeats(cfg, json.loads((Path(cfg.sweep.out) / "sweep.json").read_text()))
+    why = str(refused.value)
+    assert said.startswith(f"{why[:1].upper()}{why[1:]}. With no count of runs decided, each arm is read at one run.\n\n")
 
 
 def test_a_run_with_a_key_variable_unset_is_refused_naming_it(tmp_path, stub_model, monkeypatch, capsys):

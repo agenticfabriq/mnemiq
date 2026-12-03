@@ -71,7 +71,7 @@ from mnemiq.runtime import source_adapter
 from mnemiq.sweep.arms import Arm, _endpoint, _mode_of, _show, _toml, arm_of, assembled_arm, baselines, check_arms
 from mnemiq.sweep.config import (
     ENDPOINT_FACTS, PROPOSAL, SWEEP, SweepConfig, SweepConfigError, fingerprint, load_questions, scrub_credentials,
-    start_entry, start_starter, unset_keys,
+    start_entry, start_starter, sweep_record, unset_keys,
 )
 from mnemiq.sweep.plan import _ROUNDS_OF, LOAD_WAIT_EVERY_S, LOAD_WAIT_S, TIMING_CASES, unpinned_sources
 from mnemiq.sweep.report import ArmFileError, decided_repeats, report
@@ -224,12 +224,6 @@ def _p(record: dict, run: int) -> float:
     return next((pair["p"] for pair in record["pairs"] if pair["run"] == run), 1.0)
 
 
-def _record(cfg: SweepConfig) -> dict:
-    """The sweep's `sweep.json`, or an empty record before a run has started the sweep."""
-    path = Path(cfg.sweep.out) / SWEEP
-    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-
-
 def _out_of_room(state: dict, model: str, mode: str) -> dict | None:
     """The room the record says `model` in `mode` ran out of, when its search stopped for want of room; else None."""
     room = state.get("room", {}).get(model, {}).get(mode, {})
@@ -303,7 +297,7 @@ def candidates(cfg: SweepConfig, records: Sequence[dict],
     search's, as `report` gives them for the screen and the grid; `state` is the sweep's record, by default its
     `sweep.json`."""
     return {key: [entry["label"] for entry in found["arms"] if entry["candidate"]]
-            for key, found in _judged(cfg, records, _record(cfg) if state is None else state).items()}
+            for key, found in _judged(cfg, records, sweep_record(cfg) if state is None else state).items()}
 
 
 def _top(found: dict) -> list[dict]:
@@ -405,7 +399,7 @@ def pick(cfg: SweepConfig, model: str, mode: str) -> Arm | None:
     """The top candidate of `model` in `mode`, as its round built it, or None when no arm is a candidate. A tie on mean
     right goes to the lower median time of a taken reading that is not indicative, when every tied arm has one, then to
     fewer prompt tokens (a mean over the runs that tuned it)."""
-    judged = _judged(cfg, _tuning_records(cfg, decided_repeats(cfg)), _record(cfg))
+    judged = _judged(cfg, _tuning_records(cfg, decided_repeats(cfg)), sweep_record(cfg))
     entry, _ = _pick(judged[(model, mode)], _timing(cfg, judged).get((model, mode)))
     return None if entry is None else _arm_of(model, mode, entry)
 
