@@ -50,7 +50,7 @@ from mnemiq import profiles
 from mnemiq.agent.modes import MODES
 from mnemiq.config import Settings
 from mnemiq.observability.answer_log import engine_commit
-from mnemiq.profiles import _NAME, ENDPOINT_SETTINGS, EVIDENCE_SUFFIX, PROFILE_SETTINGS
+from mnemiq.profiles import _NAME, ENDPOINT_SETTINGS, EVIDENCE_SUFFIX, PROFILE_SETTINGS, SCREEN_SUFFIX
 from mnemiq.sweep.arms import _endpoint, _toml, arm_of
 from mnemiq.sweep.config import (
     PROPOSAL, Harm, SweepConfig, SweepConfigError, _RepoId, load_questions, start_profile, start_starter,
@@ -434,7 +434,7 @@ PUBLISH_LOCK = ".publish.lock"
 # The hidden copy `_move_in` makes of a starter's file or its evidence on its way into the starters folder, and nothing
 # else: `.<name>.toml.<uuid>.tmp` or `.<name>.evidence.json.<uuid>.tmp`, the name as a profile name is written and the
 # uuid as 32 lowercase hex digits. Only these are ever cleared, so another hidden file in the folder is left alone.
-_HIDDEN_COPY = re.compile(rf"\.(?:{_NAME.pattern})(?:\.toml|{re.escape(EVIDENCE_SUFFIX)})\.[0-9a-f]{{32}}\.tmp")
+_HIDDEN_COPY = re.compile(rf"\.(?:{_NAME.pattern})(?:\.toml|{re.escape(EVIDENCE_SUFFIX)}|{re.escape(SCREEN_SUFFIX)})\.[0-9a-f]{{32}}\.tmp")
 _UNRESOLVED = "the starter does not resolve to the profile that was measured"
 _BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
 

@@ -11,20 +11,31 @@ from it.
 
 from __future__ import annotations
 
+import importlib.metadata
+import re
+import tempfile
 import tomllib
+from datetime import date
 from pathlib import Path
 from typing import Annotated, Literal
 
 from pydantic import AfterValidator, Field, ValidationError, model_validator
 
 from mnemiq import profiles
-from mnemiq.profiles import _NAME
-from mnemiq.sweep.config import SweepConfigError
-from mnemiq.sweep.starters import (
-    Counts, DatasetRecord, Day, DeploymentKey, EngineBuildRecord, ModelBuildRecord, PartCounts, _reasons, _Record,
+from mnemiq.observability.answer_log import engine_commit
+from mnemiq.profiles import _NAME, SCREEN_SUFFIX
+from mnemiq.sweep.arms import _toml, baselines, screen_arms, start_settings
+from mnemiq.sweep.config import (
+    SWEEP, SweepConfig, SweepConfigError, fingerprint, load_questions, start_profile, sweep_record,
 )
-
-SCREEN_SUFFIX = ".screen.json"
+from mnemiq.sweep.report import _arm_folders, _owed, _runs, kept_values, report, report_repeats
+from mnemiq.sweep.run import OUT_LOCK, _sole, engine_build
+from mnemiq.sweep.split import saved_split, split
+from mnemiq.sweep.starters import (
+    DATASET_LABEL_MAX, DATASET_LABEL_PATTERN, PUBLISH_LOCK, Counts, DatasetRecord, Day, DeploymentKey,
+    EngineBuildRecord, ModelBuildRecord, PartCounts, _build_of, _by_deployment, _clear_stale_copies, _engine,
+    _move_in, _numbered, _publishable_build, _reasons, _Record, _whole_build, build_name,
+)
 
 # The modes a screen measures: deep runs five candidates a question and is not screened.
 ScreenedMode = Literal["instant", "thinking"]
@@ -91,7 +102,9 @@ class RefusedArm(_Record):
 
 class ScreenMode(_Record):
     start: list[ScreenRun]
-    start_values: dict[SettingName, TomlLiteral]   # each screened setting's value at the start: the default then
+    # Each screened setting's value at the start, the engine's default then: a TOML literal, or `unset`, as the settings
+    # reference writes a setting that holds no value (TOML cannot spell one).
+    start_values: dict[SettingName, TomlLiteral | Literal["unset"]]
     arms: list[ScreenArm]
     refused: list[RefusedArm]
 
@@ -170,3 +183,198 @@ def read_screen_evidence(build: str, folder: Path | None = None) -> ScreenEviden
                 return evidence
             reason = f"it names build {evidence.build!r}"
     raise SweepConfigError(f"the screen evidence of {build!r} is not valid ({reason})")
+
+
+def _start_text(value: object) -> str:
+    return "unset" if value is None else _toml(value)
+
+
+def _no_room(state: dict, model: str, mode: str) -> bool:
+    room = ((state.get("room") or {}).get(model) or {}).get(mode)
+    return isinstance(room, dict) and room.get("stopped") == "no room"
+
+
+def _run(run: dict) -> ScreenRun:
+    return ScreenRun(**{field: run[field] for field in ScreenRun.model_fields})
+
+
+def _start_versions(cfg: SweepConfig, model: str, mode: str) -> str | dict[str, str]:
+    """The version the start's first run was stamped with: one, or one per deployment the sweep read."""
+    folder = next((found for profile_id, _, found in _arm_folders(cfg, model, "screen", mode) if profile_id == "start"),
+                  None)
+    rows = _runs(folder, mode, 1).get(1) if folder is not None else None
+    owed = _owed(cfg, "screen")
+    found: dict[str | None, set] = {}
+    for row in rows.rows if rows is not None else []:
+        found.setdefault(owed.get(row.get("id")), set()).add(row.get("profile_version"))
+    if not found or any(len(versions) != 1 or None in versions for versions in found.values()):
+        raise SweepConfigError(f"the start's first run in {mode} does not hold one version for each deployment, so "
+                               "its version cannot be published")
+    one = {db_id: next(iter(versions)) for db_id, versions in found.items()}
+    return one[None] if cfg.dataset.deployments is None else one
+
+
+def screen_record(cfg: SweepConfig, model: str, dataset: str, *, state: dict, records: list[dict],
+                  refused: dict[str, list[tuple[str, object]]], modes: list[str] | None = None) -> ScreenEvidence:
+    """The screen evidence of `model` from the screen's `records` (the report's, controls off) and the sweep's record
+    `state`. `refused` maps a mode to each (change name, value) the engine refused there before anything ran; `modes`
+    are the modes to publish, the sweep's by default. A mode stopped for want of room, or with no start record (the
+    engine refused its start), is unmeasured; a file with no measured mode is refused."""
+    kept = kept_values(cfg, records)
+    starts = start_settings(cfg, model)
+    parts = saved_split(cfg) or split(cfg, load_questions(cfg))
+    tuning, cases = parts["tuning"], load_questions(cfg)
+    repeats = max((len(r["runs"]) for r in records if r["model"] == model), default=1)
+    measured: dict[str, ScreenMode] = {}
+    unmeasured: dict[str, str] = {}
+    versions: dict[str, dict[str, str]] = {}
+    numbered = _numbered(cfg)
+    for mode in modes or list(cfg.modes):
+        mine = [r for r in records if r["model"] == model and r["mode"] == mode and r["control"] is None]
+        start = next((r for r in mine if r["arm"] == "start"), None)
+        if _no_room(state, model, mode):
+            unmeasured[mode] = "no_room"
+            continue
+        if start is None:
+            unmeasured[mode] = "start_refused"
+            continue
+        arms, screened = [], {}
+        for record in mine:
+            if record["arm"] == "start" or len(record["changes"]) != 1:
+                continue
+            ((changed, value),) = record["changes"].items()
+            setting = changed.rpartition(".")[2]
+            screened[setting] = changed
+            arms.append(ScreenArm(
+                setting=setting, value=_toml(value), valid=record["valid"], runs=[_run(run) for run in record["runs"]],
+                pairs=[ScreenPair(**{field: pair[field] for field in ScreenPair.model_fields})
+                       for pair in sorted(record["pairs"], key=lambda pair: pair["run"])],
+                kept=any(each == value and isinstance(each, bool) == isinstance(value, bool)
+                         for each in kept.get((model, mode), {}).get(changed, []))))
+        refused_here = []
+        for changed, value in refused.get(mode, []):
+            setting = changed.rpartition(".")[2]
+            screened[setting] = changed
+            refused_here.append(RefusedArm(setting=setting, value=_toml(value)))
+        measured[mode] = ScreenMode(
+            start=[_run(run) for run in start["runs"]],
+            start_values={setting: _start_text(starts.get(changed if changed in starts else setting))
+                          for setting, changed in sorted(screened.items())},
+            arms=arms, refused=refused_here)
+        versions[mode] = _by_deployment(_start_versions(cfg, model, mode), numbered)
+    if not measured:
+        raise SweepConfigError(f"no mode of {model!r} has a screen to publish: "
+                               + ", ".join(f"{mode} ({why})" for mode, why in unmeasured.items()))
+    read, stated = (state.get("servers") or {}).get(model) or {}, cfg.models[model].build
+    try:
+        return ScreenEvidence(
+            build=build_name(stated.model), published=date.today().isoformat(), fingerprint=state["fingerprint"],
+            dataset=DatasetRecord(name=dataset, questions=len(cases), answerable=sum(c.answerable for c in cases)),
+            tuning=PartCounts(cases=len(tuning), answerable=sum(c.answerable for c in tuning)),
+            made_up_measured=any(not case.answerable for case in tuning),
+            model_build=ModelBuildRecord(model=stated.model, quantization=stated.quantization, server=read.get("server"),
+                                         server_version=read.get("server_version"), gpu=stated.gpu,
+                                         context_window=read.get("context_window")),
+            engine_build=EngineBuildRecord(version=importlib.metadata.version("mnemiq"),
+                                           commit=state["engine_build"].get("commit"),
+                                           source_sha=state["engine_build"]["source_sha"]),
+            rule=ScreenRule(screen_alpha=cfg.search.screen_alpha, max_more_wrong=cfg.propose.max_more_wrong,
+                            max_more_made_up=cfg.propose.max_more_made_up, max_errors=cfg.sweep.max_errors,
+                            repeats=repeats),
+            start="defaults", modes_measured=list(measured), unmeasured_modes=unmeasured, measured=measured,
+            versions=versions)
+    except ValidationError as exc:
+        raise SweepConfigError(f"the screen evidence would not be valid ({_reasons(exc)})") from None
+
+
+def _ended(cfg: SweepConfig, model: str, state: dict, repeats: int, planned: dict[str, list]) -> list[str]:
+    """Each mode whose screen is still running: a planned arm, the start included, with a run up to `repeats` that
+    neither holds every row it owes nor is marked invalid. Empty once the sweep's record says it finished."""
+    if state.get("finished"):
+        return []
+    owed = set(_owed(cfg, "screen"))
+    running = []
+    for mode, arms in planned.items():
+        if _no_room(state, model, mode):
+            continue
+        folders = {profile_id: folder for profile_id, _, folder in _arm_folders(cfg, model, "screen", mode)}
+        for arm in arms:
+            folder = folders.get("start" if not arm.changes else arm.profile_id)
+            runs = _runs(folder, mode, repeats) if folder is not None else {}
+            if any(number not in runs or not (runs[number].invalid or {r.get("id") for r in runs[number].rows} == owed)
+                   for number in range(1, repeats + 1)):
+                running.append(mode)
+                break
+    return running
+
+
+def publish_screen(cfg: SweepConfig, model: str, dataset: str) -> Path:
+    """Write the screen evidence of `model`'s build into the starters folder from the search `cfg`, and return its
+    path. The search started from the engine's defaults and its screen has ended; its later rounds need not have run.
+
+    Every refusal comes before any evidence is written, in this order: a dataset label a starter could not carry; a
+    model the sweep did not run; no sweep in the out folder; the out folder held by a run or a proposal (its lock then
+    held to the end); a key variable not set; a sweep run under another config; no checkout; an engine other than the
+    sweep's, by source hash; a start other than the engine's defaults; a strategy with no screen; `[propose]` bounds
+    that are not both 0; a screen not ended; a build not read and stated whole, or one that may not be published; no
+    measured mode; evidence the schema refuses; and the starters folder, while another publisher holds its lock."""
+    if len(dataset) > DATASET_LABEL_MAX or not re.fullmatch(DATASET_LABEL_PATTERN, dataset):
+        raise SweepConfigError(f"--dataset {dataset!r} is not a label screen evidence can carry: it names the "
+                               f"questions, so it is 1 to {DATASET_LABEL_MAX} printable ASCII characters, not all "
+                               "spaces, with no / or \\")
+    if model not in cfg.models:
+        raise SweepConfigError(f"{cfg.path}: model {model!r} is not one this sweep ran; it ran {', '.join(cfg.models)}")
+    out = Path(cfg.sweep.out).resolve()
+    if not (out / SWEEP).exists():
+        raise SweepConfigError(f"{out} holds no sweep ({SWEEP}): run the search before publishing its screen")
+    with _sole(out / OUT_LOCK, SweepConfigError(
+            f"{out} is in use by a run or a proposal of this sweep; publish again once it has ended")):
+        return _publish(cfg, model, dataset)
+
+
+def _publish(cfg: SweepConfig, model: str, dataset: str) -> Path:
+    from mnemiq.sweep.plan import _rounds
+    from mnemiq.sweep.propose import _keys_set
+
+    _keys_set(cfg, [model])
+    state = sweep_record(cfg)
+    if state.get("fingerprint") != fingerprint(cfg):
+        raise SweepConfigError(f"{cfg.sweep.out}/{SWEEP}: this sweep was run under another config, so its rows are "
+                               "not this config's to publish. Put the config back, or publish another out folder.")
+    if engine_commit() is None:
+        raise SweepConfigError("publishing writes into the engine's source: run it from a checkout")
+    running, ran = engine_build(), state.get("engine_build") or {}
+    if ran.get("source_sha") != running["source_sha"]:
+        raise SweepConfigError(f"the sweep ran on engine {_engine(ran)}, and this is {_engine(running)}: publish "
+                               "from a checkout at the sweep's commit")
+    if start_profile(cfg, model) != (None, None):
+        raise SweepConfigError("screen evidence is published only from a search started from the engine's defaults, "
+                               "and this one starts from a profile")
+    if cfg.search.strategy != "screen-then-grid":
+        raise SweepConfigError(f"[search] strategy {cfg.search.strategy!r} has no screen to publish")
+    if cfg.propose.max_more_wrong or cfg.propose.max_more_made_up:
+        raise SweepConfigError("[propose] bounds must both be 0 for screen evidence, so that a kept value never means "
+                               "more wrong or made-up answers were allowed")
+    repeats, _ = report_repeats(cfg)
+    deployments, screen = baselines(cfg), screen_arms(cfg)
+    planned, refused = {}, {}
+    for mode in cfg.modes:
+        rounds, skipped = _rounds(cfg, model, mode, screen, deployments)
+        planned[mode] = rounds.get("screen", [])
+        refused[mode] = [next(iter(arm.changes)) for arm, _ in skipped if arm.round == "screen" and arm.changes]
+    if running_modes := _ended(cfg, model, state, repeats, planned):
+        raise SweepConfigError(f"the screen has not ended in {', '.join(running_modes)}: publish once it has")
+    _whole_build(model, [(cfg, state)])
+    _publishable_build(model, _build_of(cfg, model, state))
+    _, records = report(cfg, "screen", repeats=repeats, controls=False)
+    record = screen_record(cfg, model, dataset, state=state, records=records, refused=refused)
+    with tempfile.TemporaryDirectory(prefix="mnemiq-screen-") as scratch:
+        staged = Path(scratch) / f"{record.build}{SCREEN_SUFFIX}"
+        staged.write_bytes((record.model_dump_json(indent=2) + "\n").encode("utf-8"))
+        read_screen_evidence(record.build, Path(scratch))
+        folder = _folder(None)
+        with _sole(folder / PUBLISH_LOCK, SweepConfigError(
+                f"{folder} is in use by another publisher; publish again once it has ended")):
+            _clear_stale_copies(folder)
+            _move_in(staged, folder)
+    return folder / staged.name

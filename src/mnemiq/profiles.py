@@ -81,6 +81,8 @@ STARTER_PACKAGE = "mnemiq.starter_profiles"
 # Beside each starter, its evidence, which records the sha256 of the starter's file (`starter_sha256`): the engine
 # loads a starter only beside evidence that names its bytes.
 EVIDENCE_SUFFIX = ".evidence.json"
+# A build's screen evidence (`mnemiq.sweep.screen_evidence`), beside the starters and never one of them.
+SCREEN_SUFFIX = ".screen.json"
 
 # What a starter is refused for setting: a deployment's endpoint and keys, the roles its file grants, and a parent.
 _NOT_IN_A_STARTER = frozenset({*ENDPOINT_SETTINGS, "api_key_env", "verify_api_key_env", "roles", "extends", "starter"})

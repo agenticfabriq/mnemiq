@@ -1216,7 +1216,9 @@ def finished_check(tmp_path: Path, monkeypatch, stub: StubModel, *, build=CONFIG
     return cfg
 
 
-def finished_search(tmp_path: Path, monkeypatch, stub: StubModel, *, start: bool = False, confirmed: bool = True):
+def finished_search(tmp_path: Path, monkeypatch, stub: StubModel, *, start: bool = False, confirmed: bool = True,
+                    reports_build: bool = True, server: dict | None = None, search: dict | None = None,
+                    propose: dict | None = None, proposed: bool = True):
     """A screen-then-grid search of model `m` over 16 questions, run on the product path and proposed, loaded, with the
     starters folder patched to `tmp_path / "starters"`. Its one arm is guided_sql = true, and the scripted model answers
     right only when the writer's request carries `response_format`, as guided decoding sends, so that arm is picked and
@@ -1224,7 +1226,9 @@ def finished_search(tmp_path: Path, monkeypatch, stub: StubModel, *, start: bool
 
     - `start`: the search starts from a profile of its own (`start_that_differs`), not the engine's defaults.
     - `confirmed` false: on the held-out questions the model answers right only without guided decoding, so the pick
-      fails the confirm round, and the rule falls back to the start."""
+      fails the confirm round, and the rule falls back to the start.
+    - `reports_build` and `server` go to the scripted model, as `finished_check` passes them; `search` and `propose`
+      merge into those sections; `proposed` false leaves the finished search unproposed."""
     from mnemiq.sweep import propose as proposal
     from mnemiq.sweep.config import load_config, load_questions
     from mnemiq.sweep.run import run
@@ -1240,9 +1244,13 @@ def finished_search(tmp_path: Path, monkeypatch, stub: StubModel, *, start: bool
         case = stub._script.find(_messages(request)[1])
         return ("response_format" in request) != (case is not None and case.question in held_out)
 
-    model = stub(gold_when=gold_when)
+    model = stub(gold_when=gold_when, reports_build=reports_build, **(server or {}))
     sections: dict = {"space": {"guided_sql": [True]}, "sweep": {"repeats": 1},
                       "models": one_model(model, build=CONFIG_BUILD, llm_context_window=STUB_WINDOW)}
+    if search is not None:
+        sections["search"] = search
+    if propose is not None:
+        sections["propose"] = propose
     if start:
         sections["start"] = start_that_differs(tmp_path)
     cfg = load_config(write_config(tmp_path, deployment=tiny_deployment(tmp_path, model, cases=16), model=model,
@@ -1250,7 +1258,8 @@ def finished_search(tmp_path: Path, monkeypatch, stub: StubModel, *, start: bool
     if not confirmed:
         held_out.update(case.question for case in split(cfg, load_questions(cfg))["held_out"])
     run(cfg)
-    proposal.propose(cfg)
+    if proposed:
+        proposal.propose(cfg)
     return cfg
 
 
