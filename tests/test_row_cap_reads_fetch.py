@@ -17,7 +17,8 @@ import re
 import pytest
 
 from mnemiq.sql.decide import decide
-from mnemiq.sql.guard import MAX_ROWS, check_shape
+from mnemiq.sql.guard import MAX_ROWS, ROW_CAP, check_shape
+from mnemiq.sql.marks import marked
 from mnemiq.sql.verdict import Approved, Refusal, RefusalCode
 
 VISIBLE = {"CLAIM": {"ID", "AMOUNT"}}  # as Oracle stores the unquoted names
@@ -47,7 +48,7 @@ def test_fetch_first_row_only_is_one_row_not_the_cap():
     shaped = check_shape("SELECT id FROM CLAIM ORDER BY amount DESC FETCH FIRST ROW ONLY",
                          dialect="oracle", executes_as="oracle")
     assert not isinstance(shaped, Refusal), shaped
-    assert shaped.meta.get("row_cap") is None
+    assert marked(shaped, ROW_CAP) is None
     assert "1000" not in shaped.sql(dialect="oracle")
 
 
@@ -86,7 +87,7 @@ def test_a_spelling_of_no_bound_takes_the_cap_as_if_none_were_written(dialect, t
     shaped = check_shape(f"SELECT id FROM CLAIM ORDER BY amount DESC {tail}", dialect=dialect,
                          executes_as=dialect)
     assert not isinstance(shaped, Refusal), shaped
-    assert shaped.meta.get("row_cap") == MAX_ROWS
+    assert marked(shaped, ROW_CAP) == MAX_ROWS
     assert shaped.sql(dialect=dialect).endswith(runs), shaped.sql(dialect=dialect)
 
 

@@ -53,6 +53,7 @@ from sqlglot.errors import ErrorLevel, UnsupportedError
 from sqlglot.tokens import TokenType
 
 from mnemiq.sql.deadline import paused
+from mnemiq.sql.marks import build_type, parse_one, placed
 from mnemiq.sql.verdict import Refusal, RefusalCode
 
 logger = logging.getLogger(__name__)
@@ -399,7 +400,7 @@ def bare_values(select: exp.Expression) -> exp.Values | None:
     alias = values.args.get("alias") if isinstance(values, exp.Values) else None
     parsers = (isinstance(alias, exp.TableAlias) and isinstance(alias.this, exp.Identifier)
                and alias.this.name == "_values" and not alias.this.quoted
-               and not alias.columns and "start" not in alias.this.meta)
+               and not alias.columns and placed(alias.this) is None)
     if (parsers and isinstance(star, exp.Star) and not any(star.args.values())
             and not any(value for key, value in select.args.items() if key not in allowed)):
         return values
@@ -496,7 +497,7 @@ def kept(tree: exp.Expression, text: str, target: str) -> str:
     Oracle keeps the spelling, which that engine then refuses to run (it has CAST ... DEFAULT NULL
     ON CONVERSION ERROR), and the proof step reports that refusal."""
     wanted = sum(1 for _ in tree.find_all(exp.TryCast))
-    if wanted and sum(1 for _ in sqlglot.parse_one(text, read=target).find_all(exp.TryCast)) < wanted:
+    if wanted and sum(1 for _ in parse_one(text, read=target).find_all(exp.TryCast)) < wanted:
         raise LostTryCast(f"TRY_CAST has no rendering for {target}: its non-raising conversion would run as CAST")
     return text
 
@@ -527,12 +528,12 @@ def rendered_for(tree: exp.Expression, read: str, write: str) -> str:
             kept(uncapped, uncapped.sql(dialect=write, **UNSUPPORTED_RAISES), write)
             return text
     try:
-        again = as_duckdb_reads(sqlglot.parse_one(tree.sql(dialect=write), read=write))
+        again = as_duckdb_reads(parse_one(tree.sql(dialect=write), read=write))
     except sqlglot.errors.ParseError:
         limit = tree.args.get("limit")
         uncapped = tree.copy()
         uncapped.set("limit", None)
-        again = as_duckdb_reads(sqlglot.parse_one(uncapped.sql(dialect=write), read=write))
+        again = as_duckdb_reads(parse_one(uncapped.sql(dialect=write), read=write))
         kept(again, again.sql(dialect=write, **UNSUPPORTED_RAISES), write)
         if limit is not None:
             again.set("limit", limit.copy())
@@ -547,7 +548,7 @@ def _types_as_written(tree: exp.Expression, read: str) -> exp.Expression:
         if isinstance(node.parent, exp.DataType):
             continue  # read with the type around it
         try:
-            again = exp.DataType.build(node.sql(dialect=read), dialect=read)
+            again = build_type(node.sql(dialect=read), read)  # read again as any text is (`marks`)
         except (sqlglot.errors.SqlglotError, ValueError):
             continue
         if node is tree:

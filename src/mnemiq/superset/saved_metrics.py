@@ -17,11 +17,11 @@ from __future__ import annotations
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 
-import sqlglot
 from sqlglot import exp
 from sqlglot.errors import SqlglotError
 
 from mnemiq.sql.identifiers import resolve_identifier
+from mnemiq.sql.marks import parse_one
 from mnemiq.superset.adapter import JINJA_DELIMITERS
 from mnemiq.superset.client import SupersetResponseTooLarge, SupersetToolError
 from mnemiq.superset.extension import ExtensionMissing, dataset_metrics
@@ -55,7 +55,7 @@ def normalized(expression: str) -> str:
     """The expression parsed and written back in Superset mode's dialect, with identifiers normalized. Raises on SQL
     that does not parse."""
     dialect = superset_dialect()
-    return sqlglot.parse_one(expression, dialect=dialect).sql(dialect=dialect, normalize=True)
+    return parse_one(expression, dialect=dialect).sql(dialect=dialect, normalize=True)
 
 
 def _list_dataset(client, dataset_id: int, page_size: int) -> list[dict]:
@@ -182,7 +182,7 @@ def carry(metric: SavedMetric, *, table: str, stored: str, columns: Collection[s
     if (marker := next((d for d in JINJA_DELIMITERS if d in expression), None)) is not None:
         return f"it holds {marker}, which Superset reads as a template marker"
     try:
-        tree = sqlglot.parse_one(f"SELECT {expression}", read=superset_dialect())
+        tree = parse_one(f"SELECT {expression}", read=superset_dialect())
     except SqlglotError:
         return _NOT_ONE
     # One expression and nothing else: no FROM, DISTINCT or second expression, and no alias (`AS total`, `AS (a, b)`),

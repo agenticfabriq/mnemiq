@@ -23,6 +23,7 @@ from mnemiq.sql.functions import (
 )
 from mnemiq.sql.identifiers import (engine_name, reference_name, resolve, resolve_exactly, resolve_identifier,
                                     resolve_stored, rules_for)
+from mnemiq.sql.marks import is_marked, mark, marked, parse_one
 from mnemiq.sql.qualify import engine_key, engine_parts, object_key, stored_key, stored_parts
 from mnemiq.sql.scope import (
     AMBIGUOUS_SOURCE,
@@ -466,7 +467,7 @@ def _as_listed(key: str, dialect: str | None) -> str | None:
     for quoted in (False, True):
         spelled = exp.to_identifier(key, quoted=quoted).sql(dialect=dialect)
         try:
-            table = sqlglot.parse_one(f"SELECT 1 FROM {spelled}", read=dialect).find(exp.Table)
+            table = parse_one(f"SELECT 1 FROM {spelled}", read=dialect).find(exp.Table)
         except sqlglot.errors.ParseError:
             continue
         if (table is not None and object_key(table) == key
@@ -1396,7 +1397,7 @@ def check_oracle_sent(tree: exp.Expression, decided: exp.Expression, visible: di
     bindings = oracle_bindings(tree, columns, ORACLE_ANSWERED, oracle_aliases)
     for node in [*tree.find_all(exp.Column), *tree.find_all(exp.Var)]:
         bound = bindings.get(id(node))
-        if DECIDED in node.meta and not _binds_as_decided(node, bound, node.meta[DECIDED]):
+        if is_marked(node, DECIDED) and not _binds_as_decided(node, bound, marked(node, DECIDED)):
             return Refusal(
                 code=RefusalCode.POLICY_TARGET_UNSUPPORTED if policys else RefusalCode.UNKNOWN_COLUMN,
                 message=("Sent to Oracle, this query would read a name it writes as another column than the statement "
@@ -1427,7 +1428,8 @@ def check_oracle_sent(tree: exp.Expression, decided: exp.Expression, visible: di
 
 # What each name of the statement as decided binds to, kept on its node through every rewrite (`mark_decided`); which
 # occurrence of a source each FROM entry is, kept on its node and carried onto the access policy's derived table that
-# replaces a table; and the table each of the policy's derived tables reads (`rls.apply_row_and_mask`).
+# replaces a table; and the table each of the policy's derived tables reads (`rls.apply_row_and_mask`). Each is a mark
+# (`marks`), read only as one.
 DECIDED = "mnemiq_decided_binding"
 OCCURRENCE = "mnemiq_occurrence"
 POLICYS = "mnemiq_policys_table"
@@ -1439,26 +1441,26 @@ def mark_decided(ast: exp.Expression, columns) -> None:
     to there (`oracle_bound`), the occurrence it is read through and the occurrence that holds the column it reads
     (`_supplier`), so what is sent after any rewrite is held to them (`check_oracle_sent`)."""
     for index, node in enumerate(ast.find_all(*_FROM_ENTRIES)):
-        node.meta[OCCURRENCE] = index
+        mark(node, OCCURRENCE, index)
     bound = oracle_bound(ast, columns)
     for node in [*ast.find_all(exp.Column), *ast.find_all(exp.Var)]:
         binding = bound.get(id(node))
         if binding is None:
             continue
         reached = _supplier(binding) if binding.kind == "column" else None
-        node.meta[DECIDED] = (binding.kind, binding.table, binding.column, _occurrence(binding.source),
-                              _occurrence(reached))
+        mark(node, DECIDED, (binding.kind, binding.table, binding.column, _occurrence(binding.source),
+                             _occurrence(reached)))
 
 
 def _occurrence(node: exp.Expression | None) -> int | None:
-    return node.meta.get(OCCURRENCE) if isinstance(node, exp.Expression) else None
+    return marked(node, OCCURRENCE)
 
 
 def _policys(via: exp.Expression | None) -> str | None:
     """The table the access policy's derived table reads, where `via` (an output's source) is one."""
     if isinstance(via, exp.Select) and isinstance(via.parent, exp.Subquery):
         via = via.parent
-    return via.meta.get(POLICYS) if isinstance(via, exp.Expression) else None
+    return marked(via, POLICYS)
 
 
 def _binds_as_decided(node: exp.Expression, bound: OracleBinding | None, decided: tuple) -> bool:
@@ -1481,7 +1483,7 @@ def _binds_as_decided(node: exp.Expression, bound: OracleBinding | None, decided
     if kind == "column" and bound.kind == "output":
         name = resolve_identifier(node.this, "oracle") if isinstance(node, exp.Column) else node.name
         supplier = _supplier(bound)
-        return (name == column and supplier is not None and supplier.meta.get(POLICYS) == table
+        return (name == column and supplier is not None and marked(supplier, POLICYS) == table
                 and _occurrence(supplier) == reached)
     return False
 
@@ -1491,7 +1493,7 @@ def _supplier(bound: OracleBinding) -> exp.Expression | None:
     access policy's derived table whose projection it reads, or the base table whose column it reads; None where it
     reads a projection of anything else, or through no FROM entry the binding names."""
     last = bound.through[-1] if bound.through else None
-    if isinstance(last, exp.Subquery) and POLICYS in last.meta:
+    if isinstance(last, exp.Subquery) and is_marked(last, POLICYS):
         return last
     return last if bound.kind == "column" and isinstance(last, exp.Table) else None
 

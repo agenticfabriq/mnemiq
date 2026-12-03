@@ -34,13 +34,13 @@ import re
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 
-import sqlglot
 from sqlglot import exp
 from sqlglot.errors import SqlglotError
 
 from mnemiq.contract.semantic import Relationship
 from mnemiq.sql.fanout_check import value_terms
 from mnemiq.sql.identifiers import resolve_identifier
+from mnemiq.sql.marks import parse_one
 from mnemiq.superset.measures import Aggregation, aggregates
 from mnemiq.superset.settings import superset_dialect
 
@@ -170,7 +170,7 @@ def _one_expression(expression: str) -> exp.Select | None:
     """`expression` parsed as the one column of a SELECT, or None when it is not one SQL expression: one the parser
     refuses, or one nested deeper than it reads (a RecursionError), which a model's text can be."""
     try:
-        tree = sqlglot.parse_one(f"SELECT {expression}", read=superset_dialect())
+        tree = parse_one(f"SELECT {expression}", read=superset_dialect())
     except (SqlglotError, RecursionError):
         return None
     if not isinstance(tree, exp.Select) or len(tree.expressions) != 1 \
@@ -588,7 +588,7 @@ def read_join(text: str) -> tuple[str, tuple[Step, ...]] | None:
     link written from the table before. A join written another way is read as far as its tables and such equalities go;
     None when `text` is not tables joined, each named alone or with an alias."""
     try:
-        tree = sqlglot.parse_one(f"SELECT 1 FROM {text}", read=superset_dialect())
+        tree = parse_one(f"SELECT 1 FROM {text}", read=superset_dialect())
     except SqlglotError:
         return None
     if not isinstance(tree, exp.Select) or tree.args.get("from_") is None:
@@ -645,7 +645,7 @@ def rewrite(expression: str, names: Mapping[tuple[str, str], str]) -> str:
     measure reads as one written over that table alone (`SUM(order_items.revenue)` is `SUM(revenue)`); a renamed one
     is quoted, so it reads back as the name given. `expression` is one `qualified` reads, and `names` names each of its
     columns; a column it does not name is a ValueError."""
-    tree = sqlglot.parse_one(f"SELECT {expression}", read=superset_dialect())
+    tree = parse_one(f"SELECT {expression}", read=superset_dialect())
     for column in list(tree.find_all(exp.Column)):
         key = (resolve_identifier(column.args.get("table"), superset_dialect()),
                resolve_identifier(column.this, superset_dialect()))

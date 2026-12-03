@@ -22,12 +22,12 @@ import logging
 import re
 from dataclasses import dataclass, field
 
-import sqlglot
 from sqlglot import exp
 from sqlglot.dialects.dialect import Dialect
 from sqlglot.tokens import TokenType
 
 from mnemiq.sql.identifiers import oracle_lower, resolve, resolve_exactly
+from mnemiq.sql.marks import parse_one
 
 logger = logging.getLogger(__name__)
 
@@ -826,7 +826,7 @@ def as_oracle_receives(ast: exp.Expression) -> tuple[str, exp.Expression]:
     except Exception as exc:
         raise UnrenderedForOracle("a statement that does not render for Oracle") from exc
     try:
-        return text, sqlglot.parse_one(text, read="oracle")
+        return text, parse_one(text, read="oracle")
     except Exception as exc:
         raise UnreadableCalls("a statement whose rendering for Oracle cannot be read back") from exc
 
@@ -868,7 +868,7 @@ def names_called_in(expression: str, dialect: str | None = None) -> frozenset[st
     if not _is_oracle(dialect):
         return frozenset(m.lower() for m in _CALLED.findall(expression.replace('"', "")))
     try:
-        sqlglot.parse_one(expression, read="oracle")
+        parse_one(expression, read="oracle")
     except Exception as exc:
         raise UnreadableCalls("an expression that does not parse") from exc
     return frozenset(_calls_spelled(expression, "oracle"))

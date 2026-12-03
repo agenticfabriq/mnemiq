@@ -26,9 +26,12 @@ dependencies = [
   # a table fails closed, #66), 30.19 the fan-out check's grouping reads (now by node type), and 30.22
   # removed `qualify_columns(infer_schema=)` (the eval criterion passes it only where accepted). Known
   # from 30.13 on, failing closed: a VALUES branch of a set operation inside a CTE is refused where
-  # 30.12 approved it -- none of 9,687 gold queries has the shape. Raise the cap when the deps-canary
-  # job passes past it.
-  "sqlglot>=25.34.1,<30.30",
+  # 30.12 approved it -- none of 9,687 gold queries has the shape. Floored at the same release:
+  # `mnemiq.sql.marks` refuses a parse holding a value sqlglot's parser was not measured to set, by kind
+  # of node, at 30.29 (`MEASURED_ON`), and another release can set others or name its kinds otherwise. So
+  # the pin moves only after that list is measured again on the new release, whatever the deps-canary
+  # job says; the test of the installed release fails until then.
+  "sqlglot>=30.29,<30.30",
   "pyarrow>=17",
   "cachetools>=5",
   # Capped at the newest release the suite has passed on (M121). 2.x renamed FastMCP to MCPServer and,

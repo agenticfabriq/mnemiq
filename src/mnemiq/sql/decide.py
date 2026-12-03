@@ -34,9 +34,11 @@ from mnemiq.sql.authz_guard import (
 from mnemiq.sql.cls import check_cls
 from mnemiq.sql.day_bounds import close_day_bounds
 from mnemiq.sql.fanout_check import KeyFacts, check_fanout
-from mnemiq.sql.guard import MAX_ROWS, check_shape, live_columns_for_bare_words, niladic_names
+from mnemiq.sql.guard import (MAX_ROWS, NULL_ORDER_WRITTEN, ROW_CAP, WROTE_LIMIT, check_shape,
+                              live_columns_for_bare_words, niladic_names)
 from mnemiq.sql.lambdas import check_lambdas, check_rendered, check_words
 from mnemiq.sql.lint import lint
+from mnemiq.sql.marks import carry, marked, parse_one
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.prove import prove_governed
 from mnemiq.sql.qualify import expand_tables, object_key
@@ -67,7 +69,7 @@ def _render_target(tree: exp.Expression, dialect: str, target: str, *, policys: 
 
 # What a decided tree carries that its rendering does not: the row cap the guard imposed, and whether the statement
 # bounded itself or wrote the first sort key's null order.
-_SHAPE_MARKS = ("row_cap", "wrote_limit", "null_order_written")
+_SHAPE_MARKS = (ROW_CAP, WROTE_LIMIT, NULL_ORDER_WRITTEN)
 
 
 def _as_oracle_receives(shaped: exp.Expression, columns, sql: str, dialect: str) -> exp.Expression | Refusal:
@@ -82,7 +84,7 @@ def _as_oracle_receives(shaped: exp.Expression, columns, sql: str, dialect: str)
     except (ValueError, sqlglot.errors.SqlglotError) as exc:
         return unprintable("oracle", exc, policys=False, tree=shaped)
     try:
-        received = sqlglot.parse_one(text, read="oracle")
+        received = parse_one(text, read="oracle")
     except Exception:  # noqa: BLE001 -- what cannot be read back cannot be decided
         return Refusal(
             code=RefusalCode.UNRESOLVABLE_CALLS,
@@ -93,7 +95,8 @@ def _as_oracle_receives(shaped: exp.Expression, columns, sql: str, dialect: str)
     refused = check_oracle_received(received, shaped, columns, sent=text, sql=sql, dialect=dialect)
     if refused is not None:
         return as_rendered(refused, "oracle")  # the statement as rendered for Oracle, decided against the one written
-    received.meta.update({mark: shaped.meta[mark] for mark in _SHAPE_MARKS if mark in shaped.meta})
+    for key in _SHAPE_MARKS:
+        carry(shaped, received, key)
     return received
 
 
@@ -107,7 +110,7 @@ def _sent_as_decided(tree: exp.Expression, columns, *, policys: bool) -> str | R
     except (ValueError, sqlglot.errors.SqlglotError) as exc:
         return unprintable("oracle", exc, policys=policys, tree=tree)
     try:
-        back = sqlglot.parse_one(text, read="oracle")
+        back = parse_one(text, read="oracle")
         sent = fields_as_members(back, "oracle", columns) is None and same_tree(back, tree)
     except Exception:  # noqa: BLE001 -- a text that cannot be read back is not sent
         sent = False
@@ -369,7 +372,7 @@ def decide(
                          columns=known_columns(visible, policy))
     if isinstance(shaped, Refusal):
         return shaped
-    row_cap = shaped.meta.get("row_cap")  # read now: the rewrites below build new trees
+    row_cap = marked(shaped, ROW_CAP)  # read now: the rewrites below build new trees
     # On Oracle the statement decided is the one Oracle is sent: rendered for Oracle and read back by Oracle's parser.
     # Every check and every rewrite below runs on that tree, and what is sent is its rendering, only where that reads
     # back as the tree decided (`_sent_as_decided`). A lambda, which Oracle does not run, is refused first, as written.

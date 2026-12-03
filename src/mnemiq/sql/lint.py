@@ -4,6 +4,9 @@ from dataclasses import dataclass
 
 from sqlglot import exp
 
+from mnemiq.sql.guard import NULL_ORDER_WRITTEN, WROTE_LIMIT
+from mnemiq.sql.marks import marked
+
 
 @dataclass
 class Violation:
@@ -29,7 +32,7 @@ def _wrote_limit(root: exp.Expression) -> bool:
     every unbounded statement, and this rule refused 13 of a pilot customer's 18 gold statements and 40 of
     BEAVER's scored 200 for a LIMIT they never wrote (M161). The shape check says which it was; a tree
     that never passed through it is read as written."""
-    return root.meta.get("wrote_limit", root.args.get("limit") is not None)
+    return marked(root, WROTE_LIMIT, root.args.get("limit") is not None)
 
 
 def _null_before_ordered_limit(root: exp.Expression) -> Violation | None:
@@ -49,7 +52,7 @@ def _null_before_ordered_limit(root: exp.Expression) -> Violation | None:
     if order is None or not order.expressions:
         return None
     first = order.expressions[0]
-    if not first.args.get("nulls_first") or root.meta.get("null_order_written"):
+    if not first.args.get("nulls_first") or marked(root, NULL_ORDER_WRITTEN):
         return None
     col = first.this
     if not isinstance(col, exp.Column) or _has_not_null_guard(root, col.name):

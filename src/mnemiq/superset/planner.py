@@ -64,7 +64,6 @@ from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Any, Protocol
 
-import sqlglot
 from sqlglot import exp
 from sqlglot.errors import SqlglotError
 
@@ -74,6 +73,7 @@ from mnemiq.execute.runner import DEFAULT_TIMEOUT_S
 from mnemiq.llm.client import ContextTooLong, PromptCut
 from mnemiq.sql.fanout_check import OffGrain, guard_on, key_facts, tables_off_their_grain
 from mnemiq.sql.identifiers import resolve_identifier
+from mnemiq.sql.marks import parse_one
 from mnemiq.sql.schema import column_types, visible_schema
 from mnemiq.superset.adapter import JINJA_DELIMITERS
 from mnemiq.superset.chart_check import read_dataset_facts
@@ -1151,7 +1151,7 @@ def _joined(planned: PlannedDataset, catalogue: _Catalogue) -> _Rows | str:
     if (marker := next((d for d in JINJA_DELIMITERS if d in planned.join), None)) is not None:
         return f"it holds {marker}, which Superset reads as a template marker; write it without {marker}"
     try:
-        tree = sqlglot.parse_one(f"{_JOIN_PREFIX}{planned.join}", read=superset_dialect())
+        tree = parse_one(f"{_JOIN_PREFIX}{planned.join}", read=superset_dialect())
     except SqlglotError:
         return "it is not one SQL join"
     if not isinstance(tree, exp.Select) or {key for key, value in tree.args.items() if value} - {"expressions",
@@ -1312,7 +1312,7 @@ def _condition_problem(tree: exp.Select, qualifiers: Mapping[str | None, str], c
 def _expression_columns(expression: str) -> list[exp.Column] | None:
     """The columns `expression` names, or None when it does not parse (`check_measure` says why)."""
     try:
-        return list(sqlglot.parse_one(f"SELECT {expression}", read=superset_dialect()).find_all(exp.Column))
+        return list(parse_one(f"SELECT {expression}", read=superset_dialect()).find_all(exp.Column))
     except SqlglotError:
         return None
 
@@ -1804,7 +1804,7 @@ def _check(plan: BuildPlan, catalogue: _Catalogue, context: PlanContext, *, adap
             continue
         if guarded and placeholder not in grains:
             grains[placeholder] = tables_off_their_grain(
-                sqlglot.parse_one(f"{_JOIN_PREFIX}{on.planned.join}", read=superset_dialect()),
+                parse_one(f"{_JOIN_PREFIX}{on.planned.join}", read=superset_dialect()),
                 visible_schema(snapshot, grants), key_facts(snapshot), superset_dialect())
         found = _carried(ref, on, catalogue, grains.get(placeholder))
         if isinstance(found, str):

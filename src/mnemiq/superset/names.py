@@ -30,13 +30,13 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 
-import sqlglot
 from sqlglot import exp
 from sqlglot.dialects.dialect import Dialect
 from sqlglot.errors import SqlglotError
 from sqlglot.tokens import TokenType
 
 from mnemiq.sql.identifiers import resolve_exactly, resolve_identifier
+from mnemiq.sql.marks import parse, parse_one, placed, token_places
 from mnemiq.sql.scope import base_tables
 from mnemiq.superset.settings import superset_dialect
 from mnemiq.superset.superset_reads import superset_reads
@@ -174,7 +174,7 @@ def _rewritten(sql: str, spelled: Callable[[str], exp.Identifier], *, aliased: b
     added, or `UnreadableStatement`. When `refusing`, `RefusedStatement` is raised for a statement `_refusal` refuses,
     and for one with a table `_unconfirmed` finds in the text read back."""
     try:
-        parsed = [tree for tree in sqlglot.parse(sql, read="oracle") if tree is not None]
+        parsed = [tree for tree in parse(sql, read="oracle") if tree is not None]
     except SqlglotError as exc:
         raise UnreadableStatement("the statement does not parse") from exc
     if len(parsed) != 1:
@@ -194,6 +194,7 @@ def _rewritten(sql: str, spelled: Callable[[str], exp.Identifier], *, aliased: b
     as_written = {id(table): _name_as_written(table) for table in tables}
     shown = {id(table): _superset_names(table) for table in tables} if refusing else {}
     spans: list[tuple[int, int, str]] = []
+    places = token_places(sql, "oracle")
     for table in tables:
         name, name_ends = None, None
         for part in _PARTS:
@@ -203,9 +204,10 @@ def _rewritten(sql: str, spelled: Callable[[str], exp.Identifier], *, aliased: b
             stored = resolve_exactly(identifier.name, quoted=bool(identifier.args.get("quoted")), dialect="oracle")
             if stored is None:
                 continue
-            start, end = identifier.meta.get("start"), identifier.meta.get("end")
-            if start is None or end is None:
+            place = placed(identifier, places)
+            if place is None:
                 raise UnreadableStatement("a table's name has no place in the text")
+            start, end = place
             if part == "this":
                 name, name_ends = stored, _alias_goes(sql, table, end + 1)
             written = spelled(stored)
@@ -222,7 +224,7 @@ def _rewritten(sql: str, spelled: Callable[[str], exp.Identifier], *, aliased: b
         for start, end, text in sorted(spans, reverse=True):
             out = out[:start] + text + out[end:]
         try:
-            reread = sqlglot.parse_one(out, read="oracle")
+            reread = parse_one(out, read="oracle")
         except SqlglotError as exc:
             raise UnreadableStatement("the rewritten statement does not parse") from exc
         if not _same_tree(reread, tree):

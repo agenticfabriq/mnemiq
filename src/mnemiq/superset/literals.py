@@ -49,13 +49,13 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
 
-import sqlglot
 from sqlglot import exp
 
 from mnemiq.agent.loop import PROBE_BUDGET_S
 from mnemiq.authz.grants import GrantSet
 from mnemiq.contract import Snapshot
 from mnemiq.semantic.values import shown
+from mnemiq.sql.marks import parse_one
 from mnemiq.sql.policy import build_access_policy
 from mnemiq.sql.schema import column_types, visible_schema
 from mnemiq.sql.values_check import (
@@ -166,7 +166,7 @@ def absent_literals(sql: str, *, adapter, snapshot: Snapshot, grants: GrantSet, 
         return []  # Superset refused this request for good: every later call meets the same refusal
     dialect = adapter.dialect
     try:
-        tree = sqlglot.parse_one(sql, read=dialect)
+        tree = parse_one(sql, read=dialect)
         policy = build_access_policy(snapshot, grants)
 
         def withheld(table: str, column: str) -> bool:

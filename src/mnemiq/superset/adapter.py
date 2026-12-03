@@ -49,6 +49,7 @@ from sqlglot import exp
 
 from mnemiq.adapters.base import QueryCancelled, QueryTimedOut
 from mnemiq.enrichment.profiling import _UNAGGREGATABLE
+from mnemiq.sql.marks import parse_one
 from mnemiq.superset.client import (
     SupersetCallTimedOut,
     SupersetDenied,
@@ -658,7 +659,7 @@ def _outer_limit(sql: str, dialect: str) -> int | None:
     in place of a 20 PERCENT that is 10 rows would answer more than the statement asks. Nor is a clause that states no
     count (`FETCH FIRST ROW ONLY`, one row), below which no re-ask could go."""
     try:
-        tree = sqlglot.parse_one(sql, read=dialect)
+        tree = parse_one(sql, read=dialect)
     except sqlglot.errors.ParseError:
         return None
     if not isinstance(tree, exp.Query):

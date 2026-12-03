@@ -9,6 +9,7 @@ from sqlglot import exp
 from sqlglot.tokens import TokenType
 
 from mnemiq.sql.identifiers import engine_name, entry_name, resolve_identifier, resolve_name
+from mnemiq.sql.marks import RefusedText, mark, parse, parse_one, placed, refusal_for, token_places
 from mnemiq.sql.qualify import object_key
 from mnemiq.sql.reading import as_duckdb_reads, dotted_map_keys, unprintable
 from mnemiq.sql.verdict import Refusal, RefusalCode
@@ -16,6 +17,12 @@ from mnemiq.sql.verdict import Refusal, RefusalCode
 logger = logging.getLogger(__name__)
 
 MAX_ROWS = 1000
+
+# What a shaped tree carries for its deciders, each a mark (`marks`): the row cap the guard imposed, whether the
+# statement bounded itself, and whether it wrote its first sort key's null order (`_with_limit`, `check_shape`).
+ROW_CAP = "row_cap"
+WROTE_LIMIT = "wrote_limit"
+NULL_ORDER_WRITTEN = "null_order_written"
 
 # Everything the engine is willing to run is one of these. Not a blocklist: a blocklist is a
 # bet that you thought of every dangerous statement, and that bet is always lost eventually.
@@ -47,9 +54,14 @@ def check_shape(
 
     `reread`, where given, is applied to the parse before any check: how a decider reads back a statement it
     rendered (`as_sent.list_filters_read_back`).
+
+    A statement holding a directive sqlglot's parser reads (`marks.DIRECTIVES`), or whose parse holds a value beyond a
+    node's places, is refused (`marks`), before anything else is read of it.
     """
     try:
-        statements = sqlglot.parse(sql, read=dialect)
+        statements = parse(sql, read=dialect)
+    except RefusedText as refused:
+        return refusal_for(refused)
     except Exception:
         return Refusal(
             code=RefusalCode.PARSE_ERROR,
@@ -139,7 +151,7 @@ def check_shape(
     _qualify_schema_resolved(ast, columns, executes_as or dialect)
     shaped = _with_limit(ast, max_rows, executes_as or dialect)
     if not isinstance(shaped, Refusal):
-        shaped.meta["null_order_written"] = null_order_written
+        mark(shaped, NULL_ORDER_WRITTEN, null_order_written)
     return shaped
 
 
@@ -388,13 +400,15 @@ def words_read_as_columns(text: str, engine: str | None, taken, dialect: str | N
     names: set[int] = set()
     columns: set[int] = set()
     try:
-        for node in sqlglot.parse_one(text, read=read_as).find_all(exp.Identifier):
-            if "start" not in node.meta:
+        places = token_places(text, read_as)  # a name read from another text (a quoted type's) stands nowhere here
+        for node in parse_one(text, read=read_as).find_all(exp.Identifier):
+            place = placed(node, places)
+            if place is None:
                 continue
             if _declares_a_name(node):
-                names.add(node.meta["start"])
+                names.add(place[0])
             elif isinstance(node.parent, exp.Column) and node.parent.this is node:
-                columns.add(node.meta["start"])
+                columns.add(place[0])
     except sqlglot.errors.SqlglotError:
         pass
     reads = collections.Counter(
@@ -439,7 +453,7 @@ def _call_advice(dialect: str | None, target: str | None, taken: frozenset[str])
 
     for call in _CALL_ADVICE.get((dialect or "").lower(), ()):
         try:
-            node = sqlglot.parse_one(f"SELECT {call}", read=dialect).selects[0]
+            node = parse_one(f"SELECT {call}", read=dialect).selects[0]
             printed = node.sql(dialect=target)
         except Exception:  # noqa: BLE001 -- a spelling the dialect cannot parse or the target cannot print is no advice
             continue
@@ -448,7 +462,7 @@ def _call_advice(dialect: str | None, target: str | None, taken: frozenset[str])
         if set(_bare_niladic_words(printed)) & taken:
             continue
         try:
-            if sqlglot.parse_one(f"SELECT {printed}", read=target).find(exp.Column) is not None:
+            if parse_one(f"SELECT {printed}", read=target).find(exp.Column) is not None:
                 continue
         except Exception:  # noqa: BLE001 -- a printing the target does not read back is no advice
             continue
@@ -559,12 +573,13 @@ def a_table_named_in_text(text: str, dialect: str | None, outer: frozenset[str] 
     Elsewhere, where only a word before a dot was measured to read the table (`true.secret` on SQLite
     and Oracle; Postgres rejects such an alias), a word spelling a name in scope with no name at its
     offset, before a dot. A text DuckDB does not parse is refused, as its engine would refuse it."""
-    tree = sqlglot.parse_one(text, read=dialect)
+    tree = parse_one(text, read=dialect)
     named = {table.name.lower() for table in tree.find_all(exp.Table) if table.name} | set(outer)
     named |= {alias.this.name.lower() for alias in tree.find_all(exp.TableAlias) if isinstance(alias.this, exp.Identifier)}
     if not named:
         return None
-    held = {node.meta["start"] for node in tree.find_all(exp.Identifier) if "start" in node.meta}
+    places = token_places(text, dialect)
+    held = {place[0] for node in tree.find_all(exp.Identifier) if (place := placed(node, places)) is not None}
     if (dialect or "").lower() == "duckdb":
         # Anywhere in the text, string literals included. Passing over a literal's contents would let
         # through a filter wherever sqlglot and DuckDB disagree on a literal's boundaries, which could
@@ -1383,7 +1398,7 @@ def _qualify_in(node: exp.Expression, columns: dict[str, set[str]] | None,
         qualifier = _schema_qualifier(column, columns, dialect)
         if qualifier:
             # Parsed rather than constructed, so a quoted qualifier stays quoted.
-            column.set("table", sqlglot.parse_one(qualifier, read="duckdb", into=exp.Identifier))
+            column.set("table", parse_one(qualifier, read="duckdb", into=exp.Identifier))
 
 def _binds_to_a_row(column: exp.Column,
                     columns: dict[str, set[str]] | None,
@@ -1865,9 +1880,9 @@ def _with_limit(ast: exp.Expression, max_rows: int, engine: str = "duckdb") -> e
 
     A limit the query set itself is the query's business: `LIMIT 10` for a top ten returns ten
     rows on purpose. One the guard imposed is a cut nobody asked for, and a result that fills it
-    may have been cut -- so the tree carries `meta["row_cap"]` for the caller to say so.
+    may have been cut -- so the tree carries the mark `ROW_CAP` for the caller to say so.
 
-    It also carries `meta["wrote_limit"]`: whether the statement bounded itself, kept or clamped. A
+    It also carries `WROTE_LIMIT`: whether the statement bounded itself, kept or clamped. A
     reader asking whether the statement set a LIMIT cannot ask the tree, whose LIMIT may be the cap's,
     nor `row_cap`, which also marks a clamped one (M161: the logic lint refused for the cap's LIMIT).
     """
@@ -1899,11 +1914,11 @@ def _with_limit(ast: exp.Expression, max_rows: int, engine: str = "duckdb") -> e
                          "keep ties as well."),
             )
         if count <= max_rows:
-            ast.meta["wrote_limit"] = True
+            mark(ast, WROTE_LIMIT, True)
             return ast
     capped = ast.limit(max_rows)
-    capped.meta["row_cap"] = max_rows
-    capped.meta["wrote_limit"] = wrote
+    mark(capped, ROW_CAP, max_rows)
+    mark(capped, WROTE_LIMIT, wrote)
     return capped
 
 
@@ -1919,13 +1934,14 @@ def _first_key_writes_null_order(ast: exp.Expression, sql: str, dialect: str) ->
         return False
     key = order.expressions[0].this
     ident = key.this if isinstance(key, exp.Column) else None
-    end = ident.meta.get("end") if isinstance(ident, exp.Identifier) else None
-    if end is None:
-        return False
     try:
         tokens = sqlglot.tokenize(sql, read=dialect)
     except Exception:
         return False
+    place = placed(ident, {(token.start, token.end): token.text for token in tokens})
+    if place is None:
+        return False  # no place, or none of a token of the text spelling the key
+    end = place[1]
     words = [t.text.upper() for t in tokens if t.start > end][:3]
     if words[:1] in (["ASC"], ["DESC"]):
         words = words[1:]

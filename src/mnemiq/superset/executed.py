@@ -34,11 +34,11 @@ from __future__ import annotations
 import urllib.parse
 from collections.abc import Mapping
 
-import sqlglot
 from sqlglot import exp
 from sqlglot.errors import SqlglotError
 
 from mnemiq.sql.identifiers import resolve_exactly
+from mnemiq.sql.marks import parse
 from mnemiq.sql.scope import base_tables
 from mnemiq.superset.names import RefusedStatement
 
@@ -141,7 +141,7 @@ def _unruled(named: str, told: bool | None) -> str:
 
 def _statement(text: str, dialect: str, *, unread: str) -> exp.Expression:
     try:
-        parsed = [tree for tree in sqlglot.parse(text, read=dialect) if tree is not None]
+        parsed = [tree for tree in parse(text, read=dialect) if tree is not None]
     except SqlglotError:
         raise RefusedStatement(unread) from None
     # Only a query is checked: a text mnemiq's parser keeps as a command it does not model (`exp.Command`: an EXPLAIN,
