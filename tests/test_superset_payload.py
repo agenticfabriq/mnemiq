@@ -169,3 +169,25 @@ def test_a_recorded_live_payload_reads_with_its_types():
         {"id": 25, "premium": 125.25, "issued": "2024-06-24", "issued_at": datetime(2024, 6, 24, 9, 30),
          "issued_utc": datetime(2024, 6, 24, 9, 30, tzinfo=timezone.utc), "doc": None, "nothing": None},
     ]
+
+
+def test_a_recorded_live_oracle_payload_reads_with_its_types():
+    """The same, from an Oracle database (`test_value_encodings`, its Oracle run): a NUMBER with and without a scale, a
+    DATE, a TIMESTAMP with and without a zone, JSON held as text, a NULL and a count, the values synthetic. Superset
+    names each column as Oracle stores an unquoted name, in upper case; reports the DATE and both timestamps
+    `datetime64[us]`, the zoned one without its zone (Oracle's thin driver gives it none), each value ISO 8601 text;
+    the count `int64`, an integer; and the rest `object`, read as pyarrow infers them: the NUMBER with a scale as a
+    number, the JSON text as a struct (Superset parses it), and an all-NULL column as null."""
+    recorded = json.loads((Path(__file__).parent / "fixtures" / "superset_execute_sql_types_oracle.json").read_text())
+    table = read_execute_response(recorded)
+    assert dict(zip(table.column_names, table.schema.types, strict=True)) == {
+        "ID": pa.int64(), "PREMIUM": pa.float64(), "ISSUED": pa.timestamp("us"), "ISSUED_AT": pa.timestamp("us"),
+        "ISSUED_UTC": pa.timestamp("us"), "DOC": pa.struct([("channel", pa.string()), ("riders", pa.int64())]),
+        "NOTHING": pa.null(), "COUNTED": pa.int64()}
+    assert table.to_pylist() == [
+        {"ID": 24, "PREMIUM": 988.12, "ISSUED": datetime(2024, 6, 17), "ISSUED_AT": datetime(2024, 6, 17, 9, 30),
+         "ISSUED_UTC": datetime(2024, 6, 17, 9, 30), "DOC": {"channel": "web", "riders": 0}, "NOTHING": None,
+         "COUNTED": 300},
+        {"ID": 25, "PREMIUM": 125.25, "ISSUED": datetime(2024, 6, 24), "ISSUED_AT": datetime(2024, 6, 24, 9, 30),
+         "ISSUED_UTC": datetime(2024, 6, 24, 9, 30), "DOC": None, "NOTHING": None, "COUNTED": 300},
+    ]

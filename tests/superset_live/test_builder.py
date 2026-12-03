@@ -1,14 +1,16 @@
 """Superset mode's dashboard builder, live: builds driven through mnemiq's own build routes in process, against the
 suite's Superset 7.0.0rc2 with mnemiq's extension loaded, each request carrying a token Superset's mint route made for
 building (`Live.minted(username, "build")`), and the build store on the live Postgres, in a database this module
-makes and drops.
+makes and drops. Each test runs against each database the suite has (`live.on_each_database`): the PostgreSQL one,
+then the Oracle one, each test's id naming it; a name a test gives as Superset shows it reads as Oracle stores it there
+(`stored_name`), and its docstring says where Oracle's expectation differs.
 
 A build's plan comes from a stub planner (`FakePlanner`), which returns a fixed plan and asks no model: no model client
 is made or called while a build runs, and the stub model is asked nothing. Everything after the planner is mnemiq's
 own: the plan check (a written measure a saved metric says the same as is replaced by it), the build's steps, each
 made by the extension's create carrying its step's marker, the layout and the value check.
 
-The module makes two tables of its own in the live source database, each of a name no run has used, before it
+The module makes three tables of its own in the database under test, each of a name no run has used, before it
 enriches: so the snapshot holds tables no Superset dataset exists for, one a build makes a dataset for, the other one
 a build joins to `policy`. The module removes what those builds made, and the tables, once it is done.
 
@@ -39,7 +41,8 @@ from pathlib import Path
 import pytest
 
 from mnemiq.execute.runner import DEFAULT_TIMEOUT_S
-from mnemiq.server.superset_refusals import SIGN_IN_AGAIN
+from mnemiq.server.superset_refusals import DENIED, SIGN_IN_AGAIN
+from mnemiq.superset.grants import NOT_A_BUILDER
 from mnemiq.superset.build_store import BUILD_TABLE, MEASURE_TABLE
 from mnemiq.superset.builder import start_build
 from mnemiq.superset.chart_form import _NOT_CHECKED_TYPES
@@ -47,25 +50,30 @@ from mnemiq.sql.fanout_check import guard_on, key_facts
 from mnemiq.sql.guard import MAX_ROWS
 from mnemiq.superset.charts import ChartSpec, Family, Filter, SavedRef, WrittenRef, generate_chart_request
 from mnemiq.superset.client import DelegatedToken, SupersetMcp, SupersetRefusedCaller, SupersetUnavailable
-from mnemiq.superset.executor import superset_executor
 from mnemiq.superset.extension import TOOL_PREFIX
 from mnemiq.superset.literals import Probes, holds_null
 from mnemiq.superset.marker import Marker, format_marker, parse_marker
 from mnemiq.superset.measures import Measure, MeasureKind
+from mnemiq.superset.names import stored_name, superset_name
+from mnemiq.superset.settings import superset_dialect
 from mnemiq.superset.planner import BuildPlan, FakePlanner, PlannedDataset
 from mnemiq.superset.saved_metrics import normalized
 from tests.superset_extension_path import use_extension_source
 from tests.superset_live.live import (
+    ORACLE,
+    POSTGRES,
+    request_adapter,
     Call,
     Recorder,
     carrying,
-    enrich_and_build,
+    enriched_store,
     fingerprint_of,
     ground_truth,
     metadata,
+    on_each_database,  # noqa: F401 -- the module's `live`: each test runs against each database
+    oracle_connection,
     record_calls,
     run_setup,
-    superset_settings,
 )
 from tests.test_superset_build_store import STORE_COLUMNS, value_shaped_names
 
@@ -190,6 +198,60 @@ def step_marker(build_id: str, key: str, kind: str, dashboard_id: int | None) ->
     return format_marker(build_id, key, None if kind == "dashboard" else dashboard_id)
 
 
+# --- a plan as the planner writes it ----------------------------------------------------------------------------------
+
+
+def as_listed(sql: str, *, join: bool = False) -> str:
+    """`sql`, an expression (or, with `join`, a join) the test writes with each name as Superset shows it, as a planner
+    writes it from the snapshot's cards: on PostgreSQL `sql` itself; on Oracle with each unquoted name (a table, a
+    column, an alias) as Oracle stores it (`stored_name`), which is how mnemiq reads a name there. A quoted name, a
+    function and a literal are as written."""
+    if superset_dialect() != "oracle":
+        return sql
+    import sqlglot
+    from sqlglot import exp
+
+    tree = sqlglot.parse_one(f"SELECT * FROM {sql}" if join else f"SELECT {sql}", read="oracle")
+    tree = tree.transform(lambda node: exp.to_identifier(stored_name(node.name), quoted=False)
+                          if isinstance(node, exp.Identifier) and not node.quoted else node)
+    written = tree.sql(dialect="oracle")
+    return written.removeprefix("SELECT * FROM ") if join else written.removeprefix("SELECT ")
+
+
+def as_planned(plan):
+    """`plan`, which the test writes with each name as Superset shows it, as a planner reading the snapshot writes it:
+    each measure's expression, each chart's columns and each join `as_listed`, and a saved metric's table and a
+    dataset's table as the snapshot lists them. On PostgreSQL, and for anything but a plan, `plan` itself."""
+    if superset_dialect() != "oracle" or not isinstance(plan, BuildPlan):
+        return plan
+    from dataclasses import replace
+
+    def measure(written: Measure) -> Measure:
+        return replace(written, expression=as_listed(written.expression))
+
+    def ref(used):
+        if isinstance(used, WrittenRef):
+            return WrittenRef(measure(used.measure))
+        return replace(used, table=used.table and stored_name(used.table))
+
+    def column(name: str | None) -> str | None:
+        return name and stored_name(name)
+
+    def chart(spec: ChartSpec) -> ChartSpec:
+        return replace(spec, measures=tuple(ref(used) for used in spec.measures),
+                       dimensions=tuple(stored_name(name) for name in spec.dimensions),
+                       time_column=column(spec.time_column), source=column(spec.source), target=column(spec.target),
+                       filters=tuple(replace(kept, column=stored_name(kept.column)) for kept in spec.filters))
+
+    def dataset(planned: PlannedDataset) -> PlannedDataset:
+        return replace(planned, table=column(planned.table), table_name=column(planned.table_name),
+                       join=planned.join and as_listed(planned.join, join=True))
+
+    return replace(plan, charts=tuple(chart(spec) for spec in plan.charts),
+                   measures=tuple(measure(written) for written in plan.measures),
+                   datasets=tuple(dataset(planned) for planned in plan.datasets))
+
+
 # --- the deployment ------------------------------------------------------------------------------------------------
 
 
@@ -200,9 +262,10 @@ class Served:
     store: object
     store_dsn: str
 
-    def plan_with(self, plan: BuildPlan) -> FakePlanner:
-        """The default profile planning `plan`, every time it is asked, with no model."""
-        planner = FakePlanner(plan)
+    def plan_with(self, plan: BuildPlan | list[BuildPlan]) -> FakePlanner:
+        """The default profile planning `plan` (or each plan of a list in turn), every time it is asked, with no model,
+        each plan as a planner reading the snapshot writes it (`as_planned`)."""
+        planner = FakePlanner([as_planned(each) for each in plan] if isinstance(plan, list) else as_planned(plan))
         self.runtime.profiles[self.runtime.default_profile].planner = planner
         return planner
 
@@ -254,30 +317,44 @@ def store_dsn(live) -> Iterator[str]:
 
 @dataclass
 class ModuleTable:
-    """A table of the module's own in the live source database, and what a build made on it, which teardown
-    removes."""
+    """A table of the module's own in the database under test, and what a build made on it, which teardown removes.
+    `name` is the table's name as the database stores it, `shown` as Superset shows it, and `sql` as the suite's own
+    statements name it."""
 
     name: str
+    shown: str
+    sql: str
     dataset_id: int | None = None
     dashboard_id: int | None = None
     chart_ids: list[int] = field(default_factory=list)
 
 
 @contextmanager
-def module_table(live, prefix: str, columns: str, rows: str) -> Iterator[ModuleTable]:
-    """A table of a name no run has used (`<prefix>_<random>`) in the live source database's `public` schema, of
-    `columns` and filled by the `rows` query. Once the block ends, what a build made on it is removed as its builder
-    removes it (each chart through MCP's `delete_chart`, then the dataset through the extension's `delete_dataset`,
-    which moves it to Superset's trash), and the table is dropped."""
+def module_table(live, prefix: str, columns: dict[str, str], rows: dict[str, str]) -> Iterator[ModuleTable]:
+    """A table of a name no run has used (`<prefix>_<random>`) in the database under test, of the database's
+    `columns` and filled by its `rows` query: in the PostgreSQL database's `public` schema, or in the Oracle owner's
+    schema, where the enrichment login is granted SELECT on it, as on the seed's tables. Once the block ends, what a
+    build made on it is removed as its builder removes it (each chart through MCP's `delete_chart`, then the dataset
+    through the extension's `delete_dataset`, which moves it to Superset's trash), and the table is dropped."""
     import psycopg
     from psycopg import sql
 
-    table = ModuleTable(f"{prefix}_{uuid.uuid4().hex[:8]}")
+    shown = f"{prefix}_{uuid.uuid4().hex[:8]}"
+    stored = stored_name(shown)
+    table = ModuleTable(stored, superset_name(stored), f'"{stored}"' if live.oracle else f'public."{stored}"')
     name = sql.Identifier("public", table.name)
-    with psycopg.connect(live.pg_dsn, autocommit=True, connect_timeout=10) as con:
-        con.execute(sql.SQL(f"CREATE TABLE {{}} ({columns})").format(name))
-        con.execute(sql.SQL(f"INSERT INTO {{}} {rows}").format(name))
-        con.execute(sql.SQL("ANALYZE {}").format(name))
+    if live.oracle:
+        reader = live.oracle_login("reader")[0]
+        with oracle_connection(live) as con:
+            cursor = con.cursor()
+            cursor.execute(f"CREATE TABLE {table.sql} ({columns[ORACLE]})")
+            cursor.execute(f"INSERT INTO {table.sql} {rows[ORACLE]}")
+            cursor.execute(f"GRANT SELECT ON {table.sql} TO {reader}")
+    else:
+        with psycopg.connect(live.pg_dsn, autocommit=True, connect_timeout=10) as con:
+            con.execute(sql.SQL(f"CREATE TABLE {{}} ({columns[POSTGRES]})").format(name))
+            con.execute(sql.SQL(f"INSERT INTO {{}} {rows[POSTGRES]}").format(name))
+            con.execute(sql.SQL("ANALYZE {}").format(name))
     problems: list = []
     try:
         yield table
@@ -292,8 +369,12 @@ def module_table(live, prefix: str, columns: str, rows: str) -> Iterator[ModuleT
                                                                    "dashboard_id": table.dashboard_id})
             if answer != {"ok": True, "soft_deleted": True}:
                 problems.append(("delete_dataset", table.dataset_id, answer))
-        with psycopg.connect(live.pg_dsn, autocommit=True, connect_timeout=10) as con:
-            con.execute(sql.SQL("DROP TABLE IF EXISTS {}").format(name))
+        if live.oracle:
+            with oracle_connection(live) as con:
+                con.cursor().execute(f"DROP TABLE {table.sql} PURGE")
+        else:
+            with psycopg.connect(live.pg_dsn, autocommit=True, connect_timeout=10) as con:
+                con.execute(sql.SQL("DROP TABLE IF EXISTS {}").format(name))
         assert not problems, problems
 
 
@@ -302,9 +383,14 @@ def sales_table(live) -> Iterator[ModuleTable]:
     """`live_sales_<random>`: twelve synthetic sales, each a region and an amount with cents. Made before the module
     enriches, so its snapshot holds it, and no Superset dataset exists for it; removed once the module is done
     (`module_table`)."""
-    with module_table(live, "live_sales", "id integer PRIMARY KEY, region text NOT NULL, amount numeric(10, 2) NOT NULL",
-                      "(id, region, amount) SELECT g, (ARRAY['west', 'east', 'central'])[1 + g % 3], "
-                      "round(12.5 + g * 7.31, 2) FROM generate_series(1, 12) AS g") as table:
+    columns = {POSTGRES: "id integer PRIMARY KEY, region text NOT NULL, amount numeric(10, 2) NOT NULL",
+               ORACLE: "id NUMBER(10) PRIMARY KEY, region VARCHAR2(20) NOT NULL, amount NUMBER(10, 2) NOT NULL"}
+    rows = {POSTGRES: ("(id, region, amount) SELECT g, (ARRAY['west', 'east', 'central'])[1 + g % 3], "
+                       "round(12.5 + g * 7.31, 2) FROM generate_series(1, 12) AS g"),
+            ORACLE: ("(id, region, amount) SELECT g, CASE MOD(g, 3) WHEN 0 THEN 'west' WHEN 1 THEN 'east' "
+                     "ELSE 'central' END, ROUND(12.5 + g * 7.31, 2) FROM (SELECT LEVEL AS g FROM DUAL "
+                     "CONNECT BY LEVEL <= 12)")}
+    with module_table(live, "live_sales", columns, rows) as table:
         yield table
 
 
@@ -313,9 +399,13 @@ def accounts_table(live) -> Iterator[ModuleTable]:
     """`live_accounts_<random>`: 2,500 accounts, each with an amount of its own, more groups than mnemiq's value check
     reads in one statement (`MAX_ROWS`). Made before the module enriches, so its snapshot holds it, and no Superset
     dataset exists for it; removed once the module is done (`module_table`)."""
-    with module_table(live, "live_accounts", "account text PRIMARY KEY, amount numeric(10, 2) NOT NULL",
-                      "(account, amount) SELECT 'a' || lpad(g::text, 4, '0'), g * 1.25 "
-                      "FROM generate_series(1, 2500) AS g") as table:
+    columns = {POSTGRES: "account text PRIMARY KEY, amount numeric(10, 2) NOT NULL",
+               ORACLE: "account VARCHAR2(10) PRIMARY KEY, amount NUMBER(10, 2) NOT NULL"}
+    rows = {POSTGRES: ("(account, amount) SELECT 'a' || lpad(g::text, 4, '0'), g * 1.25 "
+                       "FROM generate_series(1, 2500) AS g"),
+            ORACLE: ("(account, amount) SELECT 'a' || LPAD(TO_CHAR(g), 4, '0'), g * 1.25 "
+                     "FROM (SELECT LEVEL AS g FROM DUAL CONNECT BY LEVEL <= 2500)")}
+    with module_table(live, "live_accounts", columns, rows) as table:
         yield table
 
 
@@ -331,17 +421,20 @@ def region_table(live) -> Iterator[ModuleTable]:
     its key. Made before the module enriches, so its snapshot holds it, and no Superset dataset exists for it; what a
     build made on it, and the table, are removed once the module is done (`module_table`)."""
     values = ", ".join(f"('{region}', '{manager}', '{status}')" for region, manager, status in REGION_ROWS)
-    with module_table(live, "live_region", "region text PRIMARY KEY, manager text NOT NULL, status text NOT NULL",
-                      f"(region, manager, status) VALUES {values}") as table:
+    selected = " UNION ALL ".join(f"SELECT '{region}', '{manager}', '{status}' FROM DUAL"
+                                  for region, manager, status in REGION_ROWS)
+    columns = {POSTGRES: "region text PRIMARY KEY, manager text NOT NULL, status text NOT NULL",
+               ORACLE: "region VARCHAR2(20) PRIMARY KEY, manager VARCHAR2(20) NOT NULL, status VARCHAR2(20) NOT NULL"}
+    rows = {POSTGRES: f"(region, manager, status) VALUES {values}", ORACLE: f"(region, manager, status) {selected}"}
+    with module_table(live, "live_region", columns, rows) as table:
         yield table
 
 
 @pytest.fixture(scope="module")
 def enriched(live, model, tmp_path_factory, sales_table, region_table, accounts_table):
     """The suite's `enriched` (`conftest.py`), with the module's own tables made first, so the snapshot holds them: the
-    store every test here answers from, enriched through Superset as the service user and built."""
-    settings = superset_settings(live, model, tmp_path_factory.mktemp("superset-store") / "store.duckdb")
-    return settings, enrich_and_build(settings, live.service_key_file)
+    store every test here answers from, enriched for the database under test and built (`enriched_store`)."""
+    return enriched_store(live, model, tmp_path_factory.mktemp("superset-store") / "store.duckdb")
 
 
 @pytest.fixture(scope="module")
@@ -372,8 +465,8 @@ def served(live, model, enriched, store_dsn) -> Iterator[Served]:
 
 @pytest.fixture(scope="module")
 def policy_id(live) -> int:
-    rows = metadata("SELECT id FROM tables WHERE table_name = 'policy' AND schema = 'public' AND deleted_at IS NULL "
-                    "AND (sql IS NULL OR sql = '')")
+    rows = metadata("SELECT id FROM tables WHERE table_name = 'policy' AND schema = %s AND database_id = %s "
+                    "AND deleted_at IS NULL AND (sql IS NULL OR sql = '')", (live.schema, live.database_id))
     assert len(rows) == 1, rows
     return rows[0][0]
 
@@ -632,17 +725,24 @@ def assert_ran_to_the_end(run: BuildRun) -> None:
 # What the six-chart build's charts show, read from the source directly: every one a sum of `premium`, which has cents.
 SALES_TRUTH = (
     "SELECT sum(premium) FROM policy",
-    "SELECT region, sum(premium) FROM policy GROUP BY 1",
-    "SELECT status, sum(premium) FROM policy GROUP BY 1",
-    "SELECT date_trunc('month', issued), sum(premium) FROM policy GROUP BY 1",
-    "SELECT region, status, sum(premium) FROM policy GROUP BY 1, 2",
+    "SELECT region, sum(premium) FROM policy GROUP BY region",
+    "SELECT status, sum(premium) FROM policy GROUP BY status",
+    {POSTGRES: "SELECT date_trunc('month', issued), sum(premium) FROM policy GROUP BY 1",
+     ORACLE: "SELECT TRUNC(issued, 'MM'), SUM(premium) FROM policy GROUP BY TRUNC(issued, 'MM')"},
+    "SELECT region, status, sum(premium) FROM policy GROUP BY region, status",
 )
+
+
+def in_its_form(live, sql: str | dict[str, str]) -> str:
+    """`sql` as the database under test reads it: the statement itself where both read it alike, else its form for that
+    database."""
+    return sql[live.backend] if isinstance(sql, dict) else sql
 
 
 def sales_values(live) -> list[Decimal]:
     """Every sum the six-chart build's charts show that has a fractional part: a number of the data no id, count or
     time spells."""
-    found = {row[-1] for sql in SALES_TRUTH for row in ground_truth(live, sql)}
+    found = {row[-1] for sql in SALES_TRUTH for row in ground_truth(live, in_its_form(live, sql))}
     return sorted(value for value in found if isinstance(value, Decimal) and value != value.to_integral_value())
 
 
@@ -794,8 +894,8 @@ def test_six_charts_reuse_the_planted_metric_and_every_one_checks(live, six_char
         return sorted(tuple(row[:-1]) + (round(float(row[-1]), 2),) for row in ground_truth(live, sql))
 
     same = {"total": rows(ids["total_sales"]) == truth(SALES_TRUTH[0]),
-            "by region": rows(ids["sales_by_region"], "region") == truth(SALES_TRUTH[1]),
-            "by status": rows(ids["sales_by_status"], "status") == truth(SALES_TRUTH[2])}
+            "by region": rows(ids["sales_by_region"], stored_name("region")) == truth(SALES_TRUTH[1]),
+            "by status": rows(ids["sales_by_status"], stored_name("status")) == truth(SALES_TRUTH[2])}
     assert all(same.values()), same
 
     # No answer holds a lease id or a value.
@@ -951,7 +1051,7 @@ def test_an_unknown_users_token_is_refused_by_superset_in_mnemiqs_words(live, se
     token = live.token("nobody", scope=BUILD)
     whoami = served.client.get("/v1/whoami", headers=bearer(token)).json()
     kept = start_build(served.store, tenant=whoami["tenant_id"], principal=whoami["principal_id"],
-                       goal="policies by region", plan=one_bar(policy_id))
+                       goal="policies by region", plan=as_planned(one_bar(policy_id)))
     before = served.raw_steps(kept.build_id)
     mark = recorder.mark()
     answers = {"start": served.client.post("/v1/superset/builds", json={"goal": "policies by region"},
@@ -1010,8 +1110,8 @@ def test_a_funnel_is_made_through_the_extension_and_its_data_read(live, served, 
     data = SupersetMcp(live.mcp_url, DelegatedToken(live.minted(BUILDER, "build")), timeout_s=90).call(
         "get_chart_data", {"identifier": chart_id})
     rows = data.get("data") or []
-    shown = sorted((row.get("status"), row.get("Policies")) for row in rows)
-    truth = sorted(ground_truth(live, "SELECT status, count(id) FROM policy GROUP BY 1"))
+    shown = sorted((row.get(stored_name("status")), row.get("Policies")) for row in rows)
+    truth = sorted(ground_truth(live, "SELECT status, count(id) FROM policy GROUP BY status"))
     same = shown == truth
     assert len(rows) == 3 and same, (len(rows), same, sorted(rows[0]) if rows else None)
     assert_no_model_call(run)
@@ -1048,8 +1148,8 @@ def test_a_bar_whose_row_limit_cuts_groups_is_checked_as_a_ranking(live, served,
     out and the ten bars, read as the builder, all have one: checked as a ranking. Ending ELSE 0, the ten largest are
     kept: checked. No model client is made or called."""
     expression = f"SUM(CASE WHEN status = 'cancelled' THEN premium {ending})"
-    [(cancelled, other)] = ground_truth(live, "SELECT count(*) FILTER (WHERE status = 'cancelled'), "
-                                              "count(*) FILTER (WHERE status <> 'cancelled') FROM policy")
+    [(cancelled, other)] = ground_truth(live, "SELECT SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END), "
+                                              "SUM(CASE WHEN status <> 'cancelled' THEN 1 ELSE 0 END) FROM policy")
     assert cancelled > 10 and other > 10, (cancelled, other)
     measure = Measure(name="cancelled_premium", label="Cancelled premium", expression=expression,
                       kind=MeasureKind.CURRENCY, dataset_id=policy_id, description="Premium of cancelled policies",
@@ -1078,7 +1178,7 @@ def test_a_ranked_bar_over_more_groups_than_one_read_holds_is_checked(live, serv
     Expected: the build runs to `done`; the chart's check is `checked`; the bars, read as the builder, are the source's
     ten largest accounts; no model client is made or called."""
     name = accounts_table.name
-    [(accounts,)] = ground_truth(live, f'SELECT count(DISTINCT account) FROM public."{name}"')
+    [(accounts,)] = ground_truth(live, f"SELECT count(DISTINCT account) FROM {accounts_table.sql}")
     assert accounts > MAX_ROWS, accounts
     amount = Measure(name="account_amount", label="Account amount", expression="SUM(amount)",
                      kind=MeasureKind.CURRENCY, dataset_id=-1, description="Amount by account", asked_by="")
@@ -1099,8 +1199,10 @@ def test_a_ranked_bar_over_more_groups_than_one_read_holds_is_checked(live, serv
     assert run.final["checks"].get(str(chart_id)) == "checked", (run.final["checks"], run.last_step.get("message"))
     builder = SupersetMcp(live.mcp_url, DelegatedToken(live.minted(BUILDER, "build")), timeout_s=90)
     bars = builder.call("get_chart_data", {"identifier": chart_id}).get("data") or []
-    truth = ground_truth(live, f'SELECT account FROM public."{name}" ORDER BY amount DESC LIMIT 10')
-    assert sorted(row.get("account") for row in bars) == sorted(account for (account,) in truth), bars
+    truth = ground_truth(live, in_its_form(live, {
+        POSTGRES: f"SELECT account FROM {accounts_table.sql} ORDER BY amount DESC LIMIT 10",
+        ORACLE: f"SELECT account FROM {accounts_table.sql} ORDER BY amount DESC FETCH FIRST 10 ROWS ONLY"}))
+    assert sorted(row.get(stored_name("account")) for row in bars) == sorted(account for (account,) in truth), bars
     assert_no_model_call(run)
     observe("ranked past one read", chart_id=chart_id, check=run.final["checks"], bars=len(bars))
 
@@ -1207,6 +1309,34 @@ def test_a_percent_multiplied_by_100_is_refused_before_anything_is_made(live, se
     assert_no_model_call(run)
 
 
+def test_a_measure_whose_expression_mixes_types_is_refused_before_anything_is_made(live, served, model, policy_id):
+    """A written measure `SUM(CASE WHEN status = 'active' THEN premium ELSE 'n/a' END)`, a number and text in one CASE,
+    which the database refuses to compute. Its statement is never run before charts are made of it, so the proof
+    mnemiq asks of the database (`check_measure`, through `SupersetSqlAdapter.validate`) is the one source check it
+    meets. Expected: the start answers 200 with the refused plan, its one part the measure; the planner was asked
+    twice (the plan and its one repair); no build is kept, no write call is made, and analyst has made nothing new in
+    Superset. No model client is made or called."""
+    mixed = Measure(name="mixed_premium", label="Mixed premium", kind=MeasureKind.CURRENCY, dataset_id=policy_id,
+                    expression="SUM(CASE WHEN status = 'active' THEN premium ELSE 'n/a' END)",
+                    description="Premium of active policies", asked_by="")
+    big = ChartSpec(key="mixed_premium", family=Family.BIG_NUMBER, title="Mixed premium", dataset_id=policy_id,
+                    measures=(WrittenRef(mixed),), dimensions=(), time_column=None, time_grain=None, filters=(),
+                    row_limit=None, source=None, target=None)
+    before, builds_before = made_by(BUILDER), served.builds()
+    run = run_build(live, served, model, BuildPlan(charts=(big,), measures=(mixed,)), "mixed-types-refused",
+                    goal="active premium")
+    record("mixed-types-refused", summary(run, served))
+    [start] = run.requests
+    assert start.status_code == 200, (start.status_code, start.body)
+    parts = (start.body.get("refused") or {}).get("parts") or []
+    assert [part["part"] for part in parts] == ["measure 'mixed_premium'"], start.body
+    assert run.planner.goals == ["active premium"] * 2
+    assert writes(start.calls) == []
+    assert served.builds() == builds_before and made_by(BUILDER) == before
+    assert_no_model_call(run)
+    observe("mixed types refused", reason=parts[0]["reason"])
+
+
 # --- a filter on a value no row holds ---------------------------------------------------------------------------------
 
 def _region_count(policy_id: int, region: str) -> tuple[Measure, ChartSpec]:
@@ -1245,6 +1375,11 @@ def _no_values(found: dict) -> dict:
 
 # The regions the seed's `policy` holds (`seed.sql`), as each test below measures before it relies on them.
 REGIONS = ["central", "east", "west"]
+
+
+def region_column() -> str:
+    """`policy.region` as a refusal names it: the table and the column as the snapshot lists them."""
+    return f"{stored_name('policy')}.{stored_name('region')}"
 # What a refusal for a value no row holds advises after the values it names, as it names `literal`.
 def keep_the_goals(literal: str) -> str:
     return (f"; filter on one of these if it is the value the goal means, and keep {literal!r} only if the goal "
@@ -1268,8 +1403,8 @@ def test_a_value_no_row_holds_is_refused_and_the_repair_is_told_the_values(live,
     first, repaired = _region_plan(policy_id, "West"), _region_plan(policy_id, "west")
     run = run_build(live, served, model, [first, repaired], "value-repaired", goal=goal)
     record("value-repaired", _no_values(summary(run, served, repaired) if run.build_id else {"stopped": run.stopped}))
-    reason = ("it filters policy.region on 'West', which no row the builder can read holds; policy.region holds: "
-              f"'central', 'east', 'west'{case_only('west', 'West')}{keep_the_goals('West')}")
+    reason = (f"it filters {region_column()} on 'West', which no row the builder can read holds; {region_column()} "
+              f"holds: 'central', 'east', 'west'{case_only('west', 'West')}{keep_the_goals('West')}")
     assert run.planner.goals == [goal] * 2
     opening, repair = _prompts(run, goal)
     told = f"- measure 'region_policies': {reason}" in repair
@@ -1299,8 +1434,8 @@ def test_a_row_rule_builder_is_told_only_the_values_it_may_read(live, served, mo
     run = run_build(live, served, model, _region_plan(policy_id, "east"), "value-row-rule", builder="west", goal=goal)
     record("value-row-rule", _no_values(summary(run, served)))
     [start] = run.requests
-    reason = ("it filters policy.region on 'east', which no row the builder can read holds; policy.region holds: "
-              f"'west'{keep_the_goals('east')}")
+    reason = (f"it filters {region_column()} on 'east', which no row the builder can read holds; {region_column()} "
+              f"holds: 'west'{keep_the_goals('east')}")
     assert start.status_code == 200, start.status_code
     parts = [part.get("part") for part in (start.body.get("refused") or {}).get("parts", [])]
     exact = start.body == {"refused": {
@@ -1345,8 +1480,8 @@ def test_a_chart_filter_on_a_value_no_row_holds_is_refused_and_the_repair_is_tol
     run = run_build(live, served, model, [first, repaired], "chart-value-repaired", goal=goal)
     record("chart-value-repaired",
            _no_values(summary(run, served, repaired) if run.build_id else {"stopped": run.stopped}))
-    reason = ("it filters policy.region on 'West', which no row the builder can read holds; policy.region holds: "
-              f"'central', 'east', 'west'{case_only('west', 'West')}{keep_the_goals('West')}")
+    reason = (f"it filters {region_column()} on 'West', which no row the builder can read holds; {region_column()} "
+              f"holds: 'central', 'east', 'west'{case_only('west', 'West')}{keep_the_goals('West')}")
     assert run.planner.goals == [goal] * 2
     _, repair = _prompts(run, goal)
     told = f"- chart 'filtered_policies': {reason}" in repair
@@ -1360,6 +1495,14 @@ def test_a_chart_filter_on_a_value_no_row_holds_is_refused_and_the_repair_is_tol
 
 # --- a negated filter on a column that holds NULL ---------------------------------------------------------------------
 
+# The null probe's statements, as sent: on Oracle each table in Superset's spelling, aliased by its stored name, and
+# the row limit as Oracle writes it.
+NULL_PROBES = {
+    POSTGRES: [("execute_sql", 'SELECT 1 FROM "policy" WHERE "doc" IS NULL LIMIT 1', True),
+               ("execute_sql", 'SELECT 1 FROM "policy" WHERE "region" IS NULL LIMIT 1', True)],
+    ORACLE: [("execute_sql", 'SELECT 1 FROM policy "POLICY" WHERE "DOC" IS NULL FETCH FIRST 1 ROWS ONLY', True),
+             ("execute_sql", 'SELECT 1 FROM policy "POLICY" WHERE "REGION" IS NULL FETCH FIRST 1 ROWS ONLY', True)]}
+
 def test_the_null_probe_reads_the_source_as_the_builder(live, served, enriched, recorder):
     """Through the adapter a build's request makes (`superset_executor`), carrying a token Superset's mint route made
     for analyst, under the grants Superset gives analyst (`builder_grants`): the seed's `policy.doc` holds NULL in 12
@@ -1372,22 +1515,24 @@ def test_the_null_probe_reads_the_source_as_the_builder(live, served, enriched, 
     assert seeded, "the seed's NULLs in policy are not what this test expects"
     settings, _ = enriched
     minted = live.minted(BUILDER, "build")
-    adapter = superset_executor(settings, DelegatedToken(minted))
+    adapter = request_adapter(settings, minted)
     grants, _ = served.runtime.builder_grants(adapter)
     probes = Probes()
 
     def asked(column: str) -> bool | None:
-        return holds_null("policy", column, adapter=adapter, snapshot=served.runtime.snapshot, grants=grants,
-                          timeout_s=DEFAULT_TIMEOUT_S, probes=probes)
+        return holds_null(stored_name("policy"), stored_name(column), adapter=adapter,
+                          snapshot=served.runtime.snapshot, grants=grants, timeout_s=DEFAULT_TIMEOUT_S, probes=probes)
 
     mark = recorder.mark()
     answers = {column: asked(column) for column in ("doc", "region")}
     again = {column: asked(column) for column in ("doc", "region")}
     calls = recorder.since(mark)
-    sent = [(call.tool, call.sql, call.request.get("force_refresh")) for call in calls]
+    # On Oracle each statement is sent only once Superset's own reading of it is checked (the extension's
+    # `tables_read` and `table_rules`, and Superset's dry run), each carrying the builder's token too.
+    sent = [(call.tool, call.sql, call.request.get("force_refresh")) for call in calls
+            if not live.oracle or (call.tool == "execute_sql" and not call.request.get("dry_run"))]
     assert answers == again == {"doc": True, "region": False}, (answers, again)
-    assert sent == [("execute_sql", 'SELECT 1 FROM "policy" WHERE "doc" IS NULL LIMIT 1', True),
-                    ("execute_sql", 'SELECT 1 FROM "policy" WHERE "region" IS NULL LIMIT 1', True)], sent
+    assert sent == NULL_PROBES[live.backend], sent
     assert all(call.raised is None for call in calls)
     assert {call.credential for call in calls} == {f"DelegatedToken:{fingerprint_of(minted)}"}
     observe("null probe", answers=answers, statements=[sql for _, sql, _ in sent],
@@ -1497,10 +1642,18 @@ def test_a_dashboard_is_built_on_by_its_editors_only(live, served, model, policy
     tools = {short(call.tool) for call in start.calls}
     # The build's read-only probes of the tools it calls: each an empty request, which the extension refuses.
     probes = (PROBE, TOOL_PREFIX + "table_rules")
-    assert "ext.editors_of" in tools and tools <= {"execute_sql", *map(short, probes), "ext.editors_of"}, tools
+    # On Oracle the start's reads also ask whether the person's session is the snapshot's, read the functions the
+    # statements call, and Superset's own reading of each statement, through the extension's read tools.
+    reads = {"ext.session_binding", "ext.catalogue_read", "ext.tables_read"} if live.oracle else set()
+    assert "ext.editors_of" in tools and tools <= {"execute_sql", *map(short, probes), "ext.editors_of", *reads}, tools
     for probe in probes:
-        assert [(call.request, "refused" in (call.payload or {})) for call in start.calls if call.tool == probe] == [
-            ({}, True)], probe
+        assert [(call.request, "refused" in (call.payload or {})) for call in start.calls
+                if call.tool == probe and (call.request == {} or not live.oracle)] == [({}, True)], probe
+    if live.oracle:
+        # Beside its probe, `table_rules` is read for the snapshot's tables: whether their harvested values may be
+        # shown to this builder.
+        rules = [call.request for call in start.calls if call.tool == TOOL_PREFIX + "table_rules" and call.request]
+        assert rules and all(set(asked) == {"database_id", "schema", "tables"} for asked in rules), rules
     assert writes(start.calls) == []
     assert served.builds() == builds_before and made_by("west") == before
     assert_no_model_call(refused)
@@ -1616,13 +1769,13 @@ def test_a_dataset_the_build_makes_carries_its_marker_and_its_chart_checks(live,
     assert len(creates) == 1, [call.tool for call in made.calls]
     sent = creates[0].request
     assert (sent["table_name"], sent["schema"], sent["dashboard_id"], sent["marker"]) == (
-        name, "public", dashboard_id, marker), sent
+        sales_table.shown, live.schema, dashboard_id, marker), sent
     assert "sql" not in sent and creates[0].payload == {"dataset_id": dataset_id}
     assert never_called(run) == []
 
     (row,) = metadata("SELECT table_name, schema, sql, created_by_fk, deleted_at, description FROM tables "
                       "WHERE id = %s", (dataset_id,))
-    assert row[:5] == (name, "public", None, user_id(BUILDER), None), row[:5]
+    assert row[:5] == (sales_table.shown, live.schema, None, user_id(BUILDER), None), row[:5]
     assert parse_marker(row[5]) == Marker(run.build_id, "dataset_1", dashboard_id)
     assert carrying("tables", marker) == [(dataset_id, None)]
     assert user_subject(BUILDER) in editor_ids("sqlatable_editors", "table_id", dataset_id)
@@ -1633,9 +1786,9 @@ def test_a_dataset_the_build_makes_carries_its_marker_and_its_chart_checks(live,
 
     data = SupersetMcp(live.mcp_url, DelegatedToken(live.minted(BUILDER, "build")), timeout_s=90).call(
         "get_chart_data", {"identifier": chart_id}).get("data") or []
-    shown = sorted((row.get("region"), round(float(row["Amount sold"]), 2)) for row in data)
+    shown = sorted((row.get(stored_name("region")), round(float(row["Amount sold"]), 2)) for row in data)
     truth = sorted((region, round(float(total), 2)) for region, total in ground_truth(
-        live, f"SELECT region, sum(amount) FROM public.{name} GROUP BY 1"))
+        live, f"SELECT region, sum(amount) FROM {sales_table.sql} GROUP BY region"))
     same = shown == truth
     assert len(data) == 3 and same, (len(data), same)
     assert_no_model_call(run)
@@ -1655,8 +1808,16 @@ CARRIED_METRICS = (
 # `active_premium` as mnemiq decides it over `policy p JOIN <region table> r`, each column qualified by policy's alias,
 # and as the chart sends it, naming the joined dataset's columns: `status` is in both tables, so policy's is
 # `policy_status` there, while `premium` is policy's alone.
-CARRIED_DECIDED = 'SUM(CASE WHEN p."status" = \'active\' THEN p."premium" END)'
-CARRIED_SHOWN = 'SUM(CASE WHEN "policy_status" = \'active\' THEN "premium" END)'
+# On Oracle each name is as Oracle stores it: the joined dataset's columns too (`POLICY_STATUS`), and the decided
+# statement aliases a derived table without AS.
+CARRIED_DECIDED = {POSTGRES: 'SUM(CASE WHEN p."status" = \'active\' THEN p."premium" END)',
+                   ORACLE: 'SUM(CASE WHEN P."STATUS" = \'active\' THEN P."PREMIUM" END)'}
+CARRIED_SHOWN = {POSTGRES: 'SUM(CASE WHEN "policy_status" = \'active\' THEN "premium" END)',
+                 ORACLE: 'SUM(CASE WHEN "POLICY_STATUS" = \'active\' THEN "PREMIUM" END)'}
+VIRTUAL_TABLE = {POSTGRES: ') AS "virtual_table"', ORACLE: ') "virtual_table"'}
+# A chart's statement over a virtual dataset, as Superset writes it and the check reads it: on Oracle, SQLAlchemy's
+# Oracle compiler writes Superset's alias bare.
+READ_AS_SUPERSET_READS = {POSTGRES: 'AS "virtual_table"', ORACLE: ") virtual_table "}
 
 
 @pytest.fixture(scope="module")
@@ -1692,9 +1853,10 @@ def read_through(dataset_sql: str, expression: str) -> str:
     import sqlglot
     from sqlglot import exp
 
-    projected = {item.alias: item.this for item in sqlglot.parse_one(dataset_sql, read="postgres").expressions}
-    return sqlglot.parse_one(f"SELECT {expression}", read="postgres").expressions[0].transform(
-        lambda node: projected[node.name].copy() if isinstance(node, exp.Column) else node).sql(dialect="postgres")
+    dialect = superset_dialect()
+    projected = {item.alias: item.this for item in sqlglot.parse_one(dataset_sql, read=dialect).expressions}
+    return sqlglot.parse_one(f"SELECT {expression}", read=dialect).expressions[0].transform(
+        lambda node: projected[node.name].copy() if isinstance(node, exp.Column) else node).sql(dialect=dialect)
 
 
 def _carried_bar(key: str, title: str, ref: SavedRef, dimension: str) -> ChartSpec:
@@ -1734,11 +1896,11 @@ def test_a_joined_tables_saved_metric_is_carried_onto_the_join_and_adds_up(live,
     assert_guard_on(served)
     region = region_table.name
     facts = key_facts(served.runtime.snapshot)
-    keyed = (facts.get((region, "region")), facts.get(("policy", "region")))
+    keyed = (facts.get((region, stored_name("region"))), facts.get((stored_name("policy"), stored_name("region"))))
     assert keyed == (True, False), keyed
-    [(own_total,)] = ground_truth(live, "SELECT sum(premium) FILTER (WHERE status = 'active') FROM policy")
-    [(misread,)] = ground_truth(live, f"SELECT sum(p.premium) FILTER (WHERE r.status = 'active') FROM policy p "
-                                      f"JOIN public.{region} r ON r.region = p.region")
+    [(own_total,)] = ground_truth(live, "SELECT sum(CASE WHEN status = 'active' THEN premium END) FROM policy")
+    [(misread,)] = ground_truth(live, f"SELECT sum(CASE WHEN r.status = 'active' THEN p.premium END) FROM policy p "
+                                      f"JOIN {region_table.sql} r ON r.region = p.region")
     apart = own_total is not None and misread is not None and own_total != misread
     assert apart, "the region table's status does not tell the two readings apart"
     ref = SavedRef("active_premium", MeasureKind.CURRENCY, table="policy", handle="active_premium")
@@ -1758,26 +1920,31 @@ def test_a_joined_tables_saved_metric_is_carried_onto_the_join_and_adds_up(live,
     # Decided as the chart sends it, over the joined dataset's SELECT as Superset reads it; its value never probed.
     start = run.requests[0]
     statements = [call.sql for call in start.calls if call.tool == "execute_sql"]
-    assert any(f"{CARRIED_SHOWN} AS active_premium FROM (SELECT " in sql and ') AS "virtual_table"' in sql
+    shown, decided = CARRIED_SHOWN[live.backend], CARRIED_DECIDED[live.backend]
+    assert any(f"{shown} AS active_premium FROM (SELECT " in sql and VIRTUAL_TABLE[live.backend] in sql
                for sql in statements), statements
-    assert [sql for sql in statements if "'active'" in sql and CARRIED_SHOWN not in sql] == []
+    assert [sql for sql in statements if "'active'" in sql and shown not in sql] == []
 
     # Kept, sent and saved as a measure of the joined dataset.
     kept = served.raw_plan(run.build_id)
     [measure] = kept["measures"]
     assert {key: measure[key] for key in ("name", "label", "expression", "kind", "description", "currency")} == {
-        "name": "active_premium", "label": "Active premium", "expression": CARRIED_SHOWN, "kind": "currency",
-        "description": "The saved metric 'active_premium' of 'policy', carried onto the join.", "currency": None}
+        "name": "active_premium", "label": "Active premium", "expression": shown, "kind": "currency",
+        "description": f"The saved metric 'active_premium' of {stored_name('policy')!r}, carried onto the join.",
+        "currency": None}
     assert [c["measures"] for c in kept["charts"]] == [[{"written": "active_premium"}]]
     [create] = [call for request in run.requests for call in request.calls if call.tool == CREATE_CHART]
     assert create.request["dataset_id"] == dataset_id
-    assert create.request["config"]["y"] == [{"sql_expression": CARRIED_SHOWN, "label": "Active premium"}]
+    assert create.request["config"]["y"] == [{"sql_expression": shown, "label": "Active premium"}]
     saved = [(m.get("sqlExpression"), m.get("label")) for m in chart_metrics(stored_chart(chart_id)["params"])
              if isinstance(m, dict)]
-    assert saved == [(CARRIED_SHOWN, "Active premium")], saved
+    assert saved == [(shown, "Active premium")], saved
     [(dataset_sql,)] = metadata("SELECT sql FROM tables WHERE id = %s", (dataset_id,))
-    assert 'p."status" AS "policy_status"' in dataset_sql and f'r."status" AS "{region}_status"' in dataset_sql
-    assert read_through(dataset_sql, CARRIED_SHOWN) == CARRIED_DECIDED
+    if live.oracle:
+        assert 'P."STATUS" AS "POLICY_STATUS"' in dataset_sql and f'R."STATUS" AS "{region}_STATUS"' in dataset_sql
+    else:
+        assert 'p."status" AS "policy_status"' in dataset_sql and f'r."status" AS "{region}_status"' in dataset_sql
+    assert read_through(dataset_sql, shown) == decided
     assert never_called(run) == []
 
     # The chart's bars add up to the metric on policy's own dataset, each read as the builder.
@@ -1786,7 +1953,8 @@ def test_a_joined_tables_saved_metric_is_carried_onto_the_join_and_adds_up(live,
     own = builder.call("query_dataset", {"dataset_id": policy_id, "metrics": ["active_premium"], "columns": [],
                                          "filters": [], "row_limit": 10}).get("data") or []
     by_region = builder.call("query_dataset", {"dataset_id": policy_id, "metrics": ["active_premium"],
-                                               "columns": ["region"], "filters": [], "row_limit": 10}).get("data") or []
+                                               "columns": [stored_name("region")], "filters": [],
+                                               "row_limit": 10}).get("data") or []
     cents = Decimal("0.01")
     shown = sum((Decimal(str(row["Active premium"])) for row in bars), Decimal(0)).quantize(cents)
     read = [Decimal(str(row["active_premium"])).quantize(cents) for row in own]
@@ -1795,16 +1963,18 @@ def test_a_joined_tables_saved_metric_is_carried_onto_the_join_and_adds_up(live,
         return None if value is None else Decimal(str(value)).quantize(cents)
 
     # Each bar against its own region's value: a total alone would not see two bars' values exchanged.
-    per_region = {row.get("region"): in_cents(row.get("active_premium")) for row in by_region}
-    per_bar = {row.get("manager"): in_cents(row.get("Active premium")) for row in bars}
-    same = {"three bars": sorted(row.get("manager") for row in bars) == sorted(m for _, m, _ in REGION_ROWS),
+    per_region = {row.get(stored_name("region")): in_cents(row.get("active_premium")) for row in by_region}
+    per_bar = {row.get(stored_name("manager")): in_cents(row.get("Active premium")) for row in bars}
+    managers = sorted(row.get(stored_name("manager")) for row in bars)
+    same = {"three bars": managers == sorted(m for _, m, _ in REGION_ROWS),
             "adds up": read == [shown], "the source's": read == [own_total.quantize(cents)],
             "each bar its region's": per_bar == {manager: per_region.get(region) for region, manager, _ in REGION_ROWS}}
     assert all(same.values()), same
     assert run.final["checks"] == {str(chart_id): "checked"}, (run.final["checks"], run.last_step.get("message"))
     [check] = [request for request in run.requests if request.build.get("ran") == "check"]
     assert [call.request for call in check.calls if call.tool == ROW_RULES] == [{"dataset_ids": [dataset_id]}]
-    assert any('AS "virtual_table"' in call.sql for call in check.calls if call.tool == "execute_sql")
+    checked = [call.sql for call in check.calls if call.tool == "execute_sql"]
+    assert any(READ_AS_SUPERSET_READS[live.backend] in sql for sql in checked), checked
     assert_no_model_call(run)
     observe("carried metric", dataset_id=dataset_id, chart_id=chart_id, same=same, check=run.final["checks"],
             message=run.last_step.get("message"))
@@ -1930,10 +2100,12 @@ def test_a_saved_metric_on_a_join_that_repeats_its_rows_is_refused_before_anythi
     dashboard. No model client is made or called."""
     assert_guard_on(served)
     facts = key_facts(served.runtime.snapshot)
-    keyed = (facts.get(("Policy Lines", "policy_id")), facts.get(("policy", "id")))
+    keyed = (facts.get(("Policy Lines", stored_name("policy_id"))),
+             facts.get((stored_name("policy"), stored_name("id"))))
     assert keyed == (False, True), keyed
     [(joined, policies)] = ground_truth(live, 'SELECT (SELECT count(*) FROM policy JOIN "Policy Lines" ON '
-                                              '"Policy Lines".policy_id = policy.id), (SELECT count(*) FROM policy)')
+                                              '"Policy Lines".policy_id = policy.id), (SELECT count(*) FROM policy)'
+                                              + (" FROM DUAL" if live.oracle else ""))
     assert joined > policies, (joined, policies)
     refs = (SavedRef("active_premium", MeasureKind.CURRENCY, table="policy", handle="active_premium"),
             SavedRef("active_policies", MeasureKind.COUNT, table="policy", handle="active_policies"))
@@ -1945,12 +2117,14 @@ def test_a_saved_metric_on_a_join_that_repeats_its_rows_is_refused_before_anythi
     run = run_build(live, served, model, plan, "carried-refused", goal=goal)
     record("carried-refused", summary(run, served))
     [start] = run.requests
-    repeated = ("each policy row is repeated once per matching Policy Lines row (Policy Lines.policy_id is not "
+    policy, policy_id = stored_name("policy"), stored_name("policy_id")
+    repeated = (f"each {policy} row is repeated once per matching Policy Lines row (Policy Lines.{policy_id} is not "
                 "unique)")
 
     def own_grain(metric: str) -> str:
-        return (f"the saved metric {metric!r} is defined on policy's own rows, and this join repeats them: {repeated}; "
-                "join policy only to tables it meets at most once per row, or plan the chart on policy alone")
+        return (f"the saved metric {metric!r} is defined on {policy}'s own rows, and this join repeats them: "
+                f"{repeated}; join {policy} only to tables it meets at most once per row, or plan the chart on "
+                f"{policy} alone")
 
     parts = [{"part": f"measure {ref.handle!r}", "reason": own_grain(ref.name)} for ref in refs]
     assert start.status_code == 200, (start.status_code, start.body)
@@ -2203,14 +2377,16 @@ def test_two_builders_get_their_own_values_and_a_narrowed_rule_shows_on_the_next
                                                                                        policy_id):
     """B1. A measure on a dashboard analyst built and published: west and east open its measures and get different
     values, each the count of the policies their own row rule keeps (read from the source); after an admin narrows
-    west's rule (`setup_superset.py narrow west`), west's next read is the narrowed count. gamma_only is told the
-    roles and nothing else (403, NOT_A_BUILDER). No value is in the build store."""
+    west's rule (`setup_superset.py narrow west`), west's next read is the narrowed count. gamma_only is refused and
+    told nothing else: the roles on PostgreSQL (403, NOT_A_BUILDER); on Oracle, where whether the person's session is
+    the snapshot's is asked first (`Runtime.bound`) and Superset does not show gamma_only the database, Superset's
+    refusal (403, DENIED), which names no role. No value is in the build store."""
     _, plan = _policy_charts(policy_id)
     run = run_build(live, served, model, plan, "measures-per-caller", goal="policies counted")
     assert_ran_to_the_end(run)
     dashboard_id = run.final["dashboard_id"]
     _publish(live, dashboard_id)
-    counts = dict(ground_truth(live, "SELECT region, count(id) FROM policy GROUP BY 1"))
+    counts = dict(ground_truth(live, "SELECT region, count(id) FROM policy GROUP BY region"))
     narrowed_west = ground_truth(live, "SELECT count(id) FROM policy WHERE region = 'west' AND status = 'active'")[0][0]
     values = {}
     for username in ("west", "east"):
@@ -2228,6 +2404,7 @@ def test_two_builders_get_their_own_values_and_a_narrowed_rule_shows_on_the_next
     refused = _measures(live, served, "gamma_only", dashboard_id)
     assert refused.status_code == 403, refused.text[:300]
     assert set(refused.json()) == {"detail", "end_session_url"}
+    assert refused.json()["detail"] == (DENIED if live.oracle else NOT_A_BUILDER), refused.json()["detail"]
     import psycopg
 
     with psycopg.connect(served.store_dsn, autocommit=True, connect_timeout=10) as con:
@@ -2275,7 +2452,7 @@ def test_save_adds_the_metric_switches_matching_copies_and_a_non_editor_is_told_
         saved = _act(live, served, BUILDER, dashboard_id, "managers", "save", {})
         assert saved.status_code == 200, saved.text[:400]
         assert saved.json()["changed"] == [ids["managers_by_status"]] and saved.json()["left_by_hand"] == [by_hand]
-        assert saved_metrics(made).get("managers") == "COUNT(manager)", saved_metrics(made)
+        assert saved_metrics(made).get("managers") == as_listed("COUNT(manager)"), saved_metrics(made)
         [(fmt,)] = metadata("SELECT d3format FROM sql_metrics WHERE table_id = %s AND metric_name = 'managers'",
                             (made,))
         assert fmt == ",d"
@@ -2319,21 +2496,21 @@ def test_a_second_editor_edits_and_removes_and_a_chart_they_do_not_edit_is_named
     ids = _built_charts(run, plan)
     _publish(live, dashboard_id)
     set_editors(live, dashboard_id, [BUILDER, "west"])
-    body = {"label": "Counted policies", "expression": "COUNT(DISTINCT id)", "kind": "count"}
+    body = {"label": "Counted policies", "expression": as_listed("COUNT(DISTINCT id)"), "kind": "count"}
     edit = _act(live, served, "west", dashboard_id, "counted_policies", "edit", body)
     assert edit.status_code == 200, edit.text[:400]
     assert edit.json()["changed"] == [] and sorted(e["chart_id"] for e in edit.json()["not_editor"]) == sorted(
         ids.values())
-    assert chart_metrics(stored_chart(ids["counted_by_region"])["params"])[0]["sqlExpression"] == "COUNT(id)"
+    assert chart_metrics(stored_chart(ids["counted_by_region"])["params"])[0]["sqlExpression"] == as_listed("COUNT(id)")
     for chart_id in ids.values():
         _chart_editors(live, chart_id, [BUILDER, "west"])
     edit = _act(live, served, "west", dashboard_id, "counted_policies", "edit", body)
     assert edit.status_code == 200, edit.text[:400]
     assert sorted(edit.json()["changed"]) == sorted(ids.values()), edit.json()
     for chart_id in ids.values():
-        assert chart_metrics(stored_chart(chart_id)["params"])[0]["sqlExpression"] == "COUNT(DISTINCT id)"
+        assert chart_metrics(stored_chart(chart_id)["params"])[0]["sqlExpression"] == body["expression"]
     [listed] = _measures(live, served, "west", dashboard_id).json()["measures"]
-    assert listed["expression"] == "COUNT(DISTINCT id)"
+    assert listed["expression"] == body["expression"]
     assert {chart["check"] for chart in listed["charts"]} == {"checked"}, listed["charts"]
     _chart_editors(live, ids["counted_by_status"], [BUILDER])
     shown = [chart["chart_id"] for chart in listed["charts"]]
@@ -2383,7 +2560,9 @@ def test_a_hand_type_change_survives_show_daily_instead_of_monthly(live, served,
     stored = stored_chart(chart_id)
     assert stored["viz_type"] == "echarts_timeseries_bar" and stored["params"]["time_grain_sqla"] == "P1D"
     data = builder.call("get_chart_data", {"identifier": chart_id})
-    days = ground_truth(live, "SELECT count(DISTINCT date_trunc('day', issued)) FROM policy")[0][0]
+    days = ground_truth(live, in_its_form(live, {
+        POSTGRES: "SELECT count(DISTINCT date_trunc('day', issued)) FROM policy",
+        ORACLE: "SELECT COUNT(DISTINCT TRUNC(issued)) FROM policy"}))[0][0]
     assert len(data.get("data") or []) == days, (len(data.get("data") or []), days)
     observe("hand-type-survives", chart_id=chart_id, rows=len(data.get("data") or []))
 

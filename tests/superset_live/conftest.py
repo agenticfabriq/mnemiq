@@ -1,5 +1,5 @@
-"""Fixtures for the live contract suite: mnemiq in Superset mode against a real Superset 7.0.0rc2 and the Postgres
-database behind it, set up as `setup_superset.py` describes.
+"""Fixtures for the live contract suite: mnemiq in Superset mode against a real Superset 7.0.0rc2 and the databases
+behind it, PostgreSQL and, when configured, Oracle, set up as `setup_superset.py` describes.
 
 The suite is skipped unless these four are set, and the skip names them:
 
@@ -10,6 +10,15 @@ The suite is skipped unless these four are set, and the skip names them:
   compares against reads it as a direct deployment would.
 - `MNEMIQ_TEST_SUPERSET_KEYS_DIR`: what `setup_superset.py keys` and `setup_superset.py` wrote: the test identity
   provider's private key, key set, issuer and audience, and the service user's API key.
+
+The contract and builder suites run each test against a second database too, an Oracle one, when this is set, and skip
+that run, naming it, when it is not:
+
+- `MNEMIQ_TEST_SUPERSET_ORACLE_DSN`: the Oracle service (`host:port/service`, no credential) `setup_superset.py oracle`
+  seeded from `seed_oracle.sql` and `setup_superset.py` registered in Superset as `mnemiq_live_oracle`, its logins'
+  passwords in `oracle.json` in the keys directory. mnemiq in Superset mode never reads it: the suite reads it for the
+  ground truth as the schema's owner, and enriches the snapshot from it through the enrichment login, as an operator
+  enriches one for Superset mode on Oracle (`mnemiq enrich --for-superset`).
 
 Some tests need more, and fail naming what is missing rather than skip, so a run meant to be live never passes by
 skipping part of itself:
@@ -34,7 +43,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.superset_live.live import DATABASE_NAME, GATE, Live, enrich_and_build, record_calls, superset_settings
+from tests.superset_live.live import DATABASE_NAME, GATE, Live, database_id, enriched_store, record_calls
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -61,20 +70,8 @@ def live() -> Live:
     keys = Path(keys)
     provider = json.loads((keys / "issuer.json").read_text())
     return Live(url=url, mcp_url=mcp_url, pg_dsn=pg_dsn, keys=keys, issuer=provider["issuer"],
-                audience=provider["audience"], kid=provider["kid"], database_id=_database_id(mcp_url, keys))
-
-
-def _database_id(mcp_url: str, keys: Path) -> int:
-    """The id Superset gave the source database, asked of Superset as the service user."""
-    from mnemiq.superset.client import SupersetMcp
-    from mnemiq.superset.service import ServiceKey
-
-    client = SupersetMcp(mcp_url, ServiceKey((keys / "svc.key").read_text().strip()))
-    listed = client.call("list_databases", {"filters": [{"col": "database_name", "opr": "eq",
-                                                         "value": DATABASE_NAME}]})
-    ids = [item["id"] for item in listed.get("databases", []) if item.get("database_name") == DATABASE_NAME]
-    assert len(ids) == 1, f"Superset lists {len(ids)} databases named {DATABASE_NAME}: run setup_superset.py"
-    return ids[0]
+                audience=provider["audience"], kid=provider["kid"],
+                database_id=database_id(mcp_url, keys, DATABASE_NAME))
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -102,10 +99,10 @@ def model():
 
 @pytest.fixture(scope="module")
 def enriched(live, model, tmp_path_factory):
-    """The settings of the store every Superset-mode test answers from, enriched through Superset as the service user
-    and built, and what enriching and building it printed."""
-    settings = superset_settings(live, model, tmp_path_factory.mktemp("superset-store") / "store.duckdb")
-    return settings, enrich_and_build(settings, live.service_key_file)
+    """The settings of the store every Superset-mode test answers from, enriched for the database under test and built
+    (`enriched_store`: through Superset as the service user on PostgreSQL, directly from Oracle on Oracle), and what
+    enriching and building it printed."""
+    return enriched_store(live, model, tmp_path_factory.mktemp("superset-store") / "store.duckdb")
 
 
 @pytest.fixture
