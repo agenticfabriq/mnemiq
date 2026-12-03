@@ -85,7 +85,8 @@ def test_the_embedded_data_cannot_close_its_script(data):
     altered = copy.deepcopy(data)
     altered["settings"] = [s | {"literals": ['"</script>"']} if s["offered"] else s for s in altered["settings"]]
     page = render_guide(altered)
-    assert page.count("</script>") == 2 and _embedded(page)["settings"][0]["literals"] == ['"</script>"']
+    assert page.count("</script>") == page.count("<script") and _embedded(page)["settings"][0]["literals"] == [
+        '"</script>"']
 
 
 def test_the_script_carries_the_literals_python_wrote(data, page):
@@ -194,7 +195,8 @@ def test_a_sweeps_numbers_carry_their_conditions(tmp_path):
     page = render_guide(data)
     (row,) = re.findall(r'<tr><td>m</td><td>instant</td><td><code>"none"</code></td>.*?</tr>', page)
     cases = data["sweep"]["groups"][0]["arms"][0]["runs"][0]["cases"]
-    assert f'<td class="n">{cases}</td>' in row and "<td class=\"n\">4/0</td>" in row and ">0.0625<" in row
+    assert f'<td class="n">{cases}</td>' in row and ">0.0625<" in row
+    assert '<span class="pill pos">+4</span> <span class="pill">\u22120</span>' in row
     assert "against its start, the engine&#x27;s defaults" in page and "<th class=n>Questions</th>" in page
 
 
@@ -204,7 +206,7 @@ def test_a_run_without_a_pair_shows_no_p(tmp_path):
     sweep["groups"][0]["arms"][0]["runs"][0]["pair"] = None
     page = render_guide(guide.guide_data() | {"sweep": sweep})
     (row,) = re.findall(r"<tr><td>m</td><td>instant</td>.*?</tr>", page)
-    assert row.endswith('<td class="n">-</td><td class="n">-</td><td><span class=kept>kept</span></td></tr>')
+    assert row.endswith('<td class="n">-</td><td class="n">-</td><td><span class="pill pos">kept</span></td></tr>')
 
 
 def test_a_sweep_with_no_screen_says_so(tmp_path):
@@ -265,3 +267,34 @@ def test_a_typed_number_is_written_only_as_the_engine_reads_it(tmp_path, page):
         ticks = {place: {name: [literal]}}
         _loads(where, lambda dataset, models, t=ticks: config_text(t, DEFAULTS, ["instant"], dataset=dataset,
                                                                    models=models))
+
+
+def test_the_page_has_a_light_and_a_dark_theme_and_prints_light(page):
+    assert 'data-theme-pick="light"' in page and 'data-theme-pick="dark"' in page
+    assert ':root[data-theme="dark"]' in page and "@media (prefers-color-scheme: dark)" in page
+    (printed,) = re.findall(r"@media print \{ html:root[^{]*\{ ([^}]*) \}", page)
+    assert "--ground: #F4F5F7;" in printed   # paper is always the light theme
+    # a theme picked earlier is applied before the page draws, from the head
+    assert page.index("mnemiq-guide-theme") < page.index("<body>")
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node runs the page's script")
+@pytest.mark.parametrize("start, modes, ticks", [
+    (DEFAULTS, ["instant", "thinking"], {"profile": {"retrieval_k": ["16", "36"]},
+                                         "thinking": {"corrector": ["true", "false"]}}),
+    ("qwen2.5-coder-32b-instruct-awq", ["instant", "thinking"],
+     {"profile": {"writer_temperature": ["0.0"], "retrieval_k": ["36"]}, "instant": {"corrector": ["true"]},
+      "thinking": {"corrector": ["true"]}}),
+    (DEFAULTS, ["instant", "thinking", "deep"], {"profile": {"card_style": ['"ddl"']}, "deep": {"candidates": ["3"]}}),
+])
+def test_the_planners_arm_count_is_the_engines(tmp_path, data, page, start, modes, ticks):
+    from mnemiq.sweep.arms import screen_arms
+
+    settings = {s["name"]: s for s in data["settings"]}
+    script = _script_part(page, "armsOf") + (
+        f"console.log(JSON.stringify(armsOf({json.dumps(ticks)}, {json.dumps(start)}, {json.dumps(modes)}, "
+        f"{json.dumps(settings)})));")
+    (counted,) = _node(script)
+    _loads(tmp_path, lambda dataset, models: config_text(ticks, start, modes, dataset=dataset, models=models))
+    engine = sum(1 for arm in screen_arms(load_config(tmp_path / "sweep.toml")) if arm.changes)
+    assert counted == engine

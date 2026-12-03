@@ -91,7 +91,7 @@ function chosenModes() { return modePicks.filter(b => b.checked).map(b => b.valu
 function boxes() { return Array.from(document.querySelectorAll('input[data-literal]')); }
 function update() {
   const start = startPick.value, modes = chosenModes(), ticks = {};
-  let ticked = 0, arms = 0;
+  let ticked = 0;
   document.querySelectorAll('.row[data-place]').forEach(row => {
     const place = row.dataset.place;
     row.hidden = place !== 'profile' && !modes.includes(place);
@@ -102,15 +102,31 @@ function update() {
     chip.classList.toggle('same', same.includes(box.dataset.literal));
     if (!box.checked || (place !== 'profile' && !modes.includes(place))) continue;
     ((ticks[place] = ticks[place] || {})[box.dataset.name] = ticks[place][box.dataset.name] || []).push(box.dataset.literal);
-    ticked += 1; if (!same.includes(box.dataset.literal)) arms += 1;
+    ticked += 1;
   }
+  document.getElementById('ticked').textContent = ticked;
+  document.getElementById('arms').textContent = modes.length ? armsOf(ticks, start, modes, settings) : 0;
   const exportable = modes.length > 0;
   document.getElementById('copy').disabled = !exportable; document.getElementById('download').disabled = !exportable;
   if (!exportable) { out.textContent = ''; count.textContent = 'Pick at least one mode to sweep: a sweep runs one or more.'; return; }
   out.textContent = configText(ticks, start, modes, data.pieces);
   count.textContent = ticked === 0 ? 'Nothing ticked yet.' :
-    `${ticked} value${ticked === 1 ? '' : 's'} ticked, ${arms} of them ${arms === 1 ? 'an arm' : 'arms'} the screen will try.`;
+    'A whole-profile value is an arm in each mode swept; a value equal to the start\u2019s adds none.';
 }
+// armsOf:start
+function armsOf(ticks, start, modes, settings) {
+  // one arm per mode for a whole-profile value, one for a mode's own value, none for a value equal to the start's
+  let arms = 0;
+  for (const [place, chosen] of Object.entries(ticks)) {
+    for (const [name, literals] of Object.entries(chosen)) {
+      const same = (settings[name].equals_start[start] || {})[place] || [];
+      const fresh = literals.filter(l => !same.includes(l)).length;
+      arms += place === 'profile' ? fresh * modes.length : (modes.includes(place) ? fresh : 0);
+    }
+  }
+  return arms;
+}
+// armsOf:end
 // literalOf:start
 function literalOf(s, text) {
   const t = text.trim();
@@ -156,135 +172,187 @@ document.getElementById('download').addEventListener('click', () => {
   a.href = URL.createObjectURL(new Blob([out.textContent], {type: 'application/toml'}));
   a.download = 'sweep.toml'; a.click(); URL.revokeObjectURL(a.href);
 });
+const themeButtons = Array.from(document.querySelectorAll('[data-theme-pick]'));
+function shownTheme() {
+  return document.documentElement.dataset.theme
+    || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+}
+function markTheme() { themeButtons.forEach(b => b.setAttribute('aria-pressed', String(b.dataset.themePick === shownTheme()))); }
+themeButtons.forEach(b => b.addEventListener('click', () => {
+  document.documentElement.dataset.theme = b.dataset.themePick;
+  try { localStorage.setItem('mnemiq-guide-theme', b.dataset.themePick); } catch (e) {}
+  markTheme();
+}));
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', markTheme);
+markTheme();
 update();
 """
+# Before the page draws: a theme the reader picked earlier, so a dark reader never sees a light flash.
+_EARLY = ("try{var t=localStorage.getItem('mnemiq-guide-theme');"
+          "if(t==='light'||t==='dark')document.documentElement.dataset.theme=t}catch(e){}")
 
-_STYLE = """
-:root { --bg: #f3f5f8; --surface: #fff; --ink: #16202b; --muted: #5a6573; --faint: #8a94a1; --rule: #dce2e9;
-  --accent: #2a4d9b; --accent-ink: #1d3a7a; --accent-soft: #e9eef9; --kept: #22704a; --kept-soft: #e4f2ea;
-  --code: #edf0f4; --night: #152230; --night-ink: #dbe4ee; --night-dim: #7f93a8;
-  --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  --serif: Charter, "Bitstream Charter", "Iowan Old Style", Georgia, serif;
-  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+# The page's two themes (the sweep planner mockup's palette): light by default, dark when the system asks for it or the
+# reader picks it with the toggle, and always light on paper.
+_LIGHT = {"ground": "#F4F5F7", "surface": "#FFFFFF", "raised": "#FAFBFC", "ink": "#16181D", "prose": "#2A2F38",
+          "muted": "#5C6270", "faint": "#858B98", "line": "#DFE2E8", "line-soft": "#ECEEF2", "accent": "#2F4B99",
+          "accent-w": "#E8ECF8", "on-accent": "#FFFFFF", "pos": "#1F7A4D", "pos-w": "#E3F2EA", "neg": "#A8382F",
+          "neg-w": "#FAE9E7", "code": "#EEF0F4", "night": "#152230", "night-ink": "#DBE4EE", "tray": "#F7F9FC",
+          "tray-line": "#C9D3E0", "shadow": "0 1px 2px rgba(22,24,29,.06), 0 6px 18px rgba(22,24,29,.05)"}
+_DARK = {"ground": "#101216", "surface": "#181B21", "raised": "#1E222A", "ink": "#E8EAEE", "prose": "#C9CED6",
+         "muted": "#9AA1AE", "faint": "#757D8B", "line": "#2A2F39", "line-soft": "#232830", "accent": "#8FA6E8",
+         "accent-w": "#1E2740", "on-accent": "#101216", "pos": "#5FCB92", "pos-w": "#14281E", "neg": "#E8827A",
+         "neg-w": "#2E1A18", "code": "#232830", "night": "#0C0E12", "night-ink": "#D5DCE6", "tray": "#1B1F26",
+         "tray-line": "#343B47", "shadow": "0 1px 2px rgba(0,0,0,.4), 0 6px 18px rgba(0,0,0,.3)"}
+
+
+def _tokens(theme: Mapping[str, str]) -> str:
+    return " ".join(f"--{name}: {value};" for name, value in theme.items())
+
+
+_STYLE = f"""
+:root {{ {_tokens(_LIGHT)} color-scheme: light; }}
+:root[data-theme="dark"] {{ {_tokens(_DARK)} color-scheme: dark; }}
+@media (prefers-color-scheme: dark) {{ :root:not([data-theme="light"]) {{ {_tokens(_DARK)} color-scheme: dark; }} }}
+@media print {{ html:root:not([data-print]), html:root[data-theme] {{ {_tokens(_LIGHT)} color-scheme: light; }} }}
+""" + """
+:root { --sans: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
 * { box-sizing: border-box; }
 html { scroll-behavior: smooth; scroll-padding-top: 1rem; }
 @media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
-body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.55 var(--sans); }
+body { margin: 0; background: var(--ground); color: var(--ink); font: 15px/1.55 var(--sans); }
 a { color: var(--accent); text-decoration-thickness: 1px; text-underline-offset: 2px; }
-code { font: .86em var(--mono); background: var(--code); padding: .08em .32em; border-radius: 4px; }
+code { font: .87em var(--mono); background: var(--code); padding: .06em .3em; border-radius: 3px; }
 
-.masthead { background: var(--surface); border-bottom: 1px solid var(--rule); }
-.masthead .inner { max-width: 80rem; margin: 0 auto; padding: 2.6rem 1.5rem 2rem; }
-.masthead h1 { font: 600 2.6rem/1.05 var(--serif); margin: 0 0 .7rem; letter-spacing: -.015em; }
-.masthead .lead { font: 1.18rem/1.55 var(--serif); margin: 0 0 1.1rem; max-width: 44rem; color: #2a3542; }
-.masthead .read { color: var(--muted); font-size: .9rem; margin: 0; max-width: 50rem; }
+.masthead { background: var(--surface); border-bottom: 1px solid var(--line); }
+.masthead .inner { max-width: 80rem; margin: 0 auto; padding: 1.6rem 1.5rem 1.4rem; display: flex; gap: 2rem;
+  justify-content: space-between; align-items: flex-start; flex-wrap: wrap; }
+.masthead h1 { font: 600 1.55rem/1.2 var(--sans); margin: 0 0 .35rem; letter-spacing: -.01em; }
+.masthead .lead { margin: 0; color: var(--muted); max-width: 44rem; }
+.masthead .side { flex: none; }
+.pills { list-style: none; margin: .8rem 0 0; padding: 0; display: flex; gap: .35rem; flex-wrap: wrap; }
+.pills li { font: .76rem var(--mono); color: var(--muted); border: 1px solid var(--line); border-radius: 4px;
+  padding: .12rem .45rem; background: var(--raised); }
+.theme { display: inline-flex; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.theme button { border: 0; border-radius: 0; background: var(--surface); color: var(--muted); font-size: .8rem;
+  padding: .2rem .7rem; }
+.theme button + button { border-left: 1px solid var(--line); }
+.theme button[aria-pressed="true"] { background: var(--accent-w); color: var(--accent); font-weight: 600; }
 
-.page { display: grid; grid-template-columns: minmax(0, 1fr) 25rem; gap: 2.5rem; max-width: 80rem; margin: 0 auto;
-  padding: 2rem 1.5rem 5rem; align-items: start; }
+.page { display: grid; grid-template-columns: minmax(0, 1fr) 24rem; gap: 2rem; max-width: 80rem; margin: 0 auto;
+  padding: 1.6rem 1.5rem 5rem; align-items: start; }
 main { min-width: 0; }
 
-.toc { background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; padding: 1rem 1.25rem 1.1rem; }
-.toc p { margin: 0 0 .5rem; font-weight: 600; font-size: .92rem; }
-.toc ul { list-style: none; margin: 0; padding: 0; columns: 3 13rem; column-gap: 1.5rem; font-size: .92rem; }
-.toc li { break-inside: avoid; padding: .12rem 0; }
+.toc { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: .8rem 1.1rem .9rem; }
+.toc p { margin: 0 0 .4rem; font-weight: 600; font-size: .88rem; }
+.toc ul { list-style: none; margin: 0; padding: 0; columns: 3 12rem; column-gap: 1.5rem; font-size: .88rem; }
+.toc li { break-inside: avoid; padding: .08rem 0; }
 .toc a { color: var(--ink); text-decoration: none; }
 .toc a:hover { color: var(--accent); text-decoration: underline; }
 .toc .count { color: var(--faint); font-variant-numeric: tabular-nums; margin-left: .3rem; }
 
-section.technique, #starters, #sweep { margin-top: 3.2rem; }
+section.technique, #starters, #sweep { margin-top: 2.4rem; }
 .section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem;
-  border-bottom: 2px solid var(--ink); padding-bottom: .4rem; margin-bottom: 1rem; }
-h2 { font: 600 1.7rem/1.2 var(--serif); margin: 0; letter-spacing: -.01em; }
-.section-head .count { color: var(--muted); font-size: .88rem; white-space: nowrap; }
-.prose { font: 1.04rem/1.7 var(--serif); max-width: 44rem; color: #24303c; }
-.prose p { margin: 0 0 .85rem; }
-.prose code { font-size: .82em; }
+  border-bottom: 1px solid var(--line); padding-bottom: .35rem; margin-bottom: .75rem; }
+h2 { font: 600 1.2rem/1.3 var(--sans); margin: 0; }
+.section-head .count { color: var(--faint); font-size: .8rem; white-space: nowrap; }
+.prose { line-height: 1.65; max-width: 46rem; color: var(--prose); }
+.prose p { margin: 0 0 .7rem; }
 
-.setting { background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; padding: 1.1rem 1.3rem 1.15rem;
-  margin: 1rem 0; }
-.setting:target { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
-.setting-head { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }
-h3 { margin: 0; font-size: 1.08rem; }
-h3 code { background: none; padding: 0; font-size: 1.04rem; font-weight: 650; color: var(--ink); }
-.tag { font-size: .74rem; color: var(--muted); border: 1px solid var(--rule); border-radius: 999px; padding: .05rem .55rem;
-  white-space: nowrap; }
-.tag.measured { color: var(--kept); border-color: #b9dcc7; background: var(--kept-soft); }
-.what { margin: .35rem 0 .8rem; max-width: 46rem; }
-.modes { display: flex; flex-wrap: wrap; gap: 0; margin: 0 0 .55rem; border: 1px solid var(--rule); border-radius: 8px;
-  width: fit-content; max-width: 100%; overflow: hidden; }
-.modes .cell { padding: .35rem .85rem .4rem; border-right: 1px solid var(--rule); min-width: 6.5rem; }
+.setting { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: .85rem 1.1rem .9rem;
+  margin: .65rem 0; }
+.setting:target { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-w); }
+.setting-head { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; }
+h3 { margin: 0; font-size: 1rem; }
+h3 code { background: none; padding: 0; font-size: .98rem; font-weight: 600; color: var(--ink); }
+.tag { font-size: .72rem; color: var(--muted); border: 1px solid var(--line); border-radius: 3px; padding: .02rem .4rem;
+  white-space: nowrap; background: var(--raised); }
+.tag.alone { color: var(--pos); border-color: transparent; background: var(--pos-w); font-weight: 600; }
+.what { margin: .25rem 0 .6rem; max-width: 46rem; }
+.modes { display: flex; flex-wrap: wrap; margin: 0 0 .45rem; border: 1px solid var(--line); border-radius: 6px;
+  width: fit-content; max-width: 100%; overflow: hidden; background: var(--raised); }
+.modes .cell { padding: .28rem .75rem .32rem; border-right: 1px solid var(--line); min-width: 6rem; }
 .modes .cell:last-child { border-right: 0; }
-.modes .label { display: block; font-size: .74rem; color: var(--muted); }
-.modes .value { font-size: .92rem; }
+.modes .label { display: block; font-size: .7rem; color: var(--faint); }
+.modes .value { font-size: .88rem; }
 .modes .value code { background: none; padding: 0; }
-.takes { margin: 0; font-size: .9rem; color: var(--muted); }
+.takes { margin: 0; font-size: .85rem; color: var(--muted); }
 .takes strong { color: var(--ink); font-weight: 500; }
 
-.try { margin: .85rem 0 0; padding: .7rem .85rem .75rem; background: #f7f9fc; border: 1px dashed #c9d3e0;
-  border-radius: 8px; font-size: .92rem; }
-.try .lab { display: block; color: var(--muted); font-size: .84rem; margin-bottom: .35rem; }
-.row { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin: .3rem 0; }
-.row .place { min-width: 4.6rem; color: var(--muted); font-size: .86rem; }
-.chip { display: inline-flex; align-items: center; gap: .4rem; border: 1px solid #cbd3dd; border-radius: 999px;
-  padding: .14rem .7rem .14rem .5rem; background: var(--surface); cursor: pointer; transition: background .12s, border-color .12s; }
+.try { margin: .7rem 0 0; padding: .55rem .75rem .6rem; background: var(--tray); border: 1px dashed var(--tray-line);
+  border-radius: 6px; font-size: .88rem; }
+.try .lab { display: block; color: var(--muted); font-size: .8rem; margin-bottom: .3rem; }
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem; margin: .25rem 0; }
+.row .place { min-width: 4.4rem; color: var(--muted); font-size: .82rem; }
+.chip { display: inline-flex; align-items: center; gap: .35rem; border: 1px solid var(--line); border-radius: 4px;
+  padding: .1rem .55rem .1rem .4rem; background: var(--surface); cursor: pointer; font-size: .82rem;
+  transition: background .12s, border-color .12s; }
 .chip:hover { border-color: var(--accent); }
 .chip input { accent-color: var(--accent); margin: 0; }
 .chip code { background: none; padding: 0; }
-.chip:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-ink); }
-.chip .no-arm { display: none; color: var(--muted); font-size: .78rem; }
+.chip:has(input:checked) { border-color: var(--accent); background: var(--accent-w); color: var(--accent); font-weight: 500; }
+.chip .no-arm { display: none; color: var(--muted); font-size: .74rem; font-weight: 400; }
 .chip.same { border-style: dashed; }
 .chip.same .no-arm { display: inline; }
 form.add { display: inline-flex; gap: .3rem; align-items: center; margin-left: .2rem; }
-form.add input { width: 6.5rem; font: inherit; font-size: .9rem; padding: .18rem .5rem; border: 1px solid #cbd3dd;
-  border-radius: 6px; background: var(--surface); }
-form.add .why { color: #a32b22; font-size: .84rem; }
-button { font: inherit; font-size: .9rem; border-radius: 6px; padding: .25rem .8rem; cursor: pointer;
+form.add input { width: 6rem; font: inherit; font-size: .84rem; padding: .12rem .45rem; border: 1px solid var(--line);
+  border-radius: 4px; background: var(--surface); color: var(--ink); }
+form.add .why { color: var(--neg); font-size: .8rem; }
+button { font: inherit; font-size: .85rem; border-radius: 5px; padding: .22rem .75rem; cursor: pointer;
   border: 1px solid var(--accent); color: var(--accent); background: var(--surface); }
-button:hover { background: var(--accent-soft); }
-button.primary { background: var(--accent); color: #fff; }
-button.primary:hover { background: var(--accent-ink); }
+button:hover { background: var(--accent-w); }
+button.primary { background: var(--accent); color: var(--on-accent); font-weight: 600; }
+button.primary:hover { filter: brightness(1.08); background: var(--accent); }
 button:disabled { opacity: .45; cursor: not-allowed; }
 
-.measured { margin: .8rem 0 0; color: var(--muted); font-size: .9rem; padding-left: .7rem; border-left: 3px solid var(--rule); }
-.measured.has { color: var(--ink); border-left-color: var(--kept); overflow-x: auto; }
-.measured p { margin: 0 0 .4rem; }
-table { border-collapse: collapse; font-size: .86rem; margin: .4rem 0 .6rem; }
-th, td { text-align: left; padding: .3rem .75rem .3rem 0; border-bottom: 1px solid var(--rule); vertical-align: bottom; }
-th { font-weight: 600; color: var(--muted); font-size: .8rem; }
+.measured { margin: .7rem 0 0; color: var(--muted); font-size: .85rem; padding-left: .65rem; border-left: 3px solid var(--line); }
+.measured.has { color: var(--ink); border-left-color: var(--pos); overflow-x: auto; }
+.measured p { margin: 0 0 .35rem; }
+table { border-collapse: collapse; font-size: .84rem; margin: .35rem 0 .55rem; }
+th, td { text-align: left; padding: .26rem .7rem .26rem 0; border-bottom: 1px solid var(--line-soft); vertical-align: bottom; }
+th { font-weight: 600; color: var(--muted); font-size: .76rem; border-bottom-color: var(--line); }
 th[colspan] { color: var(--ink); border-bottom: 2px solid var(--accent); }
 td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
-.kept { color: var(--kept); font-weight: 600; }
+.pill { display: inline-block; font: 600 .78rem var(--mono); padding: .02rem .4rem; border-radius: 3px; background: var(--raised);
+  color: var(--muted); font-variant-numeric: tabular-nums; }
+.pill.pos { background: var(--pos-w); color: var(--pos); }
+.pill.neg { background: var(--neg-w); color: var(--neg); }
 
-.starter, .sweep { background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; padding: 1.1rem 1.3rem;
-  margin: 1rem 0; overflow-x: auto; }
-dl.facts { display: grid; grid-template-columns: max-content 1fr; gap: .25rem 1.2rem; margin: .6rem 0 .8rem; font-size: .92rem; }
+.starter, .sweep { background: var(--surface); border: 1px solid var(--line); border-radius: 8px; padding: .9rem 1.1rem;
+  margin: .65rem 0; overflow-x: auto; }
+dl.facts { display: grid; grid-template-columns: max-content 1fr; gap: .2rem 1.1rem; margin: .5rem 0 .7rem; font-size: .88rem; }
 dl.facts dt { color: var(--muted); }
 dl.facts dd { margin: 0; }
-.caveat { color: var(--muted); font-size: .88rem; }
+.caveat { color: var(--muted); font-size: .84rem; }
 
 .planner { position: sticky; top: 1rem; max-height: calc(100vh - 2rem); overflow: auto; background: var(--surface);
-  border: 1px solid var(--rule); border-radius: 12px; padding: 1.15rem 1.2rem 1.2rem; }
-.planner h2 { font-size: 1.35rem; }
-.planner .intro { font-size: .9rem; color: var(--muted); margin: .3rem 0 .9rem; }
-.planner .field { display: block; font-size: .84rem; color: var(--muted); margin: .7rem 0 .3rem; }
-.planner select { font: inherit; font-size: .92rem; width: 100%; padding: .35rem .5rem; border: 1px solid #cbd3dd;
-  border-radius: 6px; background: var(--surface); color: var(--ink); }
+  border: 1px solid var(--line); border-radius: 8px; box-shadow: var(--shadow); padding: 1rem 1.1rem 1.1rem; }
+.planner h2 { font-size: 1.1rem; }
+.planner .intro { font-size: .85rem; color: var(--muted); margin: .25rem 0 .8rem; }
+.planner .field { display: block; font-size: .8rem; color: var(--muted); margin: .6rem 0 .25rem; }
+.planner select { font: inherit; font-size: .88rem; width: 100%; padding: .3rem .45rem; border: 1px solid var(--line);
+  border-radius: 5px; background: var(--surface); color: var(--ink); }
 .planner fieldset { border: 0; padding: 0; margin: 0; }
-.planner legend { font-size: .84rem; color: var(--muted); padding: 0; margin: .8rem 0 .35rem; }
-.planner .modes-pick { display: flex; gap: .4rem; flex-wrap: wrap; }
-#count { margin: .9rem 0 .5rem; font-weight: 600; font-size: .92rem; }
-.planner pre { font: .76rem/1.5 var(--mono); background: var(--night); color: var(--night-ink); padding: .8rem .9rem;
-  border-radius: 8px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 46vh;
-  margin: 0; }
-.planner .actions { display: flex; gap: .5rem; margin: .7rem 0 .2rem; }
-.planner .next { font-size: .86rem; color: var(--muted); }
-.planner .notes { font-size: .82rem; color: var(--muted); border-top: 1px solid var(--rule); margin-top: .9rem; padding-top: .3rem; }
-.planner .notes p { margin: .5rem 0; }
+.planner legend { font-size: .8rem; color: var(--muted); padding: 0; margin: .7rem 0 .3rem; }
+.planner .modes-pick { display: flex; gap: .35rem; flex-wrap: wrap; }
+.stats { display: grid; grid-template-columns: 1fr 1fr; gap: .1rem 1rem; margin: .9rem 0 .2rem; padding: .7rem .1rem 0;
+  border-top: 1px solid var(--line); }
+.stats .label { font-size: .8rem; color: var(--muted); }
+.stats .big { font: 600 1.5rem/1.2 var(--mono); font-variant-numeric: tabular-nums; }
+#count { margin: .2rem 0 .6rem; font-size: .8rem; color: var(--muted); }
+.planner pre { font: .74rem/1.5 var(--mono); background: var(--night); color: var(--night-ink); padding: .75rem .85rem;
+  border-radius: 6px; border: 1px solid var(--line); overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere;
+  max-height: 44vh; margin: 0; }
+.planner .actions { display: flex; gap: .5rem; margin: .65rem 0 .2rem; }
+.planner .actions .primary { flex: 1; }
+.planner .next { font-size: .8rem; color: var(--muted); }
+.planner .notes { font-size: .78rem; color: var(--muted); border-top: 1px solid var(--line); margin-top: .8rem; padding-top: .2rem; }
+.planner .notes p { margin: .45rem 0; }
 
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 @media (max-width: 1040px) { .page { grid-template-columns: minmax(0, 1fr); } .planner { position: static; max-height: none; } }
-@media print { .planner, .toc, .try, form.add { display: none !important; } .page { display: block; }
-  body, .masthead { background: #fff; } .setting, .starter, .sweep { break-inside: avoid; } }
+@media print { .planner, .toc, .try, form.add, .theme { display: none !important; } .page { display: block; }
+  .setting, .starter, .sweep { break-inside: avoid; box-shadow: none; } }
 """
 
 
@@ -335,6 +403,13 @@ def _id(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
 
 
+def _pair_pills(pair: Mapping) -> str:
+    """The pair as the report counts it: right only with this value (+), right only with the start (-)."""
+    only, other = pair["only"], pair["other"]
+    return (f'<span class="pill{" pos" if only else ""}">+{_e(only)}</span> '
+            f'<span class="pill{" neg" if other else ""}">\u2212{_e(other)}</span>')
+
+
 def _counts_cells(counts: Mapping, made_up: bool) -> str:
     cells = [counts["right"], counts["wrong"], counts["declined"]] + ([counts["made_up"]] if made_up else [])
     return "".join(f'<td class="n">{_e(cell)}</td>' for cell in cells)
@@ -354,9 +429,10 @@ def _measured(setting: Mapping, data: Mapping) -> str:
                     f"<tr><td>{_e(group['model'])}</td><td>{_e(group['mode'])}</td><td>{_inline(arm['shown'])}"
                     f"</td><td class=\"n\">{_e(run['run'])}</td><td class=\"n\">{_e(run['cases'])}</td>"
                     f"{_counts_cells(run, True)}<td class=\"n\">{_e(start['right']) if start else '-'}</td>"
-                    f"<td class=\"n\">{_e(f'{pair['only']}/{pair['other']}') if pair else '-'}</td>"
+                    f"<td class=\"n\">{_pair_pills(pair) if pair else '-'}</td>"
                     f"<td class=\"n\">{_e(pair['p']) if pair else '-'}</td>"
-                    f"<td>{'<span class=kept>kept</span>' if arm['kept'] else 'dropped'}</td></tr>")
+                    f"<td>{'<span class=\"pill pos\">kept</span>' if arm['kept'] else '<span class=pill>dropped</span>'}"
+                    "</td></tr>")
     notes = []
     for starter in data["starters"]:
         for place, changed in starter["changes"].items():
@@ -414,7 +490,7 @@ def _setting(setting: Mapping, data: Mapping) -> str:
     if setting["technique"] == NO_TECHNIQUE:
         tags = ['<span class="tag">not swept</span>']
     if _measured_alone(setting, data):
-        tags.append('<span class="tag measured">measured on its own</span>')
+        tags.append('<span class="tag alone">measured on its own</span>')
     return (f'<div class="setting" id="s-{_e(setting["name"])}"><div class="setting-head">'
             f'<h3><code>{_e(setting["name"])}</code></h3>{"".join(tags)}</div>'
             f'<p class="what">{_inline(setting["what"])}</p>'
@@ -502,6 +578,8 @@ def _planner(data: Mapping) -> str:
             "worth trying beside each setting, and this writes the sweep config that measures them on your own "
             'questions.</p><label class="field" for="start">Start from</label><select id="start">'
             f'{starts}</select><fieldset><legend>Modes to sweep</legend><div class="modes-pick">{modes}</div></fieldset>'
+            '<div class="stats"><span class="label">Values ticked</span><span class="label">Arms the screen will '
+            'try</span><span class="big" id="ticked">0</span><span class="big" id="arms">0</span></div>'
             f'<p id="count">Nothing ticked yet.</p><pre id="config">{_e(config_text({}, DEFAULTS, ["instant"]))}</pre>'
             '<div class="actions"><button id="download" class="primary" type="button">Download sweep.toml</button>'
             '<button id="copy" type="button">Copy</button></div><p class="next">Then fill in <code>[dataset]</code> and '
@@ -545,18 +623,21 @@ def render_guide(data: Mapping) -> str:
         f'<li><a href="#{_e(anchor)}">{_e(title)}</a>'
         + (f'<span class="count">{count}</span>' if count else "") + "</li>" for anchor, title, count in index)
         + "</ul></nav>")
-    read = ["the settings reference"]
-    read += [f"starter evidence for <code>{_e(s['name'])}</code>" for s in data["starters"]] or ["no starter evidence"]
+    read = [f"engine {data['engine']}", f"generated {data['generated']}"]
+    read += [f"starter {s['name']}" for s in data["starters"]] or ["no starter evidence"]
     if data.get("sweep"):
-        read.append(f"the sweep <code>{_e(data['sweep']['name'])}</code>")
+        read.append(f"sweep {data['sweep']['name']}")
+    pills = "".join(f"<li>{_e(item)}</li>" for item in read)
     return (
         "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">"
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
-        f"<title>mnemiq settings guide</title><style>{_STYLE}</style></head><body>"
-        '<header class="masthead"><div class="inner"><h1>mnemiq settings guide</h1><p class="lead">What each setting '
-        "does, what has been measured and under which conditions, and a sweep that measures the rest on your own "
-        f'questions.</p><p class="read">Engine {_e(data["engine"])}, generated {_e(data["generated"])}. Read: '
-        f'{", ".join(read)}.</p></div></header><div class="page"><main>' + toc + _sweep(data) + "".join(sections)
+        f"<title>mnemiq settings guide</title><script>{_EARLY}</script><style>{_STYLE}</style></head><body>"
+        '<header class="masthead"><div class="inner"><div><h1>mnemiq settings guide</h1><p class="lead">What each '
+        "setting does, what has been measured and under which conditions, and a sweep that measures the rest on your "
+        f'own questions.</p><ul class="pills" aria-label="What this page read">{pills}</ul></div><div class="side">'
+        '<div class="theme" role="group" aria-label="Theme"><button type="button" data-theme-pick="light" '
+        'aria-pressed="false">Light</button><button type="button" data-theme-pick="dark" aria-pressed="false">Dark'
+        '</button></div></div></div></header><div class="page"><main>' + toc + _sweep(data) + "".join(sections)
         + _starters(data) + "</main>" + _planner(data)
         + f'</div><script type="application/json" id="guide-data">{_embedded(data)}</script>'
         f"<script>{_SCRIPT}</script></body></html>\n")
