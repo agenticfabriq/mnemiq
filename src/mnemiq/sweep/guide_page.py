@@ -20,20 +20,27 @@ from mnemiq.settings_reference import NO_TECHNIQUE
 DEFAULTS = "defaults"
 
 # The planner's fixed parts. The page writes [dataset] and [models] as placeholders for the reader to fill in.
-HEADER = ("# A sweep written by the mnemiq sweep guide. Fill in [dataset] and [models], then run\n"
+HEADER = ("# Written by the mnemiq sweep guide.\n"
+          "# Fill in [dataset] and [models], then run\n"
           "#   mnemiq sweep plan --config sweep.toml\n"
-          "# which prices the sweep and lists any arm the engine refuses before anything runs.")
+          "# which prices the sweep and lists any arm\n"
+          "# the engine refuses before anything runs.")
 SWEEP_BLOCK = '[sweep]\nname = "first-sweep"\nout = "sweeps/first-sweep"'
 DATASET_PLACEHOLDER = ("[dataset]\n"
-                       'questions = "questions.json"    # your questions, one JSON list, each with its gold SQL\n'
-                       'env = ".env"                    # the env file of the deployment to sweep\n'
+                       "# Questions with gold SQL, one JSON list.\n"
+                       'questions = "questions.json"\n'
+                       "# The env file of the deployment to sweep.\n"
+                       'env = ".env"\n'
                        "split_seed = 7\n\n"
                        "[dataset.identity]\n"
-                       'roles = ["analyst"]             # the roles the sweep asks as')
+                       "# The roles the sweep asks as.\n"
+                       'roles = ["analyst"]')
 MODELS_PLACEHOLDER = ("[models.m]\n"
                       'llm_model = "your-model-id"\n'
                       'llm_base_url = "http://localhost:8000/v1"\n'
-                      'api_key_env = "MODEL_API_KEY"   # the name of the variable that holds the key, never the key')
+                      "# The name of the variable holding the key,\n"
+                      "# never the key itself.\n"
+                      'api_key_env = "MODEL_API_KEY"')
 STRATEGY_NOTE = ("It uses the default strategy: a screen tries each ticked value alone against the start, then a grid "
                  "combines the values the screen kept. To compare one profile with the engine's defaults instead, with "
                  'no search, start from it and set strategy = "check" under [search].')
@@ -137,7 +144,13 @@ document.querySelectorAll('form.add').forEach(form => form.addEventListener('sub
 }));
 boxes().forEach(b => b.addEventListener('change', update));
 startPick.addEventListener('change', update); modePicks.forEach(b => b.addEventListener('change', update));
-document.getElementById('copy').addEventListener('click', () => navigator.clipboard && navigator.clipboard.writeText(out.textContent));
+document.getElementById('copy').addEventListener('click', e => {
+  const button = e.currentTarget;
+  if (!navigator.clipboard) return;
+  navigator.clipboard.writeText(out.textContent).then(() => {
+    button.textContent = 'Copied'; setTimeout(() => { button.textContent = 'Copy'; }, 1500);
+  }, () => {});
+});
 document.getElementById('download').addEventListener('click', () => {
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([out.textContent], {type: 'application/toml'}));
@@ -147,68 +160,131 @@ update();
 """
 
 _STYLE = """
-:root { --paper: #fbfcfc; --ink: #18212b; --muted: #59636e; --rule: #d8dde2; --accent: #23479a;
-  --wash: #e9eef8; --kept: #276c45; --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+:root { --bg: #f3f5f8; --surface: #fff; --ink: #16202b; --muted: #5a6573; --faint: #8a94a1; --rule: #dce2e9;
+  --accent: #2a4d9b; --accent-ink: #1d3a7a; --accent-soft: #e9eef9; --kept: #22704a; --kept-soft: #e4f2ea;
+  --code: #edf0f4; --night: #152230; --night-ink: #dbe4ee; --night-dim: #7f93a8;
+  --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   --serif: Charter, "Bitstream Charter", "Iowan Old Style", Georgia, serif;
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
 * { box-sizing: border-box; }
-body { margin: 0; background: var(--paper); color: var(--ink); font: 16px/1.5 var(--sans); }
-.page { display: grid; grid-template-columns: minmax(0, 46rem) minmax(20rem, 26rem); gap: 3rem; max-width: 78rem;
-  margin: 0 auto; padding: 2.5rem 1.5rem 4rem; }
-header.top { grid-column: 1 / -1; max-width: 46rem; }
-h1 { font: 600 2.4rem/1.1 var(--serif); margin: 0 0 .6rem; letter-spacing: -.01em; }
-h2 { font: 600 1.55rem/1.2 var(--serif); margin: 3rem 0 .75rem; }
-h3 { font: 600 1.05rem/1.3 var(--sans); margin: 0; }
-.lead { font: 1.15rem/1.55 var(--serif); margin: 0 0 1rem; max-width: 40rem; }
-.read { color: var(--muted); font-size: .92rem; margin: 0; }
-.prose { font: 1.02rem/1.65 var(--serif); max-width: 42rem; }
-.prose p { margin: 0 0 .8rem; }
-code { font: .88em var(--mono); background: #eef1f4; padding: .05em .3em; border-radius: 3px; }
-section.technique { border-top: 2px solid var(--ink); margin-top: 3rem; }
-section.technique > h2 { margin-top: .6rem; }
-.setting { padding: 1.1rem 0 1.2rem; border-bottom: 1px solid var(--rule); }
-.setting h3 code { font-size: 1rem; background: none; padding: 0; }
-.what { margin: .3rem 0 .6rem; max-width: 42rem; }
-dl.facts { display: grid; grid-template-columns: max-content 1fr; gap: .2rem 1rem; margin: 0 0 .6rem; font-size: .92rem; }
-dl.facts dt { color: var(--muted); }
-dl.facts dd { margin: 0; }
-.try { margin: .4rem 0; font-size: .92rem; }
-.try .lab { color: var(--muted); margin-right: .4rem; }
-.row { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin: .25rem 0; }
-.row .place { min-width: 4.5rem; color: var(--muted); }
-.chip { display: inline-flex; align-items: center; gap: .35rem; border: 1px solid var(--rule); border-radius: 999px;
-  padding: .1rem .6rem .1rem .45rem; background: #fff; cursor: pointer; }
-.chip:has(input:checked) { border-color: var(--accent); background: var(--wash); }
-.chip .no-arm { display: none; color: var(--muted); font-size: .82rem; }
-.chip.same .no-arm { display: inline; }
+html { scroll-behavior: smooth; scroll-padding-top: 1rem; }
+@media (prefers-reduced-motion: reduce) { html { scroll-behavior: auto; } }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 16px/1.55 var(--sans); }
+a { color: var(--accent); text-decoration-thickness: 1px; text-underline-offset: 2px; }
+code { font: .86em var(--mono); background: var(--code); padding: .08em .32em; border-radius: 4px; }
+
+.masthead { background: var(--surface); border-bottom: 1px solid var(--rule); }
+.masthead .inner { max-width: 80rem; margin: 0 auto; padding: 2.6rem 1.5rem 2rem; }
+.masthead h1 { font: 600 2.6rem/1.05 var(--serif); margin: 0 0 .7rem; letter-spacing: -.015em; }
+.masthead .lead { font: 1.18rem/1.55 var(--serif); margin: 0 0 1.1rem; max-width: 44rem; color: #2a3542; }
+.masthead .read { color: var(--muted); font-size: .9rem; margin: 0; max-width: 50rem; }
+
+.page { display: grid; grid-template-columns: minmax(0, 1fr) 25rem; gap: 2.5rem; max-width: 80rem; margin: 0 auto;
+  padding: 2rem 1.5rem 5rem; align-items: start; }
+main { min-width: 0; }
+
+.toc { background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; padding: 1rem 1.25rem 1.1rem; }
+.toc p { margin: 0 0 .5rem; font-weight: 600; font-size: .92rem; }
+.toc ul { list-style: none; margin: 0; padding: 0; columns: 3 13rem; column-gap: 1.5rem; font-size: .92rem; }
+.toc li { break-inside: avoid; padding: .12rem 0; }
+.toc a { color: var(--ink); text-decoration: none; }
+.toc a:hover { color: var(--accent); text-decoration: underline; }
+.toc .count { color: var(--faint); font-variant-numeric: tabular-nums; margin-left: .3rem; }
+
+section.technique, #starters, #sweep { margin-top: 3.2rem; }
+.section-head { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem;
+  border-bottom: 2px solid var(--ink); padding-bottom: .4rem; margin-bottom: 1rem; }
+h2 { font: 600 1.7rem/1.2 var(--serif); margin: 0; letter-spacing: -.01em; }
+.section-head .count { color: var(--muted); font-size: .88rem; white-space: nowrap; }
+.prose { font: 1.04rem/1.7 var(--serif); max-width: 44rem; color: #24303c; }
+.prose p { margin: 0 0 .85rem; }
+.prose code { font-size: .82em; }
+
+.setting { background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; padding: 1.1rem 1.3rem 1.15rem;
+  margin: 1rem 0; }
+.setting:target { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+.setting-head { display: flex; align-items: center; gap: .6rem; flex-wrap: wrap; }
+h3 { margin: 0; font-size: 1.08rem; }
+h3 code { background: none; padding: 0; font-size: 1.04rem; font-weight: 650; color: var(--ink); }
+.tag { font-size: .74rem; color: var(--muted); border: 1px solid var(--rule); border-radius: 999px; padding: .05rem .55rem;
+  white-space: nowrap; }
+.tag.measured { color: var(--kept); border-color: #b9dcc7; background: var(--kept-soft); }
+.what { margin: .35rem 0 .8rem; max-width: 46rem; }
+.modes { display: flex; flex-wrap: wrap; gap: 0; margin: 0 0 .55rem; border: 1px solid var(--rule); border-radius: 8px;
+  width: fit-content; max-width: 100%; overflow: hidden; }
+.modes .cell { padding: .35rem .85rem .4rem; border-right: 1px solid var(--rule); min-width: 6.5rem; }
+.modes .cell:last-child { border-right: 0; }
+.modes .label { display: block; font-size: .74rem; color: var(--muted); }
+.modes .value { font-size: .92rem; }
+.modes .value code { background: none; padding: 0; }
+.takes { margin: 0; font-size: .9rem; color: var(--muted); }
+.takes strong { color: var(--ink); font-weight: 500; }
+
+.try { margin: .85rem 0 0; padding: .7rem .85rem .75rem; background: #f7f9fc; border: 1px dashed #c9d3e0;
+  border-radius: 8px; font-size: .92rem; }
+.try .lab { display: block; color: var(--muted); font-size: .84rem; margin-bottom: .35rem; }
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin: .3rem 0; }
+.row .place { min-width: 4.6rem; color: var(--muted); font-size: .86rem; }
+.chip { display: inline-flex; align-items: center; gap: .4rem; border: 1px solid #cbd3dd; border-radius: 999px;
+  padding: .14rem .7rem .14rem .5rem; background: var(--surface); cursor: pointer; transition: background .12s, border-color .12s; }
+.chip:hover { border-color: var(--accent); }
+.chip input { accent-color: var(--accent); margin: 0; }
 .chip code { background: none; padding: 0; }
-form.add { display: inline-flex; gap: .3rem; align-items: center; }
-form.add input { width: 6rem; font: inherit; padding: .1rem .4rem; border: 1px solid var(--rule); border-radius: 4px; }
-form.add button, .planner button { font: inherit; border: 1px solid var(--accent); color: var(--accent); background: #fff;
-  border-radius: 4px; padding: .1rem .6rem; cursor: pointer; }
-form.add .why { color: #9a2b23; font-size: .85rem; }
-.measured { margin: .5rem 0 0; color: var(--muted); font-size: .92rem; }
-.measured.has { color: var(--ink); overflow-x: auto; }
-table { border-collapse: collapse; font-size: .9rem; margin: .4rem 0 .8rem; }
-th, td { text-align: left; padding: .25rem .7rem .25rem 0; border-bottom: 1px solid var(--rule); vertical-align: top; }
-th { font-weight: 600; }
+.chip:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-ink); }
+.chip .no-arm { display: none; color: var(--muted); font-size: .78rem; }
+.chip.same { border-style: dashed; }
+.chip.same .no-arm { display: inline; }
+form.add { display: inline-flex; gap: .3rem; align-items: center; margin-left: .2rem; }
+form.add input { width: 6.5rem; font: inherit; font-size: .9rem; padding: .18rem .5rem; border: 1px solid #cbd3dd;
+  border-radius: 6px; background: var(--surface); }
+form.add .why { color: #a32b22; font-size: .84rem; }
+button { font: inherit; font-size: .9rem; border-radius: 6px; padding: .25rem .8rem; cursor: pointer;
+  border: 1px solid var(--accent); color: var(--accent); background: var(--surface); }
+button:hover { background: var(--accent-soft); }
+button.primary { background: var(--accent); color: #fff; }
+button.primary:hover { background: var(--accent-ink); }
+button:disabled { opacity: .45; cursor: not-allowed; }
+
+.measured { margin: .8rem 0 0; color: var(--muted); font-size: .9rem; padding-left: .7rem; border-left: 3px solid var(--rule); }
+.measured.has { color: var(--ink); border-left-color: var(--kept); overflow-x: auto; }
+.measured p { margin: 0 0 .4rem; }
+table { border-collapse: collapse; font-size: .86rem; margin: .4rem 0 .6rem; }
+th, td { text-align: left; padding: .3rem .75rem .3rem 0; border-bottom: 1px solid var(--rule); vertical-align: bottom; }
+th { font-weight: 600; color: var(--muted); font-size: .8rem; }
+th[colspan] { color: var(--ink); border-bottom: 2px solid var(--accent); }
 td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
 .kept { color: var(--kept); font-weight: 600; }
-.starter, .sweep { border-left: 3px solid var(--rule); padding-left: 1rem; margin: 1rem 0 1.5rem; }
-.caveat { color: var(--muted); font-size: .9rem; }
-.planner { position: sticky; top: 1rem; align-self: start; max-height: calc(100vh - 2rem); overflow: auto;
-  background: #fff; border: 1px solid var(--rule); border-top: 4px solid var(--accent); padding: 1rem 1.1rem; }
-.planner h2 { margin: 0 0 .4rem; font-size: 1.3rem; }
-.planner p { font-size: .9rem; margin: .4rem 0; }
-.planner label, .planner fieldset { font-size: .92rem; }
-.planner fieldset { border: 0; padding: 0; margin: .5rem 0; }
-.planner pre { font: .8rem/1.45 var(--mono); background: #f3f5f7; padding: .7rem; overflow: auto; white-space: pre-wrap;
-  overflow-wrap: anywhere;
-  border-radius: 4px; max-height: 50vh; }
-.planner .note { color: var(--muted); }
+
+.starter, .sweep { background: var(--surface); border: 1px solid var(--rule); border-radius: 10px; padding: 1.1rem 1.3rem;
+  margin: 1rem 0; overflow-x: auto; }
+dl.facts { display: grid; grid-template-columns: max-content 1fr; gap: .25rem 1.2rem; margin: .6rem 0 .8rem; font-size: .92rem; }
+dl.facts dt { color: var(--muted); }
+dl.facts dd { margin: 0; }
+.caveat { color: var(--muted); font-size: .88rem; }
+
+.planner { position: sticky; top: 1rem; max-height: calc(100vh - 2rem); overflow: auto; background: var(--surface);
+  border: 1px solid var(--rule); border-radius: 12px; padding: 1.15rem 1.2rem 1.2rem; }
+.planner h2 { font-size: 1.35rem; }
+.planner .intro { font-size: .9rem; color: var(--muted); margin: .3rem 0 .9rem; }
+.planner .field { display: block; font-size: .84rem; color: var(--muted); margin: .7rem 0 .3rem; }
+.planner select { font: inherit; font-size: .92rem; width: 100%; padding: .35rem .5rem; border: 1px solid #cbd3dd;
+  border-radius: 6px; background: var(--surface); color: var(--ink); }
+.planner fieldset { border: 0; padding: 0; margin: 0; }
+.planner legend { font-size: .84rem; color: var(--muted); padding: 0; margin: .8rem 0 .35rem; }
+.planner .modes-pick { display: flex; gap: .4rem; flex-wrap: wrap; }
+#count { margin: .9rem 0 .5rem; font-weight: 600; font-size: .92rem; }
+.planner pre { font: .76rem/1.5 var(--mono); background: var(--night); color: var(--night-ink); padding: .8rem .9rem;
+  border-radius: 8px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 46vh;
+  margin: 0; }
+.planner .actions { display: flex; gap: .5rem; margin: .7rem 0 .2rem; }
+.planner .next { font-size: .86rem; color: var(--muted); }
+.planner .notes { font-size: .82rem; color: var(--muted); border-top: 1px solid var(--rule); margin-top: .9rem; padding-top: .3rem; }
+.planner .notes p { margin: .5rem 0; }
+
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-@media (max-width: 960px) { .page { grid-template-columns: minmax(0, 1fr); } .planner { position: static; max-height: none; } }
-@media print { .planner, .try, form.add { display: none !important; } .page { display: block; } body { background: #fff; } }
+@media (max-width: 1040px) { .page { grid-template-columns: minmax(0, 1fr); } .planner { position: static; max-height: none; } }
+@media print { .planner, .toc, .try, form.add { display: none !important; } .page { display: block; }
+  body, .masthead { background: #fff; } .setting, .starter, .sweep { break-inside: avoid; } }
 """
 
 
@@ -249,6 +325,10 @@ def _takes(setting: Mapping) -> str:
         limits = [f"{words[key]} {bounds[key]:g}" for key in ("ge", "gt", "le", "lt") if key in bounds]
         return noun + (" " + " and ".join(limits) if limits else "")
     return "text"
+
+
+def _settings_count(settings: Sequence) -> str:
+    return f"{len(settings)} setting{'' if len(settings) == 1 else 's'}"
 
 
 def _id(text: str) -> str:
@@ -319,24 +399,34 @@ def _tries(setting: Mapping, modes: Sequence[str]) -> str:
             + "".join(rows) + "</div>")
 
 
+def _measured_alone(setting: Mapping, data: Mapping) -> bool:
+    sweep = data.get("sweep") or {}
+    return any(arm["setting"] == setting["name"] for group in sweep.get("groups", []) for arm in group["arms"])
+
+
 def _setting(setting: Mapping, data: Mapping) -> str:
     defaults = setting["defaults"]
-    if list(defaults) == ["profile"]:
-        default = f"<dt>Default</dt><dd>{_inline(defaults['profile'])}</dd>"
-    else:
-        default = "".join(f"<dt>{_e('Profile' if place == 'profile' else place.capitalize())}</dt><dd>{_inline(value)}"
-                          "</dd>" for place, value in defaults.items())
-    return (f'<div class="setting" id="s-{_e(setting["name"])}"><h3><code>{_e(setting["name"])}</code></h3>'
+    cells = "".join(
+        f'<div class="cell"><span class="label">'
+        f'{_e("Default" if list(defaults) == ["profile"] else "Profile" if place == "profile" else place.capitalize())}'
+        f'</span><span class="value">{_inline(value)}</span></div>' for place, value in defaults.items())
+    tags = [f'<span class="tag">{"per mode" if setting["scope"] == "mode" else "whole profile"}</span>']
+    if setting["technique"] == NO_TECHNIQUE:
+        tags = ['<span class="tag">not swept</span>']
+    if _measured_alone(setting, data):
+        tags.append('<span class="tag measured">measured on its own</span>')
+    return (f'<div class="setting" id="s-{_e(setting["name"])}"><div class="setting-head">'
+            f'<h3><code>{_e(setting["name"])}</code></h3>{"".join(tags)}</div>'
             f'<p class="what">{_inline(setting["what"])}</p>'
-            f'<dl class="facts">{default}<dt>Takes</dt><dd>{_e(_takes(setting))}</dd></dl>'
+            f'<div class="modes">{cells}</div><p class="takes">Takes <strong>{_e(_takes(setting))}</strong></p>'
             f"{_tries(setting, data['modes'])}{_measured(setting, data)}</div>")
 
 
 def _starters(data: Mapping) -> str:
     if not data["starters"]:
-        return ('<section id="starters"><h2>Starters</h2><p class="caveat">This engine ships no starter evidence, so '
-                "this page holds no measured result of one.</p></section>")
-    parts = ['<section id="starters"><h2>Starters</h2><p class="prose">A starter is a profile the engine ships for '
+        return ('<section id="starters"><div class="section-head"><h2>Starters</h2></div><p class="caveat">This '
+                "engine ships no starter evidence, so this page holds no measured result of one.</p></section>")
+    parts = ['<section id="starters"><div class="section-head"><h2>Starters</h2></div><p class="prose">A starter is a profile the engine ships for '
              "one model build, with the evidence it was made from. Where its evidence holds check results, they are its "
              "settings together against the engine's defaults, not any one setting's effect.</p>"]
     for starter in data["starters"]:
@@ -395,7 +485,8 @@ def _sweep(data: Mapping) -> str:
     else:
         how = (f"<p>This sweep's strategy, {_e(sweep['strategy'])}, runs no screen, so no setting is measured on its "
                "own here; <code>mnemiq sweep report</code> shows what it measured.</p>")
-    return (f'<section id="sweep"><h2>The sweep <code>{_e(sweep["name"])}</code></h2><div class="sweep">'
+    return (f'<section id="sweep"><div class="section-head"><h2>The sweep <code>{_e(sweep["name"])}</code></h2></div>'
+            '<div class="sweep">'
             f'<dl class="facts"><dt>Questions</dt><dd>{_e(sweep["dataset"] or "not named")}</dd>'
             f"<dt>Models</dt><dd>{models}</dd><dt>Starts</dt><dd>{starts}</dd>"
             f"<dt>Runs</dt><dd>{_e(sweep['repeats'])} per arm</dd>"
@@ -405,18 +496,18 @@ def _sweep(data: Mapping) -> str:
 def _planner(data: Mapping) -> str:
     starts = "".join(f'<option value="{_e(s)}">{_e("the engine’s defaults" if s == DEFAULTS else s)}</option>'
                      for s in data["starts"])
-    modes = "".join(f'<label><input type="checkbox" name="mode" value="{_e(m)}"{" checked" if m == "instant" else ""}>'
-                    f" {_e(m)}</label> " for m in data["modes"])
-    return (f'<aside class="planner" aria-label="Your sweep"><h2>Your sweep</h2><p>Tick the values worth trying '
-            "beside each setting, and this writes the sweep config that measures them on your own questions.</p>"
-            f'<label>Start from <select id="start">{starts}</select></label><fieldset><legend>Modes to sweep'
-            f'</legend>{modes}</fieldset><p id="count">Nothing ticked yet.</p><p class="note">{_e(STRATEGY_NOTE)}</p>'
-            f'<p class="note">{_e(REFUSED_NOTE)}</p>'
-            f'<pre id="config">{_e(config_text({}, DEFAULTS, ["instant"]))}</pre>'
-            '<p><button id="copy" type="button">Copy</button> <button id="download" type="button">Download sweep.toml'
-            "</button></p><p>Then fill in <code>[dataset]</code> and <code>[models]</code> and run "
-            "<code>mnemiq sweep plan --config sweep.toml</code> for its hours and cost, <code>mnemiq sweep run</code>, "
-            "<code>mnemiq sweep report</code> and <code>mnemiq sweep propose</code>.</p></aside>")
+    modes = "".join(f'<label class="chip"><input type="checkbox" name="mode" value="{_e(m)}"'
+                    f'{" checked" if m == "instant" else ""}><span>{_e(m)}</span></label>' for m in data["modes"])
+    return (f'<aside class="planner" aria-label="Your sweep"><h2>Your sweep</h2><p class="intro">Tick the values '
+            "worth trying beside each setting, and this writes the sweep config that measures them on your own "
+            'questions.</p><label class="field" for="start">Start from</label><select id="start">'
+            f'{starts}</select><fieldset><legend>Modes to sweep</legend><div class="modes-pick">{modes}</div></fieldset>'
+            f'<p id="count">Nothing ticked yet.</p><pre id="config">{_e(config_text({}, DEFAULTS, ["instant"]))}</pre>'
+            '<div class="actions"><button id="download" class="primary" type="button">Download sweep.toml</button>'
+            '<button id="copy" type="button">Copy</button></div><p class="next">Then fill in <code>[dataset]</code> and '
+            "<code>[models]</code> and run <code>mnemiq sweep plan --config sweep.toml</code> for its hours and cost, "
+            "then <code>mnemiq sweep run</code>, <code>report</code> and <code>propose</code>.</p>"
+            f'<div class="notes"><p>{_e(STRATEGY_NOTE)}</p><p>{_e(REFUSED_NOTE)}</p></div></aside>')
 
 
 def _embedded(data: Mapping) -> str:
@@ -435,15 +526,25 @@ def render_guide(data: Mapping) -> str:
         by_technique.setdefault(setting["technique"], []).append(setting)
     sections = []
     for name, prose in data["techniques"].items():
-        sections.append(f'<section class="technique" id="t-{_id(name)}"><h2>{_e(name)}</h2>'
+        found = by_technique.get(name, [])
+        sections.append(f'<section class="technique" id="t-{_id(name)}"><div class="section-head"><h2>{_e(name)}</h2>'
+                        f'<span class="count">{_settings_count(found)}</span></div>'
                         f'<div class="prose">{_prose(prose)}</div>'
-                        + "".join(_setting(s, data) for s in by_technique.get(name, [])) + "</section>")
+                        + "".join(_setting(s, data) for s in found) + "</section>")
     plain = by_technique.get(NO_TECHNIQUE, [])
     if plain:
-        sections.append('<section class="technique" id="t-plain"><h2>Plain parameters</h2><div class="prose"><p>'
+        sections.append('<section class="technique" id="t-plain"><div class="section-head"><h2>Plain parameters</h2>'
+                        f'<span class="count">{_settings_count(plain)}</span></div><div class="prose"><p>'
                         "Settings no technique describes: where the model is served, its window, and the engine's "
                         "own checks on it. Explained here, not offered to sweep.</p></div>"
                         + "".join(_setting(s, data) for s in plain) + "</section>")
+    index = [(f"t-{_id(name)}", name, len(by_technique.get(name, []))) for name in data["techniques"]]
+    index += [("t-plain", "Plain parameters", len(plain))] if plain else []
+    index += [("starters", "Starters", None)] + ([("sweep", "The sweep", None)] if data.get("sweep") else [])
+    toc = ('<nav class="toc" aria-label="On this page"><p>On this page</p><ul>' + "".join(
+        f'<li><a href="#{_e(anchor)}">{_e(title)}</a>'
+        + (f'<span class="count">{count}</span>' if count else "") + "</li>" for anchor, title, count in index)
+        + "</ul></nav>")
     read = ["the settings reference"]
     read += [f"starter evidence for <code>{_e(s['name'])}</code>" for s in data["starters"]] or ["no starter evidence"]
     if data.get("sweep"):
@@ -451,10 +552,11 @@ def render_guide(data: Mapping) -> str:
     return (
         "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">"
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
-        f"<title>mnemiq settings guide</title><style>{_STYLE}</style></head><body><div class=\"page\">"
-        '<header class="top"><h1>mnemiq settings guide</h1><p class="lead">What each setting does, what has been '
-        "measured and under which conditions, and a sweep that measures the rest on your own questions.</p>"
-        f'<p class="read">Engine {_e(data["engine"])}, generated {_e(data["generated"])}. Read: {", ".join(read)}.'
-        "</p></header><main>" + _sweep(data) + "".join(sections) + _starters(data) + "</main>" + _planner(data)
+        f"<title>mnemiq settings guide</title><style>{_STYLE}</style></head><body>"
+        '<header class="masthead"><div class="inner"><h1>mnemiq settings guide</h1><p class="lead">What each setting '
+        "does, what has been measured and under which conditions, and a sweep that measures the rest on your own "
+        f'questions.</p><p class="read">Engine {_e(data["engine"])}, generated {_e(data["generated"])}. Read: '
+        f'{", ".join(read)}.</p></div></header><div class="page"><main>' + toc + _sweep(data) + "".join(sections)
+        + _starters(data) + "</main>" + _planner(data)
         + f'</div><script type="application/json" id="guide-data">{_embedded(data)}</script>'
         f"<script>{_SCRIPT}</script></body></html>\n")
