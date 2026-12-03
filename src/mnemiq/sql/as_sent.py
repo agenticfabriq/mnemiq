@@ -20,6 +20,7 @@ import sqlglot
 from sqlglot import exp
 
 from mnemiq.sql.identifiers import engine_name, resolve_identifier
+from mnemiq.sql.marks import parse_one
 from mnemiq.sql.qualify import names_one_object, object_key
 from mnemiq.sql.reading import rendered_for
 from mnemiq.sql.rls import _FILTERED_KEYS, _FILTERED_ROWS, _PLACEHOLDER, _ROW_KEYS
@@ -167,7 +168,7 @@ def outside_the_rewrite(text: str, engine: str | None, policy, narrowed,
     if not names:
         return None
     try:
-        tree = sqlglot.parse_one(text, read=engine)
+        tree = parse_one(text, read=engine)
     except sqlglot.errors.SqlglotError:
         return not_read_back(engine)
     written = _write_target(tree)

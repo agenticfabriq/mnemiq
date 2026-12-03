@@ -17,20 +17,21 @@ from mnemiq.eval.harness import Outcome, run_case
 from mnemiq.execute.render import render_result
 from mnemiq.generate.generator import FakeGenerator
 from mnemiq.semantic.retrieval import ContextPacket, RetrievedCard
-from mnemiq.sql.guard import MAX_ROWS, check_shape
+from mnemiq.sql.guard import MAX_ROWS, ROW_CAP, check_shape
+from mnemiq.sql.marks import marked
 
 _GRANTS = GrantSet(frozenset({"claim"}))
 _IDENTITY = IdentityContext(tenant_id="t1", principal_id="u1", roles=["analyst"])
 
 
 def test_the_guard_marks_the_limit_it_imposed():
-    assert check_shape("SELECT n FROM claim").meta.get("row_cap") == MAX_ROWS
-    assert check_shape("SELECT n FROM claim LIMIT 5000").meta.get("row_cap") == MAX_ROWS, "clamped"
+    assert marked(check_shape("SELECT n FROM claim"), ROW_CAP) == MAX_ROWS
+    assert marked(check_shape("SELECT n FROM claim LIMIT 5000"), ROW_CAP) == MAX_ROWS, "clamped"
 
 
 def test_a_limit_the_query_set_itself_is_not_a_cut():
-    assert check_shape("SELECT n FROM claim LIMIT 10").meta.get("row_cap") is None
-    assert check_shape(f"SELECT n FROM claim LIMIT {MAX_ROWS}").meta.get("row_cap") is None
+    assert marked(check_shape("SELECT n FROM claim LIMIT 10"), ROW_CAP) is None
+    assert marked(check_shape(f"SELECT n FROM claim LIMIT {MAX_ROWS}"), ROW_CAP) is None
 
 
 def test_the_render_says_the_result_stopped_at_the_limit():

@@ -34,6 +34,7 @@ from sqlglot import exp
 from sqlglot.tokens import TokenType
 
 from mnemiq.sql.identifiers import engine_name, resolve_identifier
+from mnemiq.sql.marks import parse_one
 from mnemiq.sql.qualify import object_key
 from mnemiq.sql.reading import UNIT_CALLS, arrow_read_as_a_lambda, as_duckdb_reads, names_a_value, var_is_a_keyword
 from mnemiq.sql.scope import _chain_items, base_tables, write_from_items
@@ -107,7 +108,7 @@ def check_rendered(text: str, engine: str | None, columns) -> Refusal | None:
     if "->" not in text and "lambda" not in text.lower():
         return None
     try:
-        tree = as_duckdb_reads(sqlglot.parse_one(text, read=engine))
+        tree = as_duckdb_reads(parse_one(text, read=engine))
     except sqlglot.errors.SqlglotError:
         return Refusal(code=RefusalCode.UNMODELLED_CALL,
                        message=(f"The statement as rendered for {engine_name(engine)} cannot be read back to check "

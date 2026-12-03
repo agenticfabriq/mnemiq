@@ -575,7 +575,7 @@ def test_a_table_node_alone_is_refused(monkeypatch):
 
     tree = exp.select(exp.Mul(this=exp.Sum(this=exp.column("amount")), expression=exp.to_table("policy")))
     assert len(list(tree.find_all(exp.Select))) == 1 and not tree.find(exp.Subquery, exp.Exists, exp.Alias)
-    monkeypatch.setattr(module.sqlglot, "parse_one", lambda *args, **kwargs: tree)
+    monkeypatch.setattr(module, "parse_one", lambda *args, **kwargs: tree)
     assert _carry("SUM(amount)") == OTHER_ROWS
 
 

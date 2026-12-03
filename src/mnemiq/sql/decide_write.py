@@ -26,6 +26,7 @@ from mnemiq.sql.cls import check_cls
 from mnemiq.sql.guard import (a_table_clause_not_literal, bound_by_position, lacked_by_the_engine,
                                live_columns_for_bare_words, misgrouped_set_chain, niladic_names, unnamed_read)
 from mnemiq.sql.lambdas import check_lambdas, check_rendered, check_words
+from mnemiq.sql.marks import RefusedText, parse, refusal_for
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.prove import prove_governed
 from mnemiq.sql.qualify import expand_tables, object_key
@@ -251,7 +252,9 @@ def check_write_shape(sql: str, dialect: str = "duckdb", executes_as: str | None
     position, `#2`, as on the read side (M197; `columns` is the grant's map, as `check_shape`
     takes it). `reread`, where given, is applied to the parse before any check, as `check_shape` applies it."""
     try:
-        statements = [as_duckdb_reads(s) for s in sqlglot.parse(sql, read=dialect) if s is not None]  # one tree for the guards and the render: `reading`
+        statements = [as_duckdb_reads(s) for s in parse(sql, read=dialect) if s is not None]  # one tree for the guards and the render: `reading`
+    except RefusedText as refused:
+        return refusal_for(refused)  # a directive (`marks.DIRECTIVES`), or a value beyond a node's places
     except Exception:
         return Refusal(code=RefusalCode.PARSE_ERROR, message="That is not valid SQL.")
     if len(statements) != 1:

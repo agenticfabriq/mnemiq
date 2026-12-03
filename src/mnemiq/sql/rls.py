@@ -15,6 +15,7 @@ from sqlglot.tokens import TokenType
 from mnemiq.sql.authz_guard import OCCURRENCE, POLICYS, oracle_bound
 from mnemiq.sql.deadline import paused
 from mnemiq.sql.identifiers import reference_name, resolve_exactly
+from mnemiq.sql.marks import carry, is_marked, mark, marked, parse_one, placed, token_places, unmark
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.qualify import expand_tables, names_one_object, object_key
 from mnemiq.sql.reading import as_duckdb_reads, dotted_map_keys, is_lambda_parameter, map_struct
@@ -39,7 +40,7 @@ _SUBJECT = "__mnemiq_filtered__"
 _FENCED = frozenset({"oracle"})
 
 # A row filter runs as its operator wrote it (M222). Its parse is what the validators read; the
-# text rides on the parse's root under this key, through the rewrite, to the deciders, which print
+# text rides on the parse's root, marked under this key, through the rewrite, to the deciders, which print
 # it in the parse's place (`with_filters_held`, `as_written`). Printed from the parse, a filter
 # loses what sqlglot's tree has no slot for: `list_reverse_sort([id, NULL], 'NULLS FIRST')` reads
 # as ARRAY_REVERSE_SORT, which has no null order, so a filter keeping no row on DuckDB kept the row
@@ -55,7 +56,7 @@ def _parsed(filt: str, dialect: str, wrapped: bool = False) -> exp.Expression:
     if dotted_map_keys(filt, dialect):
         raise ValueError("a MAP literal keyed by a dotted name, which the parser reads as its last part alone")
     text = f"SELECT 1 FROM {_SUBJECT} WHERE {filt}" if wrapped else filt
-    return as_duckdb_reads(sqlglot.parse_one(text, read=dialect))
+    return as_duckdb_reads(parse_one(text, read=dialect))
 
 
 def _validate_filter(
@@ -139,7 +140,7 @@ def _validate_filter(
                 return None
         elif column.name not in schema.get(owner, set()):
             return None
-    expr.meta[_AS_WRITTEN] = _without_a_closing_semicolon(filt, dialect)
+    mark(expr, _AS_WRITTEN, _without_a_closing_semicolon(filt, dialect))
     return expr
 
 
@@ -186,7 +187,8 @@ def _unaccounted_names(filt: str, dialect: str) -> list[str]:
                 and not (i + 1 < len(tokens) and tokens[i + 1].token_type is TokenType.L_PAREN)]
 
     tokens = sqlglot.tokenize(filt, read=dialect)
-    held = {node.meta["start"] for node in tree.find_all(exp.Identifier) if "start" in node.meta}
+    places = token_places(filt, dialect)
+    held = {place[0] for node in tree.find_all(exp.Identifier) if (place := placed(node, places)) is not None}
     fresh = _fresh_name(filt)
 
     def printed(expression: exp.Expression, word: str) -> int:
@@ -232,7 +234,7 @@ def _where(text: str, dialect: str) -> exp.Expression:
     """`text` parsed as the WHERE it stands in, where a name cannot follow a predicate as its
     alias: alone, `id mnemiq_name_probe` is `id` aliased, so ISNULL's place took a name and
     `id ISNULL` refused its table's reads and writes (Codex's sixteenth review of #193)."""
-    return sqlglot.parse_one(f"SELECT 1 FROM {_SUBJECT} WHERE {text}", read=dialect)
+    return parse_one(f"SELECT 1 FROM {_SUBJECT} WHERE {text}", read=dialect)
 
 
 def _a_field_of(probe: exp.Expression, fresh: str) -> bool:
@@ -409,11 +411,11 @@ def with_filters_held(tree: exp.Expression, registry: dict[str, str] | None = No
     each call, so no statement can spell one in advance. A federation's `registry` expands the
     text's tables as `expand_tables` expands the tree's (`_expanded`), in the filter's `dialect`."""
     tree = tree.copy()
-    held = [node for node in tree.walk() if _AS_WRITTEN in node.meta]
+    held = [node for node in tree.walk() if is_marked(node, _AS_WRITTEN)]
     texts: dict[str, str] = {}
     for node in held:
         name = f"mnemiq_row_filter_{secrets.token_hex(8)}"
-        texts[name] = _expanded(node.meta[_AS_WRITTEN], registry or {}, dialect)
+        texts[name] = _expanded(marked(node, _AS_WRITTEN), registry or {}, dialect)
         node.replace(exp.column(name))
     return tree, texts
 
@@ -429,11 +431,12 @@ def _expanded(text: str, registry: dict[str, str], dialect: str) -> str:
         db = table.args.get("db")
         if table.text("db") not in registry or table.args.get("catalog"):
             continue
-        if "start" not in db.meta:
+        place = placed(db, token_places(text, dialect))
+        if place is None:
             raise ValueError("a federated filter's catalog has no place in its text")
         segment = exp.to_identifier(db.name).sql(dialect=dialect) + "." + exp.to_identifier(
             registry[db.name]).sql(dialect=dialect)
-        spans.append((db.meta["start"], db.meta["end"] + 1, segment))
+        spans.append((place[0], place[1] + 1, segment))
     if not spans:
         return text
     out = text
@@ -457,7 +460,7 @@ def as_written(sql: str, texts: dict[str, str], dialect: str) -> str:
         return sql
     if sorted(_PLACEHOLDER.findall(sql)) != sorted(texts):
         raise ValueError("a row filter did not print exactly once")
-    standing = [c.name for c in sqlglot.parse_one(sql, read=dialect).find_all(exp.Column)
+    standing = [c.name for c in parse_one(sql, read=dialect).find_all(exp.Column)
                 if c.name in texts and not c.table and _a_where_conjunct(c)]
     if sorted(standing) != sorted(texts):
         raise ValueError("a row filter printed where it is not a condition of a WHERE")
@@ -1095,7 +1098,7 @@ def _pure_type(value: exp.Expression, type_of) -> str | None:
                 lam = lam.find_ancestor(exp.Lambda)  # declared inside the copy: DuckDB binds it
             if lam is None:
                 try:
-                    node.replace(sqlglot.parse_one(_stand_in(free[node.name]), read="duckdb"))
+                    node.replace(parse_one(_stand_in(free[node.name]), read="duckdb"))
                 except Exception:  # noqa: BLE001 -- a type the reader cannot stand in for: unknown
                     return None
     if _is_typed_call(value):
@@ -3089,10 +3092,9 @@ def apply_row_and_mask(
             _as_written_on_oracle(derived, table_node)
             # The derived table is the occurrence of the table it replaces, and the table it reads none of the
             # statement's (`authz_guard.mark_decided`).
-            derived.meta[POLICYS] = name
-            if OCCURRENCE in table_node.meta:
-                derived.meta[OCCURRENCE] = table_node.meta[OCCURRENCE]
-            derived.this.args["from_"].this.meta.pop(OCCURRENCE, None)
+            mark(derived, POLICYS, name)
+            carry(table_node, derived, OCCURRENCE)
+            unmark(derived.this.args["from_"].this, OCCURRENCE)
         table_node.replace(derived)
         _record(narrowed, Narrowing(object=name, rows=needs_filter, columns=needs_mask))
     return ast, narrowed

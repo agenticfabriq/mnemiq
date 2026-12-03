@@ -13,10 +13,10 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
-import sqlglot
 from sqlglot import exp
 from sqlglot.errors import SqlglotError
 
+from mnemiq.sql.marks import parse_one
 from mnemiq.superset.adapter import JINJA_DELIMITERS
 from mnemiq.superset.charts import Filter, not_null_condition
 from mnemiq.superset.display_format import metric_label
@@ -277,7 +277,7 @@ def _one_sum_or_count(expression) -> bool:
     if any(marker in expression for marker in JINJA_DELIMITERS):
         return False
     try:
-        node = sqlglot.parse_one(expression, read=superset_dialect())
+        node = parse_one(expression, read=superset_dialect())
     except (SqlglotError, ValueError):
         return False
     if isinstance(node, exp.Sum):
