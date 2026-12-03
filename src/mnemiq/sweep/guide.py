@@ -20,12 +20,14 @@ from pathlib import Path
 import mnemiq
 from mnemiq.agent.modes import MODES
 from mnemiq.config import ModeSettings, Settings
-from mnemiq.profiles import flattened_entry, starter_names, starter_path
+from mnemiq.profiles import PROFILE_SETTINGS, flattened_entry, starter_names, starter_path
 from mnemiq.settings_reference import (
     NO_TECHNIQUE, reference_text, rows, section, shown, techniques, worth_trying,
 )
 from mnemiq.sweep.config import SweepConfig, start_profile, start_starter, sweep_record
 from mnemiq.sweep.report import kept_values, printed_p, report, report_repeats
+from mnemiq.sweep.run import engine_build
+from mnemiq.sweep.screen_evidence import read_screen_evidence, screen_builds
 from mnemiq.sweep.starters import Counts, read_evidence
 
 # The start a sweep with no [start] runs from.
@@ -244,6 +246,64 @@ def sweep_results(cfg: SweepConfig, dataset: str | None) -> dict:
     }
 
 
+def _today_literal(cell: str) -> str:
+    """A default as the reference's table writes it (`` `24` ``, `unset`), as a TOML literal or `unset`."""
+    return cell.strip("`")
+
+
+def screen_evidence_results(folder: Path | None = None) -> list[dict]:
+    """Each build's published screen (`<build>.screen.json` in the starters folder, or in `folder`), in the shape
+    `screen_results` gives a sweep's screen: per mode, the start's runs and each arm that changes one setting this engine
+    defines and is valid in every run, each run with its pair and the p as the report prints it, with the start's value
+    of the arm's setting then (`then`) and the values the engine refused there. Arms for a setting this engine no longer
+    defines are counted (`lost`), never shown as another setting's. The conditions say whether the screen ran on this
+    engine, by source hash."""
+    known = set(PROFILE_SETTINGS) | set(ModeSettings.model_fields)
+    running = engine_build()["source_sha"]
+    found = []
+    for build in screen_builds(folder):
+        evidence = read_screen_evidence(build, folder)
+        groups, lost = [], 0
+        for mode, measured in evidence.measured.items():
+            arms = []
+            for arm in measured.arms:
+                if arm.setting not in known:
+                    lost += 1
+                    continue
+                if not arm.valid:
+                    continue
+                pairs = {pair.run: pair.model_dump() for pair in arm.pairs}
+                value = _value(arm.value)
+                arms.append({
+                    "setting": arm.setting, "value": value, "shown": shown(value),
+                    "label": f"{arm.setting}={arm.value}", "kept": arm.kept,
+                    "then": measured.start_values.get(arm.setting),
+                    "runs": [{"run": run.run, **{key: getattr(run, key) for key in _COUNTED},
+                              "pair": None if run.run not in pairs else {
+                                  "only": pairs[run.run]["only"], "other": pairs[run.run]["other"],
+                                  "p": printed_p(pairs[run.run], one_sided=True)}}
+                             for run in arm.runs],
+                })
+            groups.append({
+                "model": evidence.build, "mode": mode,
+                "start": {"valid": all(run.valid for run in measured.start),
+                          "runs": [{"run": run.run, **{key: getattr(run, key) for key in _COUNTED}, "pair": None}
+                                   for run in measured.start]},
+                "arms": arms,
+                "refused": [{"setting": each.setting, "value": each.value} for each in measured.refused
+                            if each.setting in known],
+            })
+        found.append({
+            "build": evidence.build,
+            "conditions": {"dataset": evidence.dataset.name, "tuning": evidence.tuning.cases,
+                           "repeats": evidence.rule.repeats, "engine": evidence.engine_build.version,
+                           "same_engine": evidence.engine_build.source_sha == running,
+                           "model": evidence.model_build.model, "published": evidence.published},
+            "unmeasured": dict(evidence.unmeasured_modes), "groups": groups, "lost": lost,
+        })
+    return found
+
+
 def guide_data(cfg: SweepConfig | None = None, dataset: str | None = None, folder: Path | None = None) -> dict:
     """Everything the page shows: the engine's version, the reference's techniques and settings, the starts a sweep
     can begin from, the shipped starters' results, and a sweep's when one is given."""
@@ -256,4 +316,5 @@ def guide_data(cfg: SweepConfig | None = None, dataset: str | None = None, folde
         "starts": [DEFAULTS, *names],
         "starters": starter_results(folder),
         "sweep": sweep_results(cfg, dataset) if cfg is not None else None,
+        "screens": screen_evidence_results(folder),
     }

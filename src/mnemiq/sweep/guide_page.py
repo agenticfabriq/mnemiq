@@ -308,6 +308,7 @@ button:disabled { opacity: .45; cursor: not-allowed; }
 .measured { margin: .7rem 0 0; color: var(--muted); font-size: .85rem; padding-left: .65rem; border-left: 3px solid var(--line); }
 .measured.has { color: var(--ink); border-left-color: var(--pos); overflow-x: auto; }
 .measured p { margin: 0 0 .35rem; }
+.measured td:first-child { white-space: nowrap; }
 table { border-collapse: collapse; font-size: .84rem; margin: .35rem 0 .55rem; }
 th, td { text-align: left; padding: .26rem .7rem .26rem 0; border-bottom: 1px solid var(--line-soft); vertical-align: bottom; }
 th { font-weight: 600; color: var(--muted); font-size: .76rem; border-bottom-color: var(--line); }
@@ -415,10 +416,10 @@ def _counts_cells(counts: Mapping, made_up: bool) -> str:
     return "".join(f'<td class="n">{_e(cell)}</td>' for cell in cells)
 
 
-def _measured(setting: Mapping, data: Mapping) -> str:
+def _rows(setting: Mapping, groups: Sequence[Mapping]) -> list[str]:
+    """Each run of each arm in `groups` that changed `setting` alone, as a row of the measured table."""
     rows = []
-    sweep = data.get("sweep")
-    for group in (sweep or {}).get("groups", []):
+    for group in groups:
         start_runs = {run["run"]: run for run in (group["start"] or {}).get("runs", [])}
         for arm in group["arms"]:
             if arm["setting"] != setting["name"]:
@@ -433,6 +434,55 @@ def _measured(setting: Mapping, data: Mapping) -> str:
                     f"<td class=\"n\">{_e(pair['p']) if pair else '-'}</td>"
                     f"<td>{'<span class=\"pill pos\">kept</span>' if arm['kept'] else '<span class=pill>dropped</span>'}"
                     "</td></tr>")
+    return rows
+
+
+_HEAD = ("<tr><th>Model</th><th>Mode</th><th>Value</th><th class=n>Run</th><th class=n>Questions</th>"
+         "<th class=n>Right</th><th class=n>Wrong</th><th class=n>Declined</th><th class=n>Made up</th>"
+         "<th class=n>Start right</th><th class=n>Only/other</th><th class=n>p (one-sided)</th><th>Screen</th></tr>")
+_ONLY_OTHER = "Only/other counts the questions this value got right where the start did not, and the reverse."
+
+
+def _today(setting: Mapping, place: str) -> str | None:
+    """The setting's default in `place` today, as the reference writes it, less its backticks."""
+    cell = setting["defaults"].get(place) or setting["defaults"].get("profile")
+    return None if cell is None else cell.strip("`")
+
+
+def _screen_notes(setting: Mapping, screen: Mapping) -> list[str]:
+    """What a published screen says of `setting` beside its rows: a default that has changed since it was measured
+    against, and the values the engine refused."""
+    notes = []
+    for group in screen["groups"]:
+        place = "profile" if setting["scope"] == "profile" else group["mode"]
+        now = _today(setting, place)
+        then = next((arm["then"] for arm in group["arms"] if arm["setting"] == setting["name"]), None)
+        if then is not None and now is not None and then != now:
+            notes.append(f"In {_e(group['mode'])}, measured against <code>{_e(then)}</code>; the default is now "
+                         f"<code>{_e(now)}</code>.")
+        notes += [f"For {_e(screen['build'])}, the engine refuses <code>{_e(refused['value'])}</code> in "
+                  f"{_e(group['mode'])}." for refused in group["refused"] if refused["setting"] == setting["name"]]
+    return notes
+
+
+def _measured(setting: Mapping, data: Mapping) -> str:
+    blocks = []
+    sweep = data.get("sweep")
+    if sweep and (rows := _rows(setting, sweep.get("groups", []))):
+        starts = "; ".join(f"{_e(model)} against its start, {_e(start)}" for model, start in sweep["starts"].items())
+        blocks.append(f'<p>Measured on its own in the sweep <code>{_e(sweep["name"])}</code>'
+                      f'{"" if sweep["dataset"] is None else " on " + _e(sweep["dataset"])}: {starts}. {_ONLY_OTHER}'
+                      f"</p><table>{_HEAD}{''.join(rows)}</table>")
+    for screen in data.get("screens") or []:
+        rows, said = _rows(setting, screen["groups"]), _screen_notes(setting, screen)
+        if rows:
+            c = screen["conditions"]
+            engine = "this engine" if c["same_engine"] else "an earlier engine"
+            blocks.append(f'<p>Measured on its own by the screen evidence for <code>{_e(screen["build"])}</code>, on '
+                          f'{_e(c["dataset"])}, {_e(c["tuning"])} questions to tune on, {_e(c["repeats"])} runs per '
+                          f"arm, engine {_e(c['engine'])} ({engine}), against the engine's defaults. {_ONLY_OTHER}</p>"
+                          f"<table>{_HEAD}{''.join(rows)}</table>")
+        blocks += [f"<p>{note}</p>" for note in said]
     notes = []
     for starter in data["starters"]:
         for place, changed in starter["changes"].items():
@@ -441,16 +491,10 @@ def _measured(setting: Mapping, data: Mapping) -> str:
                 notes.append(f"The starter <code>{_e(starter['name'])}</code> sets it to "
                              f"{_inline(changed[setting['name']])}{_e(where)}, measured only together with its other "
                              f'settings (<a href="#starters">the starters</a>).')
-    if not rows:
-        return f'<p class="measured">{_e(NOT_ON_ITS_OWN)}{" " + " ".join(notes) if notes else ""}</p>'
-    head = ("<tr><th>Model</th><th>Mode</th><th>Value</th><th class=n>Run</th><th class=n>Questions</th>"
-            "<th class=n>Right</th><th class=n>Wrong</th><th class=n>Declined</th><th class=n>Made up</th>"
-            "<th class=n>Start right</th><th class=n>Only/other</th><th class=n>p (one-sided)</th><th>Screen</th></tr>")
-    starts = "; ".join(f"{_e(model)} against its start, {_e(start)}" for model, start in sweep["starts"].items())
-    return (f'<div class="measured has"><p>Measured on its own in the sweep <code>{_e(sweep["name"])}</code>'
-            f'{"" if sweep["dataset"] is None else " on " + _e(sweep["dataset"])}: {starts}. Only/other counts the '
-            "questions this value got right where the start did not, and the reverse.</p>"
-            f"<table>{head}{''.join(rows)}</table>{''.join(f'<p>{note}</p>' for note in notes)}</div>")
+    starter_notes = "".join(f"<p>{note}</p>" for note in notes)
+    if not any("<table>" in block for block in blocks):
+        return (f'<div class="measured"><p>{_e(NOT_ON_ITS_OWN)}</p>{"".join(blocks)}{starter_notes}</div>')
+    return f'<div class="measured has">{"".join(blocks)}{starter_notes}</div>'
 
 
 def _tries(setting: Mapping, modes: Sequence[str]) -> str:
@@ -475,9 +519,14 @@ def _tries(setting: Mapping, modes: Sequence[str]) -> str:
             + "".join(rows) + "</div>")
 
 
+def _groups(data: Mapping) -> list[Mapping]:
+    """Every screen group the page shows: the given sweep's, then each published screen's."""
+    return [*(data.get("sweep") or {}).get("groups", []),
+            *(group for screen in data.get("screens") or [] for group in screen["groups"])]
+
+
 def _measured_alone(setting: Mapping, data: Mapping) -> bool:
-    sweep = data.get("sweep") or {}
-    return any(arm["setting"] == setting["name"] for group in sweep.get("groups", []) for arm in group["arms"])
+    return any(arm["setting"] == setting["name"] for group in _groups(data) for arm in group["arms"])
 
 
 def _setting(setting: Mapping, data: Mapping) -> str:
@@ -542,6 +591,33 @@ def _starters(data: Mapping) -> str:
         for mode, names in starter["unmeasured_modes"].items():
             parts.append(f'<p class="caveat">Not measured in {_e(mode)}, where its profile-wide '
                          f"{', '.join(f'<code>{_e(n)}</code>' for n in names)} also applies.</p>")
+        parts.append("</div>")
+    return "".join(parts) + "</section>"
+
+
+def _screens(data: Mapping) -> str:
+    """Each published screen's conditions, the modes it did not measure, and the arms it holds for settings this
+    engine no longer has, which no setting shows."""
+    screens = data.get("screens") or []
+    if not screens:
+        return ""
+    parts = ['<section id="screens"><div class="section-head"><h2>Screen evidence</h2></div><p class="prose">A '
+             "published screen tried each value alone against the engine's defaults, on one model build. Each "
+             "setting above shows what it measured.</p>"]
+    for screen in screens:
+        c = screen["conditions"]
+        parts.append(f'<div class="sweep"><h3><code>{_e(screen["build"])}</code></h3><dl class="facts">'
+                     f"<dt>Model</dt><dd>{_e(c['model'])}</dd><dt>Questions</dt><dd>{_e(c['dataset'])}, "
+                     f"{_e(c['tuning'])} to tune on</dd><dt>Runs</dt><dd>{_e(c['repeats'])} per arm</dd>"
+                     f"<dt>Engine</dt><dd>{_e(c['engine'])} "
+                     f"({'this engine' if c['same_engine'] else 'an earlier engine'})</dd>"
+                     f"<dt>Published</dt><dd>{_e(c['published'])}</dd></dl>")
+        for mode, why in screen["unmeasured"].items():
+            reason = "the search ran out of room" if why == "no_room" else "the engine refused its start"
+            parts.append(f'<p class="caveat">Not measured in {_e(mode)}: {reason}.</p>')
+        if screen["lost"]:
+            parts.append(f'<p class="caveat">{_e(screen["lost"])} arm{"" if screen["lost"] == 1 else "s"} for a '
+                         "setting this engine no longer has, not shown.</p>")
         parts.append("</div>")
     return "".join(parts) + "</section>"
 
@@ -625,6 +701,7 @@ def render_guide(data: Mapping) -> str:
         + "</ul></nav>")
     read = [f"engine {data['engine']}", f"generated {data['generated']}"]
     read += [f"starter {s['name']}" for s in data["starters"]] or ["no starter evidence"]
+    read += [f"screen {s['build']}" for s in data.get("screens") or []]
     if data.get("sweep"):
         read.append(f"sweep {data['sweep']['name']}")
     pills = "".join(f"<li>{_e(item)}</li>" for item in read)
@@ -638,6 +715,6 @@ def render_guide(data: Mapping) -> str:
         '<div class="theme" role="group" aria-label="Theme"><button type="button" data-theme-pick="light" '
         'aria-pressed="false">Light</button><button type="button" data-theme-pick="dark" aria-pressed="false">Dark'
         '</button></div></div></div></header><div class="page"><main>' + toc + _sweep(data) + "".join(sections)
-        + _starters(data) + "</main>" + _planner(data)
+        + _starters(data) + _screens(data) + "</main>" + _planner(data)
         + f'</div><script type="application/json" id="guide-data">{_embedded(data)}</script>'
         f"<script>{_SCRIPT}</script></body></html>\n")

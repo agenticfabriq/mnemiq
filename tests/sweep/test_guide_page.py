@@ -17,10 +17,13 @@ import pytest
 from mnemiq.agent.modes import MODES
 from mnemiq.sweep import guide
 from mnemiq.sweep.config import load_config
+from mnemiq.profiles import SCREEN_SUFFIX
 from mnemiq.sweep.guide_page import DATASET_PLACEHOLDER, DEFAULTS, config_text, render_guide
+from mnemiq.sweep.report import printed_p
 
 from .conftest import ROLE, one_model, starter_with_evidence, tiny_files
 from .test_report import sweep_with_rows
+from .test_screen_evidence import evidence as screen_evidence_doc
 
 
 @pytest.fixture(scope="module")
@@ -298,3 +301,61 @@ def test_the_planners_arm_count_is_the_engines(tmp_path, data, page, start, mode
     _loads(tmp_path, lambda dataset, models: config_text(ticks, start, modes, dataset=dataset, models=models))
     engine = sum(1 for arm in screen_arms(load_config(tmp_path / "sweep.toml")) if arm.changes)
     assert counted == engine
+
+
+# --- screen evidence on the page ----------------------------------------------------------------------------------
+
+
+def _screen_page(tmp_path, monkeypatch, doc: dict, sweep: dict | None = None) -> str:
+    from tests.starter_fixtures import starter_folder
+
+    folder = starter_folder(tmp_path, monkeypatch, {})
+    (folder / f"{doc['build']}{SCREEN_SUFFIX}").write_text(json.dumps(doc, indent=2))
+    data = guide.guide_data(folder=folder)
+    return render_guide(data | ({"sweep": sweep} if sweep is not None else {}))
+
+
+def _block(page: str, setting: str) -> str:
+    start = page.index(f'id="s-{setting}"')
+    return page[start:page.index('<div class="setting"', start + 1) if '<div class="setting"' in page[start + 1:]
+                else len(page)]
+
+
+def test_a_screen_files_rows_show_under_their_own_line(tmp_path, monkeypatch):
+    page = _screen_page(tmp_path, monkeypatch, screen_evidence_doc())
+    block = _block(page, "retrieval_k")
+    assert "Measured on its own by the screen evidence for <code>fixture-2.5-build</code>" in block
+    assert "fixture-questions" in block and "20 questions to tune on" in block and "2 runs per arm" in block
+    assert "an earlier engine" in block and "against the engine's defaults" in block
+    assert f">{printed_p({'only': 4, 'other': 1}, one_sided=True)}<" in block
+    assert '<span class="tag alone">measured on its own</span>' in block
+    assert "the engine refuses <code>true</code> in instant" in _block(page, "judge")
+    assert "<li>screen fixture-2.5-build</li>" in page
+
+
+def test_a_changed_default_is_said(tmp_path, monkeypatch):
+    doc = screen_evidence_doc()
+    doc["measured"]["instant"]["start_values"]["retrieval_k"] = "16"
+    block = _block(_screen_page(tmp_path, monkeypatch, doc), "retrieval_k")
+    assert "measured against <code>16</code>; the default is now <code>24</code>" in block
+
+
+def test_a_setting_the_engine_lost_is_counted_on_the_page(tmp_path, monkeypatch):
+    doc = screen_evidence_doc()
+    doc["measured"]["instant"]["arms"][0]["setting"] = "retired_setting"
+    page = _screen_page(tmp_path, monkeypatch, doc)
+    assert "1 arm for a setting this engine no longer has" in page and "retired_setting" not in page
+
+
+def test_a_sweep_and_a_screen_file_show_side_by_side(tmp_path, monkeypatch):
+    (tmp_path / "sweep").mkdir()
+    cfg = sweep_with_rows(tmp_path / "sweep", arms={"retrieval_k=36": dict(only=4, other=0)})
+    page = _screen_page(tmp_path, monkeypatch, screen_evidence_doc(), sweep=guide.sweep_results(cfg, "the tiny set"))
+    block = _block(page, "retrieval_k")
+    assert "Measured on its own in the sweep <code>tiny</code>" in block
+    assert "Measured on its own by the screen evidence for <code>fixture-2.5-build</code>" in block
+    assert block.count("<table>") == 2
+
+
+def test_with_no_screen_file_the_page_is_as_before(page):
+    assert "by the screen evidence for" not in page and "<li>screen " not in page
