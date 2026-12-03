@@ -4,53 +4,18 @@ setting, each mode's own value), and each technique a row names is a section of 
 reclassified or given a new default fails here until the doc says so."""
 
 import os
-import re
-from pathlib import Path
 
 import pytest
 
 from mnemiq.agent.modes import MODES
 from mnemiq.config import ModeSettings, Settings
+from mnemiq import settings_reference
 from mnemiq.profiles import DEPLOYMENT_SETTINGS, PROFILE_SETTINGS
-
-DOC = Path(__file__).resolve().parents[1] / "docs" / "settings.md"
-ROW = re.compile(r"^\|\s*`([a-z_]+)`\s*\|(.*)\|\s*$")
-NO_TECHNIQUE = "plain parameter"
-
-
-def shown(value) -> str:
-    """A value as the doc writes it: as a profile file (TOML) spells it, or `unset`."""
-    if value is None:
-        return "unset"
-    if isinstance(value, bool):
-        return "`true`" if value else "`false`"
-    if isinstance(value, (int, float)):
-        return f"`{value}`"
-    return f'`"{value}"`'
-
-
-def section(text: str, heading: str) -> str:
-    """The text under a `## ` heading, up to the next one."""
-    match = re.search(rf"^## {re.escape(heading)}\n(.*?)(?=^## |\Z)", text, re.S | re.M)
-    assert match, f"docs/settings.md has no '## {heading}' section"
-    return match.group(1)
-
-
-def rows(text: str) -> dict[str, list[str]]:
-    """Each table row whose first cell is a setting, as its name and its other cells; a name twice is refused."""
-    found: dict[str, list[str]] = {}
-    for line in text.splitlines():
-        match = ROW.match(line)
-        if match:
-            name = match.group(1)
-            assert name not in found, f"{name} has two rows"
-            found[name] = [cell.strip() for cell in match.group(2).split("|")]
-    return found
-
+from mnemiq.settings_reference import NO_TECHNIQUE, reference_text, rows, section, shown
 
 @pytest.fixture(scope="module")
 def doc() -> str:
-    return DOC.read_text()
+    return reference_text()
 
 
 @pytest.fixture(scope="module")
@@ -64,7 +29,7 @@ def defaults() -> Settings:
 
 
 def techniques(doc: str) -> set[str]:
-    return set(re.findall(r"^### (.+)$", section(doc, "Techniques"), re.M))
+    return set(settings_reference.techniques(doc))
 
 
 def test_every_profile_setting_has_one_row_with_its_default_and_technique(doc, defaults):

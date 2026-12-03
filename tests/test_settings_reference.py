@@ -1,0 +1,41 @@
+"""The settings reference (docs/settings.md) ships inside the engine, so an installed engine, which has no docs folder,
+reads the same text a checkout does, through one module: the doc's own test and the sweep guide both read it there."""
+
+import pytest
+
+from mnemiq import settings_reference
+from mnemiq.settings_reference import reference_text, rows, section, techniques
+
+
+def test_techniques_are_the_reference_sections_in_order():
+    names = list(techniques(reference_text()))
+    assert names[:3] == ["Schema form", "Schema retrieval", "Reasoning before the SQL"]
+    assert names[-1] == "The answer's form" and len(names) == 13
+
+
+def test_a_techniques_prose_runs_to_the_next_heading():
+    prose = techniques("## Techniques\n\n### One\n\nFirst.\n\n### Two\n\nSecond.\n\n## After\n\nNot it.\n")
+    assert prose == {"One": "First.", "Two": "Second."}
+
+
+def test_the_reference_is_found_without_a_checkout(tmp_path, monkeypatch):
+    packaged = tmp_path / "_reference" / "settings.md"
+    packaged.parent.mkdir()
+    packaged.write_text("X")
+    monkeypatch.setattr(settings_reference, "_packaged", lambda: packaged)
+    assert reference_text() == "X"   # the packaged copy wins over the checkout's docs/settings.md
+
+
+def test_with_neither_copy_the_error_names_both_places(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings_reference, "_packaged", lambda: tmp_path / "packaged.md")
+    monkeypatch.setattr(settings_reference, "_checkout", lambda: tmp_path / "checkout.md")
+    with pytest.raises(FileNotFoundError) as caught:
+        reference_text()
+    assert "packaged.md" in str(caught.value) and "checkout.md" in str(caught.value)
+
+
+def test_a_missing_section_and_a_setting_twice_are_refused_without_asserts():
+    with pytest.raises(ValueError, match="no '## Nowhere' section"):
+        section("## Here\n", "Nowhere")
+    with pytest.raises(ValueError, match="retrieval_k has two rows"):
+        rows("| `retrieval_k` | `24` |\n| `retrieval_k` | `36` |\n")
