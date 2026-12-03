@@ -23,6 +23,7 @@ from mnemiq.semantic.measures import (
     select_metrics,
 )
 from mnemiq.sql.identifiers import ascii_lower
+from mnemiq.store.bootstrap import on_a_store_cursor
 
 logger = logging.getLogger(__name__)
 
@@ -349,6 +350,7 @@ def _resolve_concepts(question, columns, shown: set[str], index, grants) -> list
     return out
 
 
+@on_a_store_cursor
 def retrieve(
     con: duckdb.DuckDBPyConnection,
     question: str,
@@ -385,6 +387,9 @@ def retrieve(
     question, and `authz` is not asked again (M13): a provider that re-reads its policy file per
     call could otherwise scope these cards against one version of it and the agent's decision
     against another.
+
+    Every read of the store here runs on one store cursor of its own (`on_a_store_cursor`): requests retrieve from
+    worker threads that share the store's connection.
     """
     if grants is None:
         grants = authz.grants_for(identity)

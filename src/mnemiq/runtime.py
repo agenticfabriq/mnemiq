@@ -12,6 +12,7 @@ from mnemiq.agent.loop import Agent, AgentAnswer
 from mnemiq.agent.modes import DEFAULT_MODE, MODES, Mode, build_agent, card_styles, modes_for
 from mnemiq.agent.route import Router, StaticRouter, UnknownMode
 from mnemiq.assembly import build_components
+from mnemiq.adapters.base import NoConnectionInTime
 from mnemiq.authz.grants import UNAVAILABLE, AuthzProvider, DenyAll, FileAuthzProvider, GrantSet
 from mnemiq.cache.store import L1Cache, NullCache, TwoTierCache
 from mnemiq.config import DEFAULT_RETRIEVAL_K, Settings
@@ -36,7 +37,7 @@ from mnemiq.sql.views import inventory_for
 from mnemiq.sql.policy import AccessPolicy, build_access_policy
 from mnemiq.sql.schema import visible_schema
 from mnemiq.sql.verdict import ApprovedWrite
-from mnemiq.store.bootstrap import init_store
+from mnemiq.store.bootstrap import init_store, store_cursor
 from mnemiq.store.control import resolve_version
 from mnemiq.store.snapshot_store import load_snapshot
 from mnemiq.superset.binding import NOT_ORACLE, UNREADABLE, BindingUnread, ConnectionNotBound
@@ -69,6 +70,10 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
+
+# The refusal a write gets when no connection to the source came free within the time it may wait: it was never sent.
+WRITE_NOT_SENT = ("the source did not answer: no connection to it came free in time, so the write was not sent; "
+                  "try it again")
 
 # The modes Superset mode does not offer. A deployment in that mode has no agent for them, and its router refuses them.
 _NOT_OFFERED_IN_SUPERSET_MODE = frozenset({"deep"})
@@ -640,7 +645,8 @@ class Runtime:
         if snapshot is None:
             # Nothing to scope a card against, so no card is served: the stored one is unscoped (M274).
             return []
-        rows = self.con.execute("SELECT object_id, card FROM semantic_object").fetchall()
+        with store_cursor(self.con) as store:  # a request's own: requests share the store's connection
+            rows = store.execute("SELECT object_id, card FROM semantic_object").fetchall()
         allowed = grants.objects
         scoped = {
             card.object_id: card.text
@@ -680,6 +686,13 @@ class Runtime:
             return WriteResult(approved=False, refusal=verdict.message, target=verdict.subject)
         try:
             result = self.adapter.execute(verdict.target_sql)
+        except NoConnectionInTime:
+            # No connection to the source came free within the time a write may wait: it was never sent, so it is not
+            # the source's refusal, and the same write may simply be sent again.
+            logger.warning("a write found no connection to the source free in time; nothing was written")
+            return WriteResult(approved=False, refusal=WRITE_NOT_SENT, target=verdict.target,
+                               plan_sql=verdict.plan_sql, target_sql=verdict.target_sql, asked_sql=verdict.asked_sql,
+                               narrowed=getattr(verdict, "narrowed", None))
         except Exception as exc:  # the read-only attach backstop rejects the write here
             # The decision was evaluated even though the source refused the statement, so the
             # narrowing is a fact about this attempt and travels with it.
@@ -1398,7 +1411,14 @@ def _build_mode_verifiers(settings: Settings, *, client, modes: dict[str, Mode] 
 
 def load_current_snapshot(settings: Settings, con) -> tuple[Snapshot, dict[str, str]]:
     """Resolve the current version per source (shared pointer when a control DSN is set, else
-    local) and load the snapshot -- merged across sources when federated."""
+    local) and load the snapshot -- merged across sources when federated. Read on a store cursor of
+    its own (`store_cursor`): a request's reload reads it from a worker thread, and requests share
+    the store's connection."""
+    with store_cursor(con) as store:
+        return _current_snapshot(settings, store)
+
+
+def _current_snapshot(settings: Settings, con) -> tuple[Snapshot, dict[str, str]]:
     specs = settings.source_specs()
     versions: dict[str, str] = {}
     if len(specs) > 1:
@@ -1450,7 +1470,7 @@ def source_adapter(settings: Settings, *, read_only: bool):
 
         try:
             return FederatedAdapter(specs, read_only=read_only, local_only=settings.local_only,
-                                    statement_timeout_s=DEFAULT_TIMEOUT_S)
+                                    statement_timeout_s=DEFAULT_TIMEOUT_S, pg_pool_max=settings.pg_pool_max)
         except UnparseableDSN as exc:  # a sentence, as the single-source door gives
             raise SnapshotMissing(str(exc)) from exc
     # Single source: dispatch on the SPEC, not on pg_dsn. This branch used to read

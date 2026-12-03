@@ -338,6 +338,7 @@ title, answered empty without asking the engine. The question is the last user m
 | Setting | Default | What it does |
 |---|---|---|
 | `pg_dsn` | unset | A Postgres source's connection string. |
+| `pg_pool_max` | `12` | The most pooled connections to each Postgres source attached through DuckDB, and the most calls running on it at once. A call waits to be let in no longer than its own time limit -- a statement's run, a value probe's -- and a call without one (a catalogue read, a proof, a write) no longer than the statement time limit. A call let in finds a pooled connection free while no statement scanning a large table holds pooled connections; such a scan takes up to DuckDB's thread count of them, and a call let in meanwhile can wait for one up to the statement time limit. A call still waiting is answered as the source not answering, and a write is not sent. A call cut off at its own limit after waiting at least half of it is answered as the source not answering too, not told its query was too slow. In a federation with a Postgres source every call waits its turn this way, calls to its other sources too. It bounds the pooled connections calls wait on, not every connection: a statement that scans several large tables opens a further connection for each of those scans. |
 | `oracle_user` | unset | An Oracle source's user. |
 | `oracle_password` | unset | An Oracle source's password. |
 | `oracle_config_dir` | unset | The directory holding `tnsnames.ora` and, for a TLS target, the wallet. See [oracle-deployment.md](oracle-deployment.md). |

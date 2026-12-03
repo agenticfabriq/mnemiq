@@ -39,7 +39,7 @@ manifest-format change and not a v1 requirement.
 
 from __future__ import annotations
 
-from mnemiq.adapters.duckdb import DuckDBAdapter, ReservedSchema, UnparseableDSN
+from mnemiq.adapters.duckdb import PG_POOL_MAX, DuckDBAdapter, ReservedSchema, UnparseableDSN
 from mnemiq.adapters.oracle import OracleAdapter
 from mnemiq.config import Settings, SourceSpec
 from mnemiq.duckdb_extensions import SOURCE_EXTENSIONS
@@ -176,6 +176,7 @@ def _duckdb_adapter(spec, settings, read_only, statement_timeout_s, attach_type,
         read_only=read_only,
         local_only=bool(settings is not None and settings.local_only),
         statement_timeout_s=statement_timeout_s if spec.kind == "postgres" else None,
+        pg_pool_max=settings.pg_pool_max if settings is not None else PG_POOL_MAX,
     )
 
 

@@ -296,6 +296,7 @@ class Settings(BaseSettings):
     llm_api_key: str | None = Field(default=None, description="chat/generation API key")
     llm_model: str | None = Field(default=None, description="chat/generation model id")
     pg_dsn: str | None = Field(default=None, description="source Postgres DSN")
+    pg_pool_max: int = Field(default=12, ge=1, description="most pooled connections to each Postgres source attached through DuckDB, and calls running on it at once; a call waits to run no longer than its own time limit (one without, the statement time limit); while a statement scanning a large table holds pooled connections a call let in can wait for one up to the statement time limit; either way it is then answered as the source not answering; a statement scanning several large tables opens more connections, for those scans")
     oracle_user: str | None = Field(default=None, description="source Oracle user (Easy Connect carries no credentials)")
     oracle_password: str | None = Field(default=None, description="source Oracle password")
     oracle_config_dir: str | None = Field(default=None, description="directory holding tnsnames.ora and, for a TLS target, the wallet; on-prem TNS aliases and Autonomous mTLS both use it")

@@ -378,6 +378,12 @@ def test_a_postgres_cancel_through_the_attach_is_a_cancel():
     from mnemiq.adapters.duckdb import execute_bounded
 
     class Con:
+        def cursor(self):  # each call runs on a cursor of the connection: this one stands in for both
+            return self
+
+        def close(self):
+            pass
+
         def interrupt(self):
             pass
 
@@ -501,6 +507,12 @@ class _AttachFaultAtRun(_DropsAtRun):
             message = self._message
 
             class Con:
+                def cursor(self):  # each call runs on a cursor of the connection: this one stands in for both
+                    return self
+
+                def close(self):
+                    pass
+
                 def interrupt(self):
                     pass
 
@@ -555,6 +567,12 @@ class _Attach:
         message = self._message
 
         class Con:
+            def cursor(self):  # each call runs on a cursor of the connection: this one stands in for both
+                return self
+
+            def close(self):
+                pass
+
             def interrupt(self):
                 pass
 

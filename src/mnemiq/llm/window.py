@@ -54,6 +54,7 @@ from mnemiq.authz.grants import GrantSet, classified_levels
 from mnemiq.generate.generator import GENERATOR_MAX_TOKENS
 from mnemiq.generate.prompts import system_prompt, user_prompt, writer_style
 from mnemiq.llm.client import reasoning_budget
+from mnemiq.store.bootstrap import on_a_store_cursor
 
 # Without a server count, a prompt is held to its UTF-8 bytes: a byte-level tokenizer spends at most
 # one token a byte, which makes that a bound on the messages, where a characters-per-token ratio is
@@ -260,6 +261,7 @@ def largest_prompts(con, snapshot, settings, dialect: str,
     return system, user_prompt(packet), user_prompt(real), len(packet.cards)
 
 
+@on_a_store_cursor
 def _largest_examples(con, k: int, allowed) -> list:
     """The k examples that add the most once rendered -- `user_prompt` cuts a question to 300
     characters, so a long question with short SQL can add less than it looks. Every stored example

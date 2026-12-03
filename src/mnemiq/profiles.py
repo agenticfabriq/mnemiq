@@ -53,7 +53,7 @@ DEPLOYMENT_SETTINGS = frozenset({
     "verity_traces_url", "verity_trace_send_text", "verity_trace_send_identity_detail", "verity_trace_send_rows",
     "verity_token_url", "verity_client_id", "verity_client_secret",
     # The dataset: its source, its store and what built the store. The embedder is tied to the store's index.
-    "pg_dsn", "oracle_user", "oracle_password", "oracle_config_dir", "oracle_wallet_password", "oracle_pool_max",
+    "pg_dsn", "pg_pool_max", "oracle_user", "oracle_password", "oracle_config_dir", "oracle_wallet_password", "oracle_pool_max",
     "oracle_acquire_timeout_s", "oracle_probe_timeout_s", "oracle_read_only_ttl_s", "sources_path", "source_id",
     "store_path", "control_dsn", "embed_model", "embed_base_url", "embed_api_key", "enrich_facts", "enrich_examples", "enrich_statement_timeout_s",
     "enrich_concurrency",

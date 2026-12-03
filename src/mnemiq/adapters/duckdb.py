@@ -4,14 +4,16 @@ import logging
 import os
 import re
 import threading
-from collections.abc import Sequence
+import time
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager, nullcontext
 
 import duckdb
 import pyarrow as pa
 
-from mnemiq.adapters.base import QueryCancelled, QueryTimedOut
+from mnemiq.adapters.base import NoConnectionInTime, QueryCancelled, QueryTimedOut
 from mnemiq.adapters.pg_keys import DECLARED_KEYS
-from mnemiq.duckdb_extensions import connect_duckdb, load_extension, lock_configuration
+from mnemiq.duckdb_extensions import connect_duckdb, load_extension, lock_configuration, statement_cursor
 
 logger = logging.getLogger(__name__)
 
@@ -159,10 +161,93 @@ def _parsed(dsn: str) -> dict:
                              "check its syntax") from None
 
 
+# The most pooled connections to an attached Postgres source, unless a deployment sets its own (`pg_pool_max`): the
+# scanner's own default.
+PG_POOL_MAX = 12
+
+# How long a call with no time limit of its own waits for a pooled connection when the adapter has no statement limit
+# either: the scanner's own default wait.
+_POOL_WAIT_S = 30.0
+
+# What the scanner raises when a statement found no free connection within the pool's wait.
+_POOL_TIMEOUT = "Connection pool timeout"
+
+
+def bound_pool(con, pool_max: int, statement_timeout_s: float | None) -> None:
+    """Hold an attached Postgres source's pool to `pool_max` connections, for every database attached after this.
+
+    Each call is one transaction on a cursor of its own (`statement_cursor`), and the transaction takes one connection
+    from the attachment's pool. In the scanner's default mode (`pg_pool_acquire_mode = 'force'`) a call that finds the
+    pool full connects anyway, so the server saw one connection per call running at once -- measured, 16 threads 16
+    connections -- and a server allowing fewer refused the rest ("too many clients"). In `wait` mode a call waits for
+    a pooled connection: measured, 16 threads over a pool of 2 peaked at 2 and 40 over 12 at 12, every answer as alone.
+    It bounds the pooled connections calls wait on, not every connection: a statement that scans several large tables
+    opens a further connection for each such scan (measured, a pool of 1 and a statement scanning 2, 3, 4 and 6 large
+    tables: 3, 4, 5 and 7 connections). And a statement scanning one large table takes up to DuckDB's thread count of
+    pooled connections while the pool has them free (measured on 8 threads: 2, 4, 8 and 8 at pools of 2, 4, 8 and 16).
+
+    `Admission` bounds how long a call waits to be let in, by its own time limit. A call let in finds a pooled
+    connection free while no such scan holds pooled connections; otherwise it waits in this pool, in its setup, which
+    DuckDB's interrupt does not end. That wait is bounded by `pg_pool_wait_timeout_millis`, set here to the statement
+    time limit: measured, a pool of 4 taken by such a scan and a limit of 3 s, a run given 1 s ended at 3.01 s and a
+    value probe given 1.5 s at 2.86 s, each answered as the source not answering. Both settings are the database's, so
+    this runs before the ATTACH and before `lock_configuration` refuses a later `SET`."""
+    if not isinstance(pool_max, int) or isinstance(pool_max, bool) or pool_max < 1:
+        raise ValueError(f"pg_pool_max must be a whole number of connections, at least 1, not {pool_max!r}")
+    con.execute("SET pg_pool_acquire_mode = 'wait'")
+    con.execute(f"SET pg_pool_max_connections = {pool_max}")
+    if statement_timeout_s:
+        con.execute(f"SET pg_pool_wait_timeout_millis = {max(1, int(statement_timeout_s * 1000))}")
+
+
+class Admission:
+    """At most `slots` calls at once on an adapter's attached Postgres sources, one per pooled connection. A call waits
+    to be let in no longer than its own time limit -- the run of a statement, a value probe -- and a call without one
+    (a catalogue read, a proof, a write) no longer than `wait_s`, the statement time limit; one still waiting then
+    raises `NoConnectionInTime` and is answered as the source not answering. The wait comes before the call's cursor
+    and its interrupt, so no interrupt is left waiting on a statement that has not started.
+
+    A call let in finds a pooled connection free while no statement scanning a large table holds pooled connections.
+    Such a scan takes up to DuckDB's thread count of them while the pool has them free (measured, one scan of a
+    2,000,000-row table: 2, 4, 8 and 8 server connections at pools of 2, 4, 8 and 16 on 8 threads), so a call let in
+    meanwhile can wait in the scanner's pool, in its setup, up to the statement time limit, and is then answered as the
+    source not answering (`bound_pool`)."""
+
+    # Each call on a pooled source is one transaction (`statement_cursor`), to hold one pooled connection throughout.
+    pooled = True
+
+    def __init__(self, slots: int, wait_s: float | None) -> None:
+        self._slots = threading.BoundedSemaphore(slots)
+        self._wait_s = wait_s or _POOL_WAIT_S
+
+    @contextmanager
+    def admitted(self, timeout_s: float | None) -> Iterator[None]:
+        wait_s = self._wait_s if timeout_s is None else timeout_s
+        if not self._slots.acquire(timeout=max(0.0, wait_s)):
+            raise NoConnectionInTime(f"no connection to the source came free within {wait_s:g}s")
+        try:
+            yield
+        finally:
+            self._slots.release()
+
+
+class _Unbounded:
+    """The admission of an adapter with no pooled source: every call is let in at once, and runs its statements
+    without a transaction of its own."""
+
+    pooled = False
+
+    def admitted(self, timeout_s: float | None):
+        return nullcontext()
+
+
+UNBOUNDED = _Unbounded()
+
+
 def attach_postgres(con, target: str, catalog: str, clause: str,
-                    statement_timeout_s: float | None) -> None:
-    """ATTACH a Postgres source, bounded server-side at `statement_timeout_s` unless the source
-    already bounds it tighter (M152).
+                    statement_timeout_s: float | None, pool_max: int = PG_POOL_MAX) -> None:
+    """ATTACH a Postgres source, its connections held to `pool_max` at once (`bound_pool`), and bounded server-side at
+    `statement_timeout_s` unless the source already bounds it tighter (M152).
 
     Startup options override a role's `ALTER ROLE ... SET statement_timeout` -- measured: a role
     limited to 2 s read 30s once our option was on its connection -- so the bound is not applied
@@ -172,6 +257,7 @@ def attach_postgres(con, target: str, catalog: str, clause: str,
     """
     if statement_timeout_s and not _SERVICEFILE.search(target):
         _parsed(target)  # first: an unparseable DSN fails before any connection
+    bound_pool(con, pool_max, statement_timeout_s)
     con.execute(f"ATTACH {attach_literal(target)} AS {catalog} {clause}")
     if not statement_timeout_s:
         return
@@ -217,33 +303,90 @@ def _cancelled_by_request(exc: Exception) -> bool:
     return "canceling statement due to user request" in str(exc)
 
 
-def execute_bounded(con, sql: str, timeout_s: float | None) -> pa.Table:
-    """Run `sql` on a DuckDB connection, interrupted if it overruns `timeout_s`, and with a source's
-    own statement-timeout cancellation raised as the interrupt it is -- one body for the single-
-    source and the federated adapter, so they cannot disagree about what a timeout looks like
-    (Codex's review of #134 found the federated one never translated it)."""
-    return _bounded(con, sql, timeout_s, lambda result: result.to_arrow_table())
+# The share of a call's own time limit that, spent waiting for a connection, makes the call's cut-off the source not
+# answering rather than a statement too slow to finish.
+_WAITED_MOST = 0.5
 
 
-def execute_rows_bounded(con, sql: str, timeout_s: float | None) -> list[tuple]:
+def execute_bounded(con, sql: str, timeout_s: float | None, setup: Sequence[str] = (),
+                    admission=UNBOUNDED) -> pa.Table:
+    """Run `sql` on a cursor of `con` of its own (`statement_cursor`, `setup` run on it first) once `admission` lets
+    the call in, interrupted if it overruns `timeout_s`, and with a source's own statement-timeout cancellation raised
+    as the interrupt it is -- one body for the single-source and the federated adapter, so they cannot disagree about
+    what a timeout looks like (Codex's review of #134 found the federated one never translated it). The cursor is
+    opened here, so whatever a caller passes, the statement runs, and the timeout interrupts, on the call's own
+    cursor."""
+    return _bounded(con, setup, sql, timeout_s, lambda result: result.to_arrow_table(), admission)
+
+
+def execute_rows_bounded(con, sql: str, timeout_s: float | None, setup: Sequence[str] = (),
+                         admission=UNBOUNDED) -> list[tuple]:
     """`execute`'s rows under the bound `execute_bounded` applies, its end raised as `QueryTimedOut`: the adapters'
     word for a timeout on `execute`, which enrich reads (the interrupt stays `execute_arrow`'s, which the runner
     reads)."""
-    if timeout_s is None:
-        return con.execute(sql).fetchall()
     try:
-        return _bounded(con, sql, timeout_s, lambda result: result.fetchall())
+        return _bounded(con, setup, sql, timeout_s, lambda result: result.fetchall(), admission)
     except duckdb.InterruptException as exc:
+        if timeout_s is None:
+            raise
         raise QueryTimedOut(f"query timed out after {timeout_s}s") from exc
 
 
-def _bounded(con, sql: str, timeout_s: float | None, fetch):
-    timer = None
-    if timeout_s is not None:
-        timer = threading.Timer(timeout_s, con.interrupt)
-        timer.start()
+def _interrupt(cursor) -> None:
+    """The timer's target: interrupt the statement on the call's own cursor. A timer that fires as the call ends can
+    find the cursor already closed, with nothing left on it to interrupt."""
     try:
-        return fetch(con.execute(sql))
+        cursor.interrupt()
+    except duckdb.ConnectionException:
+        pass
+
+
+@contextmanager
+def admitted_cursor(con, setup: Sequence[str], admission, timeout_s: float | None = None
+                    ) -> Iterator[duckdb.DuckDBPyConnection]:
+    """A call's cursor of `con` (`statement_cursor`, `setup` run on it first) once `admission` lets the call in, within
+    `timeout_s` or, without one, the statement limit; a transaction of its own where a pooled source is attached. The
+    scanner's pool timeout, met anywhere in the call, is raised as `NoConnectionInTime`, as a call not let in is."""
+    try:
+        with admission.admitted(timeout_s), statement_cursor(con, setup, transaction=admission.pooled) as cursor:
+            yield cursor
+    except duckdb.Error as exc:
+        if _pool_timed_out(exc):
+            raise NoConnectionInTime(f"no connection to the source came free in time: {exc}") from exc
+        raise
+
+
+def _bounded(con, setup: Sequence[str], sql: str, timeout_s: float | None, fetch, admission):
+    """The call: let in by `admission`, then on a cursor of its own, the statement interrupted when what is left of
+    `timeout_s` runs out -- one limit for the wait to be let in, the setup and the run, so a call that waited most of it
+    has the rest to run, not its whole limit again. One that has no time left when its statement would start is
+    answered as no connection in time, and so is one cut off at its limit after waiting at least half of it
+    (`_WAITED_MOST`): its statement had too little time to show anything about its cost. A fault anywhere in the call,
+    the setup's included, is read as one: the source's statement timeout as the interrupt it is, a cancel as the
+    cancel, the pool's timeout as no connection in time."""
+    started = time.monotonic()
+    try:
+        with admitted_cursor(con, setup, admission, timeout_s) as cursor:
+            timer, waited = None, 0.0
+            if timeout_s is not None:
+                waited = time.monotonic() - started
+                left = timeout_s - waited
+                if left <= 0:
+                    raise NoConnectionInTime(f"no time was left of {timeout_s:g}s once a connection came free")
+                timer = threading.Timer(left, _interrupt, args=(cursor,))
+                timer.start()
+            try:
+                return fetch(cursor.execute(sql))
+            except duckdb.InterruptException as exc:
+                # Only the call's own timer interrupts its cursor.
+                if timeout_s is not None and waited >= _WAITED_MOST * timeout_s:
+                    raise NoConnectionInTime(
+                        f"the call waited {waited:.2f}s of its {timeout_s:g}s for a connection, and the rest was too "
+                        "little to run its statement") from exc
+                raise
+            finally:
+                if timer is not None:
+                    timer.cancel()
     except Exception as exc:
         if timeout_s is not None and _ended_by_statement_timeout(exc):
             raise duckdb.InterruptException(
@@ -252,9 +395,11 @@ def _bounded(con, sql: str, timeout_s: float | None, fetch):
         if _cancelled_by_request(exc):
             raise QueryCancelled(f"the source cancelled the query: {exc}") from exc
         raise
-    finally:
-        if timer is not None:
-            timer.cancel()
+
+
+def _pool_timed_out(exc: BaseException) -> bool:
+    """The scanner's pool timeout, which it raises as DuckDB's base error, recognised by its words alone."""
+    return type(exc) is duckdb.Error and str(exc).startswith(_POOL_TIMEOUT)
 
 
 def unavailable_fault(exc: BaseException) -> bool:
@@ -266,9 +411,11 @@ def unavailable_fault(exc: BaseException) -> bool:
     the repair loop handles. An I/O fault at the proof is the attached source's own (a moved file,
     a lock): a statement reading a file by name, `read_parquet` or a path, is refused as an
     unknown table before any proof (measured). Python's own connection and timeout errors count
-    as well, so a wrapper raising them is read the same way."""
-    return isinstance(exc, (duckdb.OperationalError, duckdb.InterruptException,
-                            ConnectionError, TimeoutError))
+    as well, so a wrapper raising them is read the same way. So does an attached Postgres source's
+    pool timeout (`bound_pool`) and a call not let in in time (`NoConnectionInTime`, a
+    `ConnectionError`): no connection came free, which says nothing about the statement."""
+    return (isinstance(exc, (duckdb.OperationalError, duckdb.InterruptException, ConnectionError, TimeoutError))
+            or _pool_timed_out(exc))
 
 
 class DuckDBAdapter:
@@ -280,6 +427,14 @@ class DuckDBAdapter:
     """
 
     dialect = "duckdb"
+
+    # The statements that set this adapter's own connection state, which DuckDB keeps per connection
+    # rather than for the database: run once on `_con`, and again on each call's cursor
+    # (`statement_cursor`). Empty for an adapter given a connection rather than building one, since
+    # nothing was run on that connection either.
+    _connection_state: tuple[str, ...] = ()
+    # Who may run at once (`Admission`): an attached Postgres source's pooled connections; any number otherwise.
+    _admission = UNBOUNDED
 
     def __init__(
         self,
@@ -293,6 +448,7 @@ class DuckDBAdapter:
         read_only: bool = True,
         local_only: bool = False,
         statement_timeout_s: float | None = None,
+        pg_pool_max: int = PG_POOL_MAX,
     ) -> None:
         if attach_type.upper() == "DUCKDB" and table_schema.casefold() == KEYS_SCHEMA:
             # Refused before the file is opened: every reader of the source's tables reads the configured schema, so
@@ -312,19 +468,31 @@ class DuckDBAdapter:
         # READ_ONLY unless a write is explicitly enabled -- the backstop under the write path.
         clause = f"(TYPE {attach_type}, READ_ONLY)" if read_only else f"(TYPE {attach_type})"
         if self._attach_type == "POSTGRES":
-            attach_postgres(self._con, attach_target, catalog, clause, statement_timeout_s)
+            attach_postgres(self._con, attach_target, catalog, clause, statement_timeout_s, pg_pool_max)
+            self._admission = Admission(pg_pool_max, statement_timeout_s)
         else:
             self._con.execute(f"ATTACH {attach_literal(attach_target)} AS {catalog} {clause}")
-        self._con.execute(f"USE {catalog}.{table_schema}")
+        self._connection_state = (f"USE {catalog}.{table_schema}",)
+        for statement in self._connection_state:
+            self._con.execute(statement)
         lock_configuration(self._con, local_only=local_only)
+
+    @contextmanager
+    def _cursor(self) -> Iterator[duckdb.DuckDBPyConnection]:
+        """A cursor of `_con` for one call, set up as `_con` is (`statement_cursor`), once the
+        adapter's `Admission` lets the call in. Every read and statement of this adapter runs on
+        one."""
+        with admitted_cursor(self._con, self._connection_state, self._admission) as cursor:
+            yield cursor
 
     @classmethod
     def postgres(cls, dsn: str, schema: str = "src", read_only: bool = True, *,
                  local_only: bool = False,
-                 statement_timeout_s: float | None = None) -> "DuckDBAdapter":
+                 statement_timeout_s: float | None = None,
+                 pg_pool_max: int = PG_POOL_MAX) -> "DuckDBAdapter":
         return cls(attach_target=dsn, attach_type="POSTGRES", extension="postgres",
                    catalog=schema, table_schema="public", fk_via_postgres=True, read_only=read_only,
-                   local_only=local_only, statement_timeout_s=statement_timeout_s)
+                   local_only=local_only, statement_timeout_s=statement_timeout_s, pg_pool_max=pg_pool_max)
 
     @classmethod
     def duckdb(cls, path: str, schema: str = "d", read_only: bool = True, *,
@@ -351,20 +519,22 @@ class DuckDBAdapter:
         # parameter: configured as `MAIN` while DuckDB reports `main`, a case-sensitive predicate
         # returned nothing, so the live-column inventory was empty and a guarded word read a column
         # unchecked (M225, Codex's seventh review).
-        rows = self._con.execute(
-            "SELECT table_name FROM information_schema.tables "
-            "WHERE lower(table_catalog) = lower(?) AND lower(table_schema) = lower(?)",
-            [self._catalog, self._table_schema],
-        ).fetchall()
+        with self._cursor() as cur:
+            rows = cur.execute(
+                "SELECT table_name FROM information_schema.tables "
+                "WHERE lower(table_catalog) = lower(?) AND lower(table_schema) = lower(?)",
+                [self._catalog, self._table_schema],
+            ).fetchall()
         return [r[0] for r in rows]
 
     def list_columns(self) -> list[tuple[str, str, str]]:
-        rows = self._con.execute(
-            "SELECT table_name, column_name, data_type FROM information_schema.columns "
-            "WHERE lower(table_catalog) = lower(?) AND lower(table_schema) = lower(?) "
-            "ORDER BY table_name, ordinal_position",
-            [self._catalog, self._table_schema],
-        ).fetchall()
+        with self._cursor() as cur:
+            rows = cur.execute(
+                "SELECT table_name, column_name, data_type FROM information_schema.columns "
+                "WHERE lower(table_catalog) = lower(?) AND lower(table_schema) = lower(?) "
+                "ORDER BY table_name, ordinal_position",
+                [self._catalog, self._table_schema],
+            ).fetchall()
         return [(r[0], r[1], r[2]) for r in rows]
 
     def comments(self, tables: Sequence[str]) -> tuple[dict[str, str], dict[tuple[str, str], str]]:
@@ -382,16 +552,17 @@ class DuckDBAdapter:
         if not names:
             return {}, {}
         scope = [self._catalog, self._table_schema, names]
-        table_comments = {table: text for table, text in self._con.execute(
-            "SELECT table_name, comment FROM duckdb_tables() "
-            "WHERE lower(database_name) = lower(?) AND lower(schema_name) = lower(?) "
-            "AND list_contains(?, table_name) AND comment IS NOT NULL AND comment <> '' "
-            "ORDER BY table_name", scope).fetchall()}
-        column_comments = {(table, column): text for table, column, text in self._con.execute(
-            "SELECT table_name, column_name, comment FROM duckdb_columns() "
-            "WHERE lower(database_name) = lower(?) AND lower(schema_name) = lower(?) "
-            "AND list_contains(?, table_name) AND comment IS NOT NULL AND comment <> '' "
-            "ORDER BY table_name, column_index", scope).fetchall()}
+        with self._cursor() as cur:
+            table_comments = {table: text for table, text in cur.execute(
+                "SELECT table_name, comment FROM duckdb_tables() "
+                "WHERE lower(database_name) = lower(?) AND lower(schema_name) = lower(?) "
+                "AND list_contains(?, table_name) AND comment IS NOT NULL AND comment <> '' "
+                "ORDER BY table_name", scope).fetchall()}
+            column_comments = {(table, column): text for table, column, text in cur.execute(
+                "SELECT table_name, column_name, comment FROM duckdb_columns() "
+                "WHERE lower(database_name) = lower(?) AND lower(schema_name) = lower(?) "
+                "AND list_contains(?, table_name) AND comment IS NOT NULL AND comment <> '' "
+                "ORDER BY table_name, column_index", scope).fetchall()}
         return table_comments, column_comments
 
     def foreign_keys(self) -> list[tuple[str, str, str, str, str]]:
@@ -411,12 +582,13 @@ class DuckDBAdapter:
         if not self._fk_via_postgres:
             return self._declared_keys_table() if self._attach_type == "DUCKDB" else []
         try:
-            schema = self._stored_schema()
-            rows = self._con.execute(
-                "SELECT from_table, from_column, to_table, to_column, constraint_name FROM "
-                f"{_postgres_query(self._catalog, DECLARED_KEYS.whole(schema))} "
-                f"ORDER BY {_DECLARED_KEYS_ORDER}"
-            ).fetchall()
+            with self._cursor() as cur:
+                schema = self._stored_schema(cur)
+                rows = cur.execute(
+                    "SELECT from_table, from_column, to_table, to_column, constraint_name FROM "
+                    f"{_postgres_query(self._catalog, DECLARED_KEYS.whole(schema))} "
+                    f"ORDER BY {_DECLARED_KEYS_ORDER}"
+                ).fetchall()
         except Exception as exc:  # noqa: BLE001 -- any failure: enrichment falls back to inference
             why = str(exc) if isinstance(exc, _SchemaUnresolved) else type(exc).__name__
             logger.warning("the declared foreign keys of Postgres schema %r could not be read (%s); "
@@ -432,14 +604,15 @@ class DuckDBAdapter:
         for every other kind this class attaches."""
         if self._attach_type != "DUCKDB":
             return None
-        found = self._con.execute(
-            "SELECT table_catalog FROM information_schema.tables "
-            "WHERE lower(table_catalog) = lower(?) AND table_schema = ? AND table_name = ?",
-            [self._catalog, KEYS_SCHEMA, COPY_STATE_TABLE]).fetchall()
-        if not found:
-            return None
-        row = self._con.execute(
-            f"SELECT state FROM {_quoted(found[0][0])}.{KEYS_SCHEMA}.{COPY_STATE_TABLE}").fetchone()
+        with self._cursor() as cur:
+            found = cur.execute(
+                "SELECT table_catalog FROM information_schema.tables "
+                "WHERE lower(table_catalog) = lower(?) AND table_schema = ? AND table_name = ?",
+                [self._catalog, KEYS_SCHEMA, COPY_STATE_TABLE]).fetchall()
+            if not found:
+                return None
+            row = cur.execute(
+                f"SELECT state FROM {_quoted(found[0][0])}.{KEYS_SCHEMA}.{COPY_STATE_TABLE}").fetchone()
         return row[0] if row else None
 
     def _declared_keys_table(self) -> list[tuple[str, str, str, str, str]]:
@@ -453,32 +626,34 @@ class DuckDBAdapter:
         (`ALL_CONS_COLUMNS.position`), so a composite key's pairs come out in the order it declares them, the order
         `OracleAdapter.foreign_keys` reads: sorted by column name instead, a key on (Z, A) became (A, Z), and the
         relationship's id differed from a run on Oracle."""
-        found = self._con.execute(
-            "SELECT table_catalog FROM information_schema.tables "
-            "WHERE lower(table_catalog) = lower(?) AND table_schema = ? AND table_name = ?",
-            [self._catalog, KEYS_SCHEMA, KEYS_TABLE]).fetchall()
-        if not found:
-            return []
-        try:
-            rows = self._con.execute(
-                "SELECT from_table, from_column, to_table, to_column, constraint_name "
-                f"FROM {_quoted(found[0][0])}.{KEYS_SCHEMA}.{KEYS_TABLE} "
-                "ORDER BY from_table, constraint_name, position").fetchall()
-        except Exception as exc:  # noqa: BLE001 -- a malformed table: enrichment falls back to inference
-            logger.warning("the declared foreign keys in %s.%s could not be read (%s); relationships will be "
-                           "inferred from the data instead", KEYS_SCHEMA, KEYS_TABLE, type(exc).__name__)
-            return []
+        with self._cursor() as cur:
+            found = cur.execute(
+                "SELECT table_catalog FROM information_schema.tables "
+                "WHERE lower(table_catalog) = lower(?) AND table_schema = ? AND table_name = ?",
+                [self._catalog, KEYS_SCHEMA, KEYS_TABLE]).fetchall()
+            if not found:
+                return []
+            try:
+                rows = cur.execute(
+                    "SELECT from_table, from_column, to_table, to_column, constraint_name "
+                    f"FROM {_quoted(found[0][0])}.{KEYS_SCHEMA}.{KEYS_TABLE} "
+                    "ORDER BY from_table, constraint_name, position").fetchall()
+            except Exception as exc:  # noqa: BLE001 -- a malformed table: enrichment falls back to inference
+                logger.warning("the declared foreign keys in %s.%s could not be read (%s); relationships will be "
+                               "inferred from the data instead", KEYS_SCHEMA, KEYS_TABLE, type(exc).__name__)
+                return []
         return [(r[0], r[1], r[2], r[3], r[4]) for r in rows]
 
-    def _stored_schema(self) -> str:
+    def _stored_schema(self, cur) -> str:
         """The configured schema's name as Postgres stores it, which the key statement compares
         exactly.
 
         The configured name is matched to the stored names without regard to case, so a source
         configured as `SALES` reads the keys of a stored `sales`. Where it matches no stored schema,
         or names two (`Sales` and `sales`), which one is meant is not settled: this raises, and no
-        key is read, rather than one schema's keys given as another's."""
-        stored = [name for (name,) in self._con.execute(
+        key is read, rather than one schema's keys given as another's. Read on `cur`, the key read's
+        own cursor."""
+        stored = [name for (name,) in cur.execute(
             f"SELECT nspname FROM {_postgres_query(self._catalog, _PG_SCHEMAS)} "
             "WHERE lower(nspname) = lower(?) ORDER BY nspname", [self._table_schema]).fetchall()]
         if not stored:
@@ -528,7 +703,7 @@ class DuckDBAdapter:
         Duplicates collapse: DuckDB lists one row per overload.
 
         DuckDB's catalogue is the right one even for a Postgres attachment, which is not
-        obvious and was measured rather than assumed. Queries execute on `self._con`, and
+        obvious and was measured rather than assumed. Queries execute on `self._con`'s cursors, and
         DuckDB's binder resolves calls against its own catalogue: against a Postgres source
         holding `CREATE FUNCTION median(int) RETURNS int AS $$ SELECT 99 $$`, `SELECT median(1)`
         returned 1.0 from DuckDB's aggregate, and both `public.median(1)` and
@@ -546,7 +721,8 @@ class DuckDBAdapter:
         A failure RAISES, like `view_definitions`. Returning `[]` would tell the caller this
         source defines nothing, which is a different claim from being unable to look.
         """
-        return duckdb_user_functions(self._con)
+        with self._cursor() as cur:
+            return duckdb_user_functions(cur)
 
     def reachable_user_functions(self) -> list[str]:
         """The subset of `user_functions()` a query can call WITHOUT qualifying it.
@@ -568,7 +744,8 @@ class DuckDBAdapter:
         unreachable. `database.schema` and a bare `schema` are both accepted because the setting
         holds either.
         """
-        return duckdb_reachable_user_functions(self._con)
+        with self._cursor() as cur:  # set up as `_con` is: its search path is the one read
+            return duckdb_reachable_user_functions(cur)
 
     def builtin_functions(self) -> list[str]:
         """The other half of `duckdb_functions()`: names this engine considers its own.
@@ -592,7 +769,8 @@ class DuckDBAdapter:
         function at all then has every read AND every write against it refused. It is the
         conservative reading and it is not a soft one.
         """
-        return duckdb_builtin_functions(self._con)
+        with self._cursor() as cur:
+            return duckdb_builtin_functions(cur)
 
     def view_definitions(self) -> list[tuple[str, str, str]]:
         """(view, body, dialect) for every view in the source. A failure RAISES.
@@ -621,30 +799,36 @@ class DuckDBAdapter:
         """
         if self._fk_via_postgres:  # the source is Postgres, reached through the attachment
             try:
-                rows = self._con.execute(
-                    f"SELECT * FROM postgres_query('{self._catalog}', $q${_PG_VIEW_QUERY}$q$)"
-                ).fetchall()
+                with self._cursor() as cur:
+                    rows = cur.execute(
+                        f"SELECT * FROM postgres_query('{self._catalog}', $q${_PG_VIEW_QUERY}$q$)"
+                    ).fetchall()
+            except NoConnectionInTime:
+                raise  # the source not answering, as every read reports it: never a failed read of its views
             except Exception as exc:  # the caller records `discover:views` failed
                 raise RuntimeError(f"could not read view definitions from Postgres: {exc}") from exc
             return [(r[0], r[1], "postgres") for r in rows]
         try:
-            rows = self._con.execute(
-                "SELECT view_name, sql FROM duckdb_views() WHERE NOT internal "
-                f"AND schema_name = '{self._table_schema}' ORDER BY view_name"
-            ).fetchall()
+            with self._cursor() as cur:
+                rows = cur.execute(
+                    "SELECT view_name, sql FROM duckdb_views() WHERE NOT internal "
+                    f"AND schema_name = '{self._table_schema}' ORDER BY view_name"
+                ).fetchall()
+        except NoConnectionInTime:
+            raise
         except Exception as exc:  # the caller records `discover:views` failed
             raise RuntimeError(f"could not read view definitions from DuckDB: {exc}") from exc
         return [(r[0], r[1], "duckdb") for r in rows]
 
     def execute(self, sql: str, timeout_s: float | None = None) -> list[tuple]:
-        return execute_rows_bounded(self._con, sql, timeout_s)
+        return execute_rows_bounded(self._con, sql, timeout_s, self._connection_state, self._admission)
 
     def execute_arrow(self, sql: str, timeout_s: float | None = None) -> pa.Table:
         """Run a query and return Arrow, cancelling it if it overruns. A LIMIT bounds rows;
         only an interrupt bounds a query that never produces a first row -- and on a Postgres
         source only the server's statement timeout does (M152), so its cancellation is raised as
         the interrupt it is, and the runner's timed-out guidance reaches the model."""
-        return execute_bounded(self._con, sql, timeout_s)
+        return execute_bounded(self._con, sql, timeout_s, self._connection_state, self._admission)
 
     def source_unavailable(self, exc: BaseException) -> bool:
         """The proof seam's question: did the source not answer, rather than answer no."""

@@ -85,9 +85,18 @@ class _Con:
     def __init__(self, rows):
         self._rows = rows
 
+    def cursor(self):  # each read of the store runs on a cursor of its connection: this one stands in for both
+        return self
+
+    def close(self):
+        pass
+
     def execute(self, sql, params=None):
         self._last = (sql, params)
         return self
+
+    def fetchone(self):  # the store's own settings, asked of each cursor: this stand-in has none
+        return None
 
     def fetchall(self):
         return self._rows

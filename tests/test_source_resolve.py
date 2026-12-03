@@ -57,11 +57,17 @@ def test_the_default_postgres_source_attaches_exactly_as_before(recorded):
         "fk_via_postgres": True, "read_only": True, "local_only": False,
         # Unbounded: enrich and refresh call this without a timeout, as before M152.
         "statement_timeout_s": None,
+        # The deployment's bound on the source's connections at once, the scanner's own 12 unless it sets one.
+        "pg_pool_max": 12,
     }
 
 
 def test_read_only_is_threaded_through_rather_than_defaulted(recorded):
     assert resolve.adapter_for(_spec(), _settings(), read_only=False).kwargs["read_only"] is False
+
+
+def test_the_postgres_pool_bound_is_taken_from_the_settings(recorded):
+    assert resolve.adapter_for(_spec(), _settings(pg_pool_max=3)).kwargs["pg_pool_max"] == 3
 
 
 def test_local_only_is_taken_from_the_settings(recorded):
