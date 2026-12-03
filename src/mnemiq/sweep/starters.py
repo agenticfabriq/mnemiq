@@ -209,6 +209,16 @@ class SearchRecord(_Record):
     held_out: dict[Mode, HeldOut] | None
 
 
+class ScreenPointer(_Record):
+    """The screen evidence of the search a starter came from (`mnemiq.sweep.screen_evidence`): its file in the starters
+    folder, the sha256 of its bytes when the starter was published, and that search's fingerprint. A record of where the
+    starter came from: nothing reads it to load or to refuse a starter."""
+
+    file: str
+    sha256: Sha256
+    fingerprint: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+
+
 class StarterEvidence(_Record):
     """What a starter ships with: what it was swept on, by which rule, and what the sweeps measured, in aggregate."""
 
@@ -228,6 +238,14 @@ class StarterEvidence(_Record):
     search: SearchRecord | None
     versions: dict[DeploymentKey, str]
     measured_versions: dict[Mode, dict[DeploymentKey, str]] | None  # when the profile was measured mode by mode
+    screen: ScreenPointer | None = None   # when the search it came from has its screen published
+
+    @model_serializer(mode="wrap")
+    def _no_pointer_unwritten(self, handler: SerializerFunctionWrapHandler) -> dict:
+        written = handler(self)
+        if self.screen is None:
+            written.pop("screen", None)   # evidence with no pointer is written as it was before pointers existed
+        return written
 
 
 def build_name(repo_id: str) -> str:
@@ -703,7 +721,7 @@ def _field_default(name: str) -> object:
 
 
 def starter_evidence(cfg: SweepConfig, model: str, name: str, dataset: str, *, state: dict, evidence: dict,
-                     text: str, searched: dict | None) -> StarterEvidence:
+                     text: str, searched: dict | None, screen: ScreenPointer | None = None) -> StarterEvidence:
     """The evidence the starter `name` ships with, field by field from what each source may give: builds, the rule,
     counts and versions, never a question, a statement, a case id or a path. Each source is passed as publishing read it
     once: the sweep `cfg`'s record (`state`) and its proposal's evidence for `model`, the starter's own `text`, and the
@@ -711,7 +729,7 @@ def starter_evidence(cfg: SweepConfig, model: str, name: str, dataset: str, *, s
     None for check mode alone). Refused, never raised as the schema's own error, when it does not have the schema's
     form."""
     try:
-        return _evidence(cfg, model, name, dataset, state, evidence, text, searched)
+        return _evidence(cfg, model, name, dataset, state, evidence, text, searched).model_copy(update={"screen": screen})
     except ValidationError as exc:
         raise SweepConfigError(f"the starter's evidence does not have the form the engine reads: "
                                f"{_reasons(exc)}") from None
@@ -849,6 +867,27 @@ def publish_starter(cfg: SweepConfig, model: str, dataset: str, *, name: str | N
         return _publish(cfg, model, dataset, name, search)
 
 
+def _screen_pointer(searched_by: str | None, build: str) -> ScreenPointer | None:
+    """The pointer to `build`'s screen evidence, when the starters folder holds one published from the search whose
+    fingerprint is `searched_by`; None otherwise. The file is read once, so the pointer's sha256 is of the bytes that
+    were checked."""
+    from mnemiq.sweep.screen_evidence import ScreenEvidence, screen_evidence_path  # it reads this module
+
+    if searched_by is None:
+        return None
+    path = screen_evidence_path(build)
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        data = path.read_bytes()
+        published_by = ScreenEvidence.model_validate_json(data).fingerprint
+    except (OSError, ValidationError):
+        return None
+    if published_by != searched_by:
+        return None
+    return ScreenPointer(file=path.name, sha256=hashlib.sha256(data).hexdigest(), fingerprint=searched_by)
+
+
 def _clear_stale_copies(folder: Path) -> None:
     """Remove each hidden copy (`_HIDDEN_COPY`) that a publish killed between its copy and its move left in the starters
     folder, and no other file. Called with the folder's lock held, when no other publish can be moving one."""
@@ -917,8 +956,11 @@ def _publish(cfg: SweepConfig, model: str, dataset: str, name: str | None,
         raise SweepConfigError(f"{_proposal(cfg, model)[0]} cannot be read as the profile the rule proposed")
     text = starter_text(proposal_text, name, dataset)
     searched = found.evidence if found is not None else None if safe_by == "check" else evidence
+    search_state = found.state if found is not None else None if safe_by == "check" else checked.state
+    searched_by = None if search_state is None else search_state.get("fingerprint")
+    pointer = _screen_pointer(searched_by, name)
     record = starter_evidence(cfg, model, name, dataset, state=checked.state, evidence=evidence, text=text,
-                              searched=searched)
+                              searched=searched, screen=pointer)
     # Staged outside the starters folder, under the names they ship as, and checked there: the evidence as the sweep
     # reads it, its binding to the starter's bytes included, and the starter through the engine's own loader. Both
     # checks read the staging folder alone, so the starters folder is not touched until they pass.
@@ -936,6 +978,8 @@ def _publish(cfg: SweepConfig, model: str, dataset: str, name: str | None,
         # Taken only now, so every refusal leaves the starters folder as it was, its lock file included.
         with _sole(folder / PUBLISH_LOCK, SweepConfigError(
                 f"{folder} is in use by another publisher; publish again once it has ended")):
+            if _screen_pointer(searched_by, name) != pointer:
+                raise SweepConfigError("the screen evidence changed while publishing; publish again")
             _clear_stale_copies(folder)
             # The evidence first: a new starter is never listed without it, and a starter the second move never
             # replaced sits beside evidence that records another file, which the engine refuses.

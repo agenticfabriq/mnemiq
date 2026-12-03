@@ -34,7 +34,7 @@ from mnemiq.sweep.split import saved_split, split
 from mnemiq.sweep.starters import (
     DATASET_LABEL_MAX, DATASET_LABEL_PATTERN, PUBLISH_LOCK, Counts, DatasetRecord, Day, DeploymentKey,
     EngineBuildRecord, ModelBuildRecord, PartCounts, _build_of, _by_deployment, _clear_stale_copies, _engine,
-    _move_in, _numbered, _publishable_build, _reasons, _Record, _whole_build, build_name,
+    _move_in, _numbered, _publishable_build, _reasons, _Record, _whole_build, build_name, read_evidence,
 )
 
 # The modes a screen measures: deep runs five candidates a question and is not screened.
@@ -375,6 +375,16 @@ def _publish(cfg: SweepConfig, model: str, dataset: str) -> Path:
         folder = _folder(None)
         with _sole(folder / PUBLISH_LOCK, SweepConfigError(
                 f"{folder} is in use by another publisher; publish again once it has ended")):
+            # Under the lock, so no starter publish can point to the file between this check and the move.
+            for starter in profiles.starter_names(folder):
+                try:
+                    pointed = read_evidence(starter, folder).screen
+                except SweepConfigError:
+                    continue   # a starter whose evidence does not read points to nothing
+                if pointed is not None and pointed.file == staged.name:
+                    raise SweepConfigError(f"the starter {starter!r} points to {staged.name}, so replacing it would "
+                                           "leave that starter naming numbers that no longer exist: publish that "
+                                           "starter again from another search first")
             _clear_stale_copies(folder)
             _move_in(staged, folder)
     return folder / staged.name

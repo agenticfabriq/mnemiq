@@ -15,6 +15,7 @@ from mnemiq.sweep.config import SweepConfigError, fingerprint, load_config
 from mnemiq.sweep.report import kept_values, report, report_repeats
 from mnemiq.sweep.run import OUT_LOCK, ROWS, _sole
 from mnemiq.sweep.screen_evidence import publish_screen, read_screen_evidence, screen_record
+from mnemiq.sweep.starters import publish_starter
 from mnemiq.sweep.stats import mcnemar_p_one_sided
 
 from .conftest import CONFIG_BUILD, KEY_ENV, STUB_KEY, finished_search, one_model, out, rewrite
@@ -232,3 +233,12 @@ def test_a_kept_mode_setting_is_kept_in_the_file(tmp_path):
     (arm,) = evidence.measured["instant"].arms
     assert (arm.setting, arm.value, arm.kept) == ("corrector", "true", True)
     assert evidence.measured["instant"].start_values == {"corrector": "false"}
+
+
+def test_a_file_a_starter_points_to_is_not_replaced(tmp_path, monkeypatch, stub_model):
+    cfg = finished_search(tmp_path, monkeypatch, stub_model)
+    first = publish_screen(cfg, "m", "the tiny set").read_bytes()
+    publish_starter(cfg, "m", "the tiny set")
+    with pytest.raises(SweepConfigError, match=f"starter '{BUILD}' points to {BUILD}.screen.json"):
+        publish_screen(cfg, "m", "the tiny set, again")
+    assert (profiles.starters_folder() / f"{BUILD}.screen.json").read_bytes() == first
