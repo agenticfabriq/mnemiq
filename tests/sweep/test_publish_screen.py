@@ -19,6 +19,10 @@ from mnemiq.sweep.starters import publish_starter
 from mnemiq.sweep.stats import mcnemar_p_one_sided
 
 from .conftest import CONFIG_BUILD, KEY_ENV, STUB_KEY, finished_search, one_model, out, rewrite
+from mnemiq.sweep.run import INVALID
+from mnemiq.sweep.arms import screen_arms
+from mnemiq.sweep.screen_evidence import _ended
+from mnemiq.sweep.starters import EVIDENCE_SUFFIX
 from .test_report import sweep_with_rows
 
 BUILD = "model-2.5-awq"   # the build `CONFIG_BUILD` states, as `build_name` names it
@@ -41,7 +45,7 @@ def test_the_file_is_the_screen_as_the_report_reads_it(tmp_path, monkeypatch, st
     assert [run.model_dump() for run in instant.start] == [
         {key: run[key] for key in instant.start[0].model_dump()} for run in start["runs"]]
     (shown,) = instant.arms
-    assert (shown.setting, shown.value, shown.valid) == ("guided_sql", "true", arm["valid"])
+    assert (shown.change, shown.value, shown.valid) == ("guided_sql", "true", arm["valid"])
     assert [run.model_dump() for run in shown.runs] == [{key: run[key] for key in shown.runs[0].model_dump()}
                                                         for run in arm["runs"]]
     assert [pair.model_dump() for pair in shown.pairs] == [
@@ -65,7 +69,7 @@ def test_kept_follows_from_the_stored_values(tmp_path, monkeypatch, stub_model):
                 pair.only > pair.other and mcnemar_p_one_sided(pair.only, pair.other) < rule.screen_alpha
                 and pair.more_wrong <= rule.max_more_wrong and pair.more_made_up <= rule.max_more_made_up
                 for pair in arm.pairs))
-            assert arm.kept == ours, arm.setting
+            assert arm.kept == ours, arm.change
 
 
 def _not_ended(tmp_path, monkeypatch, stub_model):
@@ -194,8 +198,8 @@ def test_a_refused_value_is_recorded_without_its_reason(tmp_path, monkeypatch, s
     evidence = screen_record(cfg, "m", "the tiny set", state=state, records=_screen_records(cfg),
                              refused={"instant": [("instant.judge", True)]})
     instant = evidence.measured["instant"]
-    assert [r.model_dump() for r in instant.refused] == [{"setting": "judge", "value": "true"}]
-    assert instant.start_values["judge"] == "false"
+    assert [r.model_dump() for r in instant.refused] == [{"change": "instant.judge", "value": "true"}]
+    assert instant.start_values["instant.judge"] == "false"
 
 
 def test_an_unset_start_value_is_written_as_unset(tmp_path, monkeypatch, stub_model):
@@ -231,8 +235,8 @@ def test_a_kept_mode_setting_is_kept_in_the_file(tmp_path):
              "servers": {"m": {"server": "vllm", "server_version": "0.9.0.1", "context_window": 28672}}}
     evidence = screen_record(cfg, "m", "the tiny set", state=state, records=_screen_records(cfg), refused={})
     (arm,) = evidence.measured["instant"].arms
-    assert (arm.setting, arm.value, arm.kept) == ("corrector", "true", True)
-    assert evidence.measured["instant"].start_values == {"corrector": "false"}
+    assert (arm.change, arm.value, arm.kept) == ("instant.corrector", "true", True)
+    assert evidence.measured["instant"].start_values == {"instant.corrector": "false"}
 
 
 def test_a_file_a_starter_points_to_is_not_replaced(tmp_path, monkeypatch, stub_model):
@@ -264,3 +268,65 @@ def test_publish_screen_command_refuses_with_no_traceback(tmp_path, monkeypatch,
     said = capsys.readouterr().err
     assert "started from the engine's defaults" in said and "Traceback" not in said
     assert _shipped(profiles.starters_folder()) == []
+
+
+# --- after the final review ----------------------------------------------------------------------------------------
+
+
+def test_a_starter_whose_evidence_no_longer_reads_still_blocks_replacing_its_screen(tmp_path, monkeypatch, stub_model):
+    cfg = finished_search(tmp_path, monkeypatch, stub_model)
+    first = publish_screen(cfg, "m", "the tiny set").read_bytes()
+    publish_starter(cfg, "m", "the tiny set")
+    starter = profiles.starters_folder() / f"{BUILD}.toml"
+    starter.write_text(starter.read_text() + "\n# edited by hand\n")   # its evidence's sha256 no longer matches
+    with pytest.raises(SweepConfigError, match=f"starter '{BUILD}' points to {BUILD}.screen.json"):
+        publish_screen(cfg, "m", "the tiny set, again")
+    assert (profiles.starters_folder() / f"{BUILD}.screen.json").read_bytes() == first
+
+
+def test_a_starter_evidence_that_cannot_be_parsed_blocks_publishing(tmp_path, monkeypatch, stub_model):
+    cfg = finished_search(tmp_path, monkeypatch, stub_model)
+    folder = profiles.starters_folder()
+    (folder / "other-build.toml").write_text("")
+    (folder / f"other-build{EVIDENCE_SUFFIX}").write_text("{ not json")
+    with pytest.raises(SweepConfigError, match="cannot tell whether the starter 'other-build' points to"):
+        publish_screen(cfg, "m", "the tiny set")
+    assert not (folder / f"{BUILD}.screen.json").exists()
+
+
+def test_a_screen_whose_runs_are_not_decided_is_refused(tmp_path, monkeypatch, stub_model):
+    cfg = finished_search(tmp_path, monkeypatch, stub_model, until="screen")
+    monkeypatch.setattr("mnemiq.sweep.screen_evidence.report_repeats", lambda cfg: (1, "not decided"))
+    with pytest.raises(SweepConfigError, match="has not decided how many runs each arm owes"):
+        publish_screen(cfg, "m", "the tiny set")
+    assert _shipped(profiles.starters_folder()) == []
+
+
+def test_a_screen_that_has_ended_publishes_before_the_later_rounds(tmp_path, monkeypatch, stub_model):
+    cfg = finished_search(tmp_path, monkeypatch, stub_model, until="screen")
+    assert not json.loads((out(cfg) / "sweep.json").read_text()).get("finished")
+    publish_screen(cfg, "m", "the tiny set")
+    assert [arm.change for arm in read_screen_evidence(BUILD).measured["instant"].arms] == ["guided_sql"]
+
+
+def test_a_run_marked_invalid_counts_as_ended(tmp_path, monkeypatch, stub_model):
+    cfg = finished_search(tmp_path, monkeypatch, stub_model, until="screen")
+    (rows,) = [path for path in (out(cfg) / "m" / "screen").rglob(ROWS)
+               if path.parent.parent.name != "start" and "run-1" in path.parts]
+    rows.unlink()
+    (rows.parent / INVALID).write_text(json.dumps({"why": "the test"}))
+    publish_screen(cfg, "m", "the tiny set")
+    (arm,) = read_screen_evidence(BUILD).measured["instant"].arms
+    assert arm.valid is False
+
+
+def test_a_mode_with_no_room_does_not_hold_the_screen_open(tmp_path, monkeypatch, stub_model):
+    cfg = finished_search(tmp_path, monkeypatch, stub_model, until="screen")
+    (rows,) = [path for path in (out(cfg) / "m" / "screen").rglob(ROWS)
+               if path.parent.parent.name != "start" and "run-1" in path.parts]
+    rows.unlink()   # would hold instant's screen open, but instant ran out of room
+    state = _state_with_no_room(cfg, "instant")
+    state["finished"] = False
+    planned = {"instant": [arm for arm in screen_arms(cfg) if arm.mode == "instant"]}
+    assert _ended(cfg, "m", state, 1, planned) == []
+    assert _ended(cfg, "m", {k: v for k, v in state.items() if k != "room"}, 1, planned) == ["instant"]

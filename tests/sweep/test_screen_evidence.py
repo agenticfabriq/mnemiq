@@ -39,12 +39,12 @@ def evidence() -> dict:
         "unmeasured_modes": {"thinking": "no_room"},
         "measured": {"instant": {
             "start": [_counts(1, 10), _counts(2, 10)],
-            "start_values": {"retrieval_k": "24", "judge": "false"},
-            "arms": [{"setting": "retrieval_k", "value": "36", "valid": True, "kept": True,
+            "start_values": {"retrieval_k": "24", "instant.judge": "false"},
+            "arms": [{"change": "retrieval_k", "value": "36", "valid": True, "kept": True,
                       "runs": [_counts(1, 13), _counts(2, 13)],
                       "pairs": [{"run": run, "only": 4, "other": 1, "more_wrong": 0, "more_made_up": 0}
                                 for run in (1, 2)]}],
-            "refused": [{"setting": "judge", "value": "true"}],
+            "refused": [{"change": "instant.judge", "value": "true"}],
         }},
         "versions": {"instant": {"": "0123456789ab"}},
     }
@@ -83,7 +83,11 @@ REFUSED = {
     "deep": lambda d: d["unmeasured_modes"].update(deep="no_room"),
     "an unknown reason a mode is unmeasured": lambda d: d["unmeasured_modes"].update(thinking="tired"),
     "a value that is not a TOML literal": lambda d: d["measured"]["instant"]["arms"][0].update(value="36 ]"),
-    "a setting that is not a name": lambda d: d["measured"]["instant"]["arms"][0].update(setting="Retrieval-K"),
+    "a change that is not a setting's name": lambda d: d["measured"]["instant"]["arms"][0].update(
+        change="Retrieval-K"),
+    "a change in a mode that is not screened": lambda d: d["measured"]["instant"]["arms"][0].update(
+        change="deep.candidates"),
+    "a build that climbs out of the folder": lambda d: d.update(build="../x"),
 }
 
 

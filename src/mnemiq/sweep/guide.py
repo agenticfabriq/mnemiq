@@ -267,7 +267,8 @@ def screen_evidence_results(folder: Path | None = None) -> list[dict]:
         for mode, measured in evidence.measured.items():
             arms = []
             for arm in measured.arms:
-                if arm.setting not in known:
+                setting = arm.change.rpartition(".")[2]
+                if setting not in known:
                     lost += 1
                     continue
                 if not arm.valid:
@@ -275,9 +276,9 @@ def screen_evidence_results(folder: Path | None = None) -> list[dict]:
                 pairs = {pair.run: pair.model_dump() for pair in arm.pairs}
                 value = _value(arm.value)
                 arms.append({
-                    "setting": arm.setting, "value": value, "shown": shown(value),
-                    "label": f"{arm.setting}={arm.value}", "kept": arm.kept,
-                    "then": measured.start_values.get(arm.setting),
+                    "setting": setting, "change": arm.change, "value": value, "shown": shown(value),
+                    "label": f"{arm.change}={arm.value}", "kept": arm.kept,
+                    "then": measured.start_values.get(arm.change),
                     "runs": [{"run": run.run, **{key: getattr(run, key) for key in _COUNTED},
                               "pair": None if run.run not in pairs else {
                                   "only": pairs[run.run]["only"], "other": pairs[run.run]["other"],
@@ -290,15 +291,16 @@ def screen_evidence_results(folder: Path | None = None) -> list[dict]:
                           "runs": [{"run": run.run, **{key: getattr(run, key) for key in _COUNTED}, "pair": None}
                                    for run in measured.start]},
                 "arms": arms,
-                "refused": [{"setting": each.setting, "value": each.value} for each in measured.refused
-                            if each.setting in known],
+                "refused": [{"setting": each.change.rpartition(".")[2], "change": each.change, "value": each.value}
+                            for each in measured.refused if each.change.rpartition(".")[2] in known],
             })
         found.append({
             "build": evidence.build,
             "conditions": {"dataset": evidence.dataset.name, "tuning": evidence.tuning.cases,
                            "repeats": evidence.rule.repeats, "engine": evidence.engine_build.version,
                            "same_engine": evidence.engine_build.source_sha == running,
-                           "model": evidence.model_build.model, "published": evidence.published},
+                           "model": evidence.model_build.model, "published": evidence.published,
+                           "made_up_measured": evidence.made_up_measured},
             "unmeasured": dict(evidence.unmeasured_modes), "groups": groups, "lost": lost,
         })
     return found

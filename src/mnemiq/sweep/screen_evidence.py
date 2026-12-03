@@ -12,6 +12,7 @@ from it.
 from __future__ import annotations
 
 import importlib.metadata
+import json
 import re
 import tempfile
 import tomllib
@@ -23,7 +24,7 @@ from pydantic import AfterValidator, Field, ValidationError, model_validator
 
 from mnemiq import profiles
 from mnemiq.observability.answer_log import engine_commit
-from mnemiq.profiles import _NAME, SCREEN_SUFFIX
+from mnemiq.profiles import _NAME, EVIDENCE_SUFFIX, SCREEN_SUFFIX
 from mnemiq.sweep.arms import _toml, baselines, screen_arms, start_settings
 from mnemiq.sweep.config import (
     SWEEP, SweepConfig, SweepConfigError, fingerprint, load_questions, start_profile, sweep_record,
@@ -34,14 +35,16 @@ from mnemiq.sweep.split import saved_split, split
 from mnemiq.sweep.starters import (
     DATASET_LABEL_MAX, DATASET_LABEL_PATTERN, PUBLISH_LOCK, Counts, DatasetRecord, Day, DeploymentKey,
     EngineBuildRecord, ModelBuildRecord, PartCounts, _build_of, _by_deployment, _clear_stale_copies, _engine,
-    _move_in, _numbered, _publishable_build, _reasons, _Record, _whole_build, build_name, read_evidence,
+    _move_in, _numbered, _publishable_build, _reasons, _Record, _whole_build, build_name,
 )
 
 # The modes a screen measures: deep runs five candidates a question and is not screened.
 ScreenedMode = Literal["instant", "thinking"]
 Unmeasured = Literal["no_room", "start_refused"]
-BuildName = Annotated[str, Field(pattern=_NAME.pattern + "$")]
-SettingName = Annotated[str, Field(pattern=r"^[a-z_]+$")]
+BuildName = Annotated[str, Field(pattern="^" + _NAME.pattern + "$")]
+# A change by its own name, as an arm makes it: a profile setting bare, a mode's own setting after its mode, so the
+# profile's `card_style` and instant's own `card_style` are two changes, each with its own start value.
+ChangeName = Annotated[str, Field(pattern=r"^(?:(?:instant|thinking)\.)?[a-z_]+$")]
 
 
 def _literal(value: str) -> str:
@@ -85,7 +88,7 @@ class ScreenPair(_Record):
 
 
 class ScreenArm(_Record):
-    setting: SettingName
+    change: ChangeName
     value: TomlLiteral
     valid: bool
     runs: list[ScreenRun]
@@ -96,7 +99,7 @@ class ScreenArm(_Record):
 class RefusedArm(_Record):
     """A value the engine refused in this mode, before anything ran: no numbers, and not the engine's message."""
 
-    setting: SettingName
+    change: ChangeName
     value: TomlLiteral
 
 
@@ -104,7 +107,7 @@ class ScreenMode(_Record):
     start: list[ScreenRun]
     # Each screened setting's value at the start, the engine's default then: a TOML literal, or `unset`, as the settings
     # reference writes a setting that holds no value (TOML cannot spell one).
-    start_values: dict[SettingName, TomlLiteral | Literal["unset"]]
+    start_values: dict[ChangeName, TomlLiteral | Literal["unset"]]
     arms: list[ScreenArm]
     refused: list[RefusedArm]
 
@@ -238,28 +241,25 @@ def screen_record(cfg: SweepConfig, model: str, dataset: str, *, state: dict, re
         if start is None:
             unmeasured[mode] = "start_refused"
             continue
-        arms, screened = [], {}
+        arms, screened = [], set()
         for record in mine:
             if record["arm"] == "start" or len(record["changes"]) != 1:
                 continue
             ((changed, value),) = record["changes"].items()
-            setting = changed.rpartition(".")[2]
-            screened[setting] = changed
+            screened.add(changed)
             arms.append(ScreenArm(
-                setting=setting, value=_toml(value), valid=record["valid"], runs=[_run(run) for run in record["runs"]],
+                change=changed, value=_toml(value), valid=record["valid"], runs=[_run(run) for run in record["runs"]],
                 pairs=[ScreenPair(**{field: pair[field] for field in ScreenPair.model_fields})
                        for pair in sorted(record["pairs"], key=lambda pair: pair["run"])],
                 kept=any(each == value and isinstance(each, bool) == isinstance(value, bool)
                          for each in kept.get((model, mode), {}).get(changed, []))))
         refused_here = []
         for changed, value in refused.get(mode, []):
-            setting = changed.rpartition(".")[2]
-            screened[setting] = changed
-            refused_here.append(RefusedArm(setting=setting, value=_toml(value)))
+            screened.add(changed)
+            refused_here.append(RefusedArm(change=changed, value=_toml(value)))
         measured[mode] = ScreenMode(
             start=[_run(run) for run in start["runs"]],
-            start_values={setting: _start_text(starts.get(changed if changed in starts else setting))
-                          for setting, changed in sorted(screened.items())},
+            start_values={changed: _start_text(starts.get(changed)) for changed in sorted(screened)},
             arms=arms, refused=refused_here)
         versions[mode] = _by_deployment(_start_versions(cfg, model, mode), numbered)
     if not measured:
@@ -355,7 +355,10 @@ def _publish(cfg: SweepConfig, model: str, dataset: str) -> Path:
     if cfg.propose.max_more_wrong or cfg.propose.max_more_made_up:
         raise SweepConfigError("[propose] bounds must both be 0 for screen evidence, so that a kept value never means "
                                "more wrong or made-up answers were allowed")
-    repeats, _ = report_repeats(cfg)
+    repeats, undecided = report_repeats(cfg)
+    if undecided is not None and not state.get("finished"):
+        raise SweepConfigError("the screen has not decided how many runs each arm owes yet, so its arms cannot be read "
+                               "at their own count: publish once its first round has ended")
     deployments, screen = baselines(cfg), screen_arms(cfg)
     planned, refused = {}, {}
     for mode in cfg.modes:
@@ -375,13 +378,20 @@ def _publish(cfg: SweepConfig, model: str, dataset: str) -> Path:
         folder = _folder(None)
         with _sole(folder / PUBLISH_LOCK, SweepConfigError(
                 f"{folder} is in use by another publisher; publish again once it has ended")):
-            # Under the lock, so no starter publish can point to the file between this check and the move.
+            # Under the lock, so no starter publish can point to the file between this check and the move. Each
+            # starter's evidence is read as plain JSON, not through its own checks, so a starter that no longer loads
+            # (its file edited, say) still keeps the screen it points to: repairing it must not find that screen gone.
             for starter in profiles.starter_names(folder):
+                evidence = folder / f"{starter}{EVIDENCE_SUFFIX}"
+                if not evidence.exists() and not evidence.is_symlink():
+                    continue   # no evidence, so no pointer
                 try:
-                    pointed = read_evidence(starter, folder).screen
-                except SweepConfigError:
-                    continue   # a starter whose evidence does not read points to nothing
-                if pointed is not None and pointed.file == staged.name:
+                    held = json.loads(evidence.read_bytes())
+                except (OSError, ValueError):
+                    raise SweepConfigError(f"cannot tell whether the starter {starter!r} points to {staged.name}: its "
+                                           "evidence cannot be read") from None
+                pointed = held.get("screen") if isinstance(held, dict) else None
+                if isinstance(pointed, dict) and pointed.get("file") == staged.name:
                     raise SweepConfigError(f"the starter {starter!r} points to {staged.name}, so replacing it would "
                                            "leave that starter naming numbers that no longer exist: publish that "
                                            "starter again from another search first")

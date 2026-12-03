@@ -273,7 +273,7 @@ def test_screen_evidence_rows_are_the_files(tmp_path, monkeypatch):
         assert {k: run[k] for k in ("right", "wrong", "declined", "cases")} == {
             k: kept[k] for k in ("right", "wrong", "declined", "cases")}
         assert run["pair"]["p"] == printed_p({"only": 4, "other": 1}, one_sided=True)
-    assert group["refused"] == [{"setting": "judge", "value": "true"}]
+    assert group["refused"] == [{"setting": "judge", "change": "instant.judge", "value": "true"}]
 
 
 def test_an_earlier_engine_is_said(tmp_path, monkeypatch):
@@ -292,7 +292,7 @@ def test_an_arm_invalid_in_a_run_is_not_shown(tmp_path, monkeypatch):
 
 def test_a_setting_the_engine_lost_is_counted_not_shown(tmp_path, monkeypatch):
     doc = screen_evidence_doc()
-    doc["measured"]["instant"]["arms"][0]["setting"] = "retired_setting"
+    doc["measured"]["instant"]["arms"][0]["change"] = "retired_setting"
     folder = _screen_folder(tmp_path, monkeypatch, doc)
     (screen,) = guide.guide_data(folder=folder)["screens"]
     assert screen["lost"] == 1 and screen["groups"][0]["arms"] == []

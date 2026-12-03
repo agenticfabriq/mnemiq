@@ -210,7 +210,8 @@ mnemiq sweep publish-screen --config search.toml --model <model> --dataset "<the
 ```
 
 Publishing reads the screen as `mnemiq sweep report` reads it, controls left out, once the screen has ended: every
-arm it planned has each of its runs complete or marked invalid. The search's later rounds need not have run. Like a
+arm it planned has each of its runs complete or marked invalid, and under `repeats = "auto"` the count of runs is
+decided. The search's later rounds need not have run. Like a
 starter, it is published from a checkout at the sweep's commit, so the file names the engine it measured, and it is
 refused when the search did not start from the engine's defaults, has no screen (`strategy` other than
 `screen-then-grid`), or let an arm add any wrong or made-up answers (`[propose]` bounds other than 0), and for the same
@@ -228,15 +229,17 @@ labels, builds and servers a starter is refused for. It holds no question, case 
 - `modes_measured`: instant, thinking or both; deep is never screened.
 - `unmeasured_modes`: a mode the search ran out of room in (`no_room`), or whose start the engine refused
   (`start_refused`), with no numbers.
-- `measured`: per measured mode, the start's runs; the start's value of each screened setting, the engine's default
-  then (`unset` where it held none); each value tried, with its runs' counts, its pair per run against the start's same
+- `measured`: per measured mode, the start's runs; each change by its own name, a mode's own setting after its mode
+  (`instant.corrector`), so the profile's `card_style` and a mode's own are two changes; the start's value of each,
+  the engine's default then (`unset` where it held none); each value tried, with its runs' counts, its pair per run against the start's same
   run (right only with the value, right only with the start, and the wrong and made-up answers beyond the start's),
   whether it was valid in every run and whether the screen kept it; and each value the engine refused there, with no
   numbers and not the engine's message.
 - `versions`: the start's version per measured mode, by deployment, numbered as a starter's are.
 
 A starter published from the same search records the file in its evidence (`screen`), and publishing a screen again
-is refused while a shipped starter points to the file: that starter would name numbers that no longer exist. Screen
+is refused while a shipped starter points to the file, even one whose evidence no longer passes its own checks (a
+starter file edited by hand): that starter would name numbers that no longer exist. Screen
 evidence is not re-run at each tagged version, since a screen takes days on one GPU. The guide names the engine each
 file was measured on, says when it is an earlier one than the guide's own, and says when a setting's default has
 changed since the screen measured against it.

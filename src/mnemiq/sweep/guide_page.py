@@ -416,8 +416,9 @@ def _counts_cells(counts: Mapping, made_up: bool) -> str:
     return "".join(f'<td class="n">{_e(cell)}</td>' for cell in cells)
 
 
-def _rows(setting: Mapping, groups: Sequence[Mapping]) -> list[str]:
-    """Each run of each arm in `groups` that changed `setting` alone, as a row of the measured table."""
+def _rows(setting: Mapping, groups: Sequence[Mapping], *, made_up: bool = True) -> list[str]:
+    """Each run of each arm in `groups` that changed `setting` alone, as a row of the measured table: a made-up count
+    only where made-up answers could be measured, and a mode's own change of a profile setting said to be the mode's."""
     rows = []
     for group in groups:
         start_runs = {run["run"]: run for run in (group["start"] or {}).get("runs", [])}
@@ -426,10 +427,12 @@ def _rows(setting: Mapping, groups: Sequence[Mapping]) -> list[str]:
                 continue
             for run in arm["runs"]:
                 start, pair = start_runs.get(run["run"]), run["pair"]
+                own = ("." in arm.get("change", "") and setting["scope"] == "profile")
+                value = _inline(arm["shown"]) + (f" ({_e(group['mode'])}'s own)" if own else "")
                 rows.append(
-                    f"<tr><td>{_e(group['model'])}</td><td>{_e(group['mode'])}</td><td>{_inline(arm['shown'])}"
+                    f"<tr><td>{_e(group['model'])}</td><td>{_e(group['mode'])}</td><td>{value}"
                     f"</td><td class=\"n\">{_e(run['run'])}</td><td class=\"n\">{_e(run['cases'])}</td>"
-                    f"{_counts_cells(run, True)}<td class=\"n\">{_e(start['right']) if start else '-'}</td>"
+                    f"{_counts_cells(run, made_up)}<td class=\"n\">{_e(start['right']) if start else '-'}</td>"
                     f"<td class=\"n\">{_pair_pills(pair) if pair else '-'}</td>"
                     f"<td class=\"n\">{_e(pair['p']) if pair else '-'}</td>"
                     f"<td>{'<span class=\"pill pos\">kept</span>' if arm['kept'] else '<span class=pill>dropped</span>'}"
@@ -437,9 +440,15 @@ def _rows(setting: Mapping, groups: Sequence[Mapping]) -> list[str]:
     return rows
 
 
-_HEAD = ("<tr><th>Model</th><th>Mode</th><th>Value</th><th class=n>Run</th><th class=n>Questions</th>"
-         "<th class=n>Right</th><th class=n>Wrong</th><th class=n>Declined</th><th class=n>Made up</th>"
-         "<th class=n>Start right</th><th class=n>Only/other</th><th class=n>p (one-sided)</th><th>Screen</th></tr>")
+def _head(made_up: bool = True) -> str:
+    return ("<tr><th>Model</th><th>Mode</th><th>Value</th><th class=n>Run</th><th class=n>Questions</th>"
+            "<th class=n>Right</th><th class=n>Wrong</th><th class=n>Declined</th>"
+            + ("<th class=n>Made up</th>" if made_up else "")
+            + "<th class=n>Start right</th><th class=n>Only/other</th><th class=n>p (one-sided)</th><th>Screen</th></tr>")
+
+
+_HEAD = _head()
+_NO_MADE_UP = "Made-up answers were not measured: every question it tuned on has an answer, so none could be made up."
 _ONLY_OTHER = "Only/other counts the questions this value got right where the start did not, and the reverse."
 
 
@@ -449,18 +458,27 @@ def _today(setting: Mapping, place: str) -> str | None:
     return None if cell is None else cell.strip("`")
 
 
+def _place(change: str) -> str:
+    """Where a change sets its setting: a mode's own (`instant.corrector`), or the profile's."""
+    return change.partition(".")[0] if "." in change else "profile"
+
+
 def _screen_notes(setting: Mapping, screen: Mapping) -> list[str]:
-    """What a published screen says of `setting` beside its rows: a default that has changed since it was measured
-    against, and the values the engine refused."""
-    notes = []
+    """What a published screen says of `setting` beside its rows: a default that has changed since a change was measured
+    against it, each change against its own place's default, and the values the screen's engine refused."""
+    notes, said = [], set()
+    c = screen["conditions"]
+    engine = f"engine {_e(c['engine'])} ({'this engine' if c['same_engine'] else 'an earlier engine'})"
     for group in screen["groups"]:
-        place = "profile" if setting["scope"] == "profile" else group["mode"]
-        now = _today(setting, place)
-        then = next((arm["then"] for arm in group["arms"] if arm["setting"] == setting["name"]), None)
-        if then is not None and now is not None and then != now:
-            notes.append(f"In {_e(group['mode'])}, measured against <code>{_e(then)}</code>; the default is now "
-                         f"<code>{_e(now)}</code>.")
-        notes += [f"For {_e(screen['build'])}, the engine refuses <code>{_e(refused['value'])}</code> in "
+        for arm in group["arms"]:
+            if arm["setting"] != setting["name"] or (group["mode"], arm["change"]) in said:
+                continue
+            said.add((group["mode"], arm["change"]))
+            now = _today(setting, _place(arm["change"]))
+            if arm["then"] is not None and now is not None and arm["then"] != now:
+                notes.append(f"In {_e(group['mode'])}, <code>{_e(arm['change'])}</code> was measured against "
+                             f"<code>{_e(arm['then'])}</code>; the default is now <code>{_e(now)}</code>.")
+        notes += [f"For {_e(screen['build'])}, {engine} refuses <code>{_e(refused['value'])}</code> in "
                   f"{_e(group['mode'])}." for refused in group["refused"] if refused["setting"] == setting["name"]]
     return notes
 
@@ -474,14 +492,16 @@ def _measured(setting: Mapping, data: Mapping) -> str:
                       f'{"" if sweep["dataset"] is None else " on " + _e(sweep["dataset"])}: {starts}. {_ONLY_OTHER}'
                       f"</p><table>{_HEAD}{''.join(rows)}</table>")
     for screen in data.get("screens") or []:
-        rows, said = _rows(setting, screen["groups"]), _screen_notes(setting, screen)
+        c = screen["conditions"]
+        made_up = c.get("made_up_measured", True)
+        rows, said = _rows(setting, screen["groups"], made_up=made_up), _screen_notes(setting, screen)
         if rows:
-            c = screen["conditions"]
             engine = "this engine" if c["same_engine"] else "an earlier engine"
             blocks.append(f'<p>Measured on its own by the screen evidence for <code>{_e(screen["build"])}</code>, on '
                           f'{_e(c["dataset"])}, {_e(c["tuning"])} questions to tune on, {_e(c["repeats"])} runs per '
                           f"arm, engine {_e(c['engine'])} ({engine}), against the engine's defaults. {_ONLY_OTHER}</p>"
-                          f"<table>{_HEAD}{''.join(rows)}</table>")
+                          f"<table>{_head(made_up)}{''.join(rows)}</table>"
+                          + ("" if made_up else f'<p class="caveat">{_e(_NO_MADE_UP)}</p>'))
         blocks += [f"<p>{note}</p>" for note in said]
     notes = []
     for starter in data["starters"]:

@@ -1218,7 +1218,7 @@ def finished_check(tmp_path: Path, monkeypatch, stub: StubModel, *, build=CONFIG
 
 def finished_search(tmp_path: Path, monkeypatch, stub: StubModel, *, start: bool = False, confirmed: bool = True,
                     reports_build: bool = True, server: dict | None = None, search: dict | None = None,
-                    propose: dict | None = None, proposed: bool = True):
+                    propose: dict | None = None, proposed: bool = True, until: str | None = None):
     """A screen-then-grid search of model `m` over 16 questions, run on the product path and proposed, loaded, with the
     starters folder patched to `tmp_path / "starters"`. Its one arm is guided_sql = true, and the scripted model answers
     right only when the writer's request carries `response_format`, as guided decoding sends, so that arm is picked and
@@ -1228,7 +1228,8 @@ def finished_search(tmp_path: Path, monkeypatch, stub: StubModel, *, start: bool
     - `confirmed` false: on the held-out questions the model answers right only without guided decoding, so the pick
       fails the confirm round, and the rule falls back to the start.
     - `reports_build` and `server` go to the scripted model, as `finished_check` passes them; `search` and `propose`
-      merge into those sections; `proposed` false leaves the finished search unproposed."""
+      merge into those sections; `proposed` false leaves the finished search unproposed; `until` stops the run
+      after that round, unfinished and unproposed."""
     from mnemiq.sweep import propose as proposal
     from mnemiq.sweep.config import load_config, load_questions
     from mnemiq.sweep.run import run
@@ -1257,8 +1258,8 @@ def finished_search(tmp_path: Path, monkeypatch, stub: StubModel, *, start: bool
                                    **sections))
     if not confirmed:
         held_out.update(case.question for case in split(cfg, load_questions(cfg))["held_out"])
-    run(cfg)
-    if proposed:
+    run(cfg, until=until)
+    if proposed and until is None:
         proposal.propose(cfg)
     return cfg
 
