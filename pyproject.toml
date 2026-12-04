@@ -52,8 +52,12 @@ dependencies = [
 # tests guard the read-only controls, and behind an `importorskip` a missing driver turned them
 # into silent SKIPPED lines under a green build. In thin mode it needs no Oracle client
 # libraries, so the cost of installing it for every developer is a pure-python wheel.
-dev = ["pytest>=8", "ruff>=0.6", "fastapi>=0.115", "uvicorn>=0.30", "oracledb>=26.0.1,<27"]
-server = ["fastapi>=0.115", "uvicorn>=0.30"]
+# `opentelemetry-api<1.46` rides with FastAPI: mcp 2.x brings opentelemetry-api, which turns on
+# FastAPI's own telemetry, and FastAPI 0.165.1 passes `get_logger`'s version and provider by
+# position, which opentelemetry-api 1.46.0 made keyword-only, so every request failed. Lift the cap
+# when a FastAPI release reads the new signature.
+dev = ["pytest>=8", "ruff>=0.6", "fastapi>=0.115", "uvicorn>=0.30", "opentelemetry-api<1.46", "oracledb>=26.0.1,<27"]
+server = ["fastapi>=0.115", "uvicorn>=0.30", "opentelemetry-api<1.46"]
 # Oracle is a v1 target and an OPTIONAL extra, not a core dependency: only an Oracle
 # deployment needs the driver, and `oracledb` in thin mode needs no Oracle client libraries.
 # The floor is 26.0.1, the first release whose Arrow data frame fetch keeps repeated NUMBER values whole
