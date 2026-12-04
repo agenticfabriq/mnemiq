@@ -521,6 +521,15 @@ def _prompt_texts(settings: Settings, dialect: str) -> dict[str, str]:
         for forced in (False, True):
             texts[f"prose system {rows} {forced}"] = synthesize.system_text(settings.answer_markdown, rows, forced)
     texts["prose user"] = synthesize.user_text("q", "s", "r")
+    from mnemiq.agent.modes import modes_for  # here: the modes module reads the agent's
+
+    if any(mode.metric_step for mode in modes_for(settings).values()):
+        # The metric step's prompts, only where a profile turns the step on: a profile without it keeps its version.
+        from mnemiq.metrics import step as metric_step
+        from mnemiq.metrics.offer import Offer
+
+        texts["metric step system"] = metric_step.METRIC_STEP_PROMPT
+        texts["metric step user"] = metric_step.user_text("q", Offer(metrics=()))
     if settings.metrics_path:
         # Imported metrics reach the prompt only from a metrics file, under their own heading: hashed only here, so a
         # deployment with no file keeps its version.
@@ -542,7 +551,7 @@ def _no_credentials(value):
 # it existed. A field at that value is left out of the view, so a profile that does not use it keeps the version it had:
 # a version moves when what the profile runs moves (the shipped starter's evidence records its versions).
 _LATER_MODE_FIELDS = {"empty_retries": 0, "retry_answered_empties": False, "repair_hints": False,
-                      "short_vote": "decline"}
+                      "short_vote": "decline", "metric_step": False}
 
 
 def resolved_view(settings: Settings, dialect: str) -> dict:

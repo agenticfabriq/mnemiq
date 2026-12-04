@@ -240,3 +240,16 @@ def test_the_imported_measures_heading_moves_a_version_only_where_a_metrics_file
     assert "IMPORTED MEASURES" not in "".join(plain.values())
     assert "IMPORTED MEASURES" in with_file["writer user imported"]
     assert {k: v for k, v in with_file.items() if k != "writer user imported"} == plain
+
+
+def test_the_step_prompt_is_hashed_only_where_metric_step_is_on():
+    from mnemiq.config import Settings
+    from mnemiq.metrics.step import METRIC_STEP_PROMPT
+    from mnemiq.profiles import _prompt_texts
+
+    base = {"llm_base_url": "http://127.0.0.1:9/v1", "llm_api_key": "k", "llm_model": "m"}
+    plain = _prompt_texts(Settings(**base), "duckdb")
+    on = _prompt_texts(Settings(**base, mode_settings={"instant": {"metric_step": True}}), "duckdb")
+    assert "metric step system" not in plain
+    assert on["metric step system"] == METRIC_STEP_PROMPT and "metric step user" in on
+    assert {k: v for k, v in on.items() if not k.startswith("metric step")} == plain

@@ -176,6 +176,15 @@ store's partitions were profiled. `guard_undefined_terms` refuses an answer that
 declared and no certified definition covers. It is off and not recommended: the writer declared ordinary words as
 terms, and too many good questions were refused.
 
+### Governed metrics
+
+A metric defined once, certified or imported ([metrics.md](metrics.md)), can answer a question by its own definition
+rather than by SQL the model writes. `metric_step`, per mode, turns this on: when a metric is in the question's context,
+a short structured call picks the metric, a time window, filters, a breakdown, and a top N, the engine checks each
+against what the metric declares and builds the SQL, and the decider decides it as any other. The same request gives the
+same SQL every time, and the answer names the metric and whether it is certified. A question no metric fits takes the
+writer path unchanged.
+
 ### The answer's form
 
 The rows go out as soon as they are verified, before any sentence. `prose`, per mode, has a model call turn the rows
@@ -234,6 +243,7 @@ Each mode's own values. A profile changes them in its mode section; without a pr
 | `empty_retries` | `0` | `0` | `0` | Repair from feedback | `1` | Writer calls an empty result may buy, the writer told it was empty and why. Refused on a mode with several candidates. |
 | `retry_answered_empties` | `false` | `false` | `false` | Repair from feedback | `true` | Also retries an empty result whose every filter value was found. Needs `empty_retries` above 0. |
 | `repair_hints` | `false` | `false` | `false` | Repair from feedback | `true` | Refusals and declined empty results name the likely fix: a date unit written as another SQL dialect writes it, a query sent again unchanged, a value found in another column. Refused on a mode with several candidates. |
+| `metric_step` | `false` | `false` | `false` | Governed metrics | `true` | When a metric is in the question's context, a short structured call picks the metric and its slots, and the engine builds the SQL from the metric's own definition; a question no metric fits takes the writer path. See [metrics.md](metrics.md). |
 | `short_vote` | `"decline"` | `"decline"` | `"decline"` | Several candidates | `"fallback"`, `"reask"` | What a vote does about candidates that did not run: `decline` (left to `min_agreement`), `fallback` (the single path answers where the gate would decline) or `reask` (each candidate the model declined is asked once more, with or without a gate) ([Several candidates](#several-candidates)). Refused on a mode with one candidate. |
 
 ## Deployment settings

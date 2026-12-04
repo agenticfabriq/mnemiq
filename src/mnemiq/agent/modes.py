@@ -32,6 +32,8 @@ class Mode:
     retry_answered_empties: bool = False
     # Refusals and declined empty results name the likely fix (docs/settings.md); on the single path only.
     repair_hints: bool = False
+    # A metric in the question's context answers it by its own definition (`mnemiq.metrics`); off, nothing changes.
+    metric_step: bool = False
     # What a vote with fewer candidates run than written does (`SHORT_VOTES`, docs/settings.md); read only where
     # candidates vote.
     short_vote: str = "decline"
@@ -143,6 +145,7 @@ def build_agent(
         retry_answered_empties=mode.retry_answered_empties,
         repair_hints=mode.repair_hints,
         short_vote=mode.short_vote,
+        metric_step_on=mode.metric_step,
         guard_undefined_terms=guard_undefined_terms,
         guard_fanout=guard_fanout,
         max_question_chars=max_question_chars,

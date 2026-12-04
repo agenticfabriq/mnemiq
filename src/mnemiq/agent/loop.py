@@ -318,6 +318,7 @@ class Agent:
         empty_retries: int = 0,
         retry_answered_empties: bool = False,
         repair_hints: bool = False,
+        metric_step_on: bool = False,
         short_vote: str = "decline",
     ) -> None:
         self.generator = generator
@@ -332,6 +333,7 @@ class Agent:
             raise ValueError(f"an agent with {candidates} candidates never repairs one from a refusal, so "
                              "repair_hints would change nothing; leave it out")
         self.repair_hints = repair_hints
+        self.metric_step_on = metric_step_on
         if short_vote not in SHORT_VOTES:
             raise ValueError(f"short_vote is {short_vote!r}; it is one of {', '.join(SHORT_VOTES)}")
         if short_vote != "decline" and candidates <= 1:

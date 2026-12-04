@@ -258,6 +258,7 @@ class ModeSettings(BaseModel):
     empty_retries: int | None = Field(default=None, ge=0)
     retry_answered_empties: bool | None = None
     repair_hints: bool | None = None
+    metric_step: bool | None = None
     short_vote: Literal["decline", "fallback", "reask"] | None = None
 
     @model_validator(mode="after")
@@ -336,7 +337,7 @@ class Settings(BaseSettings):
     mode_settings: Annotated[dict[str, ModeSettings] | None, NoDecode] = Field(default=None,
                             description="per-mode settings as JSON, e.g. {\"instant\": {\"card_style\": \"bare\"}}: "
                                         "card_style, candidates, corrector, judge, min_agreement, budget_s, "
-                                        "max_attempts, verify, plan_attempts, prose; unset keeps the mode's own. With MNEMIQ_PROFILES_PATH, state them in the file.")
+                                        "max_attempts, verify, plan_attempts, prose, metric_step; unset keeps the mode's own. With MNEMIQ_PROFILES_PATH, state them in the file.")
 
     @field_validator("mode_settings", mode="before")
     @classmethod
