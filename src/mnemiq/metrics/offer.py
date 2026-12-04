@@ -1,0 +1,81 @@
+"""What the metric step is offered for one question and one identity.
+
+The metrics are the packet's: `select_metrics` has already kept only those over retrieved tables whose expression,
+filter and time column the identity reads raw. A metric carrying access rules enforced upstream is left out, since
+this engine cannot enforce them on SQL it builds; the writer path still sees it.
+
+A metric's dimensions are not limited to the retrieved tables: a lineage filter ("for this batch") names a table the
+question never retrieved. Each is offered when its table is reached from the metric's base by `join_path`, the identity
+is granted every table on the way, and the dimension passes the checks `select_dimensions` makes (its personal-data
+level, every column it reads raw). Where the engine holds a dimension's values (one column the value index covers),
+they ride with it, so the step can pick a value that exists.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Literal
+
+from mnemiq.authz.grants import GrantSet
+from mnemiq.contract import Metric, Snapshot
+from mnemiq.contract.semantic import Dimension, Relationship
+from mnemiq.metrics.joins import JoinRefusal, join_path
+from mnemiq.semantic.measures import select_dimensions
+from mnemiq.semantic.retrieval import ContextPacket, known_relationships
+
+
+@dataclass(frozen=True)
+class OfferedDimension:
+    dimension: Dimension
+    path: tuple[Relationship, ...]  # from the metric's base table to the dimension's; empty on the base itself
+    values: tuple[str, ...]  # the values the engine holds for it; empty when it holds none
+
+
+@dataclass(frozen=True)
+class OfferedMetric:
+    metric: Metric
+    provenance: Literal["certified", "imported"]
+    dimensions: tuple[OfferedDimension, ...]
+    time_dimension: str  # a column of the base table
+
+
+@dataclass(frozen=True)
+class Offer:
+    metrics: tuple[OfferedMetric, ...]
+
+
+def build_offer(packet: ContextPacket, snapshot: Snapshot, grants: GrantSet, values) -> Offer | None:
+    """The offer, or None when no metric is offered. `values` answers `values(object_id, column) -> list[str]`, as
+    the engine's value index does."""
+    relationships = known_relationships(snapshot) or ()
+    dimensions = {d.id: d for d in snapshot.dimensions}
+    offered = []
+    for metric in packet.metrics:
+        if metric.upstream_access_rules:
+            continue
+        base = metric.measure.source
+        kept = []
+        for dimension_id in metric.compatible_dimensions:
+            dimension = dimensions.get(dimension_id)
+            if dimension is None:
+                continue
+            path = join_path(base, dimension.source, relationships)
+            if isinstance(path, JoinRefusal):
+                continue
+            if not all(grants.allows(table) for table in (base, *(step.to for step in path))):
+                continue
+            if not select_dimensions([dimension.source], [dimension], grants, columns=snapshot.columns):
+                continue
+            kept.append(OfferedDimension(dimension, path, _known_values(dimension, snapshot, values)))
+        offered.append(OfferedMetric(
+            metric=metric, provenance="certified" if metric.id in packet.certified_metrics else "imported",
+            dimensions=tuple(kept), time_dimension=metric.time_dimension))
+    return Offer(tuple(offered)) if offered else None
+
+
+def _known_values(dimension: Dimension, snapshot: Snapshot, values) -> tuple[str, ...]:
+    """The value index's values when the dimension is one column of its table, else none."""
+    spelled = dimension.expression().strip().lower()
+    column = next((c for c in snapshot.columns
+                   if c.object_id.lower() == dimension.source.lower() and c.name.lower() == spelled), None)
+    return tuple(values.values(column.object_id, column.name)) if column is not None else ()
