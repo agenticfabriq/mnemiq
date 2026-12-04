@@ -23,8 +23,15 @@ from collections.abc import Sequence
 from functools import lru_cache
 
 from mnemiq.authz.grants import GrantSet
-from mnemiq.contract import Column, Dimension, Metric
+from mnemiq.contract import Column, Dimension, Metric, Snapshot
 from mnemiq.semantic.expr_columns import columns_read, expression_scope, keyword_columns
+
+
+def certified_metric_ids(snapshot: Snapshot) -> frozenset[str]:
+    """The ids of the metrics a certified record supplied. A metric with no certified reference is imported: one from
+    a snapshot written before references existed reads as imported too, which never presents a metric as certified
+    that was not."""
+    return frozenset(ref.object_id for ref in snapshot.certified_refs if ref.object_type == "metric")
 
 
 def select_metrics(

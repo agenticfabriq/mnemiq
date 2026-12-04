@@ -144,6 +144,16 @@ class Metric(BaseModel):
     measure: MeasureExpr
     time_dimension: str
     compatible_dimensions: list[str] = Field(default_factory=list)
+    # What people call it, in any language, so a question can be matched to it.
+    synonyms: list[str] = Field(default_factory=list)
+    unit: str | None = None
+    description: str | None = None
+    # The row condition every use of the metric applies, over its base table's columns, in the source's dialect: a
+    # WHERE, never folded into the aggregate, which would keep groups the condition drops.
+    filter: str | None = None
+    # Set upstream when the metric carries access rules this engine cannot enforce, so it is never answered by its own
+    # SQL here (the writer path sees it as before).
+    upstream_access_rules: bool = False
 
 
 class Definition(BaseModel):
