@@ -11,13 +11,14 @@ jobs:
   # The lock pins mcp 1.x, but the cap admits 2.x (M121), and from 2.1 an unexpected tool exception
   # is hidden from the client -- the reason `mcp/server.py` raises setup failures as ToolError. On
   # 1.x and 2.0 its message reaches the client anyway (measured on 2.0.0, 2.1.0, 2.1.1, 2.2.0,
-  # 2.3.0), so only a 2.1+ run checks that path: the upgrade below resolves the newest within the cap.
+  # 2.3.0), so only a 2.1+ run checks that path: the install below resolves the newest 2.x within the cap,
+  # in one resolution with the project's other caps (a separate `--upgrade` install went past them).
   mcp-2x:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v3
-      - run: uv venv && uv pip install -e ".[dev]" && uv pip install --upgrade "mcp>=2,<2.4"
+      - run: uv venv && uv pip install -e ".[dev]" "mcp>=2,<2.4"
       - run: uv pip freeze | grep -i '^mcp=='
       # The HTTP door's per-request identity too: 2.x moved its path and statelessness settings, which
       # `mcp/server.py` bridges, so only a 2.x run checks the bridge. And the Superset client, which
