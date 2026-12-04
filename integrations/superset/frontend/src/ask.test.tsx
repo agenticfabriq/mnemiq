@@ -65,4 +65,15 @@ describe("the composer's keys", () => {
     fireEvent.keyDown(box, { key: "Enter", code: "Enter", keyCode: 13 });
     expect(asked).toEqual(["請問有多少"]);
   });
+
+  it("says which governed metric an answer was computed from, and whether it is certified", () => {
+    const metrics = [{ id: "defect_rate", provenance: "certified" as const }];
+    render(<AnswerCard turn={{ id: "a", role: "assistant", text: "S1 had 20%.", status: "complete", answer: answer({ metrics }) }} />);
+    expect(screen.getByText("Computed from the metric defect_rate (certified).")).toBeTruthy();
+  });
+
+  it("says nothing of metrics when the writer answered", () => {
+    render(<AnswerCard turn={{ id: "a", role: "assistant", text: "412.", status: "complete", answer: answer() }} />);
+    expect(screen.queryByText(/Computed from the metric/)).toBeNull();
+  });
 });

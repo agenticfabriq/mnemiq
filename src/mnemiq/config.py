@@ -160,7 +160,7 @@ def _without_userinfo(text: str, url: str) -> str:
 # end-session URL only the browser visits; MNEMIQ_LOCAL_ONLY's whole premise is that every URL the
 # engine itself calls is accounted for).
 _LOCAL_ONLY_CHECKED_URL_FIELDS = (
-    "llm_base_url", "embed_base_url", "verify_base_url",
+    "llm_base_url", "embed_base_url", "verify_base_url", "metric_base_url",
     "verity_records_url", "verity_token_url", "verity_traces_url",
     # The signing-key fetch. The issuer itself is only compared with `iss`, never fetched.
     "oidc_jwks_url",
@@ -258,6 +258,7 @@ class ModeSettings(BaseModel):
     empty_retries: int | None = Field(default=None, ge=0)
     retry_answered_empties: bool | None = None
     repair_hints: bool | None = None
+    metric_step: bool | None = None
     short_vote: Literal["decline", "fallback", "reask"] | None = None
 
     @model_validator(mode="after")
@@ -336,7 +337,7 @@ class Settings(BaseSettings):
     mode_settings: Annotated[dict[str, ModeSettings] | None, NoDecode] = Field(default=None,
                             description="per-mode settings as JSON, e.g. {\"instant\": {\"card_style\": \"bare\"}}: "
                                         "card_style, candidates, corrector, judge, min_agreement, budget_s, "
-                                        "max_attempts, verify, plan_attempts, prose; unset keeps the mode's own. With MNEMIQ_PROFILES_PATH, state them in the file.")
+                                        "max_attempts, verify, plan_attempts, prose, metric_step; unset keeps the mode's own. With MNEMIQ_PROFILES_PATH, state them in the file.")
 
     @field_validator("mode_settings", mode="before")
     @classmethod
@@ -376,6 +377,7 @@ class Settings(BaseSettings):
         description="description calls enrich runs at once against the model server (chunks of every table); 1 is "
                     "one after another")
     dictionary_path: str | None = Field(default=None, description="operator code data-dictionary JSON path (grounds code meanings)")
+    metrics_path: str | None = Field(default=None, description="operator metrics JSON path (metrics, dimensions and relationships this deployment defines; read at enrich, never certified)")
     ontology_records_path: str | None = Field(default=None, description="ontology records JSON path (binds code schemes, grounds bare codes)")
     verity_records_url: str | None = Field(default=None, description=f"Verity GET {CERTIFIED_RECORDS_PATH} endpoint (governed certified records). NOT the sibling without `/open`, and DO NOT change the page size to make that one fit: it accepts no `since`, so ANY page size it tolerates -- 0 included -- makes every pull a full dump merged as though it were a delta, silently, while this pull's default 500 makes it refuse outright. Loud is the better failure. Verity's published OpenAPI is where that endpoint's missing `since` and its own limit ceiling are declared")
     verity_watermark_path: str | None = Field(default=None, description="path to the Verity /open incremental-sync watermark sidecar JSON (defaults beside the store)")
@@ -443,6 +445,9 @@ class Settings(BaseSettings):
     verify_base_url: str | None = Field(default=None, description="judge endpoint (defaults to chat)")
     verify_model: str | None = Field(default=None, description="judge model (defaults to chat)")
     verify_api_key: str | None = Field(default=None, description="judge API key (defaults to chat)")
+    metric_base_url: str | None = Field(default=None, description="metric step endpoint (defaults to chat)")
+    metric_model: str | None = Field(default=None, description="metric step model (defaults to chat)")
+    metric_api_key: str | None = Field(default=None, description="metric step API key (defaults to chat)")
 
     @model_validator(mode="after")
     def _fill_defaults(self) -> "Settings":
@@ -647,6 +652,12 @@ class Settings(BaseSettings):
         """The endpoint the verifier's judge uses. Defaults to the chat endpoint; set
         MNEMIQ_VERIFY_BASE_URL/KEY to run the judge on a separate (e.g. local) model."""
         return (self.verify_base_url or self.llm_base_url, self.verify_api_key or self.llm_api_key)
+
+    def metric_endpoint(self) -> tuple[str | None, str | None]:
+        """The endpoint the metric step calls (`mnemiq.metrics`). Defaults to the chat endpoint; set
+        MNEMIQ_METRIC_BASE_URL/MODEL/KEY to run the step on another model, e.g. where the writer is a fine-tune that
+        fills a structured reply poorly."""
+        return (self.metric_base_url or self.llm_base_url, self.metric_api_key or self.llm_api_key)
 
     def source_specs(self) -> list["SourceSpec"]:
         """Resolved source list. A manifest wins; otherwise synthesize the single legacy source from

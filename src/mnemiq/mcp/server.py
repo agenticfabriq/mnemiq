@@ -24,7 +24,7 @@ from mnemiq.contract import IdentityContext
 from mnemiq.duckdb_extensions import ExtensionNotInstalled, ExtensionsNotReady
 from mnemiq.profiles import ProfileFileError, UnknownProfile
 from mnemiq.runtime import Runtime, SnapshotMissing, build_runtime
-from mnemiq.server.serialize import verified_state, write_payload
+from mnemiq.server.serialize import metric_uses, verified_state, write_payload
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +57,9 @@ def _db_read(
         # A deferral never carries a fabricated query. The statement as asked, not as executed
         # (M51): the executed one carries the row policy's own predicate.
         "sql": trace.asked_sql if trace else None,
+        # The same derivation as the HTTP payload's: which metrics, certified or imported, and why the writer answered.
+        "metrics": metric_uses(ans),
+        "metric_fallback": ans.metric_fallback,
         "preview": (
             {"columns": ans.preview.columns, "rows": ans.preview.rows,
              "row_count": ans.preview.row_count, "truncated": ans.preview.truncated}

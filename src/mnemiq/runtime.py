@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from mnemiq.agent.history import scope_history
 from mnemiq.agent.loop import Agent, AgentAnswer
+from mnemiq.metrics.step import LLMMetricStep
 from mnemiq.agent.modes import DEFAULT_MODE, MODES, Mode, build_agent, card_styles, modes_for
 from mnemiq.agent.route import Router, StaticRouter, UnknownMode
 from mnemiq.assembly import build_components
@@ -1380,6 +1381,16 @@ def _build_verifier(level: str, *, threshold: float, grounding: bool, judge, fai
                     fail_closed=fail_closed)
 
 
+def _build_metric_step(settings: Settings, *, client) -> LLMMetricStep:
+    """The metric step on `client`, the writer's, or on a client of its own where a metric endpoint, model or key is
+    set (`metric_endpoint`), as the judge's is built."""
+    if settings.metric_base_url or settings.metric_model or settings.metric_api_key:
+        base, key = settings.metric_endpoint()
+        client = LLMClient(settings.model_copy(update={
+            "llm_base_url": base, "llm_api_key": key, "llm_model": settings.metric_model or settings.llm_model}))
+    return LLMMetricStep(client)
+
+
 def _build_mode_verifiers(settings: Settings, *, client, modes: dict[str, Mode] | None = None):
     """Return ({mode_name: Verifier|None}, judge_build_count). The judge is built at most once
     (self-judge on the local model, unless MNEMIQ_VERIFY_* points elsewhere) and shared across
@@ -1579,6 +1590,10 @@ def build_runtime(settings: Settings) -> Runtime:
         # One judge at most, shared by every mode that runs it; a self-judge calls the writer's client.
         judge = next((v.judge for v in verifiers.values() if v is not None and v.judge is not None), None)
         clients = (kit.client,) if judge is None or judge.client is kit.client else (kit.client, judge.client)
+        # The metric step, on the writer's client or one of its own; counted with the others where a mode runs it.
+        metric_step = _build_metric_step(profile.settings, client=kit.client)
+        if any(mode.metric_step for mode in modes.values()) and metric_step.client is not kit.client:
+            clients = (*clients, metric_step.client)
         agents = {
             name: build_agent(
                 mode,
@@ -1593,6 +1608,8 @@ def build_runtime(settings: Settings) -> Runtime:
                 guard_undefined_terms=profile.settings.guard_undefined_terms,
                 guard_fanout=profile.settings.guard_fanout,
                 max_question_chars=settings.max_question_chars,
+                # On the profile's writer client; `build_agent` keeps it only where the mode turns the step on.
+                metric_step=metric_step,
             )
             for name, mode in modes.items()
         }

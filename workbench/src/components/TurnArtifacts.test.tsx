@@ -59,4 +59,27 @@ describe("TurnArtifacts", () => {
     expect(screen.queryByText("only-row-value")).not.toBeInTheDocument();
     expect(screen.getByText(/Working/)).toBeInTheDocument();
   });
+
+  it("says which governed metric an answer was computed from, and whether it is certified", () => {
+    const answer = {
+      answer: "S1 had a 20% defect rate.", deferred: false, failed: false, reason_code: null, sql: "SELECT 1",
+      mode: "instant", cached: false, agreement: null, judge_engaged: null, judge_override: null, judge_fell_back: null, candidates_executed: null, attempts: 1, corrected: false, enrichment_version: null, timing: null,
+      preview: null, tables_used: ["inspection"],
+      metrics: [{ id: "defect_rate", provenance: "certified" }, { id: "defective_count", provenance: "imported" }],
+      metric_fallback: null,
+    } as unknown as Turn["answer"];
+    show({ status: "complete", answer });
+    expect(screen.getByText("Computed from the metric defect_rate (certified).")).toBeInTheDocument();
+    expect(screen.getByText("Computed from the metric defective_count (imported).")).toBeInTheDocument();
+  });
+
+  it("says nothing of metrics when the writer answered", () => {
+    const answer = {
+      answer: "7.", deferred: false, failed: false, reason_code: null, sql: "SELECT 1", preview: null,
+      mode: "instant", cached: false, agreement: null, judge_engaged: null, judge_override: null, judge_fell_back: null, candidates_executed: null, attempts: 1, corrected: false, enrichment_version: null, timing: null,
+      tables_used: ["inspection"], metrics: [], metric_fallback: "none_fits",
+    } as unknown as Turn["answer"];
+    show({ status: "complete", answer });
+    expect(screen.queryByText(/Computed from the metric/)).not.toBeInTheDocument();
+  });
 });

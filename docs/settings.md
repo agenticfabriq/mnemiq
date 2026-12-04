@@ -176,6 +176,15 @@ store's partitions were profiled. `guard_undefined_terms` refuses an answer that
 declared and no certified definition covers. It is off and not recommended: the writer declared ordinary words as
 terms, and too many good questions were refused.
 
+### Governed metrics
+
+A metric defined once, certified or imported ([metrics.md](metrics.md)), can answer a question by its own definition
+rather than by SQL the model writes. `metric_step`, per mode, turns this on: when a metric is in the question's context,
+a short structured call picks the metric, a time window, filters, a breakdown, and a top N, the engine checks each
+against what the metric declares and builds the SQL, and the decider decides it as any other. The same request gives the
+same SQL every time, and the answer names the metric and whether it is certified. A question no metric fits takes the
+writer path unchanged.
+
 ### The answer's form
 
 The rows go out as soon as they are verified, before any sentence. `prose`, per mode, has a model call turn the rows
@@ -212,6 +221,8 @@ values a first sweep might try for a setting, spelled as a sweep config spells t
 | `verify_threshold` | `0.5` | Checking the result | `0.3`, `0.7` | The judge's confidence below which an answer is declined. |
 | `verify_base_url` | unset | Checking the result | - | The judge's endpoint; unset uses the chat endpoint. |
 | `verify_model` | unset | Checking the result | - | The judge's model; unset uses the chat model. |
+| `metric_base_url` | unset | Governed metrics | - | The metric step's endpoint; unset uses the chat endpoint. |
+| `metric_model` | unset | Governed metrics | - | The metric step's model; unset uses the chat model, as where a fine-tuned writer fills a structured reply poorly. |
 | `answer_markdown` | `false` | The answer's form | - | Lets the sentence use markdown when the result has structure. |
 
 ## Per-mode settings
@@ -234,6 +245,7 @@ Each mode's own values. A profile changes them in its mode section; without a pr
 | `empty_retries` | `0` | `0` | `0` | Repair from feedback | `1` | Writer calls an empty result may buy, the writer told it was empty and why. Refused on a mode with several candidates. |
 | `retry_answered_empties` | `false` | `false` | `false` | Repair from feedback | `true` | Also retries an empty result whose every filter value was found. Needs `empty_retries` above 0. |
 | `repair_hints` | `false` | `false` | `false` | Repair from feedback | `true` | Refusals and declined empty results name the likely fix: a date unit written as another SQL dialect writes it, a query sent again unchanged, a value found in another column. Refused on a mode with several candidates. |
+| `metric_step` | `false` | `false` | `false` | Governed metrics | `true` | When a metric is in the question's context, a short structured call picks the metric and its slots, and the engine builds the SQL from the metric's own definition; a question no metric fits takes the writer path. See [metrics.md](metrics.md). |
 | `short_vote` | `"decline"` | `"decline"` | `"decline"` | Several candidates | `"fallback"`, `"reask"` | What a vote does about candidates that did not run: `decline` (left to `min_agreement`), `fallback` (the single path answers where the gate would decline) or `reask` (each candidate the model declined is asked once more, with or without a gate) ([Several candidates](#several-candidates)). Refused on a mode with one candidate. |
 
 ## Deployment settings
@@ -372,6 +384,7 @@ title, answered empty without asking the engine. The question is the last user m
 | `enrich_statement_timeout_s` | `600.0` | Seconds each statement `mnemiq enrich` sends to a source may run before it is cut, in either profile mode; 0 for no limit. A cut statement costs its table's profile (in statistics mode an `exact_tables` table keeps its estimate) or one grounding or value-index item, and enrich names what it cut. On a Postgres source it is also the connection's statement timeout, unless the DSN or `PGOPTIONS` sets its own. See [oracle-deployment.md](oracle-deployment.md). |
 | `enrich_concurrency` | `1` | Description calls `mnemiq enrich` runs at once against the model server, across the chunks of every table, so a wide table's chunks do not wait in a row. 1 describes one chunk after another. **Above 1 trades coverage for speed:** measured on a five-table, 1,527-column schema with a 27B model on vLLM (`--max-num-seqs 4`), three runs at each setting, four calls at once described 3.2 times as fast and about 5% fewer columns (1,234 against 1,312 on average), the shortfall on its 965-column table. A separate instrumented run of that table alone, one run at each setting, found no reply cut, none retried and every column returned, the undescribed ones left blank by the model, and showed no shortfall, so the cause is not settled. Set it to the number of requests your server runs at once when enrich time matters more than every column's description. A call that never answers ends on the client's request timeout (openai's default: 600 s, 2 retries), and enrich waits for it. Interrupted (Ctrl-C), enrich starts no further chunk, split or attempt; each of the at most `enrich_concurrency` calls already in flight finishes, its own follow-up request and the client's retries included, within that timeout. |
 | `dictionary_path` | unset | A data dictionary's JSON file, which grounds what codes mean. See [grounding.md](grounding.md). |
+| `metrics_path` | unset | The operator's metrics file: metrics, dimensions and relationships this deployment defines, read at enrich and never certified. See [metrics.md](metrics.md). |
 | `ontology_records_path` | unset | Ontology records' JSON file, which binds code schemes and grounds bare codes. |
 | `definition_index_max_concepts` | `500` | The most concepts per scheme in the index enrichment builds for grounding definitions. |
 | `binding_suggestions_path` | unset | Where enrichment writes its suggested ontology bindings; unset puts them beside the store. |
@@ -384,6 +397,7 @@ Keys are never written in a profiles file; a profile names the variable that hol
 |---|---|---|
 | `llm_api_key` | unset | The chat endpoint's key. |
 | `verify_api_key` | unset | The judge's key; unset uses the chat key. |
+| `metric_api_key` | unset | The metric step's key; unset uses the chat key. A profile that moves the step's endpoint names its own with `metric_api_key_env`. |
 
 ### The verifier
 

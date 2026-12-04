@@ -1,0 +1,247 @@
+[
+  {
+    "name": "one_metric_by_one_dimension",
+    "products": [
+      "mnemiq",
+      "verity"
+    ],
+    "request": {
+      "metrics": [
+        "defect_rate"
+      ],
+      "by": [
+        {
+          "dimension": "station"
+        }
+      ]
+    },
+    "reference": "SELECT s.station_name AS station, AVG(CASE WHEN i.grade_code <> 'G0' THEN 1.0 ELSE 0.0 END) AS defect_rate FROM inspection i JOIN station s ON i.station_id = s.station_id WHERE i.station_id IS NOT NULL GROUP BY s.station_name",
+    "sql": {
+      "duckdb": "SELECT t1.station_name AS station, AVG(CASE WHEN t0.grade_code <> 'G0' THEN 1.0 ELSE 0.0 END) AS defect_rate FROM inspection AS t0 JOIN station AS t1 ON t0.station_id = t1.station_id WHERE (NOT t0.station_id IS NULL) GROUP BY t1.station_name",
+      "sqlite": "SELECT t1.station_name AS station, AVG(CASE WHEN t0.grade_code <> 'G0' THEN 1.0 ELSE 0.0 END) AS defect_rate FROM inspection AS t0 JOIN station AS t1 ON t0.station_id = t1.station_id WHERE (NOT t0.station_id IS NULL) GROUP BY t1.station_name",
+      "postgres": "SELECT t1.station_name AS station, AVG(CASE WHEN t0.grade_code <> 'G0' THEN 1.0 ELSE 0.0 END) AS defect_rate FROM inspection AS t0 JOIN station AS t1 ON t0.station_id = t1.station_id WHERE (t0.station_id IS NOT NULL) GROUP BY t1.station_name",
+      "oracle": "SELECT t1.station_name AS station, AVG(CASE WHEN t0.grade_code <> 'G0' THEN 1.0 ELSE 0.0 END) AS defect_rate FROM inspection t0 JOIN station t1 ON t0.station_id = t1.station_id WHERE (NOT t0.station_id IS NULL) GROUP BY t1.station_name"
+    }
+  },
+  {
+    "name": "a_filter_in",
+    "products": [
+      "mnemiq"
+    ],
+    "request": {
+      "metrics": [
+        "defective_count"
+      ],
+      "filters": [
+        {
+          "dimension": "station",
+          "op": "in",
+          "values": [
+            "S1",
+            "검사대3"
+          ]
+        }
+      ]
+    },
+    "reference": "SELECT SUM(CASE WHEN i.grade_code <> 'G0' THEN 1 ELSE 0 END) AS defective_count FROM inspection i JOIN station s ON i.station_id = s.station_id WHERE i.station_id IS NOT NULL AND s.station_name IN ('S1', '검사대3')",
+    "sql": {
+      "duckdb": "SELECT SUM(CASE WHEN t0.grade_code <> 'G0' THEN 1 ELSE 0 END) AS defective_count FROM inspection AS t0 JOIN station AS t1 ON t0.station_id = t1.station_id WHERE (NOT t0.station_id IS NULL) AND t1.station_name IN ('S1', '검사대3')",
+      "sqlite": "SELECT SUM(CASE WHEN t0.grade_code <> 'G0' THEN 1 ELSE 0 END) AS defective_count FROM inspection AS t0 JOIN station AS t1 ON t0.station_id = t1.station_id WHERE (NOT t0.station_id IS NULL) AND t1.station_name IN ('S1', '검사대3')",
+      "postgres": "SELECT SUM(CASE WHEN t0.grade_code <> 'G0' THEN 1 ELSE 0 END) AS defective_count FROM inspection AS t0 JOIN station AS t1 ON t0.station_id = t1.station_id WHERE (t0.station_id IS NOT NULL) AND t1.station_name IN ('S1', '검사대3')",
+      "oracle": "SELECT SUM(CASE WHEN t0.grade_code <> 'G0' THEN 1 ELSE 0 END) AS defective_count FROM inspection t0 JOIN station t1 ON t0.station_id = t1.station_id WHERE (NOT t0.station_id IS NULL) AND t1.station_name IN ('S1', '검사대3')"
+    }
+  },
+  {
+    "name": "a_lineage_filter_two_steps_away",
+    "products": [
+      "mnemiq",
+      "verity"
+    ],
+    "request": {
+      "metrics": [
+        "defective_count"
+      ],
+      "filters": [
+        {
+          "dimension": "batch_code",
+          "op": "=",
+          "values": [
+            "B1"
+          ]
+        }
+      ]
+    },
+    "reference": "SELECT SUM(CASE WHEN i.grade_code <> 'G0' THEN 1 ELSE 0 END) AS defective_count FROM inspection i JOIN lot l ON i.lot_id = l.lot_id JOIN batch b ON l.batch_id = b.batch_id WHERE i.station_id IS NOT NULL AND b.batch_code = 'B1'",
+    "sql": {
+      "duckdb": "SELECT SUM(CASE WHEN t0.grade_code <> 'G0' THEN 1 ELSE 0 END) AS defective_count FROM inspection AS t0 JOIN lot AS t1 ON t0.lot_id = t1.lot_id JOIN batch AS t2 ON t1.batch_id = t2.batch_id WHERE (NOT t0.station_id IS NULL) AND t2.batch_code = 'B1'",
+      "sqlite": "SELECT SUM(CASE WHEN t0.grade_code <> 'G0' THEN 1 ELSE 0 END) AS defective_count FROM inspection AS t0 JOIN lot AS t1 ON t0.lot_id = t1.lot_id JOIN batch AS t2 ON t1.batch_id = t2.batch_id WHERE (NOT t0.station_id IS NULL) AND t2.batch_code = 'B1'",
+      "postgres": "SELECT SUM(CASE WHEN t0.grade_code <> 'G0' THEN 1 ELSE 0 END) AS defective_count FROM inspection AS t0 JOIN lot AS t1 ON t0.lot_id = t1.lot_id JOIN batch AS t2 ON t1.batch_id = t2.batch_id WHERE (t0.station_id IS NOT NULL) AND t2.batch_code = 'B1'",
+      "oracle": "SELECT SUM(CASE WHEN t0.grade_code <> 'G0' THEN 1 ELSE 0 END) AS defective_count FROM inspection t0 JOIN lot t1 ON t0.lot_id = t1.lot_id JOIN batch t2 ON t1.batch_id = t2.batch_id WHERE (NOT t0.station_id IS NULL) AND t2.batch_code = 'B1'"
+    }
+  },
+  {
+    "name": "two_metrics_by_one_dimension",
+    "products": [
+      "mnemiq"
+    ],
+    "request": {
+      "metrics": [
+        "defect_rate",
+        "defective_count"
+      ],
+      "by": [
+        {
+          "dimension": "station"
+        }
+      ]
+    },
+    "reference": "SELECT s.station_name AS station, AVG(CASE WHEN i.grade_code <> 'G0' THEN 1.0 ELSE 0.0 END) AS defect_rate, SUM(CASE WHEN i.grade_code <> 'G0' THEN 1 ELSE 0 END) AS defective_count FROM inspection i JOIN station s ON i.station_id = s.station_id WHERE i.station_id IS NOT NULL GROUP BY s.station_name",
+    "sql": {
+      "duckdb": "SELECT t1.station_name AS station, AVG(CASE WHEN t0.grade_code <> 'G0' THEN 1.0 ELSE 0.0 END) AS defect_rate, SUM(CASE WHEN t0.grade_code <> 'G0' THEN 1 ELSE 0 END) AS defective_count FROM inspection AS t0 JOIN station AS t1 ON t0.station_id = t1.station_id WHERE (NOT t0.station_id IS NULL) GROUP BY t1.station_name",
+      "sqlite": "SELECT t1.station_name AS station, AVG(CASE WHEN t0.grade_code <> 'G0' THEN 1.0 ELSE 0.0 END) AS defect_rate, SUM(CASE WHEN t0.grade_code <> 'G0' THEN 1 ELSE 0 END) AS defective_count FROM inspection AS t0 JOIN station AS t1 ON t0.station_id = t1.station_id WHERE (NOT t0.station_id IS NULL) GROUP BY t1.station_name",
+      "postgres": "SELECT t1.station_name AS station, AVG(CASE WHEN t0.grade_code <> 'G0' THEN 1.0 ELSE 0.0 END) AS defect_rate, SUM(CASE WHEN t0.grade_code <> 'G0' THEN 1 ELSE 0 END) AS defective_count FROM inspection AS t0 JOIN station AS t1 ON t0.station_id = t1.station_id WHERE (t0.station_id IS NOT NULL) GROUP BY t1.station_name",
+      "oracle": "SELECT t1.station_name AS station, AVG(CASE WHEN t0.grade_code <> 'G0' THEN 1.0 ELSE 0.0 END) AS defect_rate, SUM(CASE WHEN t0.grade_code <> 'G0' THEN 1 ELSE 0 END) AS defective_count FROM inspection t0 JOIN station t1 ON t0.station_id = t1.station_id WHERE (NOT t0.station_id IS NULL) GROUP BY t1.station_name"
+    }
+  },
+  {
+    "name": "top_one_by_a_metric",
+    "products": [
+      "mnemiq"
+    ],
+    "request": {
+      "metrics": [
+        "inspection_count"
+      ],
+      "by": [
+        {
+          "dimension": "station"
+        }
+      ],
+      "order": {
+        "metric": "inspection_count",
+        "direction": "desc"
+      },
+      "limit": 1
+    },
+    "reference": "SELECT s.station_name AS station, COUNT(*) AS inspection_count FROM inspection i JOIN station s ON i.station_id = s.station_id GROUP BY s.station_name ORDER BY inspection_count DESC LIMIT 1",
+    "sql": {
+      "duckdb": "SELECT t1.station_name AS station, COUNT(*) AS inspection_count FROM inspection AS t0 JOIN station AS t1 ON t0.station_id = t1.station_id GROUP BY t1.station_name ORDER BY inspection_count DESC, t1.station_name LIMIT 1",
+      "sqlite": "SELECT t1.station_name AS station, COUNT(*) AS inspection_count FROM inspection AS t0 JOIN station AS t1 ON t0.station_id = t1.station_id GROUP BY t1.station_name ORDER BY inspection_count DESC, t1.station_name LIMIT 1",
+      "postgres": "SELECT t1.station_name AS station, COUNT(*) AS inspection_count FROM inspection AS t0 JOIN station AS t1 ON t0.station_id = t1.station_id GROUP BY t1.station_name ORDER BY inspection_count DESC NULLS LAST, t1.station_name LIMIT 1",
+      "oracle": "SELECT t1.station_name AS station, COUNT(*) AS inspection_count FROM inspection t0 JOIN station t1 ON t0.station_id = t1.station_id GROUP BY t1.station_name ORDER BY inspection_count DESC NULLS LAST, t1.station_name FETCH FIRST 1 ROWS ONLY"
+    }
+  },
+  {
+    "name": "a_one_day_window",
+    "products": [
+      "mnemiq"
+    ],
+    "request": {
+      "metrics": [
+        "defect_rate"
+      ],
+      "window": {
+        "start": "2026-10-05",
+        "end": "2026-10-05"
+      }
+    },
+    "reference": "SELECT AVG(CASE WHEN i.grade_code <> 'G0' THEN 1.0 ELSE 0.0 END) AS defect_rate FROM inspection i WHERE i.station_id IS NOT NULL AND i.inspected_on >= DATE '2026-10-05' AND i.inspected_on < DATE '2026-10-06'",
+    "sql": {
+      "duckdb": "SELECT AVG(CASE WHEN t0.grade_code <> 'G0' THEN 1.0 ELSE 0.0 END) AS defect_rate FROM inspection AS t0 WHERE (NOT t0.station_id IS NULL) AND t0.inspected_on >= CAST('2026-10-05' AS DATE) AND t0.inspected_on < CAST('2026-10-06' AS DATE)",
+      "sqlite": "SELECT AVG(CASE WHEN t0.grade_code <> 'G0' THEN 1.0 ELSE 0.0 END) AS defect_rate FROM inspection AS t0 WHERE (NOT t0.station_id IS NULL) AND t0.inspected_on >= '2026-10-05' AND t0.inspected_on < '2026-10-06'",
+      "postgres": "SELECT AVG(CASE WHEN t0.grade_code <> 'G0' THEN 1.0 ELSE 0.0 END) AS defect_rate FROM inspection AS t0 WHERE (t0.station_id IS NOT NULL) AND t0.inspected_on >= CAST('2026-10-05' AS DATE) AND t0.inspected_on < CAST('2026-10-06' AS DATE)",
+      "oracle": "SELECT AVG(CASE WHEN t0.grade_code <> 'G0' THEN 1.0 ELSE 0.0 END) AS defect_rate FROM inspection t0 WHERE (NOT t0.station_id IS NULL) AND t0.inspected_on >= TO_DATE('2026-10-05', 'YYYY-MM-DD') AND t0.inspected_on < TO_DATE('2026-10-06', 'YYYY-MM-DD')"
+    }
+  },
+  {
+    "name": "an_as_of_window",
+    "products": [
+      "mnemiq"
+    ],
+    "request": {
+      "metrics": [
+        "inspection_count"
+      ],
+      "window": {
+        "end": "2026-10-02"
+      }
+    },
+    "reference": "SELECT COUNT(*) AS inspection_count FROM inspection i WHERE i.inspected_on < DATE '2026-10-03'",
+    "sql": {
+      "duckdb": "SELECT COUNT(*) AS inspection_count FROM inspection AS t0 WHERE t0.inspected_on < CAST('2026-10-03' AS DATE)",
+      "sqlite": "SELECT COUNT(*) AS inspection_count FROM inspection AS t0 WHERE t0.inspected_on < '2026-10-03'",
+      "postgres": "SELECT COUNT(*) AS inspection_count FROM inspection AS t0 WHERE t0.inspected_on < CAST('2026-10-03' AS DATE)",
+      "oracle": "SELECT COUNT(*) AS inspection_count FROM inspection t0 WHERE t0.inspected_on < TO_DATE('2026-10-03', 'YYYY-MM-DD')"
+    }
+  },
+  {
+    "name": "a_weekly_grain",
+    "products": [
+      "mnemiq"
+    ],
+    "request": {
+      "metrics": [
+        "inspection_count"
+      ],
+      "by": [
+        {
+          "dimension": "inspected_on",
+          "grain": "week"
+        }
+      ]
+    },
+    "reference": "SELECT CAST(DATE_TRUNC('week', i.inspected_on) AS DATE) AS inspected_on_week, COUNT(*) AS inspection_count FROM inspection i GROUP BY 1",
+    "sql": {
+      "duckdb": "SELECT DATE_TRUNC('WEEK', t0.inspected_on) AS inspected_on_week, COUNT(*) AS inspection_count FROM inspection AS t0 GROUP BY DATE_TRUNC('WEEK', t0.inspected_on)",
+      "sqlite": "SELECT DATE(t0.inspected_on, 'weekday 0', '-6 days') AS inspected_on_week, COUNT(*) AS inspection_count FROM inspection AS t0 GROUP BY DATE(t0.inspected_on, 'weekday 0', '-6 days')",
+      "postgres": "SELECT DATE_TRUNC('WEEK', t0.inspected_on) AS inspected_on_week, COUNT(*) AS inspection_count FROM inspection AS t0 GROUP BY DATE_TRUNC('WEEK', t0.inspected_on)",
+      "oracle": "SELECT TRUNC(t0.inspected_on, 'IW') AS inspected_on_week, COUNT(*) AS inspection_count FROM inspection t0 GROUP BY TRUNC(t0.inspected_on, 'IW')"
+    }
+  },
+  {
+    "name": "a_metric_on_another_base_by_its_lineage",
+    "products": [
+      "mnemiq",
+      "verity"
+    ],
+    "request": {
+      "metrics": [
+        "production_qty"
+      ],
+      "by": [
+        {
+          "dimension": "batch_code"
+        }
+      ]
+    },
+    "reference": "SELECT b.batch_code AS batch_code, SUM(l.qty) AS production_qty FROM lot l JOIN batch b ON l.batch_id = b.batch_id GROUP BY b.batch_code",
+    "sql": {
+      "duckdb": "SELECT t1.batch_code AS batch_code, SUM(t0.qty) AS production_qty FROM lot AS t0 JOIN batch AS t1 ON t0.batch_id = t1.batch_id GROUP BY t1.batch_code",
+      "sqlite": "SELECT t1.batch_code AS batch_code, SUM(t0.qty) AS production_qty FROM lot AS t0 JOIN batch AS t1 ON t0.batch_id = t1.batch_id GROUP BY t1.batch_code",
+      "postgres": "SELECT t1.batch_code AS batch_code, SUM(t0.qty) AS production_qty FROM lot AS t0 JOIN batch AS t1 ON t0.batch_id = t1.batch_id GROUP BY t1.batch_code",
+      "oracle": "SELECT t1.batch_code AS batch_code, SUM(t0.qty) AS production_qty FROM lot t0 JOIN batch t1 ON t0.batch_id = t1.batch_id GROUP BY t1.batch_code"
+    }
+  },
+  {
+    "name": "a_relative_week",
+    "products": [
+      "mnemiq"
+    ],
+    "relative": true,
+    "request": {
+      "metrics": [
+        "inspection_count"
+      ],
+      "window": {
+        "relative": "this_week"
+      }
+    },
+    "reference": null,
+    "sql": {
+      "duckdb": "SELECT COUNT(*) AS inspection_count FROM inspection AS t0 WHERE t0.inspected_on >= CAST(DATE_TRUNC('WEEK', CURRENT_DATE) AS DATE) AND t0.inspected_on < CAST((CAST(DATE_TRUNC('WEEK', CURRENT_DATE) AS DATE)) + INTERVAL '7' DAY AS DATE)",
+      "sqlite": "SELECT COUNT(*) AS inspection_count FROM inspection AS t0 WHERE t0.inspected_on >= DATE('now', 'weekday 0', '-6 days') AND t0.inspected_on < DATE(DATE('now', 'weekday 0', '-6 days'), '+7 days')",
+      "postgres": "SELECT COUNT(*) AS inspection_count FROM inspection AS t0 WHERE t0.inspected_on >= CAST(DATE_TRUNC('WEEK', CURRENT_DATE) AS DATE) AND t0.inspected_on < CAST((CAST(DATE_TRUNC('WEEK', CURRENT_DATE) AS DATE)) + INTERVAL '7 DAY' AS DATE)",
+      "oracle": "SELECT COUNT(*) AS inspection_count FROM inspection t0 WHERE t0.inspected_on >= TRUNC(CURRENT_DATE, 'IW') AND t0.inspected_on < (TRUNC(CURRENT_DATE, 'IW')) + 7"
+    }
+  }
+]

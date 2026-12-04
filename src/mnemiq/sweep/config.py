@@ -41,7 +41,9 @@ from mnemiq.profiles import _read as _read_profile_file
 # Profile settings that describe where a model is served, not how it is asked: the engine's own list, which a starter
 # never sets. They belong to `[models]`, and are refused from `[space]` before the profile-setting check, which would
 # otherwise let them through.
-ENDPOINT_FACTS = ENDPOINT_SETTINGS
+# The metric step's endpoint is the engine's too, but a sweep's model entries name none, so its arms run the step on the
+# writer's: read from no entry, and still refused from `[space]` with the rest (`_tried`).
+ENDPOINT_FACTS = tuple(name for name in ENDPOINT_SETTINGS if not name.startswith("metric_"))
 # The names `[start]` reads as its own, so no model may take one.
 _START_KEYS = ("profile_file", "profile", "starter")
 # A model as the Hugging Face hub names it, `<owner>/<name>`: one slash, and no leading `/`, `.` or `~`, so no absolute,
@@ -327,7 +329,7 @@ class Control(_Section):
 
 def _tried(where: str, name: str, values: Any, *, in_mode: bool) -> list:
     """The values to try for one setting, as the engine's field types them. The first refusal wins, in this order."""
-    if name in ENDPOINT_FACTS:
+    if name in ENDPOINT_SETTINGS:
         raise ValueError(f"{where}: {name} is where a model is served, not a value to try: state it for each model "
                          "in [models]")
     if name in DEPLOYMENT_SETTINGS:

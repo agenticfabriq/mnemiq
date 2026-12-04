@@ -145,6 +145,10 @@ def test_every_packet_field_is_judged_or_left_out_on_purpose():
         "descriptions": (1, 2),
         # How to write SQL over these tables, not what a term means or what was asked before.
         "examples": [Example(question="q", sql="SELECT 1", object_id="payment_transaction")],
+        # Which of `metrics` and `dimensions` a certified record supplied: read only beside them, to choose the heading
+        # each is listed under, so set alone they change nothing the judge reads.
+        "certified_metrics": frozenset({"m"}),
+        "certified_dimensions": frozenset({"d"}),
     }
     assert {f.name for f in dataclasses.fields(ContextPacket)} == judged | set(left_out)
     filled = {**_meaning(), "history": [_TURN]}

@@ -125,6 +125,8 @@ def render(payload: dict, run_id: str) -> str:
     """A completion's content, from `answer_payload`: the answer, its status, its SQL, up to `PREVIEW_ROWS` rows and
     the run id, in that order. A decline is its reason and its status alone."""
     parts = [_prose(payload["answer"] or ""), _status(payload)]
+    # Which governed metric the answer was computed from, said where a person reads the answer.
+    parts += [f"Computed from the metric {use['id']} ({use['provenance']})." for use in payload.get("metrics") or ()]
     if not payload["deferred"] and not payload["failed"]:
         if payload["sql"]:
             parts.append(_fence(payload["sql"]))

@@ -74,6 +74,8 @@ export type ResultPayload = {
   rows_ms: number | null;
 };
 
+export type MetricUse = { id: string; provenance: "certified" | "imported" };
+
 export type AnswerPayload = {
   answer: string;
   deferred: boolean;
@@ -108,6 +110,11 @@ export type AnswerPayload = {
   grant_fingerprint?: string;
   /** The rows stand and the sentence for them failed; optional, so an older engine reads as not reported. */
   prose_failed?: boolean;
+  /** The governed metrics the answer was computed from by their own definitions, each certified or imported; empty
+   *  when the writer wrote the SQL. Optional, so an older engine reads as none. */
+  metrics?: MetricUse[];
+  /** Why a question with a metric in reach took the writer's path; null when it did not. */
+  metric_fallback?: string | null;
 };
 
 /**

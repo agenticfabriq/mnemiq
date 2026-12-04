@@ -17,6 +17,8 @@ from mnemiq.semantic.cards import render_facts_block
 from mnemiq.semantic.embedding_width import refuse_if_mismatched
 from mnemiq.semantic.glossary import select_definitions
 from mnemiq.semantic.measures import (
+    certified_dimension_ids,
+    certified_metric_ids,
     expression_reads_raw,
     read_raw,
     select_dimensions,
@@ -57,6 +59,9 @@ class ContextPacket:
     # were read by nothing until this; see `semantic.measures` for why they are selected by table
     # rather than by the words of the question.
     metrics: list[Metric] = field(default_factory=list)
+    # The ids among `metrics` a certified record supplied; every other is imported, and the prompt says so.
+    certified_metrics: frozenset[str] = field(default_factory=frozenset)
+    certified_dimensions: frozenset[str] = field(default_factory=frozenset)  # likewise, for `dimensions`
     dimensions: list[Dimension] = field(default_factory=list)
     concepts: list[ResolvedConcept] = field(default_factory=list)
     examples: list[Example] = field(default_factory=list)  # Plan 08 seam; filled by retrieve()
@@ -502,6 +507,8 @@ def retrieve(
     # retrieved has to be known first. It used to be selected before anything was ranked.
     packet.definitions = select_definitions(question, definitions, grants, table_ids)
     packet.metrics = select_metrics(table_ids, metrics, grants, columns=columns)
+    packet.certified_metrics = certified_metric_ids(snapshot) if snapshot is not None else frozenset()
+    packet.certified_dimensions = certified_dimension_ids(snapshot) if snapshot is not None else frozenset()
     packet.dimensions = select_dimensions(table_ids, dimensions, grants, columns=columns)
     not_raw = frozenset((c.object_id, c.name) for c in columns if not read_raw(c, grants))
     # With a snapshot, an example qualifies only on granted tables the snapshot holds (M274): an example on a table it no

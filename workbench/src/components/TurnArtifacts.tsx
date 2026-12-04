@@ -11,7 +11,7 @@ import { useEffect, useState } from "react";
 import type { DataMessagePartProps } from "@assistant-ui/react";
 
 import { CONNECTION_ENDED_CODE, type Turn } from "../lib/store";
-import type { ResultPayload, Step } from "../lib/types";
+import type { MetricUse, ResultPayload, Step } from "../lib/types";
 import { duration } from "../lib/verdict";
 import { Steps } from "./Steps";
 import { Badges } from "./Badges";
@@ -97,6 +97,11 @@ export function TurnArtifacts({ data }: DataMessagePartProps<Turn>) {
     <div className="flex flex-col gap-2.5">
       {refused && <DeferralCard answer={answer} />}
       {answer.sql && <SqlBlock sql={answer.sql} narrowed={answer.narrowed} />}
+      {(answer.metrics ?? []).map((use: MetricUse) => (
+        <p key={use.id} className="label normal-case tracking-normal text-[11px]">
+          Computed from the metric {use.id} ({use.provenance}).
+        </p>
+      ))}
       {answer.preview && <ResultView preview={answer.preview} />}
       <Badges answer={answer} />
       <RunDetails answer={answer} steps={steps} />
