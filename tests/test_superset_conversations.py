@@ -285,3 +285,15 @@ def test_a_refused_message_is_not_kept(conversations):
     with pytest.raises(ValueError):
         conversations.append(TENANT, talk.conversation_id, ME, {**_ask(), "rows": [[1]]})
     assert conversations.load(TENANT, talk.conversation_id, ME).messages == ()
+
+
+def test_a_kept_answer_may_name_its_metrics_and_their_provenance_only():
+    from mnemiq.superset.conversations import message_shape
+
+    base = {"role": "mnemiq", "kind": "answer", "text": "s", "answer": {
+        "sentence": "s", "sql": "SELECT 1", "grant_fingerprint": "g", "tables_used": ["t"]}}
+    kept = message_shape(base | {"answer": base["answer"] | {"metrics": [{"id": "m", "provenance": "imported"}]}})
+    assert kept["answer"]["metrics"] == [{"id": "m", "provenance": "imported"}]
+    for bad in ([{"id": "m", "provenance": "official"}], [{"id": 3, "provenance": "certified"}]):
+        with pytest.raises(ValueError):
+            message_shape(base | {"answer": base["answer"] | {"metrics": bad}})

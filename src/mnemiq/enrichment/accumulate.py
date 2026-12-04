@@ -274,13 +274,15 @@ def _laid_by(entry, payload) -> bool:
     return entry == payload
 
 
-def reapply_overlays(snapshot: Snapshot, certified, dictionary) -> Snapshot:
+def reapply_overlays(snapshot: Snapshot, certified, dictionary, *, metrics=None, dialect: str = "duckdb") -> Snapshot:
     """--add: the certified set and the operator's dictionary laid again over the merged snapshot. A run lays them over
     its own subset only (`apply_certified_set`, `apply_dictionary`), so a column kept from an earlier run would miss a
     classification certified since (a personal dimension over it, which gates value harvesting), and the join pass,
     which reads joins again over the union, has dropped the certified joins. What the run's laying appended (the
     certified standalone records and `certified:*` jobs) is taken out first, since laying appends rather than replaces.
-    Precedence stays as one run's: certified, then the dictionary, the operator's final override."""
+    Precedence stays as one run's: certified, then the dictionary, the operator's final override. The operator's metrics
+    file (`metrics`, an `ImportedSemantics`) is laid after the certified set, as in one run: what an earlier run laid
+    of it is taken out first by id, so it is held once."""
     from mnemiq.enrichment.certified import _STANDALONE, apply_certified_set
     from mnemiq.enrichment.grounding import apply_dictionary
 
@@ -293,7 +295,16 @@ def reapply_overlays(snapshot: Snapshot, certified, dictionary) -> Snapshot:
         for object_type, attr in _STANDALONE.items() if payloads.get(object_type)
     }
     update["jobs"] = [j for j in snapshot.jobs if not j.id.startswith("certified:")]
+    if metrics is not None:
+        for attr, items in (("metrics", metrics.metrics), ("dimensions", metrics.dimensions),
+                            ("relationships", metrics.relationships)):
+            ids = {item.id for item in items}
+            update[attr] = [entry for entry in update.get(attr, getattr(snapshot, attr)) if entry.id not in ids]
     laid, _protected = apply_certified_set(snapshot.model_copy(update=update, deep=True), certified)
+    if metrics is not None:
+        from mnemiq.enrichment.metrics_file import apply_metrics_file
+
+        laid = apply_metrics_file(laid, metrics, dialect=dialect)
     return apply_dictionary(laid, dictionary) if dictionary else laid
 
 

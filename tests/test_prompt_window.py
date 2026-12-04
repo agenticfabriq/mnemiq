@@ -851,3 +851,22 @@ def test_a_hot_swapped_snapshot_re_measures(monkeypatch):
     rt.reload_if_stale()
 
     assert seen == [new_snapshot]
+
+
+def test_the_window_measures_the_prompt_the_writer_gets_its_metrics_headings_included():
+    # The window sizes a prompt of its own; it must carry the same provenance headings the writer's prompt does, or
+    # it measures a different prompt.
+    from mnemiq.contract import MeasureExpr, Metric
+    from mnemiq.contract.semantic import CertifiedRef
+
+    def metric(metric_id: str, **over) -> Metric:
+        return Metric(**({"id": metric_id, "label": metric_id.upper(), "status": "s", "owner": "o", "grain": "row",
+                          "measure": MeasureExpr(expr="COUNT(col_0)", source="wide"), "time_dimension": "col_1"}
+                         | over))
+
+    snap = _snapshot().model_copy(update={
+        "metrics": [metric("certified_one"), metric("imported_one")],
+        "certified_refs": [CertifiedRef(object_type="metric", object_id="certified_one", version_hash="a" * 64)]})
+    _, user, _ = largest_prompt(duckdb.connect(), snap, _settings(), "duckdb")
+    assert "CERTIFIED MEASURES" in user and "IMPORTED MEASURES" in user
+    assert user.index("(imported_one)") > user.index("IMPORTED MEASURES") > user.index("(certified_one)")

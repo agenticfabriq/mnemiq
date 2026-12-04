@@ -19,7 +19,7 @@ from mnemiq.sql.locatable import locatable_columns, without_computed
 from mnemiq.sql.views import inventory_for
 from mnemiq.sql.policy import build_access_policy
 from mnemiq.sql.schema import column_types, visible_schema
-from mnemiq.sql.verdict import REPAIRABLE, Approved, Refusal, RefusalCode
+from mnemiq.sql.verdict import REPAIRABLE, Approved, Refusal, RefusalCode, Verdict
 
 logger = logging.getLogger(__name__)
 
@@ -136,6 +136,81 @@ _UNREPAIRABLE: dict[RefusalCode, tuple[DeferralReason, str | None]] = {
 }
 
 
+@dataclass(frozen=True)
+class DeciderInputs:
+    """What `decide` reads besides the statement, built once from the snapshot and the caller's grants: the writer's
+    path and the metric path decide with the same, so a statement means the same thing whichever wrote it."""
+
+    visible: dict
+    policy: object
+    registry: dict
+    views: object
+    keys: object
+    types: object
+    gregorian_calendar: bool
+
+
+def decider_inputs(snapshot: Snapshot, grants: GrantSet, *, adapter=None,
+                   guard_fanout: bool | None = False) -> DeciderInputs:
+    return DeciderInputs(
+        visible=visible_schema(snapshot, grants),
+        policy=build_access_policy(snapshot, grants),
+        registry=getattr(snapshot, "registry", {}),  # {} for a plain single-source Snapshot
+        # A view's body is what makes a filter on its base tables reach anything (M27), from the snapshot.
+        views=inventory_for(snapshot),
+        # M109: key uniqueness from the profile; None leaves the check off, a `guard_fanout` of None is auto.
+        keys=key_facts(snapshot) if guard_on(guard_fanout, snapshot) else None,
+        # M146: the declared types, so a date compared with a date column is read as a bound.
+        types=column_types(snapshot),
+        # Whether the source reads a date parse (Oracle's TO_DATE) in the Gregorian calendar: only an adapter that
+        # pins its sessions to it says so.
+        gregorian_calendar=getattr(adapter, "gregorian_calendar", False) is True,
+    )
+
+
+def governance_deferral(inputs: DeciderInputs) -> Deferred | None:
+    """A deferral knowable before any statement is decided, which no statement can change: the policy cannot be
+    governed here. None when there is none."""
+    views, policy = inputs.views, inputs.policy
+    if not views.available and policy.row_filters:
+        # Knowable before the first `generator.propose`, and unfixable by rephrasing: the refusal
+        # fires ahead of the AST walk, so all `max_attempts` iterations would propose, be refused
+        # identically, and feed the same message back to the model. Same shape as the
+        # `grants.available` fast-path below, and the same reason -- an outage needs an operator,
+        # not a retry.
+        return Deferred(
+            reason=("This source could not report its views, so the engine cannot confirm that "
+                    "a query does not read around a row filter. This is a configuration or "
+                    "connectivity fault, not a limit on your access."),
+            code=DeferralReason.POLICY_UNAVAILABLE,
+        )
+    if policy.unknown_filter_targets:
+        # M50. Knowable before the first `generator.propose`, and every proposal would be refused
+        # identically by the decider, so no model call is spent on it -- the same shape as the
+        # fast path above, and after it, so a view inventory that failed keeps its own reason.
+        # UNGOVERNABLE, as INVALID_ROW_FILTER maps: the policy was read, and a filter in it cannot
+        # be placed.
+        return Deferred(
+            reason=("Your access policy has a row filter that names no table this deployment "
+                    "knows, so no answer can be governed for you. This is a configuration fault "
+                    "for the operator, not a limit on your account."),
+            code=DeferralReason.UNGOVERNABLE,
+        )
+    return None
+
+
+def decide_with_snapshot(sql: str, *, snapshot: Snapshot, grants: GrantSet, adapter=None, dialect: str = "duckdb",
+                         target: str = "postgres", values=None, guard_fanout: bool | None = False) -> Verdict | Deferred:
+    """`sql` decided as `plan_query` decides a proposal, with the same inputs and the same governance deferrals, for a
+    statement the engine built rather than the model wrote (`mnemiq.metrics`)."""
+    inputs = decider_inputs(snapshot, grants, adapter=adapter, guard_fanout=guard_fanout)
+    if (deferred := governance_deferral(inputs)) is not None:
+        return deferred
+    return decide(sql, inputs.visible, adapter=adapter, dialect=dialect, target=target, values=values,
+                  policy=inputs.policy, registry=inputs.registry, views=inputs.views, keys=inputs.keys,
+                  types=inputs.types, gregorian_calendar=inputs.gregorian_calendar)
+
+
 def plan_query(
     packet: ContextPacket,
     snapshot: Snapshot,
@@ -161,45 +236,22 @@ def plan_query(
     `feedback` seeds the loop -- the agent uses it to hand back what the *database* said, a
     thing no amount of static analysis could have known.
     """
-    visible = visible_schema(snapshot, grants)
-    policy = build_access_policy(snapshot, grants)
-    registry = getattr(snapshot, "registry", {})  # {} for a plain single-source Snapshot
+    inputs = decider_inputs(snapshot, grants, adapter=adapter, guard_fanout=guard_fanout)
+    visible, policy, registry = inputs.visible, inputs.policy, inputs.registry
     # A view's body is what makes a filter on its base tables reach anything (M27). It comes
     # from the snapshot rather than from the source at ask time: it is versioned content, and
     # a body that drifted from the one the policy was reasoned about is a governance change.
-    views = inventory_for(snapshot)
+    views = inputs.views
     # `repair_hints`: the columns a hint may name, from this caller's grants, less every column the source computes on
     # read. A factory, built once and only when a value is refused (the final review); None when off.
     locatable = _locatable_factory(snapshot, visible, policy, views, adapter) if repair_hints else None
     # M109: key uniqueness from the profile, read once per question. None leaves the check off;
     # a `guard_fanout` of None is auto, resolved against this snapshot (`guard_on`).
-    keys = key_facts(snapshot) if guard_on(guard_fanout, snapshot) else None
+    keys = inputs.keys
     # M146: the declared types, so a date compared with a date column is read as a bound.
-    types = column_types(snapshot)
-    if not views.available and policy.row_filters:
-        # Knowable before the first `generator.propose`, and unfixable by rephrasing: the refusal
-        # fires ahead of the AST walk, so all `max_attempts` iterations would propose, be refused
-        # identically, and feed the same message back to the model. Same shape as the
-        # `grants.available` fast-path below, and the same reason -- an outage needs an operator,
-        # not a retry.
-        return Deferred(
-            reason=("This source could not report its views, so the engine cannot confirm that "
-                    "a query does not read around a row filter. This is a configuration or "
-                    "connectivity fault, not a limit on your access."),
-            code=DeferralReason.POLICY_UNAVAILABLE,
-        )
-    if policy.unknown_filter_targets:
-        # M50. Knowable before the first `generator.propose`, and every proposal would be refused
-        # identically by the decider, so no model call is spent on it -- the same shape as the
-        # fast path above, and after it, so a view inventory that failed keeps its own reason.
-        # UNGOVERNABLE, as INVALID_ROW_FILTER maps: the policy was read, and a filter in it cannot
-        # be placed.
-        return Deferred(
-            reason=("Your access policy has a row filter that names no table this deployment "
-                    "knows, so no answer can be governed for you. This is a configuration fault "
-                    "for the operator, not a limit on your account."),
-            code=DeferralReason.UNGOVERNABLE,
-        )
+    types = inputs.types
+    if (deferred := governance_deferral(inputs)) is not None:
+        return deferred
     if not packet.cards or not visible:
         if not grants.available:
             # The policy could not be READ. Denying everything is correct; saying "your access"
@@ -230,7 +282,7 @@ def plan_query(
     refused: list[tuple[str, Refusal]] = []
     # Whether the source reads a date parse (Oracle's TO_DATE) in the Gregorian calendar: only an
     # adapter that pins its sessions to it says so, and anything else reads as no.
-    gregorian_calendar = getattr(adapter, "gregorian_calendar", False) is True
+    gregorian_calendar = inputs.gregorian_calendar
 
     for _attempt in range(max_attempts):
         proposal = generator.propose(packet, feedback.text if feedback else None)

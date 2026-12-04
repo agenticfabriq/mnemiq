@@ -1,0 +1,253 @@
+"""The metric branch of the agent: a question a metric answers is answered by SQL built from the metric's definition,
+decided like any SQL; anything else takes the writer path unchanged, and the answer says which metric, or why not."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+
+import pytest
+
+from mnemiq.adapters.sqlite import SQLiteAdapter
+from mnemiq.agent.budget import Budget
+from mnemiq.agent.loop import Agent
+from mnemiq.agent.modes import modes_for
+from mnemiq.agent.synthesize import FakeSynthesizer
+from mnemiq.authz.grants import GrantSet
+from mnemiq.cache.store import L1Cache, TwoTierCache
+from mnemiq.config import Settings
+from mnemiq.contract import IdentityContext
+from mnemiq.generate.generator import FakeGenerator
+from mnemiq.metrics.offer import MetricUse
+from mnemiq.metrics.step import FakeMetricStep
+from mnemiq.semantic.retrieval import RetrievedCard
+from mnemiq.sql.verdict import Refusal, RefusalCode
+from mnemiq.verify.verdict import VerifyVerdict
+from tests.metrics.conftest import EVERYONE, TABLES, metric, packet, snapshot
+from tests.metrics.test_compile import _load
+
+IDENTITY = IdentityContext(tenant_id="t1", principal_id="u1", roles=["analyst"])
+WRITER_SQL = "SELECT COUNT(*) AS n FROM inspection"
+BY_STATION = {"metrics": ["inspection_count"], "by": [{"dimension": "station"}]}
+
+
+@pytest.fixture
+def plant(tmp_path):
+    path = tmp_path / "plant.sqlite"
+    con = sqlite3.connect(path)
+    _load(con, "TEXT")
+    con.commit()
+    con.close()
+    return SQLiteAdapter(str(path))
+
+
+def _reply(request=None) -> str:
+    return json.dumps({"answer": "none"} if request is None else {"answer": "metric", "request": request})
+
+
+def _agent(plant, step_replies, *, on=True, verifier=None, writer=(json.dumps({"sql": WRITER_SQL}),), **kw):
+    synth = FakeSynthesizer("the answer")
+    step = FakeMetricStep(list(step_replies))
+    agent = Agent(generator=FakeGenerator(list(writer)), synthesizer=synth, adapter=plant,
+                  cache=TwoTierCache(L1Cache()), budget=Budget(), verifier=verifier, metric_step=step,
+                  metric_step_on=on, **kw)
+    return agent, step, synth
+
+
+def _ask(agent, *, grants=EVERYONE, snap=None, metrics=None):
+    snap = snap or snapshot()
+    asked = packet(snap, metrics=metrics, question="how many inspections by station?")
+    asked.cards = [RetrievedCard(object_id="inspection", card="TABLE inspection", score=1.0)]
+    return agent.answer(asked, snap, grants, IDENTITY)
+
+
+def test_a_metric_question_is_answered_by_the_metric(plant):
+    agent, step, synth = _agent(plant, [_reply(BY_STATION)])
+    answer = _ask(agent)
+    assert answer.metrics == (MetricUse(id="inspection_count", provenance="imported"),)
+    assert answer.metric_fallback is None and not answer.deferred
+    (call,) = synth.calls
+    assert "station_name" in call["sql"] and "S1" in call["rendered"] and "검사대3" in call["rendered"]
+    assert WRITER_SQL not in call["sql"]  # the writer's statement never ran
+
+
+def test_a_certified_metric_says_so(plant):
+    agent, _, _ = _agent(plant, [_reply({"metrics": ["defect_rate"]})])
+    assert _ask(agent).metrics == (MetricUse(id="defect_rate", provenance="certified"),)
+
+
+@pytest.mark.parametrize("reply, reason", [
+    (_reply(), "none_fits"),
+    ("not json", "malformed"),
+    (_reply({"metrics": ["profit"]}), "unknown_metric"),
+])
+def test_the_step_declining_takes_the_writer_path(plant, reply, reason):
+    agent, _, synth = _agent(plant, [reply])
+    answer = _ask(agent)
+    assert answer.metrics == () and answer.metric_fallback == reason
+    assert synth.calls[0]["sql"].startswith("SELECT COUNT(*)") and "station" not in synth.calls[0]["sql"]
+
+
+def test_a_model_outage_in_the_step_takes_the_writer_path(plant, monkeypatch):
+    from mnemiq.metrics.step import StepOutcome
+
+    agent, step, _ = _agent(plant, [_reply()])
+    monkeypatch.setattr(step, "propose", lambda q, o: StepOutcome(request=None, reason="model_unavailable"))
+    assert _ask(agent).metric_fallback == "model_unavailable"
+
+
+def test_only_upstream_ruled_metrics_offer_nothing(plant):
+    snap = snapshot(metrics=[metric("ruled", upstream_access_rules=True)], certified=("ruled",))
+    agent, step, _ = _agent(plant, [_reply()])
+    answer = _ask(agent, snap=snap)
+    assert answer.metric_fallback == "no_offer" and step.questions == []
+
+
+def test_a_refusal_the_writer_would_repair_takes_the_writer_path(plant):
+    # SQLite has no MEDIAN: the built SQL fails the decider's EXPLAIN, which the writer path repairs.
+    snap = snapshot(metrics=[metric("median_lot", expr="MEDIAN(lot_id)")], certified=())
+    agent, _, synth = _agent(plant, [_reply({"metrics": ["median_lot"]})])
+    answer = _ask(agent, snap=snap)
+    assert answer.metric_fallback == "refused:explain_failed" and answer.metrics == ()
+    assert synth.calls[0]["sql"].startswith("SELECT COUNT(*)")
+
+
+def test_a_refusal_no_rewrite_fixes_is_the_answer(plant, monkeypatch):
+    refusal = Refusal(code=RefusalCode.UNAUTHORIZED_TABLE, message="no", subject="station")
+    monkeypatch.setattr("mnemiq.agent.loop.decide_with_snapshot", lambda sql, **kw: refusal)
+    agent, _, synth = _agent(plant, [_reply(BY_STATION)])
+    answer = _ask(agent)
+    assert answer.deferred and "station" in answer.answer and synth.calls == []
+    assert answer.metrics == ()  # nothing was computed from the metric: the answer is the refusal
+
+
+def test_an_execution_error_takes_the_writer_path(plant, monkeypatch):
+    from mnemiq.agent import loop
+    from mnemiq.execute.runner import ExecutionError
+
+    real = loop.run
+
+    def failing_once(adapter, sql, **kw):
+        if "station_name" in sql:
+            raise ExecutionError("the source failed")
+        return real(adapter, sql, **kw)
+
+    monkeypatch.setattr(loop, "run", failing_once)
+    agent, _, synth = _agent(plant, [_reply(BY_STATION)])
+    assert _ask(agent).metric_fallback == "execution_error" and synth.calls[0]["sql"].startswith("SELECT COUNT(*)")
+
+
+def test_an_empty_result_is_the_answer_with_no_retry(plant):
+    empty = BY_STATION | {"window": {"start": "2030-01-01", "end": "2030-01-31"}}
+    agent, _, synth = _agent(plant, [_reply(empty)], empty_retries=1)
+    answer = _ask(agent)
+    assert answer.metrics and answer.metric_fallback is None and len(synth.calls) == 1
+    assert "2030-01-01" in synth.calls[0]["sql"]
+
+
+class _Declining:
+    def verify(self, packet, approved, table):
+        if "station_name" in approved.target_sql:
+            return VerifyVerdict(defer=True, reason="judged wrong", confidence=0.1, layer="judge")
+        return VerifyVerdict(defer=False, reason=None, confidence=0.9, layer="judge")
+
+
+def test_a_verifier_decline_takes_the_writer_path(plant):
+    agent, _, synth = _agent(plant, [_reply(BY_STATION)], verifier=_Declining())
+    answer = _ask(agent)
+    assert answer.metric_fallback == "verify_declined" and synth.calls[0]["sql"].startswith("SELECT COUNT(*)")
+
+
+def test_metric_step_off_changes_nothing(plant):
+    on, on_step, _ = _agent(plant, [_reply(BY_STATION)], on=False)
+    answer = _ask(on)
+    assert answer.metrics == () and answer.metric_fallback is None and on_step.questions == []
+
+
+def test_no_metric_in_context_changes_nothing(plant):
+    agent, step, synth = _agent(plant, [_reply(BY_STATION)])
+    answer = _ask(agent, metrics=[])
+    assert answer.metrics == () and answer.metric_fallback is None and step.questions == []
+    assert synth.calls[0]["sql"].startswith("SELECT COUNT(*)")
+
+
+def test_the_same_request_runs_the_same_sql_in_each_mode(plant):
+    from mnemiq.agent.modes import build_agent
+
+    sqls = {}
+    modes = modes_for(Settings(llm_base_url="http://127.0.0.1:9/v1", llm_api_key="k", llm_model="m", mode_settings={
+        name: {"metric_step": True} for name in ("instant", "thinking", "deep")}))
+    for name, mode in modes.items():
+        synth = FakeSynthesizer("a")
+        agent = build_agent(mode, generator=FakeGenerator([json.dumps({"sql": WRITER_SQL})] * 10), synthesizer=synth,
+                            adapter=plant, cache=TwoTierCache(L1Cache()), corrector=None, values=None, selector=None,
+                            metric_step=FakeMetricStep([_reply(BY_STATION)]))
+        assert _ask(agent).metrics, name
+        sqls[name] = synth.calls[0]["sql"]
+    assert len(set(sqls.values())) == 1, sqls
+
+
+# --- Review Focus 5: as each role class ----------------------------------------------------------------------------
+
+
+def test_a_row_filtered_identity_gets_its_rows(plant):
+    filtered = GrantSet(frozenset(TABLES), row_filters={"inspection": "station_id = 1"})
+    agent, _, synth = _agent(plant, [_reply(BY_STATION)])
+    answer = _ask(agent, grants=filtered)
+    assert answer.metrics and "S1" in synth.calls[0]["rendered"] and "S2" not in synth.calls[0]["rendered"]
+
+
+def test_an_ungranted_identity_is_never_offered_the_metric(plant):
+    # Without the inspection table, `select_metrics` keeps no inspection metric, so the step's request for one is a
+    # metric it was never offered: declined as unknown, and the writer path answers (here, refused the table).
+    from mnemiq.semantic.measures import select_metrics
+
+    without = GrantSet(frozenset(TABLES) - {"inspection"})
+    snap = snapshot()
+    kept = select_metrics(["inspection", "lot"], snap.metrics, without, columns=snap.columns)
+    assert [m.id for m in kept] == ["production_qty"]
+    agent, step, _ = _agent(plant, [_reply(BY_STATION)])
+    answer = _ask(agent, grants=without, metrics=kept)
+    assert step.questions and answer.metric_fallback == "unknown_metric" and answer.metrics == ()
+
+
+def test_an_admin_gets_every_row(plant):
+    agent, _, synth = _agent(plant, [_reply(BY_STATION)])
+    _ask(agent, grants=EVERYONE)
+    rendered = synth.calls[0]["rendered"]
+    assert all(name in rendered for name in ("S1", "S2", "검사대3"))
+
+
+def test_a_metric_the_compiler_declines_takes_the_writer_path(plant):
+    snap = snapshot(metrics=[metric("first_only", compatible_dimensions=[],
+                                    filter="inspection_id = (SELECT MIN(inspection_id) FROM inspection)")], certified=())
+    agent, _, synth = _agent(plant, [_reply({"metrics": ["first_only"]})])
+    answer = _ask(agent, snap=snap)
+    assert answer.metric_fallback == "expression" and synth.calls[0]["sql"].startswith("SELECT COUNT(*)")
+
+
+# --- final review: faults fall back, follow-ups go to the writer, refusals name no metric ---------------------------
+
+
+def test_a_window_past_the_calendar_falls_back(plant):
+    agent, _, synth = _agent(plant, [_reply({"metrics": ["inspection_count"], "window": {"end": "9999-12-31"}})])
+    assert _ask(agent).metric_fallback == "compile_error" and synth.calls[0]["sql"].startswith("SELECT COUNT(*)")
+
+
+def test_an_expression_the_sources_dialect_cannot_parse_falls_back(plant):
+    snap = snapshot(metrics=[metric("tilde", expr="SUM(CASE WHEN grade_code ~ 'G' THEN 1 ELSE 0 END)",
+                                    compatible_dimensions=[])], certified=())
+    agent, _, _ = _agent(plant, [_reply({"metrics": ["tilde"]})])
+    assert _ask(agent, snap=snap).metric_fallback == "compile_error"
+
+
+def test_a_follow_up_takes_the_writer_path_unasked(plant):
+    from types import SimpleNamespace
+
+    agent, step, _ = _agent(plant, [_reply(BY_STATION)])
+    snap = snapshot()
+    asked = packet(snap, question="and by week?")
+    asked.cards = [RetrievedCard(object_id="inspection", card="TABLE inspection", score=1.0)]
+    asked.history = [SimpleNamespace(question="how many inspections?", sql=WRITER_SQL, columns=["n"], rows=[[8]])]
+    answer = agent.answer(asked, snap, EVERYONE, IDENTITY)
+    assert answer.metric_fallback == "follow_up" and step.questions == []

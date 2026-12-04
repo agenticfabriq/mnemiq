@@ -557,6 +557,7 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
         require_certified,
     )
     from mnemiq.enrichment.dictionary import load_dictionary
+    from mnemiq.enrichment.metrics_file import MetricsFileError, apply_metrics_file, load_metrics_file
     from mnemiq.enrichment.grounding import apply_dictionary, ground_codes
     from mnemiq.enrichment.pipeline import content_version, profile_outcome
     from mnemiq.ontology.records import load_records, merge_records
@@ -625,6 +626,11 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
     # "N table(s) FAILED to profile and were EXCLUDED -- the semantic model is INCOMPLETE",
     # and it did so before this change. Saying it twice in one run is worse than saying it once.
     _dict = load_dictionary(settings.dictionary_path) if settings.dictionary_path else None
+    try:  # read before any model call, so a file that cannot be read costs nothing
+        _metrics = load_metrics_file(settings.metrics_path) if settings.metrics_path else None
+    except MetricsFileError as exc:
+        print(f"enrich failed: {exc}", file=sys.stderr)
+        return 1
     unapplied = unapplied_code_meanings(snap, _dict) if _dict else []
     if unapplied:
         print(f"WARNING: the dictionary gives code meanings for {len(unapplied)} column(s) profiled from Oracle's "
@@ -665,6 +671,15 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
         snap = bind_schemes(None, snap, _onto, probe=False)
         snap.version = content_version(snap)
     snap, _protected = apply_certified_set(snap, _certified_set)
+    # The operator's own metrics, after the certified records, never replacing one. Under --add they name tables of the
+    # merged snapshot, not only this run's subset, so they are laid once, over the merge (`reapply_overlays`).
+    if _metrics is not None and not add:
+        try:
+            snap = apply_metrics_file(snap, _metrics, dialect=adapter.dialect)
+        except MetricsFileError as exc:
+            print(f"enrich failed: {exc}", file=sys.stderr)
+            return 1
+        snap.version = content_version(snap)
     retriever = None
     if _onto is not None:
         try:
@@ -733,7 +748,11 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
         snap = ground_across_subsets(union, snap, [r for r in relationships if r.id not in interim])
         # The certified set and the dictionary reached only the run's subset; laid again over every table, after the
         # join pass so the certified joins it dropped come back.
-        snap = reapply_overlays(snap, _certified_set, _dict)
+        try:
+            snap = reapply_overlays(snap, _certified_set, _dict, metrics=_metrics, dialect=adapter.dialect)
+        except MetricsFileError as exc:
+            print(f"enrich failed: {exc}", file=sys.stderr)
+            return 1
         snap.version = content_version(snap)
 
     # What the statement time limit cut before the save, on the snapshot; the closing warning names the value index's too.

@@ -623,6 +623,30 @@
             "title": "Compatible Dimensions",
             "type": "array"
           },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Description"
+          },
+          "filter": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Filter"
+          },
           "grain": {
             "title": "Grain",
             "type": "string"
@@ -646,9 +670,40 @@
             "title": "Status",
             "type": "string"
           },
+          "synonyms": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Synonyms",
+            "type": "array"
+          },
           "time_dimension": {
             "title": "Time Dimension",
             "type": "string"
+          },
+          "unit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Unit"
+          },
+          "upstream_access_rules": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Upstream Access Rules"
           }
         },
         "required": [
@@ -892,7 +947,7 @@
     "title": "CertifiedRecord",
     "type": "object"
   },
-  "format_version": "1.8.0",
+  "format_version": "1.9.0",
   "identity_context": {
     "properties": {
       "attributes": {
@@ -1801,6 +1856,30 @@
             "title": "Compatible Dimensions",
             "type": "array"
           },
+          "description": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Description"
+          },
+          "filter": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Filter"
+          },
           "grain": {
             "title": "Grain",
             "type": "string"
@@ -1824,9 +1903,40 @@
             "title": "Status",
             "type": "string"
           },
+          "synonyms": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Synonyms",
+            "type": "array"
+          },
           "time_dimension": {
             "title": "Time Dimension",
             "type": "string"
+          },
+          "unit": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Unit"
+          },
+          "upstream_access_rules": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Upstream Access Rules"
           }
         },
         "required": [

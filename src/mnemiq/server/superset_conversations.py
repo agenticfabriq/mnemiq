@@ -519,6 +519,9 @@ def mount_superset_conversations(app: FastAPI, runtime, doors, asker, build: Bui
             kept = {"sentence": str(value.get("answer") or "")[:MAX_TEXT], "sql": value.get("sql") or "",
                     "grant_fingerprint": value.get("grant_fingerprint"),
                     "tables_used": [str(t) for t in value.get("tables_used") or []]}
+            if used := [{"id": str(use.get("id")), "provenance": use.get("provenance")}
+                        for use in value.get("metrics") or [] if isinstance(use, dict)]:
+                kept["metrics"] = used  # only where a metric was used, so every other answer is kept as before
             if _withheld(value):
                 # Declined or not given: kept as that, with its reason's code, so the reopened message reads as the
                 # live one did, and never as an answer whose sentence is the reason.

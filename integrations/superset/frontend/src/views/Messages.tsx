@@ -166,7 +166,7 @@ function Shown(props: Props & { message: Message; muted: CSSProperties }) {
 /** A kept answer: its sentence as written then, its SQL folded, and its table run again as the person on request.
  * The rows live in this card's state alone, so closing the panel, or moving to another conversation, drops them. One
  * mnemiq declined or could not give reads as the live card read it: its reason and next step, and no table to run. */
-function KeptAnswer({ api, message, conversationId, muted }:
+export function KeptAnswer({ api, message, conversationId, muted }:
   { api: PanelApi; message: Message; conversationId: string | null; muted: CSSProperties }) {
   const answer = message.answer!;
   const outcome: Disposition = answer.failed ? "failed" : answer.deferred ? "declined" : "answered";
@@ -186,6 +186,9 @@ function KeptAnswer({ api, message, conversationId, muted }:
   return (
     <article style={{ display: "flex", flexDirection: "column", gap: 4 }}>
       {answer.sentence ? <Typography.Paragraph style={{ margin: 0 }}>{answer.sentence}</Typography.Paragraph> : null}
+      {(answer.metrics ?? []).map((use) => (
+        <span key={use.id} style={{ ...muted, fontSize: 12 }}>Computed from the metric {use.id} ({use.provenance}).</span>
+      ))}
       {message.at ? (
         <span style={{ ...muted, fontSize: 12 }}>{DISPOSITION_LABEL[outcome]} {message.at.slice(0, 10)}</span>
       ) : null}

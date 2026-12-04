@@ -529,6 +529,7 @@ _STAGE_TO_KIND = {
     "execute": "sql_execute",
     "verify": "model_call",  # lossy, see above
     "synthesize": "answer",
+    "metric": "sql_compile",
 }
 
 

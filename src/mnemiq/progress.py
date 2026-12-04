@@ -34,6 +34,7 @@ class Stage(StrEnum):
     EXECUTE = "execute"  # run it against the source
     VERIFY = "verify"  # the result-verifier's gate
     SYNTHESIZE = "synthesize"  # turn the result into an answer
+    METRIC = "metric"  # a metric answers it by its own definition, or the question goes to the writer
 
 
 def _guarded(emit: Emit, event: dict) -> None:
