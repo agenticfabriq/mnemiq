@@ -67,6 +67,7 @@ Each action takes `--config`, the sweep's config file; for `guide` it is optiona
 | `mnemiq sweep propose` | Applies the config's rule to the finished sweep and writes each model's proposed profile and its evidence. `--choose ARM` writes a person's pick instead: an arm's label as the report shows it, `start`, or in check mode `defaults`. One pick applies to every model, and must name an arm that ran and is valid in every run there; in a mode the arm did not run in, the profile holds the start, which must be valid there too. |
 | `mnemiq sweep starter` | Writes a starter profile and its evidence into the engine's starters folder from finished sweeps whose rule found it safe over the engine's defaults: `--model` and `--dataset`, with `--search` for the search a check started from. See [starters.md](starters.md). |
 | `mnemiq sweep guide` | Writes one HTML page that teaches each setting, shows what was measured, and writes a sweep config from the values a reader ticks: `--out PATH`, and `--config` (with `--dataset LABEL`) to show a sweep's results ([the guide](#the-guide)). Runs nothing and calls no model. |
+| `mnemiq sweep publish-screen` | Writes a search's screen, each value it tried against the engine's defaults, as the build's screen evidence beside the starters, which the guide shows: `--model` and `--dataset LABEL` ([screen evidence](starters.md#screen-evidence)). |
 
 A command exits 0 when it did what it was asked. It exits 1 with the reason, and no traceback, when the config or
 the sweep's files refuse it, and when `run` stopped because an endpoint stopped answering or a worker died. A `run`
@@ -96,7 +97,9 @@ What it shows as measured is only what it read, with the conditions:
   for `report`. `--dataset LABEL` names its questions on the page, which shows the sweep's name and each model's id
   (a path-shaped id by its last part), never an endpoint, a path or a key.
 
-Only a sweep measures a setting on its own; without one, each setting says so, and names a starter that changes it.
+Only a screen measures a setting on its own: a published one, which the guide reads by default from each build's
+screen evidence ([screen evidence](starters.md#screen-evidence)), or a sweep given with `--config`. Each
+shows under its own line of conditions; without either, a setting says so, and names a starter that changes it.
 
 Beside the settings, a planner writes a sweep config: pick the start (the engine's defaults or a shipped starter) and
 the modes, tick values, or type another number, which is checked against the setting's limits. It writes `modes`,

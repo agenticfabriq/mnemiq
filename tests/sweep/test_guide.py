@@ -16,7 +16,8 @@ from mnemiq.profiles import PROFILE_SETTINGS
 from mnemiq.settings_reference import NO_TECHNIQUE, reference_text
 from mnemiq.sweep import guide
 from mnemiq.sweep.config import load_config, sweep_record
-from mnemiq.sweep.report import kept_values, report
+from mnemiq.sweep.report import kept_values, printed_p, report
+from mnemiq.profiles import SCREEN_SUFFIX
 from mnemiq.sweep.starters import read_evidence
 
 from .conftest import (
@@ -24,6 +25,7 @@ from .conftest import (
     starter_with_evidence, tiny_dataset, write_config,
 )
 from .test_report import sweep_with_rows
+from .test_screen_evidence import evidence as screen_evidence_doc
 
 SHIPPED = "qwen2.5-coder-32b-instruct-awq"
 COUNTED = ("right", "wrong", "declined", "made_up")
@@ -237,3 +239,70 @@ def test_the_sweeps_note_is_the_guides_own_words(tmp_path, stub_model):
     assert data["note"] == guide.ONE_RUN_NOTE
     said = json.dumps(data)
     assert "min_agreement" not in said and str(tmp_path) not in said
+
+
+# --- screen evidence: each setting's effect as a published screen measured it ---------------------------------------
+
+
+def _screen_folder(tmp_path, monkeypatch, *docs: dict) -> Path:
+    """A starters folder of the test's own holding each screen file `docs` gives, named by its build."""
+    from tests.starter_fixtures import starter_folder
+
+    folder = starter_folder(tmp_path, monkeypatch, {})
+    for doc in docs:
+        (folder / f"{doc['build']}{SCREEN_SUFFIX}").write_text(json.dumps(doc, indent=2))
+    return folder
+
+
+def _screen_doc(**changes) -> dict:
+    doc = screen_evidence_doc()
+    for key, value in changes.items():
+        doc[key] = value
+    return doc
+
+
+def test_screen_evidence_rows_are_the_files(tmp_path, monkeypatch):
+    folder = _screen_folder(tmp_path, monkeypatch, _screen_doc())
+    (screen,) = guide.guide_data(folder=folder)["screens"]
+    (group,) = screen["groups"]
+    (arm,) = group["arms"]
+    assert (group["model"], group["mode"], arm["setting"], arm["value"], arm["kept"]) == (
+        "fixture-2.5-build", "instant", "retrieval_k", 36, True)
+    stored = screen_evidence_doc()["measured"]["instant"]["arms"][0]
+    for run, kept in zip(arm["runs"], stored["runs"], strict=True):
+        assert {k: run[k] for k in ("right", "wrong", "declined", "cases")} == {
+            k: kept[k] for k in ("right", "wrong", "declined", "cases")}
+        assert run["pair"]["p"] == printed_p({"only": 4, "other": 1}, one_sided=True)
+    assert group["refused"] == [{"setting": "judge", "change": "instant.judge", "value": "true"}]
+
+
+def test_an_earlier_engine_is_said(tmp_path, monkeypatch):
+    folder = _screen_folder(tmp_path, monkeypatch, _screen_doc())
+    assert guide.guide_data(folder=folder)["screens"][0]["conditions"]["same_engine"] is False
+    monkeypatch.setattr(guide, "engine_build", lambda *a, **k: {"source_sha": "d" * 64, "commit": None})
+    assert guide.guide_data(folder=folder)["screens"][0]["conditions"]["same_engine"] is True
+
+
+def test_an_arm_invalid_in_a_run_is_not_shown(tmp_path, monkeypatch):
+    doc = screen_evidence_doc()
+    doc["measured"]["instant"]["arms"][0]["valid"] = False
+    folder = _screen_folder(tmp_path, monkeypatch, doc)
+    assert guide.guide_data(folder=folder)["screens"][0]["groups"][0]["arms"] == []
+
+
+def test_a_setting_the_engine_lost_is_counted_not_shown(tmp_path, monkeypatch):
+    doc = screen_evidence_doc()
+    doc["measured"]["instant"]["arms"][0]["change"] = "retired_setting"
+    folder = _screen_folder(tmp_path, monkeypatch, doc)
+    (screen,) = guide.guide_data(folder=folder)["screens"]
+    assert screen["lost"] == 1 and screen["groups"][0]["arms"] == []
+
+
+def test_two_builds_are_kept_apart(tmp_path, monkeypatch):
+    other = screen_evidence_doc()
+    other["build"] = "another-build"
+    other["measured"]["instant"]["arms"][0]["runs"][0]["right"] = 11
+    folder = _screen_folder(tmp_path, monkeypatch, screen_evidence_doc(), other)
+    screens = guide.guide_data(folder=folder)["screens"]
+    assert [s["build"] for s in screens] == ["another-build", "fixture-2.5-build"]
+    assert [s["groups"][0]["arms"][0]["runs"][0]["right"] for s in screens] == [11, 13]

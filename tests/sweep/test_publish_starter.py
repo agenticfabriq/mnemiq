@@ -7,6 +7,7 @@ Each test runs with the starters folder patched to `tmp_path / "starters"`, neve
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import tomllib
@@ -19,9 +20,10 @@ from mnemiq import profiles
 from mnemiq.cli import main
 from mnemiq.profiles import ENDPOINT_SETTINGS, ProfileFileError, _starter_entry, starter_names
 from mnemiq.sweep import starters
-from mnemiq.sweep.config import SweepConfigError, load_config
+from mnemiq.sweep.config import SweepConfigError, fingerprint, load_config
 from mnemiq.sweep.propose import _agrees, _versions, propose
 from mnemiq.sweep.run import OUT_LOCK, _sole
+from mnemiq.sweep.screen_evidence import publish_screen
 from mnemiq.sweep.starters import (
     DatasetRecord, StarterEvidence, _whole_build, fewer_right, publish_starter, read_evidence,
 )
@@ -538,3 +540,58 @@ def test_a_stated_build_that_could_carry_a_path_is_never_published(tmp_path, mon
     with pytest.raises(SweepConfigError, match=rf"^\[models\.m\.build\] {field} "):
         publish_starter(cfg, "m", "the tiny set")
     assert _shipped(profiles.starters_folder()) == []
+
+
+SCREENED = "model-2.5-awq"   # the build `CONFIG_BUILD` states
+
+
+def test_a_starter_from_the_screened_search_points_to_its_file(tmp_path, monkeypatch, stub_model):
+    cfg = finished_search(tmp_path, monkeypatch, stub_model)
+    screen = publish_screen(cfg, "m", "the tiny set")
+    publish_starter(cfg, "m", "the tiny set")
+    pointer = read_evidence(SCREENED).screen
+    assert pointer is not None and pointer.file == screen.name and pointer.fingerprint == fingerprint(cfg)
+    assert pointer.sha256 == hashlib.sha256(screen.read_bytes()).hexdigest()
+
+
+def test_a_starter_from_another_search_has_no_pointer(tmp_path, monkeypatch, stub_model):
+    first = finished_search(tmp_path / "a", monkeypatch, stub_model)
+    screen = publish_screen(first, "m", "the tiny set")
+    other = finished_search(tmp_path / "b", monkeypatch, stub_model)   # the starters folder is now b's own
+    (profiles.starters_folder() / screen.name).write_bytes(screen.read_bytes())
+    publish_starter(other, "m", "the tiny set")
+    assert read_evidence(SCREENED).screen is None
+
+
+def test_old_evidence_reads_unchanged():
+    shipped = profiles.starters_folder() / f"qwen2.5-coder-32b-instruct-awq{starters.EVIDENCE_SUFFIX}"
+    evidence = read_evidence("qwen2.5-coder-32b-instruct-awq")
+    assert evidence.screen is None
+    assert json.loads(evidence.model_dump_json()) == json.loads(shipped.read_text())   # no "screen" key written
+
+
+@pytest.mark.parametrize("change", ["replaced", "written", "removed"])
+def test_a_screen_changed_under_a_starter_publish_is_refused(tmp_path, monkeypatch, stub_model, change):
+    cfg = finished_search(tmp_path, monkeypatch, stub_model)
+    folder = profiles.starters_folder()
+    path = publish_screen(cfg, "m", "the tiny set")
+    published = path.read_bytes()
+    if change == "written":
+        path.unlink()   # no screen file while the starter is staged
+    resolves = starters._resolves_as_measured
+
+    def then_change(*args, **kwargs):   # after staging, before the starters folder's lock: what a racing publish leaves
+        resolves(*args, **kwargs)
+        if change == "replaced":
+            doc = json.loads(published)
+            doc["dataset"]["name"] = "the tiny set, again"
+            path.write_text(json.dumps(doc, indent=2))
+        elif change == "written":
+            path.write_bytes(published)
+        else:
+            path.unlink()
+
+    monkeypatch.setattr(starters, "_resolves_as_measured", then_change)
+    with pytest.raises(SweepConfigError, match="the screen evidence changed while publishing"):
+        publish_starter(cfg, "m", "the tiny set")
+    assert not (folder / f"{SCREENED}.toml").exists() and not (folder / f"{SCREENED}{starters.EVIDENCE_SUFFIX}").exists()
