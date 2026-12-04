@@ -556,6 +556,18 @@ def test_a_round_the_strategy_does_not_run_cannot_be_the_last(tmp_path):
         run(cfg, until="screen")
 
 
+def test_a_grid_past_the_limit_stops_the_sweep_unbuilt(tmp_path, stub_model, monkeypatch):
+    # What the screen keeps is counted before the grid is built; past the limit the sweep stops after the screen.
+    monkeypatch.setattr("mnemiq.sweep.run.GRID_LIMIT", 0)
+    monkeypatch.setattr("mnemiq.sweep.run.grid_arms", lambda *a, **k: pytest.fail("the kept grid was built"))
+    stub = stub_model(gold_when=lambda request: "response_format" in request or "seed" in request)
+    cfg = roomy(tmp_path, stub, known=True, space={"guided_sql": [True], "llm_seed": [7]})
+    run(cfg, until="grid")
+    stopped = sweep_json(cfg)["stopped"]
+    assert "the screen kept 1 combination for m in instant" in stopped and "more than the 0" in stopped
+    assert not grid_folders(cfg) and arm_ids(cfg, "screen")
+
+
 def test_a_sweep_with_no_screen_runs_its_start_in_the_grid(tmp_path, stub_model):
     cfg = roomy(tmp_path, stub_model(gold=True), arms_in_screen=1, search={"strategy": "grid"})
     run(cfg)

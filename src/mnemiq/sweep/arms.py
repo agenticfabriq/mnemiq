@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
+import math
 import os
 import tempfile
 from collections.abc import Iterable, Mapping
@@ -172,21 +173,46 @@ def screen_arms(cfg: SweepConfig) -> list[Arm]:
     return arms
 
 
+# The most combinations a sweep builds as one round's arms. Each is checked by loading its profile on every deployment
+# before anything runs, and the grid of a wide space has more combinations than memory holds (1,289,945,088 per mode
+# for the settings reference's values worth trying), so a larger one is counted with `grid_counts`, never built.
+GRID_LIMIT = 256
+
+
+def _grid_values(cfg: SweepConfig, model: str, mode: str,
+                 settings: Mapping[str, Iterable[object]]) -> list[tuple[str, list[object]]]:
+    """Each setting `grid_arms` varies for `model` in `mode`, by name, with its values once each, less the start's."""
+    if model not in cfg.models or mode not in cfg.modes:
+        raise ValueError(f"the screen kept values for {model} in {mode}, which this sweep does not run")
+    start = start_settings(cfg, model)
+    varied = []
+    for name in sorted(settings):
+        _check_name(name, mode)
+        if values := [value for value in _once(settings[name]) if value != start[name]]:
+            varied.append((name, values))
+    return varied
+
+
+def grid_counts(cfg: SweepConfig, kept: Mapping[tuple[str, str], Mapping[str, Iterable[object]]]) -> dict[str, int]:
+    """How many arms `grid_arms(cfg, kept)` returns in each round, `"screen"` (one change) and `"grid"` (two or more),
+    counted without building them. A round with none is left out."""
+    counts = {"screen": 0, "grid": 0}
+    for (model, mode), settings in kept.items():
+        sizes = [len(values) for _, values in _grid_values(cfg, model, mode, settings)]
+        counts["screen"] += sum(sizes)
+        counts["grid"] += math.prod(size + 1 for size in sizes) - 1 - sum(sizes)
+    return {name: count for name, count in counts.items() if count}
+
+
 def grid_arms(cfg: SweepConfig, kept: Mapping[tuple[str, str], Mapping[str, Iterable[object]]]) -> list[Arm]:
     """Every combination of the values the screen kept, for each model and mode in `kept`, each setting also left at
     the start's value. A combination of one change is the screen's own arm, returned as it is; only combinations of two
-    or more are new, in round `"grid"`. The start itself is not a grid arm."""
+    or more are new, in round `"grid"`. The start itself is not a grid arm. `grid_counts` says how many, without
+    building them; check it against `GRID_LIMIT` first."""
     arms: list[Arm] = []
     for (model, mode), settings in kept.items():
-        if model not in cfg.models or mode not in cfg.modes:
-            raise ValueError(f"the screen kept values for {model} in {mode}, which this sweep does not run")
-        start = start_settings(cfg, model)
-        options: list[list[tuple[str, object] | None]] = []
-        for name in sorted(settings):
-            _check_name(name, mode)
-            values = [value for value in _once(settings[name]) if value != start[name]]
-            if values:
-                options.append([None, *((name, value) for value in values)])
+        options = [[None, *((name, value) for value in values)]
+                   for name, values in _grid_values(cfg, model, mode, settings)]
         for combination in itertools.product(*options):
             changes = dict(choice for choice in combination if choice is not None)
             if changes:

@@ -60,7 +60,9 @@ from mnemiq.llm.client import ModelUnavailable, model_error_kind
 from mnemiq.observability.answer_log import engine_commit
 from mnemiq.runtime import Runtime, _authz, build_runtime, load_current_snapshot
 from mnemiq.store.bootstrap import init_store
-from mnemiq.sweep.arms import Arm, arm_of, baseline, baselines, grid_arms, profile_text, refusal_under, screen_arms
+from mnemiq.sweep.arms import (
+    GRID_LIMIT, Arm, arm_of, baseline, baselines, grid_arms, grid_counts, profile_text, refusal_under, screen_arms,
+)
 from mnemiq.sweep.config import (
     RETRIES, SMOKE, SPLIT, SWEEP, SweepConfig, SweepConfigError, _deployment_ids, _source_specs, deployment_settings,
     fingerprint, load_questions, pinned_files, unset_keys,
@@ -1243,6 +1245,15 @@ class _Rounds:
             return
         repeats = self.state["repeats"]
         kept = kept_values(self.cfg, report(self.cfg, "screen", repeats=repeats, controls=False)[1])
+        # Counted before any is built: a screen that kept many values has more combinations than memory holds.
+        for model, mode in keys:
+            if (count := grid_counts(self.cfg, {(model, mode): kept.get((model, mode), {})}).get("grid", 0)) > GRID_LIMIT:
+                why = (f"the screen kept {count} combination{'' if count == 1 else 's'} for {model} in {mode}, more than "
+                       f"the {GRID_LIMIT} a sweep's grid builds, so no grid arm runs. The screen is complete; search "
+                       "again over the values it kept, in fewer settings, to combine them")
+                _say(why)
+                self._stop(why)
+                return
         arms: list[Arm] = []
         refused: list[tuple[Arm, str]] = []
         for key in keys:

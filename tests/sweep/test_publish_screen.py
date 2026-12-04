@@ -330,3 +330,9 @@ def test_a_mode_with_no_room_does_not_hold_the_screen_open(tmp_path, monkeypatch
     planned = {"instant": [arm for arm in screen_arms(cfg) if arm.mode == "instant"]}
     assert _ended(cfg, "m", state, 1, planned) == []
     assert _ended(cfg, "m", {k: v for k, v in state.items() if k != "room"}, 1, planned) == ["instant"]
+
+
+def test_publishing_never_builds_a_grid(tmp_path, monkeypatch, stub_model):
+    cfg = finished_search(tmp_path, monkeypatch, stub_model)
+    monkeypatch.setattr("mnemiq.sweep.plan.grid_arms", lambda *a, **k: pytest.fail("publishing built a grid"))
+    publish_screen(cfg, "m", "the tiny set")

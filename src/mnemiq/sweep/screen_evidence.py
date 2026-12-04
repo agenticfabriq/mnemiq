@@ -333,7 +333,7 @@ def publish_screen(cfg: SweepConfig, model: str, dataset: str) -> Path:
 
 
 def _publish(cfg: SweepConfig, model: str, dataset: str) -> Path:
-    from mnemiq.sweep.plan import _rounds
+    from mnemiq.sweep.plan import screen_round
     from mnemiq.sweep.propose import _keys_set
 
     _keys_set(cfg, [model])
@@ -362,9 +362,9 @@ def _publish(cfg: SweepConfig, model: str, dataset: str) -> Path:
     deployments, screen = baselines(cfg), screen_arms(cfg)
     planned, refused = {}, {}
     for mode in cfg.modes:
-        rounds, skipped = _rounds(cfg, model, mode, screen, deployments)
-        planned[mode] = rounds.get("screen", [])
-        refused[mode] = [next(iter(arm.changes)) for arm, _ in skipped if arm.round == "screen" and arm.changes]
+        # The screen alone: its grid is not this file's, and a wide space's grid is too large to build.
+        planned[mode], skipped = screen_round(cfg, model, mode, screen, deployments)
+        refused[mode] = [next(iter(arm.changes)) for arm, _ in skipped if arm.changes]
     if running_modes := _ended(cfg, model, state, repeats, planned):
         raise SweepConfigError(f"the screen has not ended in {', '.join(running_modes)}: publish once it has")
     _whole_build(model, [(cfg, state)])

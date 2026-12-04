@@ -159,3 +159,76 @@ def test_the_space_can_try_an_empty_result_again(tmp_path):
                                    space={"instant": {"empty_retries": [1], "retry_answered_empties": [True]}}))
     text = render(cfg)
     assert "instant.empty_retries=1" in text, text
+
+
+# --- a wide space's grid is counted, never built ----------------------------------------------------------------
+
+# Nine settings with one value each beside the start: 2**9 - 1 - 9 = 502 grid combinations, past the limit.
+WIDE = {"assertive_sql": [True], "guided_sql": [True], "verify_grounding": [True], "verify_sanity": [False],
+        "writer_rules": ["none"], "prompt_layout": ["question_last"], "writer_reasoning": ["before_sql"],
+        "writer_temperature": [0.0], "llm_seed": [1]}
+
+
+def test_a_wide_spaces_grid_is_counted_not_built(tmp_path, monkeypatch):
+    from mnemiq.sweep import plan
+
+    cfg = load_config(write_config(tmp_path, space=WIDE))
+    monkeypatch.setattr(plan, "grid_arms", lambda *a, **k: pytest.fail("the worst-case grid was built"))
+    est = estimate(cfg)
+    assert est.rounds[("m", "instant")]["grid"] == [] and est.unbuilt_grid == {("m", "instant"): 502}
+    assert len(est.rounds[("m", "instant")]["screen"]) == 10   # the start and the nine values, each checked
+
+
+def test_the_plan_says_the_grid_is_left_out_of_its_hours(tmp_path):
+    cfg = load_config(write_config(tmp_path, space=WIDE, search={"seconds_per_question": 10.0}))
+    said = render(cfg)
+    assert "grid: up to 502 arms if the screen kept every value it tries" in said
+    assert f"more than the {256} the plan builds and checks" in said and "leave the grid out" in said
+
+
+def test_the_grid_is_counted_as_grid_arms_would_build_it(tmp_path):
+    from collections import Counter
+
+    from mnemiq.sweep.arms import grid_arms, grid_counts, screen_arms
+    from mnemiq.sweep.plan import _tried
+
+    # Defaults: retrieval_k 24, assertive_sql false, card_style cards, so every value here is a change.
+    space = {"retrieval_k": [16, 36], "assertive_sql": [True], "card_style": ["ddl", "bare"]}
+    cfg = load_config(write_config(tmp_path, space=space))
+    # The start's own value and a repeat, as a kept list can hold them: neither is a change.
+    kept = {("m", "instant"): _tried([arm for arm in screen_arms(cfg) if arm.changes]) | {"retrieval_k": [16, 24, 36, 16]}}
+    built = Counter(arm.round for arm in grid_arms(cfg, kept))
+    assert grid_counts(cfg, kept) == dict(built) == {"screen": 5, "grid": 3 * 2 * 3 - 1 - 5}
+
+
+def test_a_small_spaces_grid_is_still_built_and_checked(tmp_path):
+    cfg = load_config(write_config(tmp_path, space={"retrieval_k": [16, 36], "assertive_sql": [True]}))
+    est = estimate(cfg)
+    assert len(est.rounds[("m", "instant")]["grid"]) == 2 and est.unbuilt_grid == {}
+
+
+def test_a_grid_strategy_past_the_limit_is_refused(tmp_path):
+    from mnemiq.sweep.config import SweepConfigError
+
+    cfg = load_config(write_config(tmp_path, space=WIDE, search={"strategy": "grid"}))
+    with pytest.raises(SweepConfigError, match="511 combinations"):   # the grid strategy runs the single changes too
+        estimate(cfg)
+
+
+def test_a_run_starts_without_building_the_worst_case_grid(tmp_path, monkeypatch, stub_model):
+    from mnemiq.sweep import plan
+    from mnemiq.sweep.run import run
+
+    cfg = load_config(write_config(tmp_path, model=stub_model(gold=True), space=WIDE))
+    monkeypatch.setattr(plan, "grid_arms", lambda *a, **k: pytest.fail("the worst-case grid was built"))
+    run(cfg, smoke=1)   # the first round's arms on one question: startup plans every round
+
+
+def test_the_doc_states_the_grid_limit():
+    from pathlib import Path
+
+    from mnemiq.sweep.arms import GRID_LIMIT
+
+    text = (Path(__file__).resolve().parents[2] / "docs" / "sweeps.md").read_text()
+    rounds = text[text.index("## The rounds"):text.index("## What a sweep can show")]
+    assert f"more than {GRID_LIMIT} combinations" in rounds and f"more than {GRID_LIMIT}," in rounds

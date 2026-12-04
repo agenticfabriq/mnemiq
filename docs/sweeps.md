@@ -343,7 +343,12 @@ McNemar test asks how likely a split at least that uneven would be if either sid
    value when, in every run, its arm and the start are valid, the arm wins more of the differing questions than it
    loses, with a one-sided exact p below `screen_alpha`, and it adds no more wrong or made-up answers than `[propose]`
    allows. The bar is loose on purpose: the screen decides what is worth combining, not what is proposed.
-2. **The grid** runs every combination of the values the screen kept that changes two or more settings.
+2. **The grid** runs every combination of the values the screen kept that changes two or more settings. Combinations
+   multiply, so the run counts them before building any: when the screen kept more than 256 combinations for a model
+   and mode, the sweep stops after the screen and says how many. The screen is complete and can be
+   [published](starters.md#screen-evidence); search again over the values it kept, in fewer settings, to combine
+   them. `plan` counts the grid at its worst case, as if the screen kept every value it tries, and builds and checks
+   it only up to 256 combinations; past that it says the grid's size and leaves it out of the hours and dollars.
 3. **The rule.** An arm is a candidate in its mode when it is valid in every run, and in every run it wins more of the
    differing questions than it loses, with an exact two-sided p that passes Holm's correction at `alpha` over every
    arm compared with that start, screen and grid together, and it adds no more wrong or made-up answers than
@@ -366,7 +371,8 @@ McNemar test asks how likely a split at least that uneven would be if either sid
    valid in every run, as check mode does: nothing could be compared with it.
 
 With `strategy = "grid"`, the grid runs every combination of the space at once, its own start among them, with no
-screen. Fine for a small space; the screen exists because combinations multiply.
+screen. Fine for a small space; the screen exists because combinations multiply. A space of more than 256,
+counted for each model and mode, is refused before anything runs.
 
 ### How many runs each arm owes
 
