@@ -8,10 +8,13 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.tokens import TokenType
 
+from mnemiq.sql.authz_guard import _clause_of
 from mnemiq.sql.identifiers import engine_name, entry_name, resolve_identifier, resolve_name
 from mnemiq.sql.marks import RefusedText, mark, parse, parse_one, placed, refusal_for, token_places
 from mnemiq.sql.qualify import object_key
 from mnemiq.sql.reading import as_duckdb_reads, dotted_map_keys, unprintable
+from mnemiq.sql.scope import (_bound_root, _from_items, another_reading, column_tables, from_entry, items_holding,
+                              levels_read, names_from_a_value, names_given, sources_seen)
 from mnemiq.sql.verdict import Refusal, RefusalCode
 
 logger = logging.getLogger(__name__)
@@ -1342,14 +1345,11 @@ def _schema_qualifier(column: exp.Column, columns: dict[str, set[str]] | None,
     The qualifier keeps the source's own quoting -- rebuilding it bare folded `"Claim"` to `claim`,
     which names no source against postgres and turned a legitimate query into `EXPLAIN_FAILED`.
 
-    **What this does NOT cover, stated because deleting the sentence that said so was itself a
-    finding.** Only a name that COLLIDES with a source is qualified, since that is the case the
-    schema had to arbitrate. A stale entry claiming a column on a source the name does not collide
-    with is still left bare and can still bind outward to an outer table's row --
-    `SELECT (SELECT claim['ssn'] FROM line_item LIMIT 1) AS x FROM claim` with `line_item`
-    stale-claiming `claim` is approved and returns the denied value. That hole predates this and is
-    not closed by it; the guarantee is narrower than "the query stops relying on the claim", and
-    saying the broad version would put the file back to trusting something it cannot check.
+    Here, before any check, a name that COLLIDES with a source, the case the schema had to
+    arbitrate. A bare name in a scope that reads names from an enclosing query is qualified by the
+    source the shared binding reads it from once every check has bound it, whether or not it
+    collides with a source (`qualify_bound`): that is where the engine would look for a name its
+    own FROM does not have.
     """
     if column.table:
         return None
@@ -1399,6 +1399,269 @@ def _qualify_in(node: exp.Expression, columns: dict[str, set[str]] | None,
         if qualifier:
             # Parsed rather than constructed, so a quoted qualifier stays quoted.
             column.set("table", parse_one(qualifier, read="duckdb", into=exp.Identifier))
+
+
+def qualify_bound(ast: exp.Expression, dialect: str | None, columns: dict[str, set[str]] | None,
+                  types: dict[str, dict[str, str]] | None = None) -> Refusal | None:
+    """Qualify, in place, each bare name the shared binding (`column_tables`) reads from one FROM item by the name
+    that item goes by in its FROM, so that the engine reads it from that item or from none: a name the schema lists
+    on a table that no longer has it is then the engine's error, never a column of another source. The binding is
+    the one every check held the statement to, and the qualifier names the item as written there, its alias where
+    it has one, else the table's own name, quoting kept (on Oracle an unquoted name reads as stored upper case).
+
+    Only a name in a scope that reads names from an enclosing query (`levels_read`) is qualified, whether it is read
+    from its own FROM or from an enclosing query's: a name in any other scope the engine reads from its own FROM, or
+    from its SELECT's own aliases, or fails (measured on DuckDB 1.5, SQLite, PostgreSQL 16 and Oracle Free 23). A
+    name read from an enclosing query is qualified too, so that a source nearer it that has, or comes to have, a
+    column of that name cannot take it.
+
+    A name is left as written where the engine does not read it from one FROM item: a key a USING join of its
+    SELECT names, which the engine reads on both sides and merges (a FULL JOIN's is both sides' value); a name
+    standing for a derived source's own named projection; an item of a star's EXCLUDE, RENAME or REPLACE; a column
+    whose fields a star expands (`_a_field_star`); a name beside a nearer DuckDB source whose names are a value's
+    fields (`_a_nearer_source_names_from_a_value`); and a bare item the engine reads its SELECT's output name for
+    (an ORDER BY or DISTINCT ON item, and in HAVING where the engine reads an alias there) where the SELECT has an
+    output of that name; a name the binding reads as an output alias or a derived source's row is no column of a
+    FROM item, and is never qualified (`scope._read_in_its_own_select`). A name two items of a FROM with a
+    NATURAL join may have is refused: NATURAL merges it without a USING to make the engine check it is there. So is
+    one that two items of its FROM have, a base table and a derived source the binding reads before it: the engine
+    reads it as ambiguous, and a qualifier would choose one.
+
+    A qualifier must name its item alone, wherever the engine looks: no other source of the item's FROM, and no
+    source of a scope the walk to it passes, goes by the name; and the engine must have no other reading of it
+    should the item lack the column (`scope.another_reading`): another source of that name in an enclosing scope,
+    or, on DuckDB, a column of that name that may hold fields, in the item's scope or an enclosing one, which DuckDB
+    reads `q.x` as a field of (`types`, each table's declared column types, tells which may; a column of no
+    recorded type may). Where no qualifier does, the name is refused: the engine could read it from another source
+    than the one every check read it from. Unless it is read from the outermost scope of the walk past sources
+    whose names the statement itself gives (`_nothing_else_reads_it`): nothing lies beyond, and nothing nearer comes
+    to have the name, so as written it reads that source alone.
+
+    Each name qualified is bound again: where the statement as qualified binds any column otherwise than the
+    statement decided, it is refused as not sent as decided."""
+    named: set[int] = set()
+    placed: dict[int, tuple] = {}
+    resolved = column_tables(ast, dialect, columns, named=named, placed=placed)
+    root = _bound_root(ast, dialect) if resolved else None
+    if root is None:
+        return None
+    owners = {id(scope.expression): scope for scope in root.traverse()}
+    for column in list(ast.find_all(exp.Column)):
+        table = resolved.get(id(column))
+        if column.table or not isinstance(table, str) or table.startswith("\0") \
+                or column.find_ancestor(exp.Star) is not None:
+            continue
+        own = owners.get(id(column.find_ancestor(exp.Select, exp.SetOperation)))
+        if own is None or not isinstance(own.expression, exp.Select) or next(levels_read(own, dialect), None) is None:
+            continue  # no enclosing query the engine reads names from: it binds the name here or fails
+        if id(column) not in placed:
+            return _not_pinned(column, dialect, None)  # bound to a table, from no FROM item this can name
+        level, item, own = placed[id(column)]  # `own` as the binding's own scopes hold it
+        if _a_field_star(column):
+            # Read from its own FROM alone, and named by no qualifier: as written where no other source of that FROM
+            # may come to have a column of its name.
+            source = _from_items(level).get(item, (None, None))[1] if isinstance(item, str) else None
+            if level is own and names_given(own, dialect, but=source):
+                continue
+            return _not_pinned(column, dialect, "a star over its fields reads it from any source of its FROM that "
+                                                "has it, and no qualifier may stand before such a star")
+        if _reads_an_output_name(column, own.expression, dialect) \
+                or _a_using_key(column, own.expression, dialect):
+            continue
+        if _a_value_may_name_it(column, own, level, dialect, resolved, types):
+            return Refusal(
+                code=RefusalCode.UNKNOWN_COLUMN,
+                message=(f"{column.sql(dialect=dialect)!r} may be a field of the value a subquery around it unnests, "
+                         "or a column of a table further out; which one the engine reads cannot be told. Read the "
+                         "field from its column (`column.field`), or qualify the name with the alias of its table."),
+                subject=column.name,
+            )
+        if _natural(own.expression) and items_holding(own, column, columns, dialect) > 1:
+            return _not_pinned(column, dialect, "a NATURAL join may merge it, and no USING names it")
+        if level is own and items_holding(own, column, columns, dialect, surely=True) > 1:
+            return Refusal(
+                code=RefusalCode.UNKNOWN_COLUMN,
+                message=(f"{column.sql(dialect=dialect)!r} is a column of more than one source of its FROM, which the "
+                         "engine reads as ambiguous. Qualify it with the alias of the one it means."),
+                subject=column.name,
+            )
+        qualifier = _pinning_qualifier(column, level, item, own, dialect, columns, types)
+        if qualifier is None and _nothing_else_reads_it(own, level, dialect):
+            continue  # read from the outermost scope, past sources whose names are the statement's own
+        if qualifier is None:
+            return _not_pinned(column, dialect, None)
+        column.set("table", qualifier)
+    again: set[int] = set()
+    rebound = column_tables(ast, dialect, columns, named=again)
+    if rebound is None or again != named or any(rebound.get(key) != value for key, value in resolved.items()):
+        logger.warning("a name qualified by its binding binds otherwise as qualified; not sent")
+        return Refusal(
+            code=RefusalCode.UNPRINTABLE_FOR_TARGET,
+            message=("Each name of this statement, qualified by the source it is read from, would bind otherwise, so "
+                     "it cannot be sent as decided. Qualify each column with the alias of its table."),
+        )
+    return None
+
+
+def _reads_an_output_name(column: exp.Column, select: exp.Select, dialect: str | None) -> bool:
+    """Whether the engine reads the bare `column` as an output name of its SELECT: a projection's alias, or a
+    projected column's name, read for a bare ORDER BY or DISTINCT ON item, and for a bare HAVING name outside any
+    call, aggregate, FILTER or window on the engines that read an alias there before a column of its FROM (DuckDB,
+    MySQL; SQLite reads the column first, measured), so a column a table of the FROM comes to have never takes it."""
+    name = resolve_identifier(column.this, dialect)
+    outputs = {resolve_identifier(projection.args.get("alias"), dialect) if isinstance(projection, exp.Alias)
+               else resolve_identifier(projection.this, dialect) if isinstance(projection, exp.Column) else None
+               for projection in select.expressions}
+    if name not in outputs:
+        return False
+    clause, bare = _clause_of(column, dialect)
+    if clause in ("order", "distinct"):
+        return bare
+    if clause == "having" and (dialect or "").lower() in ("duckdb", "mysql"):
+        node = column.parent
+        while node is not None and not isinstance(node, exp.Having):
+            if isinstance(node, (exp.AggFunc, exp.Filter, exp.Window, exp.WindowSpec, exp.Anonymous)):
+                return False
+            node = node.parent
+        return True
+    return False
+
+
+def _a_field_star(column: exp.Column) -> bool:
+    """Whether `column` heads a star over its fields (DuckDB's `meta.*`), which DuckDB expands from its own FROM alone
+    (measured on DuckDB 1.5: over a table with no such column it is an error, whatever an enclosing query has), and
+    reads as no qualified name (`t.meta.*` is its parse error): sent as written."""
+    node = column
+    while isinstance(node.parent, exp.Dot) and node.arg_key == "this":
+        node = node.parent
+    return node is not column and isinstance(node.expression, exp.Star)
+
+
+def _natural(select: exp.Select) -> bool:
+    """Whether a join of the SELECT's own FROM is NATURAL."""
+    return any((join.args.get("method") or "").upper() == "NATURAL" for join in select.find_all(exp.Join)
+               if join.find_ancestor(exp.Select) is select)
+
+
+def _a_using_key(column: exp.Column, select: exp.Select, dialect: str | None) -> bool:
+    """Whether a USING clause of the SELECT's own joins names the column, which the engine reads on both sides."""
+    name = resolve_identifier(column.this, dialect)
+    for join in select.find_all(exp.Join):
+        if join.find_ancestor(exp.Select) is not select:
+            continue
+        for key in join.args.get("using") or ():
+            if resolve_identifier(key if isinstance(key, exp.Identifier) else key.this, dialect) == name:
+                return True
+    return False
+
+
+def _pinning_qualifier(column: exp.Column, level, item, own, dialect: str | None, columns,
+                       types) -> exp.Identifier | None:
+    """The qualifier that names the FROM item `item` of `level` (its key there, or a write's own source) alone
+    wherever the engine looks for `column` (`qualify_bound`), or None where none does."""
+    if isinstance(item, exp.Expression):
+        node = item  # a write's own source (`level_sources`)
+    else:
+        found = _from_items(level).get(item)
+        if found is None:
+            return None
+        node = from_entry(found[0])
+    alias = node.args.get("alias")
+    if alias is not None and alias.this is not None:
+        identifier = alias.this
+    elif isinstance(node, exp.Table) and isinstance(node.this, exp.Identifier):
+        identifier = node.this
+    else:
+        return None  # an item with no name: no qualifier reads it
+    if not isinstance(identifier, exp.Identifier) or (node.args.get("pivots")):
+        return None
+    name = resolve_identifier(identifier, dialect)
+    walk = sources_seen(own, dialect)
+    depth = next((index for index, (scope, _) in enumerate(walk) if scope is level), None)
+    if depth is None:
+        return None
+    for index, (_, entries) in enumerate(walk[:depth + 1]):
+        holders = [other for named, other, _ in entries if named == name]
+        if len(holders) != (1 if index == depth else 0) or (index == depth and holders[0] is not node):
+            return None  # another source goes by the name, there or nearer
+    probe = exp.Column(this=column.this.copy(), table=identifier.copy())
+    if another_reading(own, probe, dialect, columns, types, beside=True) is not None:
+        return None
+    return identifier.copy()
+
+
+def _a_value_may_name_it(column: exp.Column, own, level, dialect: str | None, resolved: dict, types) -> bool:
+    """Whether, on DuckDB, a source of `own` or of a scope between it and `level` that unnests a value
+    (`scope.names_from_a_value`) may expose the column's name, which DuckDB reads before `level`'s: the fields of a
+    STRUCT it unnests by the snapshot's declared type (`types`), or, where the type is not known or the unnest is not
+    of a STRUCT column alone, any name (measured on DuckDB 1.5: `(SELECT unnest(meta) FROM t)` has a column for each
+    field of `meta`)."""
+    if (dialect or "").lower() != "duckdb":
+        return False
+    name = resolve_identifier(column.this, dialect)
+    for scope, entries in sources_seen(own, dialect):
+        if scope is level:
+            return False
+        for _, _, source in entries:
+            if names_from_a_value(source):
+                fields = _value_names(source, resolved, types, dialect)
+                if fields is None or name in fields:
+                    return True
+    return False
+
+
+def _value_names(source, resolved: dict, types, dialect: str | None) -> set[str] | None:
+    """The names a derived source that unnests a value exposes: each projection's name, and for an `unnest` of a
+    column alone whose declared type is a STRUCT, each field's; None where they cannot be told."""
+    names: set[str] = set()
+    for projection in source.expression.selects:
+        inner = projection.unalias()
+        if not isinstance(inner, exp.Explode):
+            names.add(resolve_identifier(exp.to_identifier(projection.alias_or_name), dialect))
+            continue
+        argument = inner.this
+        table = resolved.get(id(argument)) if isinstance(argument, exp.Column) else None
+        if projection is not inner or inner.expressions or not isinstance(table, str) or table.startswith("\0"):
+            return None
+        wanted = resolve_identifier(argument.this, dialect)
+        declared = next((kind for listed, kind in ((types or {}).get(table) or {}).items()
+                         if resolve_identifier(exp.to_identifier(listed), dialect) == wanted), None)
+        try:
+            kind = exp.DataType.build(declared, dialect="duckdb") if declared else None
+        except Exception:  # noqa: BLE001 -- a type this cannot read tells nothing
+            kind = None
+        if kind is None or kind.this != exp.DataType.Type.STRUCT:
+            return None
+        names |= {resolve_identifier(field.this, dialect) for field in kind.expressions
+                  if isinstance(field, exp.ColumnDef)}
+    return names
+
+
+def _nothing_else_reads_it(own, level, dialect: str | None) -> bool:
+    """Whether a name of `own` the binding reads from the outermost scope `level` of the walk (`levels_read`) can be
+    read from nothing else as written: no scope lies beyond `level`, and every source of each scope nearer than it
+    has names the statement itself gives (`scope.names_given`), so none comes to have a column of the name that the
+    snapshot does not list."""
+    walk = sources_seen(own, dialect)
+    depth = next((index for index, (scope, _) in enumerate(walk) if scope is level), None)
+    if depth is None or depth != len(walk) - 1:
+        return False
+    return all(names_given(scope, dialect) for scope, _ in walk[:depth])
+
+
+def _not_pinned(column: exp.Column, dialect: str | None, why: str | None) -> Refusal:
+    """The refusal of a bare name in a subquery that no qualifier can tie to the source it is read from."""
+    spelled = column.sql(dialect=dialect)
+    reason = why or ("no qualifier names its source alone: another source goes by that source's name, the source "
+                     "has none, or a column of that name may be read as holding the field")
+    return Refusal(
+        code=RefusalCode.UNKNOWN_COLUMN,
+        message=(f"{spelled!r} cannot be tied to the one source it is read from ({reason}), and in a subquery the "
+                 "engine looks for a name it does not find in its own FROM in the query around it. Qualify it with "
+                 "the alias of its table, and give that table an alias no other source of the statement has."),
+        subject=column.name,
+    )
+
 
 def _binds_to_a_row(column: exp.Column,
                     columns: dict[str, set[str]] | None,

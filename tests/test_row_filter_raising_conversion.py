@@ -33,6 +33,7 @@ from mnemiq.sql.policy import build_access_policy
 from mnemiq.sql.schema import visible_schema
 from mnemiq.sql.verdict import Approved, Refusal, RefusalCode
 from tests.stored_names import as_stored, stored
+from tests.pins import unpinned
 
 TYPES = {("claim", "id"): "INTEGER", ("claim", "region"): "VARCHAR", ("claim", "amount"): "INTEGER",
          ("claim", "big"): "BIGINT", ("claim", "attrs"): "JSON", ("claim", "d"): "DATE",
@@ -1672,7 +1673,7 @@ def test_a_row_filter_the_target_cannot_print_is_the_policys_refusal():
         assert not verdict.repairable
     verdict = decide("SELECT id FROM claim", visible_schema(_snapshot(types), grants), dialect="duckdb",
                     target="duckdb", policy=build_access_policy(_snapshot(types), grants))
-    assert isinstance(verdict, Approved) and "MAP {region: 1}" in verdict.target_sql, verdict
+    assert isinstance(verdict, Approved) and "MAP {region: 1}" in unpinned(verdict.target_sql), verdict
     # the write path the same: the write as asked prints, its governed rewrite does not (the review
     # gate on round 61). Postgres alone: on Oracle `apply_row_filters_to_write` refuses every UPDATE or
     # DELETE of a row-filtered table before the render step, with this same code (the gate on round 62)
@@ -1787,7 +1788,7 @@ def test_a_rendering_that_loses_a_try_cast_is_refused():
         assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.UNPRINTABLE_FOR_TARGET, (engine, verdict)
     verdict = decide("SELECT id FROM claim", visible_schema(_snapshot(types), grants), dialect="duckdb",
                     target="duckdb", policy=build_access_policy(_snapshot(types), grants))
-    assert isinstance(verdict, Approved) and "TRY_CAST(region AS INT)" in verdict.target_sql, verdict
+    assert isinstance(verdict, Approved) and "TRY_CAST(region AS INT)" in unpinned(verdict.target_sql), verdict
     # and the capped ROLLUP twin stays approved on DuckDB: the check re-reads the uncapped render, the
     # capped one being the text sqlglot cannot parse (the review gate on round 68)
     verdict = decide("SELECT TRY_CAST(region AS INT) AS r, count(*) AS n FROM claim GROUP BY ROLLUP (region)",

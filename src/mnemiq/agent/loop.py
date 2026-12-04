@@ -45,7 +45,7 @@ from mnemiq.semantic.retrieval import ContextPacket
 from mnemiq.sql.decide import decide
 from mnemiq.sql.locatable import locatable_columns, without_computed
 from mnemiq.sql.policy import AccessPolicy, build_access_policy
-from mnemiq.sql.schema import visible_schema
+from mnemiq.sql.schema import column_types, visible_schema
 from mnemiq.sql.verdict import Approved
 from mnemiq.sql.values_check import (ABSENT, confirm_by_source, locate_elsewhere, probe_sql,
                                      source_holds)
@@ -76,6 +76,7 @@ class Reach:
     views: ViewInventory
     target: str
     card_tables: tuple[str, ...]
+    types: dict[str, dict[str, str]] | None = None  # each column's declared type, as `decide` takes it
 
 # Cycled across candidates in multi-candidate mode: engineered disagreement, so the
 # selector has something real to select over (uniform resampling measured 56% unanimous).
@@ -1022,7 +1023,7 @@ class Agent:
         return Reach(
             locatable=without_computed(locatable_columns(snapshot, visible, policy, views), self.adapter, snapshot),
             visible=visible, policy=policy, views=views, target=self.dialect,
-            card_tables=tuple(dict.fromkeys(card.object_id for card in packet.cards)))
+            card_tables=tuple(dict.fromkeys(card.object_id for card in packet.cards)), types=column_types(snapshot))
 
     def _located(self, grounding, approved: Approved, reach_for, holds, held: dict):
         """`grounding` with each value the source ruled out of its column looked for in the other columns this turn may
@@ -1047,7 +1048,7 @@ class Agent:
 
         def locate(table: str, column: str, text: str) -> bool | None:
             verdict = decide(probe_sql(table, column, text, self.dialect), reach.visible, dialect=self.dialect,
-                             target=reach.target, policy=reach.policy, views=reach.views)
+                             target=reach.target, policy=reach.policy, views=reach.views, types=reach.types)
             if not isinstance(verdict, Approved) or verdict.narrowed != []:
                 return None
             held["located"] = held.get("located", 0) + 1

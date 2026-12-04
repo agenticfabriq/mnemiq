@@ -696,7 +696,15 @@ def test_an_unaliased_derived_table_is_a_source(con, sql):
     # the flat rule, and claim's hidden secret came back where the aliased twin was refused.
     assert con.execute(sql).fetchall() == [("CLAIM-SECRET",)]
     _withheld_three_ways(con, sql, "claim", "secret", "CLAIM-SECRET")
-    assert isinstance(_decide(sql, FULL, policy=COMPLETE), Approved)
+    verdict = _decide(sql, FULL, policy=COMPLETE)
+    if sql.startswith("SELECT (SELECT"):
+        # In a subquery a name is sent qualified by the source it is read from, and no qualifier names a source
+        # with no alias: refused, where the aliased twin is approved and sent as `d.secret`.
+        assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.UNKNOWN_COLUMN, verdict
+        aliased = _decide(sql.replace("FROM claim))", "FROM claim) d)"), FULL, policy=COMPLETE)
+        assert isinstance(aliased, Approved) and "d.secret" in aliased.target_sql, aliased
+    else:
+        assert isinstance(verdict, Approved), verdict
     # And a name it exposes by alias is its own: not refused on an outer table.
     inner = "SELECT (SELECT secret FROM (SELECT 'SAFE' AS secret)) FROM claim"
     assert con.execute(inner).fetchall() == [("SAFE",)]
@@ -993,7 +1001,8 @@ def test_a_row_filter_through_a_derived_star_reads_the_policy_schema_as_complete
     out = apply_row_and_mask(sqlglot.parse_one("SELECT payment_id FROM payment", read="duckdb"),
                              policy, visible, dialect="duckdb")[0]
     assert not isinstance(out, Refusal), out
-    assert "d.store_id = 1" in out.sql(dialect="duckdb")
+    # Applied, `d` read by the pin the policy gives each source of the filter's queries.
+    assert "AS mnemiq_source_1 WHERE mnemiq_source_1.store_id = 1" in out.sql(dialect="duckdb")
 
 
 @pytest.mark.parametrize("from_", [

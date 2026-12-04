@@ -19,6 +19,7 @@ from mnemiq.sql.decide import decide
 from mnemiq.sql.decide_write import decide_write
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.verdict import ApprovedWrite, Refusal, RefusalCode
+from tests.pins import unpinned
 
 
 class _OkAdapter:
@@ -475,8 +476,8 @@ def test_write_provenance_does_not_disclose_the_caller_s_own_policy(label, sql, 
     # The filter still binds -- provenance is narrowed, not the governance -- and it binds
     # through the branch this case exists to reach, not merely somewhere in the statement.
     assert "entitlement" in verdict.plan_sql
-    assert rendering in verdict.plan_sql
-    assert absent not in verdict.plan_sql
+    assert rendering in unpinned(verdict.plan_sql)
+    assert absent not in unpinned(verdict.plan_sql)
 
 
 def test_an_ungranted_target_refuses_before_the_view_floor_can_describe_it():

@@ -27,6 +27,7 @@ from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.rls import as_written
 from mnemiq.sql.verdict import Approved, ApprovedWrite, Refusal, RefusalCode
 from tests.stored_names import columns_stored, keyed, policy_columns_stored, policy_keyed, stored
+from tests.pins import unpinned
 
 SCHEMA = {"claim": {"id", "region"}, "scratch": {"id", "region"}}
 ROWS = ("CREATE TABLE claim (id INT, region VARCHAR); CREATE TABLE scratch (id INT, region VARCHAR);"
@@ -60,7 +61,8 @@ def test_sqlglot_s_print_of_the_filter_keeps_a_row_the_text_does_not():
 def test_a_governed_read_runs_the_filter_as_written():
     verdict = decide("SELECT id FROM claim", SCHEMA, dialect="duckdb", target="duckdb", policy=_filtered(LOSSY))
     assert isinstance(verdict, Approved), verdict
-    assert f"({LOSSY}\n)" in verdict.target_sql and f"({LOSSY}\n)" in verdict.plan_sql, verdict.target_sql
+    assert f"({LOSSY}\n)" in unpinned(verdict.target_sql) and f"({LOSSY}\n)" in unpinned(verdict.plan_sql), (
+        verdict.target_sql)
     assert _duck().execute(verdict.target_sql).fetchall() == []
 
 
@@ -77,7 +79,7 @@ def test_a_governed_write_reaches_no_row_the_filter_keeps_out(sql):
         assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.POLICY_TARGET_UNSUPPORTED, verdict
         return
     assert isinstance(verdict, ApprovedWrite), verdict
-    assert f"({LOSSY}\n)" in verdict.target_sql, verdict.target_sql
+    assert f"({LOSSY}\n)" in unpinned(verdict.target_sql), verdict.target_sql
     con = _duck()
     con.execute(verdict.target_sql)
     assert con.execute("SELECT count(*) FROM scratch").fetchone() == (0,)
@@ -97,7 +99,7 @@ def test_a_filter_s_or_stays_inside_its_parentheses():
                     dialect="oracle", target="oracle",
                     policy=policy_columns_stored(policy_keyed(policy, "oracle", "claim", "scratch"), "oracle", "region"))
     # sqlglot's own parentheses round the OR, and the text's inside them.
-    assert "((REGION = 'west' OR REGION = 'east'\n)) AND ROWNUM > 0" in fenced.target_sql, fenced.target_sql
+    assert "((REGION = 'west' OR REGION = 'east'\n)) AND ROWNUM > 0" in unpinned(fenced.target_sql), fenced.target_sql
 
 
 @pytest.mark.parametrize("engine", ["duckdb", "sqlite"])
@@ -185,7 +187,7 @@ def _federated(filt: str):
 def test_a_quoted_catalog_expands_as_the_statement_s_does():
     verdict = _federated('id IN (SELECT person_id FROM "pg".entitlement)')
     assert isinstance(verdict, Approved), verdict
-    assert "FROM pg.public.entitlement)" in verdict.target_sql, verdict.target_sql
+    assert "FROM pg.public.entitlement)" in unpinned(verdict.target_sql), verdict.target_sql
 
 
 def test_a_text_that_does_not_read_back_as_the_expanded_tree_is_refused(monkeypatch):
@@ -541,7 +543,7 @@ def test_an_oracle_write_reading_a_filtered_table_holds_its_filter_as_oracle():
                            GrantSet(frozenset(visible), writable=frozenset({"SCRATCH"})),
                            policy=policy, dialect="oracle", writes_enabled=True)
     assert isinstance(verdict, ApprovedWrite), verdict
-    assert filt in verdict.target_sql, verdict.target_sql  # as written
+    assert filt in unpinned(verdict.target_sql), verdict.target_sql  # as written, but for the pins
 
 
 @pytest.mark.parametrize("filt", [
