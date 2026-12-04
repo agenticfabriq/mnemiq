@@ -84,10 +84,10 @@ def test_the_agent_s_probe_is_decided_with_the_reach_s_types(monkeypatch):
 
 def test_a_write_s_query_is_qualified_by_the_declared_types():
     # `scratch`'s VARCHAR column `l` holds no fields, so `l.amount` in the subquery reads line_item or fails; with no
-    # recorded type it may, and the statement is refused.
+    # recorded type it may, and line_item is renamed apart, `amount` read by its new name.
     from mnemiq.sql.decide_write import decide_write
     from mnemiq.sql.policy import AccessPolicy
-    from mnemiq.sql.verdict import ApprovedWrite, Refusal
+    from mnemiq.sql.verdict import ApprovedWrite
 
     schema = {"scratch": {"id", "l"}, "line_item": {"id", "amount"}}
     sql = "INSERT INTO scratch (id) SELECT (SELECT max(amount) FROM line_item l) FROM scratch"
@@ -98,5 +98,7 @@ def test_a_write_s_query_is_qualified_by_the_declared_types():
                             target="duckdb", writes_enabled=True, types=types)
 
     approved = decided({"scratch": {"l": "VARCHAR"}})
-    assert isinstance(approved, ApprovedWrite) and "l.amount" in approved.target_sql, approved
-    assert isinstance(decided(None), Refusal)
+    assert isinstance(approved, ApprovedWrite) and "(SELECT MAX(l.amount) FROM line_item AS l)" in approved.target_sql, \
+        approved
+    renamed = decided(None)
+    assert isinstance(renamed, ApprovedWrite) and "MAX(mnemiq_alias.amount)" in renamed.target_sql, renamed

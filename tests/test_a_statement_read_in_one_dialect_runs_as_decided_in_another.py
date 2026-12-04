@@ -139,8 +139,10 @@ def test_a_construct_both_dialects_have_is_decided_as_written(con, read, target,
     ("postgres", "SELECT c.id FROM claim c WHERE c.id > 0", "SELECT c.id FROM claim AS c WHERE c.id > 0 LIMIT 1000"),
     ("oracle", "SELECT c.id FROM claim c WHERE c.id > 0",
      "SELECT c.id FROM CLAIM c WHERE c.id > 0 FETCH FIRST 1000 ROWS ONLY"),
-    ("duckdb", QUALIFIED, "SELECT c.id, (SELECT c.id FROM other AS c QUALIFY ROW_NUMBER() OVER (ORDER BY c.id) = 1 "
-                          "AND c.secret LIKE 'S1%' LIMIT 1) AS m FROM claim AS c LIMIT 1000"),
+    # `c` names a source in each query, so the subquery's is renamed apart, every name read from it with it.
+    ("duckdb", QUALIFIED, "SELECT c.id, (SELECT mnemiq_alias.id FROM other AS mnemiq_alias QUALIFY ROW_NUMBER() OVER "
+                          "(ORDER BY mnemiq_alias.id) = 1 AND mnemiq_alias.secret LIKE 'S1%' LIMIT 1) AS m "
+                          "FROM claim AS c LIMIT 1000"),
 ])
 def test_a_statement_decided_for_its_own_dialect_is_rendered_as_before(engine, sql, expected):
     verdict = _decide(sql, engine, engine, "none")

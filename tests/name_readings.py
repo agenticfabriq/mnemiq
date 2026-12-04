@@ -164,3 +164,121 @@ def reading(run, cell: Cell, engine: str, gained: str | None = None) -> str:
 
 
 SCHEMA = {"o": {"id", "k"}, "t": {"id", "v"}, "u": {"id", "w"}}
+
+
+# Statements that read `k` through a written qualifier, `d.k`, where `d` names a source in more than one query: the
+# source the guard reads it from (`meant`) is `t d` in a query nearer the name, or `o d` around it, past a nearer `d`
+# whose columns do not include `k`. {D} is the nearer source's alias, {E} the outer one's, {R} the name's qualifier.
+# And statements (`meant` `d`) whose `k` the guard cannot place, which reads `t`'s once `t` has a `k`: read bare as a
+# column a derived table `d` around it names itself, past the table `t`; or read past a derived table whose columns
+# cannot be listed (a COLUMNS pattern over a query over `t`, a UNION BY NAME with a branch over `t`, both DuckDB's).
+# Refused in every state. And (`meant` `n`) a name a later branch of a UNION BY NAME brings, which the engine reads in
+# `d` whatever `t` has: refused in every state, as the union's names cannot be listed.
+WRITTEN = {
+    "a scalar subquery": ("t", "SELECT (SELECT max({R}.k) FROM t {D}) AS x FROM o {E}"),
+    "a scalar subquery, two levels in": ("t", "SELECT (SELECT (SELECT max({R}.k) FROM t {D}) FROM u) AS x FROM o {E}"),
+    "a query in a query over the source": ("t", "SELECT (SELECT (SELECT max({R}.k) FROM u) FROM t {D}) AS x FROM o {E}"),
+    "exists": ("t", "SELECT count(*) AS x FROM o {E} WHERE EXISTS (SELECT 1 FROM t {D} WHERE {R}.k = 100)"),
+    "in": ("t", "SELECT count(*) AS x FROM o {E} WHERE 100 IN (SELECT {R}.k FROM t {D})"),
+    "a subquery's where": ("t", "SELECT (SELECT count(*) FROM t {D} WHERE {R}.k = 100) AS x FROM o {E}"),
+    "having": ("t", "SELECT count(*) AS x FROM o {E} GROUP BY id HAVING 100 IN (SELECT {R}.k FROM t {D})"),
+    "lateral": ("t", "SELECT max(l.z) AS x FROM o {E} CROSS JOIN LATERAL (SELECT {R}.k AS z FROM t {D}) l"),
+    "a derived table": ("t", "SELECT max(q.z) AS x FROM o {E}, (SELECT {R}.k AS z FROM t {D}) q"),
+    "a derived table in a subquery": ("t", "SELECT (SELECT max(q.z) FROM (SELECT {R}.k AS z FROM t {D}) q) AS x "
+                                           "FROM o {E}"),
+    "a with query in a subquery": ("t", "SELECT (WITH c AS (SELECT {R}.k AS z FROM t {D}) SELECT max(z) FROM c) AS x "
+                                        "FROM o {E}"),
+    "a set operation's branch in a subquery": ("t", "SELECT (SELECT max(z) FROM (SELECT {R}.k AS z FROM t {D} "
+                                                    "UNION ALL SELECT -1 FROM u) q) AS x FROM o {E}"),
+    "a table by its own name": ("t", "SELECT (SELECT max({R}.k) FROM t{D}) AS x FROM o {E}"),
+    "a derived table's column the engine names itself": ("t", "SELECT (SELECT max({R}.k) FROM (SELECT (t.k) FROM t) {D}) "
+                                                             "AS x FROM o {E}"),
+    "past a derived table": ("o", "SELECT (SELECT {R}.k FROM (SELECT id, v FROM t) {D} WHERE {D}.id = 1) AS x "
+                                  "FROM o {E}"),
+    "past a derived table over a star": ("o", "SELECT (SELECT {R}.k FROM (SELECT * FROM t) {D} WHERE {D}.id = 1) AS x "
+                                              "FROM o {E}"),
+    "past a with query": ("o", "WITH c AS (SELECT id, v FROM t) SELECT (SELECT {R}.k FROM c {D} WHERE {D}.id = 1) AS x "
+                               "FROM o {E}"),
+    "past a derived table a query out": ("o", "SELECT (SELECT (SELECT {R}.k FROM u) FROM (SELECT * FROM t) {D} "
+                                              "WHERE {D}.id = 1) AS x FROM o {E}"),
+    "a column the engine names, read past a table": ("d", "SELECT (SELECT k + x.v FROM t x WHERE x.id = 1) AS y "
+                                                          "FROM (SELECT (o.k) FROM o) d"),
+    "a cast the engine names, read past a table": ("d", "SELECT (SELECT k + x.v FROM t x WHERE x.id = 1) AS y "
+                                                        "FROM (SELECT CAST(o.k AS INT) FROM o) d"),
+    "past a derived table whose columns cannot be listed": ("d", "SELECT (SELECT d.k FROM (SELECT COLUMNS('.*') FROM "
+                                                                 "(SELECT * FROM t) x) d WHERE d.id = 1) AS y FROM o d"),
+    "bare, past a derived table whose columns cannot be listed": ("d", "SELECT (SELECT k FROM (SELECT COLUMNS('.*') "
+                                                                       "FROM (SELECT * FROM t) x) d WHERE d.id = 1) AS y "
+                                                                       "FROM o"),
+    "past a union by name whose columns cannot be listed": ("d", "SELECT (SELECT d.k FROM (SELECT id FROM t WHERE false "
+                                                                 "UNION ALL BY NAME SELECT * FROM t WHERE id = 1) d) AS y "
+                                                                 "FROM o d"),
+    "bare, past a union by name whose columns cannot be listed": ("d", "SELECT (SELECT k FROM (SELECT id FROM t WHERE "
+                                                                       "false UNION ALL BY NAME SELECT * FROM t WHERE "
+                                                                       "id = 1) d) AS y FROM o"),
+    "a later branch of a union by name": ("n", "SELECT (SELECT max(d.k) FROM (SELECT id FROM t UNION ALL BY NAME "
+                                               "SELECT v AS k FROM t) d WHERE d.id = 1) AS y FROM o d"),
+    "bare, a later branch of a union by name": ("n", "SELECT (SELECT max(k) FROM (SELECT id FROM t UNION ALL BY NAME "
+                                                     "SELECT v AS k FROM t) d WHERE d.id = 1) AS y FROM o"),
+}
+
+
+@dataclass(frozen=True)
+class Written:
+    shape: str
+    meant: str  # `t`, the nearer source, `o`, the outer one; `d` and `n`, refused in every state
+    template: str
+
+
+def written_cells() -> list[Written]:
+    return [Written(shape, meant, template) for shape, (meant, template) in WRITTEN.items()]
+
+
+def render_written(cell: Written, engine: str, apart: bool = False) -> str:
+    """The cell's statement for `engine`, every alias `d`; `apart`, with the source the name is meant to read renamed
+    `f` and the name with it, which no other source goes by: what the statement means, read on any engine."""
+    if cell.shape == "a table by its own name":
+        # The nearer source is `t` by its own name, and the outer one goes by `t` too.
+        names = dict(D=" f", E="t", R="f") if apart else dict(D="", E="t", R="t")
+    elif not apart:
+        names = dict(D="d", E="d", R="d")
+    elif cell.meant == "t":
+        names = dict(D="f", E="d", R="f")
+    else:
+        names = dict(D="d", E="f", R="f")
+    return cell.template.format(**names)
+
+
+def written_supported(cell: Written, engine: str) -> bool:
+    """Whether the cell is run on the engine: SQLite has no LATERAL, and the Oracle run reads none; PostgreSQL alone
+    names a cast of a column by the column."""
+    if cell.shape == "a cast the engine names, read past a table":
+        return engine == "postgres"
+    if cell.shape.endswith("whose columns cannot be listed") or cell.meant == "n":
+        return engine == "duckdb"  # COLUMNS and BY NAME are DuckDB's
+    return not (engine in ("sqlite", "oracle") and cell.shape == "lateral")
+
+
+def written_schema(cell: Written, state: str) -> dict[str, set[str]]:
+    """The snapshot of a state: `fresh` and `dropped` list `t.k` where the name is meant to read `t` (in `dropped` `t`
+    has no `k`); `fresh` and `gained` list no `t.k` where it is meant to read `o` (in `gained` `t` has one)."""
+    if cell.meant == "t":
+        return {**SCHEMA, "t": SCHEMA["t"] | {"k"}}
+    return dict(SCHEMA)
+
+
+def written_gain(cell: Written, state: str) -> str | None:
+    """Whether `t` has a column `k` in the state (`setup`'s `gain`)."""
+    return "t" if (state == "fresh" and cell.meant == "t") or state == "gained" else None
+
+
+def written_source(cell: Written, engine: str) -> str | None:
+    """The source the engine reads the cell's name from on a current snapshot, the one the guard must read it from:
+    the cell's own, but on PostgreSQL, which reads a qualified name from the nearest source of its name alone, none for
+    a name meant for `o` past the nearer `d` (PostgreSQL fails it, and the guard refuses it); none for a bare name
+    read as a derived table's column past `t` (refused in every state)."""
+    return None if (engine == "postgres" and cell.meant == "o") or cell.meant in ("d", "n") else cell.meant
+
+
+def written_states(cell: Written) -> tuple[str, ...]:
+    return ("fresh", "dropped") if cell.meant == "t" else ("fresh", "gained")

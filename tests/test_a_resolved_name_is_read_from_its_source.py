@@ -69,6 +69,15 @@ def _duckdb():
     return con
 
 
+def _sqlite():
+    lite = sqlite3.connect(":memory:")
+    lite.execute("CREATE TABLE claim (id INTEGER, ssn VARCHAR, amount INTEGER)")
+    lite.execute(f"INSERT INTO claim VALUES (1, '{SSN}', 10), (2, 'other-ssn', 20)")
+    lite.execute("CREATE TABLE line_item (id INTEGER, qty INTEGER)")
+    lite.execute("INSERT INTO line_item VALUES (1, 2), (2, 5), (3, 7)")
+    return lite
+
+
 def _read_from_its_source(verdict, run, errors):
     """The verdict is a refusal, or approved and the engine fails the statement sent: the stale column is the
     engine's error, never a column of another source."""
@@ -272,20 +281,28 @@ def test_on_oracle_a_stale_column_is_never_read_from_the_enclosing_table():
 
 # ---------------------------------------------------------------- a qualifier read two ways
 
-def test_a_qualifier_an_enclosing_query_also_uses_is_not_added_where_the_engine_reads_it_there():
+def test_a_source_an_enclosing_query_s_source_shares_a_name_with_is_renamed_apart_and_qualified_by_its_new_name():
     # `d` is line_item inside and claim outside, so a qualifier `d` added to the bare name would not name line_item
-    # alone on DuckDB, SQLite and Oracle: refused.
+    # alone on DuckDB, SQLite and Oracle: line_item takes a name of its own, which the name is qualified by.
     sql = "SELECT (SELECT ssn FROM line_item d LIMIT 1) AS x FROM claim d"
     con = _duckdb()
-    assert SSN in str(con.execute(sql).fetchall())  # the premise: written bare, the stale name reads claim's
-    for engine in ("duckdb", "sqlite"):
+    sqlite = _sqlite()
+    for run in (lambda text: con.execute(text).fetchall(), lambda text: sqlite.execute(text).fetchall()):
+        assert SSN in str(run(sql))  # the premise: written bare, the stale name reads claim's
+    for engine, run, errors in (("duckdb", lambda text: con.execute(text).fetchall(), duckdb.Error),
+                                ("sqlite", lambda text: sqlite.execute(text).fetchall(), sqlite3.Error)):
         verdict = _decide(sql, engine, _schema(line_item={"ssn"}), "hidden", dialect="duckdb")
-        assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.UNKNOWN_COLUMN, (engine, verdict)
-        assert verdict.subject == "ssn", verdict
+        assert isinstance(verdict, Approved) and "mnemiq_alias.ssn" in verdict.target_sql, (engine, verdict)
+        assert "line_item AS mnemiq_alias" in verdict.target_sql and "claim AS d" in verdict.target_sql, verdict
+        _read_from_its_source(verdict, run, errors)
+        # A current snapshot: the rows as written.
+        fresh = _decide(sql.replace("ssn", "qty"), engine, _schema(), "hidden", dialect="duckdb")
+        assert isinstance(fresh, Approved) and "mnemiq_alias.qty" in fresh.target_sql, fresh
+        assert run(fresh.target_sql) == run(sql.replace("ssn", "qty"))
     oracle = {"CLAIM": {"ID", "AMOUNT"}, "LINE_ITEM": {"ID", "QTY", "SSN"}}
     verdict = decide(sql.upper(), oracle, dialect="oracle", target="oracle", policy=AccessPolicy(
         policy_schema={"CLAIM": {"ID", "SSN", "AMOUNT"}, "LINE_ITEM": {"ID", "QTY", "SSN"}}))
-    assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.UNKNOWN_COLUMN, verdict
+    assert isinstance(verdict, Approved) and "MNEMIQ_ALIAS.SSN" in verdict.target_sql, verdict
     # Read from the nearest source called `d` alone on PostgreSQL, where it is the engine's error.
     verdict = _decide(sql, "postgres", _schema(line_item={"ssn"}), "hidden")
     assert isinstance(verdict, Approved) and "d.ssn" in verdict.target_sql, verdict
@@ -320,8 +337,13 @@ def test_on_duckdb_a_column_of_the_qualifier_s_name_that_holds_fields_is_a_secon
                       policy=AccessPolicy(policy_schema=schema))
 
     for types in ({"claim": {"l": "STRUCT(ssn VARCHAR)", "id": "INTEGER"}}, None):
+        # Renamed apart: the stale column is the engine's error, never the field.
         verdict = decided(bare, types)
-        assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.UNKNOWN_COLUMN, (types, verdict)
+        assert isinstance(verdict, Approved) and "mnemiq_alias.ssn" in verdict.target_sql, (types, verdict)
+        _read_from_its_source(verdict, lambda sql: con.execute(sql).fetchall(), duckdb.Error)
+        written = decided("SELECT (SELECT l.ssn FROM line_item l LIMIT 1) AS x FROM claim", types)
+        assert isinstance(written, Approved) and "mnemiq_alias.ssn" in written.target_sql, (types, written)
+        _read_from_its_source(written, lambda sql: con.execute(sql).fetchall(), duckdb.Error)
     # A column of the name with no fields is no second reading: approved, and the stale column is the engine's error.
     con.execute("ALTER TABLE claim DROP COLUMN l")
     con.execute("ALTER TABLE claim ADD COLUMN l VARCHAR")
@@ -342,9 +364,11 @@ def test_on_duckdb_a_column_of_the_qualifier_s_name_beside_its_source_is_a_secon
     sql = "SELECT (SELECT ssn FROM line_item l CROSS JOIN pocket p LIMIT 1) AS x FROM claim"
     schema = {**_schema(line_item={"ssn"}), "pocket": {"id", "l"}}
     visible = {**{t: set(c) for t, c in schema.items()}, "pocket": {"id"}}
-    verdict = decide(sql, visible, dialect="duckdb", target="duckdb", types={"pocket": {"l": "STRUCT(ssn VARCHAR)"}},
-                     policy=AccessPolicy(policy_schema=schema))
-    assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.UNKNOWN_COLUMN, verdict
+    for text in (sql, sql.replace("SELECT ssn", "SELECT l.ssn")):
+        verdict = decide(text, visible, dialect="duckdb", target="duckdb",
+                         types={"pocket": {"l": "STRUCT(ssn VARCHAR)"}}, policy=AccessPolicy(policy_schema=schema))
+        assert isinstance(verdict, Approved) and "mnemiq_alias.ssn" in verdict.target_sql, verdict
+        _read_from_its_source(verdict, lambda sql: con.execute(sql).fetchall(), duckdb.Error)
 
 
 def test_a_name_no_qualifier_can_tie_to_its_source_is_refused_in_a_subquery():
@@ -644,14 +668,12 @@ def test_a_name_beside_an_unnested_value_is_read_from_its_source_or_refused():
                 "SELECT (SELECT 1 FROM wide w WHERE EXISTS (SELECT 1 FROM (SELECT unnest(meta) FROM line_item) u "
                 "WHERE ssn LIKE '123%') LIMIT 1) AS x FROM claim c"):
         assert SSN in str(con.execute(sql).fetchall()) or con.execute(sql).fetchall() == [(1,)], sql
-        # The value's type not known: its fields may name it, refused.
-        verdict = decide(sql, visible, dialect="duckdb", target="duckdb", policy=AccessPolicy(policy_schema=schema))
-        assert isinstance(verdict, Refusal) and verdict.repairable, verdict
-        # Known, and holding no `ssn`: read from wide, where it is the engine's error.
-        verdict = decide(sql, visible, dialect="duckdb", target="duckdb", policy=AccessPolicy(policy_schema=schema),
-                         types={"line_item": {"meta": "STRUCT(k INTEGER)"}})
-        assert isinstance(verdict, Approved) and "w.ssn" in verdict.target_sql, verdict
-        _read_from_its_source(verdict, lambda text: con.execute(text).fetchall(), duckdb.Error)
+        # The value's type not known, or known and holding no `ssn`: the engine names the unnested projection by rules
+        # not measured here (`scope._engine_name`), so the name is read past it nowhere, refused.
+        for types in ({}, {"line_item": {"meta": "STRUCT(k INTEGER)"}}):
+            verdict = decide(sql, visible, dialect="duckdb", target="duckdb",
+                             policy=AccessPolicy(policy_schema=schema), types=types)
+            assert isinstance(verdict, Refusal) and verdict.repairable, verdict
 
 
 def test_an_alias_the_guard_cannot_tell_is_read_is_refused_where_a_table_further_out_may_have_the_name():
@@ -815,12 +837,16 @@ def test_a_name_read_from_an_enclosing_query_is_qualified_by_that_query_s_source
         assert isinstance(verdict, Approved) and "c.amount" in verdict.target_sql, (engine, verdict)
     verdict = decide(sql, schema, dialect="duckdb", target="duckdb", policy=policy)
     assert sorted(con.execute(verdict.target_sql).fetchall()) == sorted(con.execute(sql).fetchall())
-    # Where a query nearer it has a source of that name too, no qualifier names the source it is read from.
+    # Where a query nearer it has a source of that name too, claim is renamed apart, and every name read from it,
+    # written `c.id` too, is qualified by its new name.
     shadowed = sql.replace("FROM line_item l", "FROM line_item c")
     for engine in ("duckdb", "postgres"):
         verdict = decide(shadowed, schema, dialect=engine, target=engine, policy=policy)
-        assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.UNKNOWN_COLUMN, (engine, verdict)
-        assert verdict.subject == "amount", verdict
+        assert isinstance(verdict, Approved), (engine, verdict)
+        assert "mnemiq_alias.amount" in verdict.target_sql and "mnemiq_alias.id = o.id" in verdict.target_sql, verdict
+        assert "line_item AS c" in verdict.target_sql, verdict
+    verdict = decide(shadowed, schema, dialect="duckdb", target="duckdb", policy=policy)
+    assert sorted(con.execute(verdict.target_sql).fetchall()) == sorted(con.execute(shadowed).fetchall())
     # Read from the outermost query, it is qualified too.
     outermost = "SELECT (SELECT (SELECT amount FROM wide LIMIT 1) FROM line_item l LIMIT 1) AS x FROM claim c"
     verdict = decide(outermost, schema, dialect="duckdb", target="duckdb", policy=policy)
