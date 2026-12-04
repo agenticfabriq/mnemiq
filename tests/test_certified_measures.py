@@ -116,7 +116,9 @@ def test_the_prompt_carries_the_certified_measure_expression():
 
 
 def test_the_prompt_says_a_certified_measure_is_authoritative():
-    prompt = user_prompt(_packet(metrics=[_settled()]))
+    packet = _packet(metrics=[_settled()])
+    packet.certified_metrics = frozenset({_settled().id})  # a certified record supplied it
+    prompt = user_prompt(packet)
     section = prompt[prompt.index("CERTIFIED"):]
     assert "follow" in section.lower() or "authoritative" in section.lower(), (
         "a measure offered as a suggestion is one the model may improve on; the point is that it "

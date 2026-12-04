@@ -159,8 +159,8 @@ def cut_meaning(snapshot) -> list[str]:
         checks += [(f"measure {m.id!r}'s label", m.label, NAME_LIMIT), (f"measure {m.id!r}'s id", m.id, NAME_LIMIT),
                    (f"measure {m.id!r}'s source", m.measure.source, NAME_LIMIT),
                    (f"measure {m.id!r}'s expression", m.measure.expr, MEASURE_LIMIT)]
-        if m.filter:
-            checks.append((f"measure {m.id!r}'s filter", m.filter, MEASURE_LIMIT))
+        if row_filter := getattr(m, "filter", None):
+            checks.append((f"measure {m.id!r}'s filter", row_filter, MEASURE_LIMIT))
     for d in getattr(snapshot, "dimensions", ()):
         checks += [(f"dimension {d.id!r}'s label", d.label, NAME_LIMIT),
                    (f"dimension {d.id!r}'s expression", d.expression(), DIMENSION_LIMIT),
@@ -174,8 +174,8 @@ def _measure_line(metric) -> str:
     line = (f"- {sanitize(metric.label, limit=NAME_LIMIT)} ({sanitize(metric.id, limit=NAME_LIMIT)})"
             f" over {sanitize(metric.measure.source, limit=NAME_LIMIT)}"
             f": {sanitize(metric.measure.expr, limit=MEASURE_LIMIT)}")
-    if metric.filter:
-        line += f" where {sanitize(metric.filter, limit=MEASURE_LIMIT)}"
+    if row_filter := getattr(metric, "filter", None):  # duck-typed, as the rest of the prompt is
+        line += f" where {sanitize(row_filter, limit=MEASURE_LIMIT)}"
     return line
 
 
