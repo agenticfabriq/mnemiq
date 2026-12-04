@@ -165,3 +165,20 @@ def _claim_metric() -> Metric:
 
 def _claim_dimension() -> Dimension:
     return Dimension(id="claim_channel", label="Claim Channel", source="claim")
+
+
+def test_retrieve_carries_which_metrics_are_certified(tmp_path):
+    """The packet says which of its metrics a certified record supplied, read from the snapshot's certified references;
+    with no snapshot it says none, so nothing is shown as certified that was not."""
+    from mnemiq.contract import Snapshot
+    from mnemiq.contract.semantic import CertifiedRef
+    from tests.test_retrieval import FakeEmbedder, _StaticAuthz, _con, _identity
+
+    def asked(snapshot=None):
+        return retrieve(_con(tmp_path), "claim_identifier", _identity(), _StaticAuthz("claim", "policy"),
+                        FakeEmbedder(), metrics=[_claim_metric()], snapshot=snapshot)
+
+    certified = Snapshot(version="v1", source_id="s", created_at="2026-12-04T00:00:00Z",
+                         certified_refs=[CertifiedRef(object_type="metric", object_id="claim_volume", version_hash="a" * 64)])
+    assert asked(certified).certified_metrics == frozenset({"claim_volume"})
+    assert asked().certified_metrics == frozenset()

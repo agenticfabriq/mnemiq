@@ -52,7 +52,10 @@ def select_metrics(
         metric
         for metric in metrics
         if metric.measure.source in in_context and grants.allows(metric.measure.source)
-        and _reads_raw(metric.measure.expr, metric.measure.source, by_key, grants)
+        # The expression, the metric's own row filter and its time column alike: each is shown with the metric and
+        # each is read when it runs.
+        and all(_reads_raw(expr, metric.measure.source, by_key, grants)
+                for expr in (metric.measure.expr, metric.filter, metric.time_dimension) if expr)
     ]
 
 

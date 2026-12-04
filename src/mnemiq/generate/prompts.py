@@ -159,6 +159,8 @@ def cut_meaning(snapshot) -> list[str]:
         checks += [(f"measure {m.id!r}'s label", m.label, NAME_LIMIT), (f"measure {m.id!r}'s id", m.id, NAME_LIMIT),
                    (f"measure {m.id!r}'s source", m.measure.source, NAME_LIMIT),
                    (f"measure {m.id!r}'s expression", m.measure.expr, MEASURE_LIMIT)]
+        if m.filter:
+            checks.append((f"measure {m.id!r}'s filter", m.filter, MEASURE_LIMIT))
     for d in getattr(snapshot, "dimensions", ()):
         checks += [(f"dimension {d.id!r}'s label", d.label, NAME_LIMIT),
                    (f"dimension {d.id!r}'s expression", d.expression(), DIMENSION_LIMIT),
@@ -166,6 +168,15 @@ def cut_meaning(snapshot) -> list[str]:
     return [f"{what} is {length:,} characters, and the prompt shows the first {limit:,} of them: the rest never "
             "reaches the model"
             for what, text, limit in checks if (length := _cut_to(text, limit)) is not None]
+
+
+def _measure_line(metric) -> str:
+    line = (f"- {sanitize(metric.label, limit=NAME_LIMIT)} ({sanitize(metric.id, limit=NAME_LIMIT)})"
+            f" over {sanitize(metric.measure.source, limit=NAME_LIMIT)}"
+            f": {sanitize(metric.measure.expr, limit=MEASURE_LIMIT)}")
+    if metric.filter:
+        line += f" where {sanitize(metric.filter, limit=MEASURE_LIMIT)}"
+    return line
 
 
 def meaning_sections(packet: ContextPacket) -> list[str]:
@@ -188,13 +199,15 @@ def meaning_sections(packet: ContextPacket) -> list[str]:
         # The EXPRESSION is the payload. A section naming "Settled Payment Volume" without saying
         # how it is computed tells the model a phrase it already had; the certified SQL is the part
         # a schema cannot supply.
-        parts += ["", "CERTIFIED MEASURES (the authoritative way to compute these -- follow the expression exactly):"]
-        parts += [
-            f"- {sanitize(m.label, limit=NAME_LIMIT)} ({sanitize(m.id, limit=NAME_LIMIT)})"
-            f" over {sanitize(m.measure.source, limit=NAME_LIMIT)}"
-            f": {sanitize(m.measure.expr, limit=MEASURE_LIMIT)}"
-            for m in packet.metrics
-        ]
+        # Certified and imported each under their own heading: an operator's own definition is never shown as
+        # certified. A metric's row filter rides after its expression, since the expression alone is not the metric.
+        certified = getattr(packet, "certified_metrics", frozenset())
+        for heading, kept in (
+            ("CERTIFIED MEASURES (the authoritative way to compute these -- follow the expression exactly):", True),
+            ("IMPORTED MEASURES (defined by this deployment, not certified -- follow the expression exactly):", False),
+        ):
+            if lines := [_measure_line(m) for m in packet.metrics if (m.id in certified) is kept]:
+                parts += ["", heading, *lines]
     if packet.dimensions:
         parts += ["", "CERTIFIED DIMENSIONS (the agreed way to slice these tables):"]
         parts += [
