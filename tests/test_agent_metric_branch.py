@@ -216,3 +216,11 @@ def test_an_admin_gets_every_row(plant):
     _ask(agent, grants=EVERYONE)
     rendered = synth.calls[0]["rendered"]
     assert all(name in rendered for name in ("S1", "S2", "검사대3"))
+
+
+def test_a_metric_the_compiler_declines_takes_the_writer_path(plant):
+    snap = snapshot(metrics=[metric("first_only", compatible_dimensions=[],
+                                    filter="inspection_id = (SELECT MIN(inspection_id) FROM inspection)")], certified=())
+    agent, _, synth = _agent(plant, [_reply({"metrics": ["first_only"]})])
+    answer = _ask(agent, snap=snap)
+    assert answer.metric_fallback == "expression" and synth.calls[0]["sql"].startswith("SELECT COUNT(*)")

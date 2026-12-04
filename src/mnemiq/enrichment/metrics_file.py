@@ -21,7 +21,7 @@ import sqlglot
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlglot import exp
 
-from mnemiq.contract import Snapshot
+from mnemiq.contract import PII_LEVELS, Snapshot
 from mnemiq.contract.semantic import Dimension, Metric, Relationship
 from mnemiq.semantic.expr_columns import expression_scope
 
@@ -105,6 +105,9 @@ def apply_metrics_file(snapshot: Snapshot, imported: ImportedSemantics, *, diale
 
     for dimension in imported.dimensions:
         reads_own(f"dimension '{dimension.id}'", "expression", dimension.expression(), dimension.source)
+        if dimension.pii_level is not None and dimension.pii_level not in PII_LEVELS:
+            raise MetricsFileError(f"dimension '{dimension.id}': its personal-data level is not one of "
+                                   f"{', '.join(PII_LEVELS)}")
 
     for relationship in imported.relationships:
         what = f"relationship '{relationship.id}'"
@@ -129,7 +132,13 @@ def apply_metrics_file(snapshot: Snapshot, imported: ImportedSemantics, *, diale
         if missing := next((d for d in metric.compatible_dimensions if d not in dimension_ids), None):
             raise MetricsFileError(f"{what}: its dimension '{missing}' is defined neither in the file nor in the snapshot")
 
+    # A personal dimension makes every column it reads require its clearance, as a certified one does: hiding the
+    # dimension alone would leave the column open to the writer by name.
+    from mnemiq.enrichment.certified import _classify_dimension_columns
+
+    columns, _ = _classify_dimension_columns(list(snapshot.columns), list(imported.dimensions))
     return snapshot.model_copy(update={
+        "columns": columns,
         "metrics": [*snapshot.metrics, *imported.metrics],
         "dimensions": [*snapshot.dimensions, *imported.dimensions],
         "relationships": [*snapshot.relationships, *imported.relationships],

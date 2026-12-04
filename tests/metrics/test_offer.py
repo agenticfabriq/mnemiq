@@ -82,3 +82,28 @@ def test_a_dimension_over_one_column_carries_its_known_values():
 def test_a_compatible_dimension_the_snapshot_lacks_is_left_out():
     snap = snapshot(metrics=[metric("inspection_count", compatible_dimensions=["grade", "nowhere"])])
     assert _dimension_ids(_offered(build_offer(packet(snap), snap, EVERYONE, Values()), "inspection_count")) == ["grade"]
+
+
+# --- final review (Codex): harvested values follow the engine's own rule for them ----------------------------------
+
+
+def test_a_row_filtered_identity_is_offered_no_harvested_values():
+    # The harvest read every row; a row filter keeps some from this identity, so none of its values are shown
+    # (`values_shown`), as Superset mode already decides.
+    from mnemiq.authz.grants import GrantSet
+    from tests.metrics.conftest import TABLES
+
+    snap = snapshot()
+    filtered = GrantSet(frozenset(TABLES), row_filters={"station": "station_id = 1"})
+    rate = _offered(build_offer(packet(snap), snap, filtered, Values()), "defect_rate")
+    assert {d.dimension.id: d.values for d in rate.dimensions}["station"] == ()
+
+
+def test_withheld_values_are_never_offered():
+    from mnemiq.authz.grants import GrantSet
+    from tests.metrics.conftest import TABLES
+
+    snap = snapshot()
+    withheld = GrantSet(frozenset(TABLES), values_withheld=frozenset({"inspection"}))
+    rate = _offered(build_offer(packet(snap), snap, withheld, Values()), "defect_rate")
+    assert {d.dimension.id: d.values for d in rate.dimensions}["grade"] == ()

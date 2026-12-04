@@ -222,3 +222,16 @@ def test_oracle_reads_a_date_by_an_explicit_format():
     sql = compile_request(_checked({"metrics": ["inspection_count"], "window": {"end": "2026-10-05"}}),
                           snapshot().columns, "oracle")
     assert "TO_DATE('2026-10-06', 'YYYY-MM-DD')" in sql and "CAST('2026" not in sql
+
+
+# --- final review (Codex): an expression with a subquery is declined, never requalified ----------------------------
+
+
+def test_an_expression_with_a_subquery_is_declined():
+    from mnemiq.metrics.compile import UnsupportedExpression
+
+    first_only = metric("first_only", filter="inspection_id = (SELECT inspection_id FROM inspection "
+                                             "ORDER BY inspection_id LIMIT 1)", compatible_dimensions=[])
+    checked = _checked({"metrics": ["first_only"]}, metrics=[first_only], certified=())
+    with pytest.raises(UnsupportedExpression):
+        compile_request(checked, snapshot().columns, "duckdb")

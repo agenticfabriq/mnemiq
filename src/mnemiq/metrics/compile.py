@@ -46,6 +46,11 @@ class UnsupportedDialect(ValueError):
     """The source's dialect is not one the compiler writes; the question takes the writer path."""
 
 
+class UnsupportedExpression(ValueError):
+    """An expression the compiler cannot place in its query as written: one with a subquery, whose own columns would be
+    requalified as the outer table's and change the result. The question takes the writer path."""
+
+
 def compile_request(checked: CheckedRequest, columns: Sequence[Column], dialect: str) -> str:
     if dialect not in DIALECTS:
         raise UnsupportedDialect(f"metrics are compiled for {', '.join(DIALECTS)}, not {dialect!r}")
@@ -73,6 +78,8 @@ def compile_request(checked: CheckedRequest, columns: Sequence[Column], dialect:
 
     def qualified(text: str, alias: str) -> exp.Expression:
         node = sqlglot.parse_one(text, read=dialect)
+        if node.find(exp.Select) is not None:
+            raise UnsupportedExpression("an expression with a subquery is not compiled")
         for column in list(node.find_all(exp.Column)):
             column.set("table", exp.to_identifier(alias))
             column.set("db", None)

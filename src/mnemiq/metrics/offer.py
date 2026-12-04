@@ -16,7 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-from mnemiq.authz.grants import GrantSet
+from mnemiq.authz.grants import GrantSet, values_shown
 from mnemiq.contract import Metric, Snapshot
 from mnemiq.contract.semantic import Dimension, Relationship
 from mnemiq.metrics.joins import JoinRefusal, join_path
@@ -74,15 +74,19 @@ def build_offer(packet: ContextPacket, snapshot: Snapshot, grants: GrantSet, val
                 continue
             if not select_dimensions([dimension.source], [dimension], grants, columns=snapshot.columns):
                 continue
-            kept.append(OfferedDimension(dimension, path, _known_values(dimension, snapshot, values)))
+            kept.append(OfferedDimension(dimension, path, _known_values(dimension, snapshot, values, grants)))
         offered.append(OfferedMetric(
             metric=metric, provenance="certified" if metric.id in packet.certified_metrics else "imported",
             dimensions=tuple(kept), time_dimension=metric.time_dimension))
     return Offer(tuple(offered)) if offered else None
 
 
-def _known_values(dimension: Dimension, snapshot: Snapshot, values) -> tuple[str, ...]:
-    """The value index's values when the dimension is one column of its table, else none."""
+def _known_values(dimension: Dimension, snapshot: Snapshot, values, grants: GrantSet) -> tuple[str, ...]:
+    """The value index's values when the dimension is one column of its table and the identity may be shown values
+    harvested from that table (`values_shown`: not withheld, and under no row filter, since the harvest read every
+    row), else none."""
+    if not values_shown(grants, dimension.source):
+        return ()
     spelled = dimension.expression().strip().lower()
     column = next((c for c in snapshot.columns
                    if c.object_id.lower() == dimension.source.lower() and c.name.lower() == spelled), None)

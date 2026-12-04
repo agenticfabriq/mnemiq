@@ -47,7 +47,7 @@ from mnemiq.sql.locatable import locatable_columns, without_computed
 from mnemiq.sql.policy import AccessPolicy, build_access_policy
 from mnemiq.sql.schema import visible_schema
 from mnemiq.sql.verdict import Approved, Refusal
-from mnemiq.metrics.compile import UnsupportedDialect, compile_request
+from mnemiq.metrics.compile import UnsupportedDialect, UnsupportedExpression, compile_request
 from mnemiq.metrics.offer import MetricUse, build_offer
 from mnemiq.metrics.request import Decline, check_request
 from mnemiq.semantic.values import NoValueIndex
@@ -694,6 +694,8 @@ class Agent:
                 sql = compile_request(checked, snapshot.columns, self.dialect)
             except UnsupportedDialect:
                 return None, "dialect"
+            except UnsupportedExpression:
+                return None, "expression"
             verdict = decide_with_snapshot(sql, snapshot=snapshot, grants=grants, adapter=self.adapter,
                                            dialect=self.dialect, target=self.dialect, values=self.values,
                                            guard_fanout=self.guard_fanout)

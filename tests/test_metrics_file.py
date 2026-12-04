@@ -182,3 +182,18 @@ def test_a_count_of_rows_reads_no_column(tmp_path):
 def test_an_expression_that_does_not_parse_is_refused(tmp_path):
     _refused(tmp_path, "metric 'defect_rate'.*cannot be read as duckdb SQL",
              metrics=[_metric(measure={"expr": "SUM(qty", "source": "inspection"})])
+
+
+# --- final review (Codex): an imported personal dimension protects its columns, as a certified one does ------------
+
+
+def test_an_imported_personal_dimension_makes_its_column_require_the_clearance(tmp_path):
+    snapshot = _applied(tmp_path, dimensions=[_dimension(), _dimension(id="grader", source="inspection",
+                                                                        expr="grade_code", pii_level="phi")])
+    (column,) = [c for c in snapshot.columns if c.object_id == "inspection" and c.name == "grade_code"]
+    assert "phi" in column.dimension_pii_levels
+
+
+def test_an_unknown_personal_level_is_refused(tmp_path):
+    _refused(tmp_path, "dimension 'grader'.*level", dimensions=[
+        _dimension(), _dimension(id="grader", source="inspection", expr="grade_code", pii_level="secret")])
