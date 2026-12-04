@@ -694,9 +694,16 @@
             "title": "Unit"
           },
           "upstream_access_rules": {
-            "default": false,
-            "title": "Upstream Access Rules",
-            "type": "boolean"
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Upstream Access Rules"
           }
         },
         "required": [
@@ -1920,9 +1927,16 @@
             "title": "Unit"
           },
           "upstream_access_rules": {
-            "default": false,
-            "title": "Upstream Access Rules",
-            "type": "boolean"
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Upstream Access Rules"
           }
         },
         "required": [

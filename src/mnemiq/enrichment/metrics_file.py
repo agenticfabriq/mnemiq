@@ -26,6 +26,9 @@ from mnemiq.contract.semantic import Dimension, Metric, Relationship
 from mnemiq.semantic.expr_columns import expression_scope
 
 
+_CARDINALITIES = frozenset({"many_to_one", "one_to_one", "one_to_many", "many_to_many"})
+
+
 class MetricsFileError(ValueError):
     """The metrics file cannot be used. The message names the item and the reason, never a value from the data."""
 
@@ -66,8 +69,10 @@ def apply_metrics_file(snapshot: Snapshot, imported: ImportedSemantics, *, diale
     against it; `MetricsFileError` naming the first that does not, with `snapshot` unchanged. Expressions are read in
     `dialect`, the source's, as the engine will run them."""
     tables: dict[str, set[str]] = {}
+    spelled: dict[str, str] = {}  # each table's id as the snapshot spells it, by its folded name
     for column in snapshot.columns:
         tables.setdefault(column.object_id.lower(), set()).add(column.name.lower())
+        spelled.setdefault(column.object_id.lower(), column.object_id)
 
     for kind, items, held in (("metric", imported.metrics, snapshot.metrics),
                               ("dimension", imported.dimensions, snapshot.dimensions),
@@ -82,9 +87,12 @@ def apply_metrics_file(snapshot: Snapshot, imported: ImportedSemantics, *, diale
     def table_of(what: str, table: str) -> set[str]:
         if table.lower() not in tables:
             raise MetricsFileError(f"{what}: table '{table}' is not in the snapshot")
+        if spelled[table.lower()] != table:
+            # The engine matches table ids exactly when it selects and joins: another spelling would never be offered.
+            raise MetricsFileError(f"{what}: table '{table}' is spelled '{spelled[table.lower()]}' in the snapshot")
         return tables[table.lower()]
 
-    def reads_own(what: str, part: str, expr: str, table: str) -> None:
+    def reads_own(what: str, part: str, expr: str, table: str, *, aggregate: bool = False) -> None:
         # Every column the parser reads must be one of the table's. `columns_read` is not used here: where no column
         # parses it reads the whole spelling (`count(*)`), which suits a raw-read check and not a name check.
         names = table_of(what, table)
@@ -96,6 +104,10 @@ def apply_metrics_file(snapshot: Snapshot, imported: ImportedSemantics, *, diale
             node = None
         if node is None:
             raise MetricsFileError(f"{what}: its {part} cannot be read as {dialect} SQL over table '{table}'")
+        if node.find(exp.Select) is not None:
+            raise MetricsFileError(f"{what}: its {part} holds a subquery, which a metric's SQL cannot be built with")
+        if aggregate and node.find(exp.AggFunc) is None:
+            raise MetricsFileError(f"{what}: its measure has no aggregate (SUM, COUNT, AVG, ...): a metric is a measure")
         for column in node.find_all(exp.Column):
             if column.table and column.table.lower() != table.lower():
                 raise MetricsFileError(f"{what}: its {part} reads outside its base table '{table}'")
@@ -114,6 +126,8 @@ def apply_metrics_file(snapshot: Snapshot, imported: ImportedSemantics, *, diale
         left, right = table_of(what, relationship.from_), table_of(what, relationship.to)
         if not relationship.join_keys:
             raise MetricsFileError(f"{what}: it has no join keys")
+        if relationship.cardinality not in _CARDINALITIES:
+            raise MetricsFileError(f"{what}: its cardinality is not one of {', '.join(sorted(_CARDINALITIES))}")
         for key in relationship.join_keys:
             for name, names, table in ((key.left, left, relationship.from_), (key.right, right, relationship.to)):
                 if name.lower() not in names:
@@ -123,7 +137,7 @@ def apply_metrics_file(snapshot: Snapshot, imported: ImportedSemantics, *, diale
     for metric in imported.metrics:
         what = f"metric '{metric.id}'"
         source = metric.measure.source
-        reads_own(what, "expression", metric.measure.expr, source)
+        reads_own(what, "expression", metric.measure.expr, source, aggregate=True)
         if metric.filter is not None:
             reads_own(what, "filter", metric.filter, source)
         if metric.time_dimension.lower() not in table_of(what, source):

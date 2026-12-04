@@ -76,12 +76,34 @@ def test_a_metric_whose_filter_reads_a_masked_column_is_not_selected():
     assert select_metrics(["inspection"], [metric], CLEARED, columns=COLUMNS) == [metric]
 
 
-def test_a_metric_whose_time_dimension_is_masked_is_not_selected():
-    metric = _metric(time_dimension="inspector")
-    assert select_metrics(["inspection"], [metric], UNCLEARED, columns=COLUMNS) == []
-    assert select_metrics(["inspection"], [metric], CLEARED, columns=COLUMNS) == [metric]
+def test_the_writer_keeps_a_metric_whatever_its_time_column():
+    # The writer's line never shows the time column, so it gates nothing there: a certified metric whose time column
+    # is masked, or on another table, keeps today's line. The metric step's offer reads it raw (tests/metrics).
+    for metric in (_metric(time_dimension="inspector"), _metric(time_dimension="d.day")):
+        assert select_metrics(["inspection"], [metric], UNCLEARED, columns=COLUMNS) == [metric]
 
 
 def test_a_metric_reading_only_plain_columns_is_still_selected():
     metric = _metric(filter="station_id IS NOT NULL")
     assert select_metrics(["inspection"], [metric], UNCLEARED, columns=COLUMNS) == [metric]
+
+
+# --- final review: an imported dimension is never shown as certified -----------------------------------------------
+
+CERTIFIED_DIMENSIONS = "CERTIFIED DIMENSIONS (the agreed way to slice these tables):"
+
+
+def _dim(dim_id: str):
+    from mnemiq.contract.semantic import Dimension
+
+    return Dimension(id=dim_id, label=dim_id.title(), source="station", expr="station_name")
+
+
+def test_an_imported_dimension_is_never_listed_as_certified():
+    packet = ContextPacket(question="q", cards=[], grant_fingerprint="g", enrichment_version=None,
+                           dimensions=[_dim("a"), _dim("b")], certified_dimensions=frozenset({"a"}))
+    lines = meaning_sections(packet)
+    certified_at = lines.index(CERTIFIED_DIMENSIONS)
+    imported_at = next(i for i, line in enumerate(lines) if line.startswith("IMPORTED DIMENSIONS"))
+    assert "(a)" in lines[certified_at + 1] or "A" in lines[certified_at + 1]
+    assert imported_at > certified_at and "B" in lines[imported_at + 1]

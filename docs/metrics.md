@@ -57,12 +57,19 @@ The file is refused whole, and enrich stops before saving a snapshot, when:
 - it cannot be read, or is not in the shape above (the message says where, never what a field held);
 - an id appears twice in it, or names a metric, dimension or relationship the snapshot already holds, certified ones
   included: a file never replaces a definition;
-- a metric's base table, a dimension's table or a relationship's table is not in the snapshot;
-- an expression or a filter reads a column its table does not have, reads another table, or does not parse in the
-  source's dialect;
+- a metric's base table, a dimension's table or a relationship's table is not in the snapshot, or is spelled in
+  another case than the snapshot spells it (the engine matches table ids exactly);
+- an expression or a filter reads a column its table does not have, reads another table, holds a subquery, or does
+  not parse in the source's dialect;
+- a measure has no aggregate;
+- a dimension's personal-data level is not one the engine knows;
 - a time dimension is not a column of the base table;
 - a compatible dimension is defined neither in the file nor in the snapshot;
-- a relationship has no join keys, or a key is not a column of its table.
+- a relationship has no join keys, a key is not a column of its table, or its cardinality is not `many_to_one`,
+  `one_to_one`, `one_to_many` or `many_to_many`.
+
+A personal dimension from the file makes every column it reads require its clearance, as a certified one does, and
+the writer's prompt lists the file's metrics and dimensions under their own headings, never as certified.
 
 Under `mnemiq enrich --add` the file is laid once, over the merged snapshot, since a metric may read tables of an
 earlier run. Changing the file takes effect at the next enrich.
@@ -85,3 +92,8 @@ The answer names each metric it used and whether it is certified or imported. Wh
 declined, the SQL is refused in a way the writer could repair, the query fails, or the verifier declines the result,
 the question takes the writer path exactly as it would without the step, and the answer says why (`metric_fallback`).
 A refusal no rewrite fixes, such as a table the identity may not read, is the answer itself.
+
+Some questions never reach the step. A follow-up, which reads its earlier turns, goes to the writer, which is given
+them. A certified metric is offered only where Verity's record says it carries no access rules this engine cannot
+enforce (`upstream_access_rules` false); a record from before that marker is not offered. Harvested values are offered
+only where the identity may be shown them: never under a row filter on their table, nor where they are withheld.

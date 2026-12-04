@@ -20,7 +20,7 @@ from mnemiq.authz.grants import GrantSet, values_shown
 from mnemiq.contract import Metric, Snapshot
 from mnemiq.contract.semantic import Dimension, Relationship
 from mnemiq.metrics.joins import JoinRefusal, join_path
-from mnemiq.semantic.measures import select_dimensions
+from mnemiq.semantic.measures import read_raw, select_dimensions
 from mnemiq.semantic.retrieval import ContextPacket, known_relationships
 
 
@@ -58,10 +58,19 @@ def build_offer(packet: ContextPacket, snapshot: Snapshot, grants: GrantSet, val
     relationships = known_relationships(snapshot) or ()
     dimensions = {d.id: d for d in snapshot.dimensions}
     offered = []
+    columns = {(c.object_id, c.name.lower()): c for c in snapshot.columns}
+
+    def raw(table: str, column: str) -> bool:
+        found = columns.get((table, column.lower()))
+        return found is not None and read_raw(found, grants)
+
     for metric in packet.metrics:
-        if metric.upstream_access_rules:
-            continue
+        certified = metric.id in packet.certified_metrics
+        if metric.upstream_access_rules is True or (certified and metric.upstream_access_rules is None):
+            continue  # rules this engine cannot enforce, or no word that there are none
         base = metric.measure.source
+        if not raw(base, metric.time_dimension):
+            continue  # the window and a time breakdown read it: a column of the base table this identity reads raw
         kept = []
         for dimension_id in metric.compatible_dimensions:
             dimension = dimensions.get(dimension_id)
@@ -72,11 +81,13 @@ def build_offer(packet: ContextPacket, snapshot: Snapshot, grants: GrantSet, val
                 continue
             if not all(grants.allows(table) for table in (base, *(step.to for step in path))):
                 continue
+            if not all(raw(step.from_, key.left) and raw(step.to, key.right) for step in path for key in step.join_keys):
+                continue  # a join key this identity may not read raw would make the decider refuse the answer
             if not select_dimensions([dimension.source], [dimension], grants, columns=snapshot.columns):
                 continue
             kept.append(OfferedDimension(dimension, path, _known_values(dimension, snapshot, values, grants)))
         offered.append(OfferedMetric(
-            metric=metric, provenance="certified" if metric.id in packet.certified_metrics else "imported",
+            metric=metric, provenance="certified" if certified else "imported",
             dimensions=tuple(kept), time_dimension=metric.time_dimension))
     return Offer(tuple(offered)) if offered else None
 

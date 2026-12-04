@@ -107,3 +107,28 @@ def test_withheld_values_are_never_offered():
     withheld = GrantSet(frozenset(TABLES), values_withheld=frozenset({"inspection"}))
     rate = _offered(build_offer(packet(snap), snap, withheld, Values()), "defect_rate")
     assert {d.dimension.id: d.values for d in rate.dimensions}["grade"] == ()
+
+
+# --- final review: the upstream marker fails closed; the time column and join keys are read raw ---------------------
+
+
+def test_a_certified_metric_with_no_upstream_marker_is_not_offered():
+    snap = snapshot(metrics=[metric("unmarked"), metric("cleared", upstream_access_rules=False),
+                             metric("mine")], certified=("unmarked", "cleared"))
+    assert [m.metric.id for m in build_offer(packet(snap), snap, EVERYONE, Values()).metrics] == ["cleared", "mine"]
+
+
+def test_a_metric_whose_time_column_is_masked_or_foreign_is_not_offered():
+    snap = snapshot(metrics=[metric("masked", time_dimension="inspector"), metric("foreign", time_dimension="lot.made_on"),
+                             metric("plain")], certified=())
+    assert [m.metric.id for m in build_offer(packet(snap), snap, UNCLEARED, Values()).metrics] == ["plain"]
+
+
+def test_a_dimension_joined_on_a_personal_key_needs_its_clearance():
+    from tests.metrics.conftest import RELATIONSHIPS, columns
+
+    personal_key = [c.model_copy(update={"pii_level": "phi"}) if (c.object_id, c.name) == ("inspection", "lot_id")
+                    else c for c in columns()]
+    snap = snapshot(columns=personal_key, relationships=RELATIONSHIPS)
+    rate = _offered(build_offer(packet(snap), snap, UNCLEARED, Values()), "defect_rate")
+    assert "lot_code" not in _dimension_ids(rate) and "batch_code" not in _dimension_ids(rate)

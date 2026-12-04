@@ -72,3 +72,26 @@ def test_the_to_many_rule_never_finds_another_path():
 def test_one_to_one_is_a_to_one_step():
     assert _ids(join_path("inspection", "detail", [_rel("inspection_detail", "inspection", "detail",
                                                         cardinality="one_to_one")])) == ["inspection_detail"]
+
+
+# --- final review: one join declared twice is one join; the search stays linear -------------------------------------
+
+
+def test_one_join_declared_twice_is_one_path():
+    twice = [*LINEAGE, _rel("inspection_lot_certified", "inspection", "lot")]
+    assert len(join_path("inspection", "batch", twice)) == 2
+
+
+def test_a_join_declared_twice_with_a_to_many_copy_is_refused():
+    twice = [*LINEAGE, _rel("inspection_lot_wide", "inspection", "lot", cardinality="one_to_many")]
+    assert join_path("inspection", "batch", twice) == JoinRefusal(reason="not_to_one", target="batch")
+
+
+def test_a_dense_graph_with_no_path_is_searched_quickly():
+    import time
+
+    layers = [[f"t{layer}_{i}" for i in range(6)] for layer in range(14)]
+    dense = [_rel(f"{a}-{b}", a, b) for upper, lower in zip(layers, layers[1:]) for a in upper for b in lower]
+    started = time.monotonic()
+    assert join_path("t0_0", "nowhere", dense) == JoinRefusal(reason="no_path", target="nowhere")
+    assert time.monotonic() - started < 2.0

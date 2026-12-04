@@ -29,25 +29,44 @@ def join_path(base: str, target: str, relationships: Sequence[Relationship]) -> 
     """The relationships from `base` to `target`, in order; empty when they are the same table."""
     if base == target:
         return ()
-    shortest: list[tuple[Relationship, ...]] = []
-    frontier: list[tuple[str, tuple[Relationship, ...], frozenset[str]]] = [(base, (), frozenset({base}))]
-    while frontier and not shortest:
-        reached = []
-        for table, path, seen in frontier:
-            for relationship in relationships:
-                if relationship.from_ != table or not relationship.join_keys or relationship.to in seen:
-                    continue
-                step = (*path, relationship)
-                if relationship.to == target:
-                    shortest.append(step)
-                else:
-                    reached.append((relationship.to, step, seen | {relationship.to}))
-        frontier = reached
-    if not shortest:
+    # One join declared twice (a foreign key found by inference and certified again, under two ids) is one edge, not
+    # two ways to the same table. Where the copies disagree, the to-many one is kept, so the to-one rule still refuses.
+    edges: dict[tuple, Relationship] = {}
+    for relationship in relationships:
+        if not relationship.join_keys:
+            continue
+        key = (relationship.from_, relationship.to,
+               frozenset((k.left.lower(), k.right.lower()) for k in relationship.join_keys))
+        held = edges.get(key)
+        if held is None or (held.cardinality in _TO_ONE and relationship.cardinality not in _TO_ONE):
+            edges[key] = relationship
+    leaving: dict[str, list[Relationship]] = {}
+    for relationship in edges.values():
+        leaving.setdefault(relationship.from_, []).append(relationship)
+    # Level by level: how many shortest paths reach each table (one, or more than one), and the step that first did.
+    # Linear in the relationships, where listing every path grows with each fork.
+    paths: dict[str, int] = {base: 1}
+    step_to: dict[str, Relationship] = {}
+    level = [base]
+    while level and target not in paths:
+        reached: dict[str, int] = {}
+        for table in level:
+            for relationship in leaving.get(table, ()):
+                if relationship.to in paths:
+                    continue  # reached by a shorter path already
+                reached[relationship.to] = min(2, reached.get(relationship.to, 0) + paths[table])
+                step_to.setdefault(relationship.to, relationship)
+        paths.update(reached)
+        level = list(reached)
+    if target not in paths:
         return JoinRefusal(reason="no_path", target=target)
-    if len(shortest) > 1:
+    if paths[target] > 1:
         return JoinRefusal(reason="ambiguous", target=target)
-    (path,) = shortest
+    path: list[Relationship] = []
+    table = target
+    while table != base:
+        path.append(step_to[table])
+        table = step_to[table].from_
     if any(relationship.cardinality not in _TO_ONE for relationship in path):
         return JoinRefusal(reason="not_to_one", target=target)
-    return path
+    return tuple(reversed(path))

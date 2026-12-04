@@ -34,7 +34,8 @@ def metric(metric_id: str, source: str = "inspection", expr: str = "COUNT(*)", *
 
 METRICS = [
     metric("defect_rate", expr="AVG(CASE WHEN grade_code <> 'G0' THEN 1.0 ELSE 0.0 END)",
-           filter="station_id IS NOT NULL", synonyms=["불량률", "reject rate"], unit="%"),
+           filter="station_id IS NOT NULL", synonyms=["불량률", "reject rate"], unit="%",
+           upstream_access_rules=False),  # certified, and Verity says it carries no rules this engine cannot enforce
     metric("defective_count", expr="SUM(CASE WHEN grade_code <> 'G0' THEN 1 ELSE 0 END)",
            filter="station_id IS NOT NULL"),
     metric("inspection_count", expr="COUNT(*)"),

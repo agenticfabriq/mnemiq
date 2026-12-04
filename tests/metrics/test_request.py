@@ -105,3 +105,7 @@ def test_a_reply_is_a_request_or_none():
         StepReply(answer="metric")
     with pytest.raises(ValidationError):
         StepReply(answer="none", request={"metrics": ["a"]})
+
+
+def test_a_limit_needs_an_order():
+    assert _check(by=[{"dimension": "station"}], limit=3) == Decline(reason="limit_without_order")

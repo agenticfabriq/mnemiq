@@ -509,7 +509,8 @@ def _sample_packet() -> ContextPacket:
         definitions=[_Sample(term="T", definition="D")],
         metrics=[_Sample(label="L", id="i", measure=_Sample(source="s", expr="e"))],
         certified_metrics=frozenset({"i"}),  # rendered as certified; the imported rendering is hashed where it can appear
-        dimensions=[_Sample(label="L", source="s", expression=lambda: "e")],
+        dimensions=[_Sample(id="d", label="L", source="s", expression=lambda: "e")],
+        certified_dimensions=frozenset({"d"}),
         concepts=[_Sample(column_id="c", scheme_label="s", notation="n", label="l")],
         examples=[_Sample(question="q", sql="s")],
         history=[_Sample(question="q", sql="s", columns=["c"], rows=[[1]])],
@@ -548,7 +549,7 @@ def _prompt_texts(settings: Settings, dialect: str) -> dict[str, str]:
         # Imported metrics reach the prompt only from a metrics file, under their own heading: hashed only here, so a
         # deployment with no file keeps its version.
         texts["writer user imported"] = prompts.user_prompt(
-            dataclasses.replace(_sample_packet(), certified_metrics=frozenset()), "F")
+            dataclasses.replace(_sample_packet(), certified_metrics=frozenset(), certified_dimensions=frozenset()), "F")
     return texts
 
 

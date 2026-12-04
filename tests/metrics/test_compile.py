@@ -235,3 +235,22 @@ def test_an_expression_with_a_subquery_is_declined():
     checked = _checked({"metrics": ["first_only"]}, metrics=[first_only], certified=())
     with pytest.raises(UnsupportedExpression):
         compile_request(checked, snapshot().columns, "duckdb")
+
+
+def test_a_numeric_value_that_is_not_a_plain_number_stays_a_string():
+    from mnemiq.contract.semantic import Dimension
+
+    snap_dims = [Dimension(id="station_no", label="Station", source="inspection", expr="station_id")]
+    request = {"metrics": ["inspection_count"],
+               "filters": [{"dimension": "station_no", "op": "in", "values": ["nan", "inf", "1_000", "3"]}]}
+    checked = _checked(request, metrics=[metric("inspection_count", compatible_dimensions=["station_no"])],
+                       dimensions=snap_dims, certified=())
+    sql = compile_request(checked, snapshot().columns, "duckdb")
+    literals = {(lit.this, lit.is_string) for lit in sqlglot.parse_one(sql, read="duckdb").find_all(sqlglot.exp.Literal)}
+    assert {("nan", True), ("inf", True), ("1_000", True), ("3", False)} <= literals
+
+
+def test_ties_under_a_limit_are_broken_by_the_breakdown():
+    sql = _compiled({"request": {"metrics": ["inspection_count"], "by": [{"dimension": "station"}],
+                                 "order": {"metric": "inspection_count", "direction": "desc"}, "limit": 2}}, "duckdb")
+    assert sql.endswith("ORDER BY inspection_count DESC, t1.station_name LIMIT 2") or "ORDER BY inspection_count DESC, station" in sql

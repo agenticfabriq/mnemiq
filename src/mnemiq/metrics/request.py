@@ -138,4 +138,6 @@ def check_request(request: MetricRequest, offer: Offer) -> CheckedRequest | Decl
             return Decline("unknown_value")
     if request.order is not None and request.order.metric not in request.metrics:
         return Decline("order_not_requested")
+    if request.limit is not None and request.order is None:
+        return Decline("limit_without_order")  # a top N with no order is any N
     return CheckedRequest(request=request, metrics=chosen)

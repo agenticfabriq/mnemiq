@@ -209,12 +209,14 @@ def meaning_sections(packet: ContextPacket) -> list[str]:
             if lines := [_measure_line(m) for m in packet.metrics if (m.id in certified) is kept]:
                 parts += ["", heading, *lines]
     if packet.dimensions:
-        parts += ["", "CERTIFIED DIMENSIONS (the agreed way to slice these tables):"]
-        parts += [
-            f"- {sanitize(d.label, limit=NAME_LIMIT)} = {sanitize(d.expression(), limit=DIMENSION_LIMIT)}"
-            f" on {sanitize(d.source, limit=NAME_LIMIT)}"
-            for d in packet.dimensions
-        ]
+        # As the measures: an operator's own dimension is never shown as certified.
+        certified_dimensions = getattr(packet, "certified_dimensions", frozenset())
+        for heading, kept in (("CERTIFIED DIMENSIONS (the agreed way to slice these tables):", True),
+                              ("IMPORTED DIMENSIONS (defined by this deployment, not certified):", False)):
+            if lines := [f"- {sanitize(d.label, limit=NAME_LIMIT)} = {sanitize(d.expression(), limit=DIMENSION_LIMIT)}"
+                         f" on {sanitize(d.source, limit=NAME_LIMIT)}"
+                         for d in packet.dimensions if (getattr(d, "id", None) in certified_dimensions) is kept]:
+                parts += ["", heading, *lines]
     if packet.concepts:
         parts += ["", "CODE VOCABULARY (candidate codes for this question -- filter on the CODE, never the label):"]
         grouped: dict[tuple[str, str], list[str]] = {}

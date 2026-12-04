@@ -118,7 +118,7 @@ def test_a_refusal_no_rewrite_fixes_is_the_answer(plant, monkeypatch):
     agent, _, synth = _agent(plant, [_reply(BY_STATION)])
     answer = _ask(agent)
     assert answer.deferred and "station" in answer.answer and synth.calls == []
-    assert answer.metrics == (MetricUse(id="inspection_count", provenance="imported"),)
+    assert answer.metrics == ()  # nothing was computed from the metric: the answer is the refusal
 
 
 def test_an_execution_error_takes_the_writer_path(plant, monkeypatch):
@@ -224,3 +224,30 @@ def test_a_metric_the_compiler_declines_takes_the_writer_path(plant):
     agent, _, synth = _agent(plant, [_reply({"metrics": ["first_only"]})])
     answer = _ask(agent, snap=snap)
     assert answer.metric_fallback == "expression" and synth.calls[0]["sql"].startswith("SELECT COUNT(*)")
+
+
+# --- final review: faults fall back, follow-ups go to the writer, refusals name no metric ---------------------------
+
+
+def test_a_window_past_the_calendar_falls_back(plant):
+    agent, _, synth = _agent(plant, [_reply({"metrics": ["inspection_count"], "window": {"end": "9999-12-31"}})])
+    assert _ask(agent).metric_fallback == "compile_error" and synth.calls[0]["sql"].startswith("SELECT COUNT(*)")
+
+
+def test_an_expression_the_sources_dialect_cannot_parse_falls_back(plant):
+    snap = snapshot(metrics=[metric("tilde", expr="SUM(CASE WHEN grade_code ~ 'G' THEN 1 ELSE 0 END)",
+                                    compatible_dimensions=[])], certified=())
+    agent, _, _ = _agent(plant, [_reply({"metrics": ["tilde"]})])
+    assert _ask(agent, snap=snap).metric_fallback == "compile_error"
+
+
+def test_a_follow_up_takes_the_writer_path_unasked(plant):
+    from types import SimpleNamespace
+
+    agent, step, _ = _agent(plant, [_reply(BY_STATION)])
+    snap = snapshot()
+    asked = packet(snap, question="and by week?")
+    asked.cards = [RetrievedCard(object_id="inspection", card="TABLE inspection", score=1.0)]
+    asked.history = [SimpleNamespace(question="how many inspections?", sql=WRITER_SQL, columns=["n"], rows=[[8]])]
+    answer = agent.answer(asked, snap, EVERYONE, IDENTITY)
+    assert answer.metric_fallback == "follow_up" and step.questions == []

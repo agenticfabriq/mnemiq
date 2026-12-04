@@ -77,3 +77,8 @@ def test_the_call_asks_for_the_reply_schema_at_temperature_zero():
 def test_the_fake_replays_its_replies():
     fake = FakeMetricStep([json.dumps({"answer": "none"})])
     assert fake.propose("q", _offer()).reason == "none_fits" and fake.questions == ["q"]
+
+
+def test_the_prompt_says_when_to_decline():
+    for rule in ("a dimension the offer does not list", "a period other than", "a date the question does not state"):
+        assert rule in METRIC_STEP_PROMPT, rule

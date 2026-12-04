@@ -30,7 +30,8 @@ def _ref(object_type: str, object_id: str) -> CertifiedRef:
 
 def test_a_metric_record_without_the_new_fields_still_reads():
     m = Metric.model_validate(OLD_METRIC)
-    assert (m.synonyms, m.unit, m.description, m.filter, m.upstream_access_rules) == ([], None, None, None, False)
+    # The marker is None until Verity says: a certified metric is offered only where it says False (fail closed).
+    assert (m.synonyms, m.unit, m.description, m.filter, m.upstream_access_rules) == ([], None, None, None, None)
 
 
 def test_the_new_fields_round_trip():

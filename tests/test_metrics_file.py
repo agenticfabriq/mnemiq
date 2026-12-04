@@ -197,3 +197,24 @@ def test_an_imported_personal_dimension_makes_its_column_require_the_clearance(t
 def test_an_unknown_personal_level_is_refused(tmp_path):
     _refused(tmp_path, "dimension 'grader'.*level", dimensions=[
         _dimension(), _dimension(id="grader", source="inspection", expr="grade_code", pii_level="secret")])
+
+
+# --- final review: what the engine could never use is refused, not silently kept ------------------------------------
+
+
+def test_a_table_spelled_in_another_case_is_refused(tmp_path):
+    _refused(tmp_path, "metric 'defect_rate'.*'Inspection'.*'inspection'",
+             metrics=[_metric(measure={"expr": "COUNT(*)", "source": "Inspection"})])
+
+
+def test_a_cardinality_outside_the_closed_set_is_refused(tmp_path):
+    _refused(tmp_path, "relationship 'inspection_station'.*cardinality", relationships=[_relationship(cardinality="many-to-one")])
+
+
+def test_a_measure_with_no_aggregate_is_refused(tmp_path):
+    _refused(tmp_path, "metric 'defect_rate'.*no aggregate", metrics=[_metric(measure={"expr": "grade_code", "source": "inspection"})])
+
+
+def test_an_expression_with_a_subquery_is_refused(tmp_path):
+    _refused(tmp_path, "metric 'defect_rate'.*subquery",
+             metrics=[_metric(filter="inspection_id = (SELECT MIN(inspection_id) FROM inspection)")])

@@ -28,7 +28,11 @@ You are given the question and the metrics this person may use, each with its di
 schema you are given.
 
 Answer {"answer": "none"} when no offered metric answers the question as it is asked: when it asks for rows, a list or
-the details of one thing rather than a measure, when it needs a metric that is not offered, or when you are not sure.
+the details of one thing rather than a measure; when it needs a metric that is not offered; when it breaks down or
+filters by a dimension the offer does not list for that metric; when it names a period other than the ones below (the
+last 30 days, a quarter, a fiscal year); when a dated range needs a date the question does not state (you are not told
+today's date); or when you are not sure. Answering the metric's total for a question that asked for a breakdown is
+wrong.
 
 Otherwise answer {"answer": "metric", "request": {...}}, where the request holds:
 - "metrics": the ids of the offered metrics the question asks for.

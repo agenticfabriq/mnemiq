@@ -182,7 +182,9 @@ def largest_prompts(con, snapshot, settings, dialect: str,
     from mnemiq.agent.loop import STRATEGIES
     from mnemiq.semantic.cards import build_cards
     from mnemiq.semantic.glossary import select_definitions
-    from mnemiq.semantic.measures import certified_metric_ids, select_dimensions, select_metrics
+    from mnemiq.semantic.measures import (
+        certified_dimension_ids, certified_metric_ids, select_dimensions, select_metrics,
+    )
     from mnemiq.semantic.retrieval import (
         ContextPacket,
         RetrievedCard,
@@ -212,6 +214,7 @@ def largest_prompts(con, snapshot, settings, dialect: str,
             definitions=select_definitions("", snapshot.definitions, shown, ids),
             metrics=select_metrics(ids, snapshot.metrics, shown, columns=snapshot.columns),
             certified_metrics=certified_metric_ids(snapshot),
+            certified_dimensions=certified_dimension_ids(snapshot),
             dimensions=select_dimensions(ids, snapshot.dimensions, shown,
                                          columns=snapshot.columns),
         )
@@ -248,7 +251,8 @@ def largest_prompts(con, snapshot, settings, dialect: str,
             items.extend(filled[:1])
     packet = ContextPacket(
         question="", cards=[p.cards[0] for p in per_table], grant_fingerprint="",
-        enrichment_version=None, certified_metrics=certified_metric_ids(snapshot), **sections,
+        enrichment_version=None, certified_metrics=certified_metric_ids(snapshot),
+        certified_dimensions=certified_dimension_ids(snapshot), **sections,
     )
     examples = _largest_examples(con, k, grants.objects)
     packet.examples = examples

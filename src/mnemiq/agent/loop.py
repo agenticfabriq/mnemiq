@@ -5,6 +5,8 @@ import logging
 import time
 from dataclasses import dataclass, replace
 
+import sqlglot
+
 from mnemiq.agent.budget import Budget
 from mnemiq.agent.synthesize import Synthesizer
 from mnemiq.agent.trace import build_trace
@@ -424,9 +426,14 @@ class Agent:
         # paths split; anything else goes on to them unchanged, and the answer says why (`metric_fallback`).
         fallback: str | None = None
         if self.metric_step_on and self.metric_step is not None and packet.metrics:
-            answered, fallback = self._metric_answer(packet, snapshot, grants, identity, deadline, emit)
-            if answered is not None:
-                return answered
+            if packet.history:
+                # A follow-up reads its earlier turns ("and by week?"), which the step is not given: the writer, which
+                # is, answers it.
+                fallback = "follow_up"
+            else:
+                answered, fallback = self._metric_answer(packet, snapshot, grants, identity, deadline, emit)
+                if answered is not None:
+                    return answered
         # A vote's candidates as they run: this turn's own, so a model failure that ends the vote reports how many had
         # run, and a one-candidate turn reports none. Held here, not on the exception, which a writer or client may
         # raise again in another turn (Codex's review).
@@ -696,6 +703,11 @@ class Agent:
                 return None, "dialect"
             except UnsupportedExpression:
                 return None, "expression"
+            except (ValueError, OverflowError, sqlglot.errors.SqlglotError) as exc:
+                # A request or a definition the compiler cannot build (a date past the calendar, an expression the
+                # source's dialect does not parse): the writer answers, never a crash.
+                logger.warning("a metric request could not be compiled, so the writer answers: %s", type(exc).__name__)
+                return None, "compile_error"
             verdict = decide_with_snapshot(sql, snapshot=snapshot, grants=grants, adapter=self.adapter,
                                            dialect=self.dialect, target=self.dialect, values=self.values,
                                            guard_fanout=self.guard_fanout)
@@ -706,7 +718,8 @@ class Agent:
             deferred = deferral_of_refusal(verdict)
             if deferred is None:
                 return None, f"refused:{verdict.code.value}"
-            return AgentAnswer(answer=deferred.reason, deferred=True, reason_code=deferred.code, metrics=uses), None
+            # The refusal is the answer; nothing was computed from the metric, so none is named.
+            return AgentAnswer(answer=deferred.reason, deferred=True, reason_code=deferred.code), None
         approved: Approved = verdict
         try:
             with step(emit, Stage.EXECUTE):

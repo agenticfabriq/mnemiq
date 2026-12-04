@@ -125,10 +125,10 @@
     },
     "reference": "SELECT s.station_name AS station, COUNT(*) AS inspection_count FROM inspection i JOIN station s ON i.station_id = s.station_id GROUP BY s.station_name ORDER BY inspection_count DESC LIMIT 1",
     "sql": {
-      "duckdb": "SELECT t1.station_name AS station, COUNT(*) AS inspection_count FROM inspection AS t0 JOIN station AS t1 ON t0.station_id = t1.station_id GROUP BY t1.station_name ORDER BY inspection_count DESC LIMIT 1",
-      "sqlite": "SELECT t1.station_name AS station, COUNT(*) AS inspection_count FROM inspection AS t0 JOIN station AS t1 ON t0.station_id = t1.station_id GROUP BY t1.station_name ORDER BY inspection_count DESC LIMIT 1",
-      "postgres": "SELECT t1.station_name AS station, COUNT(*) AS inspection_count FROM inspection AS t0 JOIN station AS t1 ON t0.station_id = t1.station_id GROUP BY t1.station_name ORDER BY inspection_count DESC NULLS LAST LIMIT 1",
-      "oracle": "SELECT t1.station_name AS station, COUNT(*) AS inspection_count FROM inspection t0 JOIN station t1 ON t0.station_id = t1.station_id GROUP BY t1.station_name ORDER BY inspection_count DESC NULLS LAST FETCH FIRST 1 ROWS ONLY"
+      "duckdb": "SELECT t1.station_name AS station, COUNT(*) AS inspection_count FROM inspection AS t0 JOIN station AS t1 ON t0.station_id = t1.station_id GROUP BY t1.station_name ORDER BY inspection_count DESC, t1.station_name LIMIT 1",
+      "sqlite": "SELECT t1.station_name AS station, COUNT(*) AS inspection_count FROM inspection AS t0 JOIN station AS t1 ON t0.station_id = t1.station_id GROUP BY t1.station_name ORDER BY inspection_count DESC, t1.station_name LIMIT 1",
+      "postgres": "SELECT t1.station_name AS station, COUNT(*) AS inspection_count FROM inspection AS t0 JOIN station AS t1 ON t0.station_id = t1.station_id GROUP BY t1.station_name ORDER BY inspection_count DESC NULLS LAST, t1.station_name LIMIT 1",
+      "oracle": "SELECT t1.station_name AS station, COUNT(*) AS inspection_count FROM inspection t0 JOIN station t1 ON t0.station_id = t1.station_id GROUP BY t1.station_name ORDER BY inspection_count DESC NULLS LAST, t1.station_name FETCH FIRST 1 ROWS ONLY"
     }
   },
   {

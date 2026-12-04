@@ -151,9 +151,10 @@ class Metric(BaseModel):
     # The row condition every use of the metric applies, over its base table's columns, in the source's dialect: a
     # WHERE, never folded into the aggregate, which would keep groups the condition drops.
     filter: str | None = None
-    # Set upstream when the metric carries access rules this engine cannot enforce, so it is never answered by its own
-    # SQL here (the writer path sees it as before).
-    upstream_access_rules: bool = False
+    # Set upstream: whether the metric carries access rules this engine cannot enforce. A certified metric is answered by
+    # its own SQL only where this says False; None (a record from before the marker) is not, which fails closed. The
+    # writer path sees the metric as before either way.
+    upstream_access_rules: bool | None = None
 
 
 class Definition(BaseModel):

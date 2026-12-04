@@ -27,6 +27,11 @@ from mnemiq.contract import Column, Dimension, Metric, Snapshot
 from mnemiq.semantic.expr_columns import columns_read, expression_scope, keyword_columns
 
 
+def certified_dimension_ids(snapshot: Snapshot) -> frozenset[str]:
+    """The ids of the dimensions a certified record supplied; every other is imported."""
+    return frozenset(ref.object_id for ref in snapshot.certified_refs if ref.object_type == "dimension")
+
+
 def certified_metric_ids(snapshot: Snapshot) -> frozenset[str]:
     """The ids of the metrics a certified record supplied. A metric with no certified reference is imported: one from
     a snapshot written before references existed reads as imported too, which never presents a metric as certified
@@ -52,10 +57,11 @@ def select_metrics(
         metric
         for metric in metrics
         if metric.measure.source in in_context and grants.allows(metric.measure.source)
-        # The expression, the metric's own row filter and its time column alike: each is shown with the metric and
-        # each is read when it runs.
+        # The expression and the metric's own row filter, each shown with the metric. The time column is not shown to
+        # the writer, so the metric step's offer reads it (`mnemiq.metrics.offer`), and a certified metric keeps
+        # today's line whatever its time column.
         and all(_reads_raw(expr, metric.measure.source, by_key, grants)
-                for expr in (metric.measure.expr, metric.filter, metric.time_dimension) if expr)
+                for expr in (metric.measure.expr, metric.filter) if expr)
     ]
 
 

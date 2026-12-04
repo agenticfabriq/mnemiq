@@ -18,6 +18,7 @@ on any day, and a pinned clock pins it.
 from __future__ import annotations
 
 from collections.abc import Sequence
+import re
 from datetime import date, timedelta
 
 import sqlglot
@@ -40,6 +41,7 @@ _SQLITE_START = {"day": "date('now')", "week": "date('now', 'weekday 0', '-6 day
                  "month": "date('now', 'start of month')", "year": "date('now', 'start of year')"}
 _NUMERIC = ("int", "num", "dec", "float", "double", "real")
 _TEXT = ("char", "text", "string", "clob")
+_PLAIN_NUMBER = re.compile(r"-?[0-9]+(\.[0-9]+)?")  # never nan, inf or 1_000
 
 
 class UnsupportedDialect(ValueError):
@@ -125,8 +127,9 @@ def compile_request(checked: CheckedRequest, columns: Sequence[Column], dialect:
     if grouped:
         query = query.group_by(*grouped)
     if request.order is not None:
+        # The breakdown after the metric, so rows that tie on it come in one order every time.
         query = query.order_by(exp.Ordered(this=exp.column(request.order.metric),
-                                           desc=request.order.direction == "desc"))
+                                           desc=request.order.direction == "desc"), *(node.copy() for node in grouped))
     if request.limit is not None:
         query = query.limit(request.limit)
     return query.sql(dialect=dialect)
@@ -140,11 +143,8 @@ def _literal(value: str, dimension, types) -> exp.Expression:
     """A string literal, or a number where the dimension is one numeric column and the value reads as a number."""
     column_type = types.get((dimension.source.lower(), dimension.expression().strip().lower()))
     if column_type and any(word in column_type.lower() for word in _NUMERIC):
-        try:
-            float(value)
-        except ValueError:
-            return exp.Literal.string(value)
-        return exp.Literal.number(value)
+        if _PLAIN_NUMBER.fullmatch(value):
+            return exp.Literal.number(value)
     return exp.Literal.string(value)
 
 
