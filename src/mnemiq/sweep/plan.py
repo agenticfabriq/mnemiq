@@ -1,7 +1,8 @@
 """`plan`: what a sweep will run, what it will cost, and the smallest gain it could show, said before anything runs.
 
 Nothing here calls a model or opens a source. The arms are the ones the engine accepts (each is loaded by the engine's
-own profile loader); the grid is counted at its worst case, every value whose screen arm runs kept. Time comes from the
+own profile loader); the grid is counted at its worst case, every value whose screen arm runs kept, and built and checked
+only up to `GRID_LIMIT` combinations: a larger one is counted, never built, and left out of the hours. Time comes from the
 config's `seconds_per_question` until a run has measured it, and money from the models' prices and the tokens a run has
 measured, so before one there is no dollar figure rather than a guess.
 
@@ -23,8 +24,12 @@ from statistics import fmean
 
 from mnemiq.config import Settings
 from mnemiq.runtime import _resolve_verify_level
-from mnemiq.sweep.arms import Arm, baselines, check_arms, grid_arms, refusal_under, screen_arms, start_settings
-from mnemiq.sweep.config import _FILE_SOURCES, SMOKE, SweepConfig, _source_specs, load_questions, start_starter
+from mnemiq.sweep.arms import (
+    GRID_LIMIT, Arm, baselines, check_arms, grid_arms, grid_counts, refusal_under, screen_arms, start_settings,
+)
+from mnemiq.sweep.config import (
+    _FILE_SOURCES, SMOKE, SweepConfig, SweepConfigError, _source_specs, load_questions, start_starter,
+)
 from mnemiq.sweep.split import split
 from mnemiq.sweep.stats import detectable_gain
 
@@ -52,7 +57,9 @@ class Estimate:
     keyed by how many times each arm runs: one and two when the first round decides, the configured count otherwise.
     `detectable` and `compared` are per model and mode, for a sweep that searches. `judged_elsewhere` names the models
     whose judge runs on another endpoint or model, which leaves `dollars` unknown. `fails_open` names each deployment
-    (None for one env file) whose verifier fails open where an arm that runs calls the judge.
+    (None for one env file) whose verifier fails open where an arm that runs calls the judge. `unbuilt_grid` counts,
+    per model and mode, a screen's grid of more than `GRID_LIMIT` combinations at its worst case: it is not built, so
+    `rounds`, `arms`, `case_runs`, `hours` and `dollars` leave it out.
     """
 
     arms: dict[str, int]
@@ -69,6 +76,7 @@ class Estimate:
     parts: dict[str, tuple[int, int]]  # tuning and held_out: (cases, answerable)
     judged_elsewhere: list[str]
     fails_open: list[str | None]
+    unbuilt_grid: dict[tuple[str, str], int]
 
 
 def rounds_of(strategy: str) -> tuple[str, ...]:
@@ -86,14 +94,52 @@ def _tried(arms: list[Arm]) -> dict[str, list[object]]:
     return tried
 
 
+def screen_round(cfg: SweepConfig, model: str, mode: str, screen: list[Arm],
+                 deployments: list[tuple[str | None, Settings]]) -> tuple[list[Arm], list[tuple[Arm, str]]]:
+    """The screen's arms for `model` in `mode` that the engine accepts, the start first, and the arms it refuses. When
+    it refuses the start, none runs, since every arm is compared with the start."""
+    start, *others = [a for a in screen if (a.model, a.mode) == (model, mode)]
+    if (why := refusal_under(cfg, start, deployments)) is not None:
+        return [], [(start, why)]
+    accepted, refused = [start], []
+    for arm in others:
+        if (why := refusal_under(cfg, arm, deployments)) is None:
+            accepted.append(arm)
+        else:
+            refused.append((arm, why))
+    return accepted, refused
+
+
+def worst_grid(cfg: SweepConfig, model: str, mode: str, screened: list[Arm]) -> int:
+    """How many arms the grid after `screened` (a screen round, its start first) combines if the screen keeps every
+    value it tries, counted without building them."""
+    return grid_counts(cfg, {(model, mode): _tried(screened[1:])}).get("grid", 0)
+
+
 def _rounds(cfg: SweepConfig, model: str, mode: str, screen: list[Arm],
             deployments: list[tuple[str | None, Settings]]) -> tuple[dict[str, list[Arm]], list[tuple[Arm, str]]]:
     """The arms each round runs for `model` in `mode`, the start first, and the arms the engine refuses.
 
     Every arm is compared with the start, so when the engine refuses the start nothing else runs. The screen's grid is
     counted at its worst case: every value whose screen arm runs, kept. A value whose screen arm the engine refuses
-    never ran, so it cannot be kept.
+    never ran, so it cannot be kept. That grid is built, and each of its arms checked, only when it has at most
+    `GRID_LIMIT` arms; a larger one is left empty here and counted by `worst_grid`. The grid strategy runs every
+    combination, so past `GRID_LIMIT` it is refused.
     """
+    strategy = cfg.search.strategy
+    if strategy == "screen-then-grid":
+        screened, skipped = screen_round(cfg, model, mode, screen, deployments)
+        grid: list[Arm] = []
+        if screened and worst_grid(cfg, model, mode, screened) <= GRID_LIMIT:
+            for arm in grid_arms(cfg, {(model, mode): _tried(screened[1:])}):
+                if arm.round != "grid":
+                    continue  # one change: the screen's own arm
+                if (why := refusal_under(cfg, arm, deployments)) is None:
+                    grid.append(arm)
+                else:
+                    skipped.append((arm, why))
+        return {"screen": screened, "grid": grid}, skipped
+
     refused: list[tuple[Arm, str]] = []
 
     def runs(arm: Arm) -> bool:
@@ -102,7 +148,6 @@ def _rounds(cfg: SweepConfig, model: str, mode: str, screen: list[Arm],
             refused.append((arm, why))
         return why is None
 
-    strategy = cfg.search.strategy
     if strategy == "check":
         start, *others = [a for a in check_arms(cfg) if (a.model, a.mode) == (model, mode)]
     else:
@@ -111,13 +156,15 @@ def _rounds(cfg: SweepConfig, model: str, mode: str, screen: list[Arm],
         return {name: [] for name in _ROUNDS_OF[strategy]}, refused
     if strategy == "check":
         return {"check": [start, *(arm for arm in others if runs(arm))]}, refused
-    if strategy == "grid":
-        # No screen: every combination of the space's values is tried, each checked by the engine on its own.
-        combined = [replace(arm, round="grid") for arm in grid_arms(cfg, {(model, mode): _tried(others)})]
-        return {"grid": [replace(start, round="grid"), *(arm for arm in combined if runs(arm))]}, refused
-    screened = [start, *(arm for arm in others if runs(arm))]
-    grid = [arm for arm in grid_arms(cfg, {(model, mode): _tried(screened[1:])}) if arm.round == "grid"]
-    return {"screen": screened, "grid": [arm for arm in grid if runs(arm)]}, refused
+    # The grid strategy: no screen, so every combination of the space's values is tried, each checked on its own.
+    kept = {(model, mode): _tried(others)}
+    if (count := sum(grid_counts(cfg, kept).values())) > GRID_LIMIT:
+        raise SweepConfigError(
+            f"the grid strategy runs every combination of the space's values: {count} combinations for {model} in "
+            f"{mode}, more than the {GRID_LIMIT} a sweep builds. Use strategy = \"screen-then-grid\", whose grid "
+            "combines only the values its screen keeps, or give the space fewer values")
+    combined = [replace(arm, round="grid") for arm in grid_arms(cfg, kept)]
+    return {"grid": [replace(start, round="grid"), *(arm for arm in combined if runs(arm))]}, refused
 
 
 def _questions_asked(cfg: SweepConfig, rounds: dict[str, list[Arm]], tuning: int, runs: int) -> tuple[int, int]:
@@ -186,10 +233,14 @@ def estimate(cfg: SweepConfig, *, tokens: dict[str, tuple[float, float]] | None 
 
     rounds: dict[tuple[str, str], dict[str, list[Arm]]] = {}
     refused: list[tuple[Arm, str]] = []
+    unbuilt_grid: dict[tuple[str, str], int] = {}
     for model in cfg.models:
         for mode in cfg.modes:
             rounds[(model, mode)], skipped = _rounds(cfg, model, mode, screen, deployments)
             refused += skipped
+            screened = rounds[(model, mode)].get("screen") if cfg.search.strategy == "screen-then-grid" else None
+            if screened and (count := worst_grid(cfg, model, mode, screened)) > GRID_LIMIT:
+                unbuilt_grid[(model, mode)] = count
 
     by_model: dict[str, dict[int, tuple[int, int]]] = {}
     for model in cfg.models:
@@ -254,7 +305,7 @@ def estimate(cfg: SweepConfig, *, tokens: dict[str, tuple[float, float]] | None 
         arms=dict(arms), case_runs=case_runs, hours=hours, dollars=dollars, detectable=detectable, compared=compared,
         room_bound=room_bound, store_bytes=store_bytes, unpinned_sources=unpinned, refused=refused, rounds=rounds,
         parts={name: (len(part), sum(case.answerable for case in part)) for name, part in parts.items()},
-        judged_elsewhere=judged_elsewhere, fails_open=fails_open)
+        judged_elsewhere=judged_elsewhere, fails_open=fails_open, unbuilt_grid=unbuilt_grid)
 
 
 def measured_tokens(cfg: SweepConfig) -> dict[str, tuple[float, float]] | None:
@@ -380,7 +431,11 @@ def render(cfg: SweepConfig, *, tokens: dict[str, tuple[float, float]] | None = 
             continue
         for name, arms in rounds.items():
             labels = ", ".join(arm.label for arm in arms)
-            if name == "grid" and cfg.search.strategy == "screen-then-grid":
+            if name == "grid" and (count := est.unbuilt_grid.get((model, mode))) is not None:
+                lines.append(f"    grid: up to {count} arms if the screen kept every value it tries, more than the "
+                             f"{GRID_LIMIT} the plan builds and checks, so its arms, hours and dollars here leave the "
+                             "grid out; a run counts what the screen kept before building any")
+            elif name == "grid" and cfg.search.strategy == "screen-then-grid":
                 lines.append(f"    grid: at most {len(arms)} arms, if the screen keeps every value it tries" if arms
                              else "    grid: none, since no two settings vary together")
             elif name == "check":
