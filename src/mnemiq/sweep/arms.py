@@ -174,8 +174,9 @@ def screen_arms(cfg: SweepConfig) -> list[Arm]:
 
 
 # The most combinations a sweep builds as one round's arms. Each is checked by loading its profile on every deployment
-# before anything runs, and the grid of a wide space has more combinations than memory holds (1,289,945,088 per mode
-# for the settings reference's values worth trying), so a larger one is counted with `grid_counts`, never built.
+# before anything runs, and the grid of a wide space has more combinations than memory holds (35,831,779 per mode
+# from the 28 values worth trying that a screen of the engine's defaults runs), so a larger one is counted with
+# `grid_counts`, never built.
 GRID_LIMIT = 256
 
 
