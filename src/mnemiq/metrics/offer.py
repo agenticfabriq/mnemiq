@@ -44,6 +44,14 @@ class Offer:
     metrics: tuple[OfferedMetric, ...]
 
 
+@dataclass(frozen=True)
+class MetricUse:
+    """A metric an answer was computed from, and whether a certified record supplied it."""
+
+    id: str
+    provenance: Literal["certified", "imported"]
+
+
 def build_offer(packet: ContextPacket, snapshot: Snapshot, grants: GrantSet, values) -> Offer | None:
     """The offer, or None when no metric is offered. `values` answers `values(object_id, column) -> list[str]`, as
     the engine's value index does."""

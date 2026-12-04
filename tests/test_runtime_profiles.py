@@ -341,3 +341,18 @@ def test_a_snapshot_swap_holds_a_restricted_profile_to_the_same_rule(two_views, 
     hosted = [user for url, user in sent if url == HOSTED]
     assert hosted
     assert not any("planted_private" in user for user in hosted)
+
+
+def test_a_mode_that_turns_the_metric_step_on_gets_one_on_its_profiles_writer(base, tmp_path):
+    from mnemiq.metrics.step import LLMMetricStep
+
+    profiles = tmp_path / "profiles.toml"
+    profiles.write_text(FILE.replace('[profiles.qwen.instant]\ncard_style = "bare"\n',
+                                     '[profiles.qwen.instant]\ncard_style = "bare"\nmetric_step = true\n'))
+    rt = build_runtime(base)
+    qwen = rt.profiles["qwen"]
+    step = qwen.agents["instant"].metric_step
+    assert isinstance(step, LLMMetricStep) and qwen.agents["instant"].metric_step_on
+    assert step._client is qwen.clients[0]  # the profile's own writer client
+    assert qwen.agents["thinking"].metric_step is None and not qwen.agents["thinking"].metric_step_on
+    assert rt.profiles["gpt"].agents["instant"].metric_step is None

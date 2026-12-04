@@ -125,6 +125,7 @@ def build_agent(
     guard_undefined_terms: bool = False,
     guard_fanout: bool | None = False,
     max_question_chars: int = DEFAULT_MAX_QUESTION_CHARS,
+    metric_step=None,
 ) -> Agent:
     """One thin Agent per mode over SHARED components (safe: they hold no per-call state)."""
     return Agent(
@@ -146,6 +147,7 @@ def build_agent(
         repair_hints=mode.repair_hints,
         short_vote=mode.short_vote,
         metric_step_on=mode.metric_step,
+        metric_step=metric_step if mode.metric_step else None,
         guard_undefined_terms=guard_undefined_terms,
         guard_fanout=guard_fanout,
         max_question_chars=max_question_chars,

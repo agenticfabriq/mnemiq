@@ -40,13 +40,17 @@ from mnemiq.execute.select import (
     trust,
 )
 from mnemiq.generate.generator import Generator, StrategyGenerator, temperature_floor
-from mnemiq.generate.plan_query import Deferred, Feedback, plan_query
+from mnemiq.generate.plan_query import Deferred, Feedback, decide_with_snapshot, deferral_of_refusal, plan_query
 from mnemiq.semantic.retrieval import ContextPacket
 from mnemiq.sql.decide import decide
 from mnemiq.sql.locatable import locatable_columns, without_computed
 from mnemiq.sql.policy import AccessPolicy, build_access_policy
 from mnemiq.sql.schema import visible_schema
-from mnemiq.sql.verdict import Approved
+from mnemiq.sql.verdict import Approved, Refusal
+from mnemiq.metrics.compile import UnsupportedDialect, compile_request
+from mnemiq.metrics.offer import MetricUse, build_offer
+from mnemiq.metrics.request import Decline, check_request
+from mnemiq.semantic.values import NoValueIndex
 from mnemiq.sql.values_check import (ABSENT, confirm_by_source, locate_elsewhere, probe_sql,
                                      source_holds)
 from mnemiq.sql.views import ViewInventory, inventory_for
@@ -247,6 +251,11 @@ class AgentAnswer:
     # verifier" either -- a deferral or an execution failure also leaves it unset, because the
     # verifier never saw a table.
     verify_layer: str | None = None  # sanity | grounding | judge | judge_unavailable | pass
+    # The metrics the answer was computed from, by their own definitions (`mnemiq.metrics`), each certified or
+    # imported; empty when the writer wrote the SQL.
+    metrics: tuple = ()
+    # Why a question with a metric in context took the writer path: the step's, the check's or the decider's reason.
+    metric_fallback: str | None = None
 
 
 # Where a model failure after a run carries the access decision that run was made under, read by
@@ -319,6 +328,7 @@ class Agent:
         retry_answered_empties: bool = False,
         repair_hints: bool = False,
         metric_step_on: bool = False,
+        metric_step=None,
         short_vote: str = "decline",
     ) -> None:
         self.generator = generator
@@ -334,6 +344,7 @@ class Agent:
                              "repair_hints would change nothing; leave it out")
         self.repair_hints = repair_hints
         self.metric_step_on = metric_step_on
+        self.metric_step = metric_step  # a `mnemiq.metrics.step.MetricStep`
         if short_vote not in SHORT_VOTES:
             raise ValueError(f"short_vote is {short_vote!r}; it is one of {', '.join(SHORT_VOTES)}")
         if short_vote != "decline" and candidates <= 1:
@@ -409,6 +420,13 @@ class Agent:
         if (declined := self.decline_if_too_long(packet.question)) is not None:
             return declined
         deadline = self.budget.started()
+        # A metric in the question's context answers it by its own definition, before the writer's single and voting
+        # paths split; anything else goes on to them unchanged, and the answer says why (`metric_fallback`).
+        fallback: str | None = None
+        if self.metric_step_on and self.metric_step is not None and packet.metrics:
+            answered, fallback = self._metric_answer(packet, snapshot, grants, identity, deadline, emit)
+            if answered is not None:
+                return answered
         # A vote's candidates as they run: this turn's own, so a model failure that ends the vote reports how many had
         # run, and a one-candidate turn reports none. Held here, not on the exception, which a writer or client may
         # raise again in another turn (Codex's review).
@@ -416,9 +434,11 @@ class Agent:
         fates: list | None = None
         try:
             if self.candidates <= 1:
-                return self._answer_single(packet, snapshot, grants, identity, deadline, emit)
-            executed, fates = [], []
-            return self._answer_consistent(packet, snapshot, grants, identity, deadline, emit, executed, fates)
+                written = self._answer_single(packet, snapshot, grants, identity, deadline, emit)
+            else:
+                executed, fates = [], []
+                written = self._answer_consistent(packet, snapshot, grants, identity, deadline, emit, executed, fates)
+            return replace(written, metric_fallback=fallback) if fallback is not None else written
         except ModelUnavailable as exc:
             ran = None if executed is None else len(executed)
             fated = None if fates is None else tuple(fates)
@@ -650,6 +670,67 @@ class Agent:
             failed=True,
             reason_code=DeferralReason.EXECUTION_FAILED,
         )
+
+    def _metric_answer(self, packet: ContextPacket, snapshot: Snapshot, grants: GrantSet, identity: IdentityContext,
+                       deadline, emit) -> tuple[AgentAnswer | None, str | None]:
+        """The answer by a metric's own definition, or (None, why) and the question takes the writer path unchanged.
+
+        The step picks metrics and slots; the request is checked against the offer; the SQL is built, then decided as
+        the writer's would be (`decide_with_snapshot`). Nothing here is retried or repaired: the same request runs the
+        same SQL, so a refusal the writer would repair, an execution error or a verifier's decline means the definition
+        or the request is wrong, and the writer path answers instead. A refusal no rewrite fixes is the answer, as it
+        is for the writer's SQL. An empty result is the answer too: an empty retry would change the SQL."""
+        with step(emit, Stage.METRIC):
+            offer = build_offer(packet, snapshot, grants, self.values if self.values is not None else NoValueIndex())
+            if offer is None:
+                return None, "no_offer"
+            outcome = self.metric_step.propose(packet.question, offer)
+            if outcome.request is None:
+                return None, outcome.reason
+            checked = check_request(outcome.request, offer)
+            if isinstance(checked, Decline):
+                return None, checked.reason
+            try:
+                sql = compile_request(checked, snapshot.columns, self.dialect)
+            except UnsupportedDialect:
+                return None, "dialect"
+            verdict = decide_with_snapshot(sql, snapshot=snapshot, grants=grants, adapter=self.adapter,
+                                           dialect=self.dialect, target=self.dialect, values=self.values,
+                                           guard_fanout=self.guard_fanout)
+        uses = tuple(MetricUse(id=m.metric.id, provenance=m.provenance) for m in checked.metrics)
+        if isinstance(verdict, Deferred):
+            return None, "governance"  # the writer path gives the same deferral, in its own words
+        if isinstance(verdict, Refusal):
+            deferred = deferral_of_refusal(verdict)
+            if deferred is None:
+                return None, f"refused:{verdict.code.value}"
+            return AgentAnswer(answer=deferred.reason, deferred=True, reason_code=deferred.code, metrics=uses), None
+        approved: Approved = verdict
+        try:
+            with step(emit, Stage.EXECUTE):
+                result = run(self.adapter, approved.target_sql, timeout_s=self.timeout_s, answer=True)
+        except SourceUnavailableError as exc:
+            logger.warning("the source did not answer while a metric's query ran: %s", exc.full_text)
+            return AgentAnswer(answer=exc.message, failed=True, reason_code=DeferralReason.SOURCE_UNAVAILABLE,
+                               metrics=uses), None
+        except QueryCancelledError as exc:
+            logger.warning("the source cancelled a metric's query while it ran: %s", exc.full_text)
+            return AgentAnswer(answer=exc.message, failed=True, reason_code=DeferralReason.EXECUTION_FAILED,
+                               metrics=uses), None
+        except ExecutionError as exc:
+            logger.warning("a metric's query failed, so the writer answers; the source said: %s", exc.full_text)
+            return None, "execution_error"
+        table = result.table
+        with step(emit, Stage.VERIFY):
+            approved = self._confirmed(approved, table, snapshot, {"spent_s": 0.0})
+            blocked, check = self._verified(packet, approved, table)
+        if blocked is not None:
+            return None, "verify_declined"
+        answered = _stamp(self._synthesize(
+            packet, approved, identity, table, deadline, cached=False, forced=deadline.expired,
+            execute_ms=result.elapsed_ms, emit=emit, attempts=1,
+        ), check)
+        return replace(answered, metrics=uses), None
 
     def _empty_retry(self, packet: ContextPacket, approved: Approved, table) -> str | None:
         """What the writer is told when this result is an empty one this mode tries again, else

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from mnemiq.agent.history import scope_history
 from mnemiq.agent.loop import Agent, AgentAnswer
+from mnemiq.metrics.step import LLMMetricStep
 from mnemiq.agent.modes import DEFAULT_MODE, MODES, Mode, build_agent, card_styles, modes_for
 from mnemiq.agent.route import Router, StaticRouter, UnknownMode
 from mnemiq.assembly import build_components
@@ -1593,6 +1594,8 @@ def build_runtime(settings: Settings) -> Runtime:
                 guard_undefined_terms=profile.settings.guard_undefined_terms,
                 guard_fanout=profile.settings.guard_fanout,
                 max_question_chars=settings.max_question_chars,
+                # On the profile's writer client; `build_agent` keeps it only where the mode turns the step on.
+                metric_step=LLMMetricStep(kit.client),
             )
             for name, mode in modes.items()
         }

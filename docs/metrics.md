@@ -66,3 +66,22 @@ The file is refused whole, and enrich stops before saving a snapshot, when:
 
 Under `mnemiq enrich --add` the file is laid once, over the merged snapshot, since a metric may read tables of an
 earlier run. Changing the file takes effect at the next enrich.
+
+## How a question uses a metric
+
+With `metric_step` on in a mode ([settings.md](settings.md)), a question whose retrieved tables carry a metric the
+identity may see goes first to the metric step: one short model call, given the question and the metrics with their
+dimensions (and, where the engine holds them, each dimension's values), answers either that no metric fits or with a
+request: the metrics, a time window, filters on their dimensions, a breakdown, and a top N.
+
+The request is checked before any SQL is built. Every metric must be one offered; every dimension one each metric
+declares; the metrics must share a base table, a filter and a time column; a grain applies only to time; a value must
+be one the engine holds, where it holds any. The engine then builds the SQL itself: the metric's own expression and
+filter over its base table, a join per step of each dimension's path (from the many side to the one side only), the
+window on the time column against the source's own current date, and the decider decides it as it decides any SQL,
+the identity's grants, row filters and column masks included. The same request gives the same SQL every time.
+
+The answer names each metric it used and whether it is certified or imported. When no metric fits, the request is
+declined, the SQL is refused in a way the writer could repair, the query fails, or the verifier declines the result,
+the question takes the writer path exactly as it would without the step, and the answer says why (`metric_fallback`).
+A refusal no rewrite fixes, such as a table the identity may not read, is the answer itself.
