@@ -136,7 +136,16 @@ def answer_payload(ans: AgentAnswer) -> dict:
         "timing": t.timing if t else None,
         "preview": _preview(p),
         "prose_failed": ans.prose_failed,
+        # The metrics the answer was computed from by their own definitions, each certified or imported, and, where a
+        # metric was in reach but the writer answered, why (`mnemiq.metrics`).
+        "metrics": metric_uses(ans),
+        "metric_fallback": ans.metric_fallback,
     }
+
+
+def metric_uses(ans: AgentAnswer) -> list[dict]:
+    """The answer's metrics as every surface shows them, one derivation for all."""
+    return [{"id": use.id, "provenance": use.provenance} for use in ans.metrics]
 
 
 def write_payload(res) -> dict:

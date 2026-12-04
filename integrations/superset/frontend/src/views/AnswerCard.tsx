@@ -22,6 +22,9 @@ export function AnswerCard({ turn }: { turn: Turn }) {
   return (
     <article style={{ display: "flex", flexDirection: "column", gap: token.paddingXS }}>
       {sentence ? <Typography.Paragraph style={{ margin: 0 }}>{sentence}</Typography.Paragraph> : null}
+      {(answer?.metrics ?? []).map((use) => (
+        <span key={use.id} style={{ ...muted, fontSize: 12 }}>Computed from the metric {use.id} ({use.provenance}).</span>
+      ))}
       {(outcome === "declined" || outcome === "failed") && reason ? (
         <Alert type={outcome === "failed" ? "error" : "warning"} showIcon message={reason.title} description={reason.next} />
       ) : null}

@@ -74,7 +74,7 @@ def _routing(runtime, *routed) -> FakeIntentReader:
 
 
 def _answering(monkeypatch, seen: list | None = None, *, fingerprint: str = "g1", sentence: str = SENTENCE,
-               deferred: bool = False, failed: bool = False, reason_code: str | None = None):
+               deferred: bool = False, failed: bool = False, reason_code: str | None = None, metrics=()):
     """The Ask path, standing in at the name the conversation routes call: what `chat_stream` yields for one answer,
     its rows ahead of the prose, and each call recorded."""
 
@@ -91,7 +91,7 @@ def _answering(monkeypatch, seen: list | None = None, *, fingerprint: str = "g1"
         yield frame({"type": "TEXT_MESSAGE_END", "messageId": "m1"})
         yield frame({"type": "CUSTOM", "name": "mnemiq.answer", "value": {
             "answer": sentence, "sql": SQL, "grant_fingerprint": fingerprint, "tables_used": ["policy"],
-            "deferred": deferred, "failed": failed, "reason_code": reason_code}})
+            "deferred": deferred, "failed": failed, "reason_code": reason_code, "metrics": list(metrics)}})
         yield frame({"type": "RUN_FINISHED", "runId": "r1"})
 
     monkeypatch.setattr(_module(), "chat_stream", chat_stream)
@@ -227,6 +227,18 @@ def test_an_ask_carries_the_earlier_answers_as_history_with_their_fingerprints_a
 
 
 WITHHELD = "The result may not correctly answer the question."
+
+
+def test_an_answer_keeps_the_metrics_it_was_computed_from(served, monkeypatch):
+    client, runtime = served
+    used = [{"id": "defect_rate", "provenance": "certified"}]
+    _routing(runtime, Routed(Intent.ASK, "how many policies by region?"))
+    _answering(monkeypatch, metrics=used)
+    talk = _new(client)
+    _send(client, talk, "how many policies by region?", dashboard_id=7, dashboard_title="Sales",
+          dashboard_has_charts=True)
+    _, answer = _read(client, talk)["messages"]
+    assert answer["answer"]["metrics"] == used
 
 
 @pytest.mark.parametrize("deferred, failed, code", [(True, False, "verification"), (False, True, "execution_failed")],

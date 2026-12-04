@@ -55,7 +55,9 @@ export type Message = {
   replies_to?: number;
   // An answer mnemiq declined to give (`deferred`) or could not give (`failed`) keeps which, and its reason's code.
   answer?: { sentence: string; sql: string; grant_fingerprint: string | null; tables_used: string[];
-    deferred?: boolean; failed?: boolean; reason_code?: string | null };
+    deferred?: boolean; failed?: boolean; reason_code?: string | null;
+    /** The governed metrics the answer was computed from, each certified or imported; absent when none was. */
+    metrics?: { id: string; provenance: "certified" | "imported" }[] };
   build_id?: string;
   proposal?: BuildProposal | ChangePreview;
   offer?: { dashboard_id: number; title: string | null; reason: string | null };

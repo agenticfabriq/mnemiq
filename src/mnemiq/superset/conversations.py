@@ -88,7 +88,9 @@ MESSAGE_JSON_SHAPE: dict = {
     "replies_to": SCALAR,
     # An answer mnemiq withheld (declined) or could not give also keeps which, and its reason's code.
     "answer": {"sentence": SCALAR, "sql": SCALAR, "grant_fingerprint": SCALAR, "tables_used": [SCALAR],
-               "deferred": SCALAR, "failed": SCALAR, "reason_code": SCALAR},
+               "deferred": SCALAR, "failed": SCALAR, "reason_code": SCALAR,
+               # The governed metrics the answer was computed from, each certified or imported (`mnemiq.metrics`).
+               "metrics": [{"id": SCALAR, "provenance": SCALAR}]},
     "build_id": SCALAR,
     # A build waiting for "Build it", or a change's preview waiting for "Apply" (`ChangePreview.to_json`).
     "proposal": (_BUILD_PROPOSAL_JSON, PREVIEW_JSON_SHAPE),
@@ -182,6 +184,10 @@ def message_shape(doc: Mapping) -> dict:
         _bounded(answer.get("sql", ""), "message.answer.sql", _MAX_SQL)
         if not all(isinstance(table, str) for table in answer.get("tables_used", [])):
             raise ValueError("an answer's tables are named by text")
+        for use in answer.get("metrics", []):
+            if not isinstance(use.get("id"), str) or use.get("provenance") not in ("certified", "imported"):
+                raise ValueError("an answer's metric is named by text, and is certified or imported")
+            _bounded(use["id"], "message.answer.metrics.id", MAX_TEXT)
     if "outcome" in copied:
         _outcome_state(copied["outcome"])
     if len(json.dumps(copied)) > _MAX_MESSAGE_CHARS:
