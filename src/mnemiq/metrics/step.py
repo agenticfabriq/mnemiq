@@ -103,6 +103,11 @@ class LLMMetricStep:
         self._client = client
         self._max_tokens = max_tokens
 
+    @property
+    def client(self):
+        """The model client the step calls, so its usage can be counted with the profile's."""
+        return self._client
+
     def propose(self, question: str, offer: Offer) -> StepOutcome:
         try:
             raw = self._client.complete(METRIC_STEP_PROMPT, user_text(question, offer), max_tokens=self._max_tokens,

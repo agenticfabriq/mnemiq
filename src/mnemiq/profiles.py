@@ -44,7 +44,7 @@ from mnemiq.verify import judge
 PROFILE_SETTINGS = frozenset({
     "llm_base_url", "llm_model", "llm_seed", "llm_context_window", "llm_prompt_cut_check", "llm_window_check",
     "card_style", "guided_sql", "assertive_sql", "retrieval_k", "guard_undefined_terms", "guard_fanout",
-    "answer_markdown", "verify_threshold", "verify_sanity", "verify_grounding", "verify_base_url", "verify_model",
+    "answer_markdown", "verify_threshold", "verify_sanity", "verify_grounding", "verify_base_url", "verify_model", "metric_base_url", "metric_model",
     "writer_temperature", "prompt_layout", "writer_reasoning", "writer_rules",
 })
 
@@ -62,7 +62,7 @@ DEPLOYMENT_SETTINGS = frozenset({
     "dictionary_path", "metrics_path", "ontology_records_path", "definition_index_max_concepts", "binding_suggestions_path",
     "superset_mcp_url", "superset_database_id", "superset_schema", "superset_currency",
     # Secrets are never read from a file: a profile names a variable instead.
-    "llm_api_key", "verify_api_key",
+    "llm_api_key", "verify_api_key", "metric_api_key",
     # The deployment's own running.
     "profiles_path", "mode_settings", "default_mode", "max_question_chars", "ack_advisories", "verify_judge", "acme_data_dir",
     "answer_log_path", "answer_log_text", "engine_commit",
@@ -74,7 +74,8 @@ DEPLOYMENT_SETTINGS = frozenset({
 })
 
 # The profile settings that belong to an endpoint, the deployment's own: a starter never sets them.
-ENDPOINT_SETTINGS: tuple[str, ...] = ("llm_model", "llm_base_url", "llm_context_window", "verify_model", "verify_base_url")
+ENDPOINT_SETTINGS: tuple[str, ...] = ("llm_model", "llm_base_url", "llm_context_window", "verify_model", "verify_base_url",
+                                      "metric_model", "metric_base_url")
 
 # The starters this engine ships: one TOML file per model build, inside the package, so an installed engine reads them
 # offline.
@@ -87,11 +88,12 @@ EVIDENCE_SUFFIX = ".evidence.json"
 SCREEN_SUFFIX = ".screen.json"
 
 # What a starter is refused for setting: a deployment's endpoint and keys, the roles its file grants, and a parent.
-_NOT_IN_A_STARTER = frozenset({*ENDPOINT_SETTINGS, "api_key_env", "verify_api_key_env", "roles", "extends", "starter"})
+_NOT_IN_A_STARTER = frozenset({*ENDPOINT_SETTINGS, "api_key_env", "verify_api_key_env", "metric_api_key_env", "roles",
+                               "extends", "starter"})
 
 # What one layer passes to the layers above it, besides its mode sections. Roles, the description and the parent keys
 # stay with the profile that names them, as does being the file's default.
-_INHERITED = PROFILE_SETTINGS | {"api_key_env", "verify_api_key_env"}
+_INHERITED = PROFILE_SETTINGS | {"api_key_env", "verify_api_key_env", "metric_api_key_env"}
 
 _NAME = re.compile(r"[a-z0-9][a-z0-9._-]*")
 
@@ -137,6 +139,7 @@ class _Entry(BaseModel):
     starter: str | None = None
     api_key_env: str | None = None
     verify_api_key_env: str | None = None
+    metric_api_key_env: str | None = None
     instant: ModeSettings | None = None
     thinking: ModeSettings | None = None
     deep: ModeSettings | None = None
@@ -360,6 +363,14 @@ def _layered(name: str, entry: _Entry, base: Settings) -> Settings:
     if judge != base.verify_endpoint()[0] and "verify_model" not in entry.model_fields_set:
         # The old server's. The new one does not serve it, and under fail-closed every judged answer would fail.
         resolved = resolved.model_copy(update={"verify_model": None})
+    # The metric step's endpoint, layered as the judge's is.
+    step = resolved.metric_base_url or resolved.llm_base_url
+    if entry.metric_api_key_env:
+        resolved = resolved.model_copy(update={"metric_api_key": _key_from(entry.metric_api_key_env, name)})
+    elif step != base.metric_endpoint()[0]:
+        resolved = resolved.model_copy(update={"metric_api_key": None})
+    if step != base.metric_endpoint()[0] and "metric_model" not in entry.model_fields_set:
+        resolved = resolved.model_copy(update={"metric_model": None})
     return resolved
 
 
@@ -421,6 +432,9 @@ def _checked(name: str, read: _File, base: Settings, starters: Path | None = Non
     if (settings.verify_base_url or settings.llm_base_url) != settings.llm_base_url and not settings.verify_api_key:
         raise ProfileFileError(f"profile {name!r} runs its judge on another endpoint with no key of its own, so it "
                                "would send the chat key there: set verify_api_key_env")
+    if (settings.metric_base_url or settings.llm_base_url) != settings.llm_base_url and not settings.metric_api_key:
+        raise ProfileFileError(f"profile {name!r} runs its metric step on another endpoint with no key of its own, so it "
+                               "would send the chat key there: set metric_api_key_env")
     _refuse_an_unapplied_temperature(name, settings, layers)
     _refuse_reasoning_under_guided_decoding(name, settings, layers)
     try:
@@ -550,6 +564,9 @@ def _no_credentials(value):
 # Mode fields added after profile versions were first recorded, each with the value that runs as the engine ran before
 # it existed. A field at that value is left out of the view, so a profile that does not use it keeps the version it had:
 # a version moves when what the profile runs moves (the shipped starter's evidence records its versions).
+# Profile fields added after profile versions were first recorded, each with its unset value, left out of the view at
+# that value, as the mode fields below are: a profile that does not set one keeps its version.
+_LATER_PROFILE_FIELDS = {"metric_base_url": None, "metric_model": None}
 _LATER_MODE_FIELDS = {"empty_retries": 0, "retry_answered_empties": False, "repair_hints": False,
                       "short_vote": "decline", "metric_step": False}
 
@@ -565,7 +582,8 @@ def resolved_view(settings: Settings, dialect: str) -> dict:
             mode["verify"] = "off" if settings.verify_override == "0" else "full"
     return {
         "dialect": dialect,
-        "settings": {name: _no_credentials(getattr(settings, name)) for name in sorted(PROFILE_SETTINGS)},
+        "settings": {name: _no_credentials(getattr(settings, name)) for name in sorted(PROFILE_SETTINGS)
+                     if not (name in _LATER_PROFILE_FIELDS and getattr(settings, name) == _LATER_PROFILE_FIELDS[name])},
         "modes": modes,
         # Out of a profile's reach, and they still decide what an answer is.
         "deployment": {"verify_fail_closed": settings.verify_fail_closed, "max_question_chars": settings.max_question_chars},

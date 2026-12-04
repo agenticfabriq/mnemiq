@@ -221,6 +221,8 @@ values a first sweep might try for a setting, spelled as a sweep config spells t
 | `verify_threshold` | `0.5` | Checking the result | `0.3`, `0.7` | The judge's confidence below which an answer is declined. |
 | `verify_base_url` | unset | Checking the result | - | The judge's endpoint; unset uses the chat endpoint. |
 | `verify_model` | unset | Checking the result | - | The judge's model; unset uses the chat model. |
+| `metric_base_url` | unset | Governed metrics | - | The metric step's endpoint; unset uses the chat endpoint. |
+| `metric_model` | unset | Governed metrics | - | The metric step's model; unset uses the chat model, as where a fine-tuned writer fills a structured reply poorly. |
 | `answer_markdown` | `false` | The answer's form | - | Lets the sentence use markdown when the result has structure. |
 
 ## Per-mode settings
@@ -395,6 +397,7 @@ Keys are never written in a profiles file; a profile names the variable that hol
 |---|---|---|
 | `llm_api_key` | unset | The chat endpoint's key. |
 | `verify_api_key` | unset | The judge's key; unset uses the chat key. |
+| `metric_api_key` | unset | The metric step's key; unset uses the chat key. A profile that moves the step's endpoint names its own with `metric_api_key_env`. |
 
 ### The verifier
 

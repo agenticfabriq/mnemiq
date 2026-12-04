@@ -160,7 +160,7 @@ def _without_userinfo(text: str, url: str) -> str:
 # end-session URL only the browser visits; MNEMIQ_LOCAL_ONLY's whole premise is that every URL the
 # engine itself calls is accounted for).
 _LOCAL_ONLY_CHECKED_URL_FIELDS = (
-    "llm_base_url", "embed_base_url", "verify_base_url",
+    "llm_base_url", "embed_base_url", "verify_base_url", "metric_base_url",
     "verity_records_url", "verity_token_url", "verity_traces_url",
     # The signing-key fetch. The issuer itself is only compared with `iss`, never fetched.
     "oidc_jwks_url",
@@ -445,6 +445,9 @@ class Settings(BaseSettings):
     verify_base_url: str | None = Field(default=None, description="judge endpoint (defaults to chat)")
     verify_model: str | None = Field(default=None, description="judge model (defaults to chat)")
     verify_api_key: str | None = Field(default=None, description="judge API key (defaults to chat)")
+    metric_base_url: str | None = Field(default=None, description="metric step endpoint (defaults to chat)")
+    metric_model: str | None = Field(default=None, description="metric step model (defaults to chat)")
+    metric_api_key: str | None = Field(default=None, description="metric step API key (defaults to chat)")
 
     @model_validator(mode="after")
     def _fill_defaults(self) -> "Settings":
@@ -649,6 +652,12 @@ class Settings(BaseSettings):
         """The endpoint the verifier's judge uses. Defaults to the chat endpoint; set
         MNEMIQ_VERIFY_BASE_URL/KEY to run the judge on a separate (e.g. local) model."""
         return (self.verify_base_url or self.llm_base_url, self.verify_api_key or self.llm_api_key)
+
+    def metric_endpoint(self) -> tuple[str | None, str | None]:
+        """The endpoint the metric step calls (`mnemiq.metrics`). Defaults to the chat endpoint; set
+        MNEMIQ_METRIC_BASE_URL/MODEL/KEY to run the step on another model, e.g. where the writer is a fine-tune that
+        fills a structured reply poorly."""
+        return (self.metric_base_url or self.llm_base_url, self.metric_api_key or self.llm_api_key)
 
     def source_specs(self) -> list["SourceSpec"]:
         """Resolved source list. A manifest wins; otherwise synthesize the single legacy source from
