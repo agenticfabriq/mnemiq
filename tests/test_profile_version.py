@@ -226,3 +226,17 @@ def test_another_short_vote_moves_the_profile_version(monkeypatch, value):
         monkeypatch.delenv(name)
     moved = profile_version(_settings(writer_temperature=0.0, mode_settings={"deep": {"short_vote": value}}), "duckdb")
     assert moved != VERSION_ON_MAIN
+
+
+def test_the_imported_measures_heading_moves_a_version_only_where_a_metrics_file_is_set():
+    # The writer's prompt lists imported metrics under their own heading only where a deployment names a metrics file,
+    # so that rendering is part of the version there, and nowhere else: every other profile keeps its version.
+    from mnemiq.config import Settings
+    from mnemiq.profiles import _prompt_texts
+
+    base = {"llm_base_url": "http://127.0.0.1:9/v1", "llm_api_key": "k", "llm_model": "m"}
+    plain = _prompt_texts(Settings(**base), "duckdb")
+    with_file = _prompt_texts(Settings(**base, metrics_path="metrics.json"), "duckdb")
+    assert "IMPORTED MEASURES" not in "".join(plain.values())
+    assert "IMPORTED MEASURES" in with_file["writer user imported"]
+    assert {k: v for k, v in with_file.items() if k != "writer user imported"} == plain
