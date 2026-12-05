@@ -20,6 +20,7 @@ from sqlglot import exp
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.rls import apply_row_and_mask
 from mnemiq.sql.verdict import Refusal
+from tests.pins import unpinned
 
 DIALECT = "postgres"
 
@@ -50,7 +51,7 @@ def policy(**kw) -> AccessPolicy:
 def test_a_filter_may_reach_through_another_table():
     out = rewrite("SELECT payment_id FROM payment", policy(row_filters={"payment": CHILD}))
     assert not isinstance(out, Refusal), out
-    assert "IN (SELECT customer_id FROM customer WHERE store_id = 1)" in out.sql(dialect=DIALECT)
+    assert "IN (SELECT customer_id FROM customer WHERE store_id = 1)" in unpinned(out.sql(dialect=DIALECT))
 
 
 def test_the_subquery_is_not_re_filtered_by_the_callers_own_policy():
@@ -66,7 +67,7 @@ def test_the_subquery_is_not_re_filtered_by_the_callers_own_policy():
         "the filter's own read of `customer` was rewritten as if the caller had asked for it"
     )
     # ...and it is the bare table, not a derived one.
-    assert "IN (SELECT customer_id FROM customer WHERE store_id = 1)" in rendered
+    assert "IN (SELECT customer_id FROM customer WHERE store_id = 1)" in unpinned(rendered)
 
 
 def test_the_callers_own_reference_to_that_table_is_still_filtered():
@@ -76,7 +77,7 @@ def test_the_callers_own_reference_to_that_table_is_still_filtered():
         policy(row_filters={"payment": CHILD, "customer": "store_id = 1"}),
     )
     rendered = out.sql(dialect=DIALECT)
-    assert "FROM customer WHERE store_id = 1) AS c" in rendered.replace("\n", " ")
+    assert "FROM customer WHERE store_id = 1) AS c" in unpinned(rendered.replace("\n", " "))
 
 
 def test_a_filter_may_name_a_table_the_caller_cannot_see():

@@ -14,14 +14,15 @@ from sqlglot.tokens import TokenType
 
 from mnemiq.sql.authz_guard import OCCURRENCE, POLICYS, oracle_bound
 from mnemiq.sql.deadline import paused
-from mnemiq.sql.identifiers import reference_name, resolve_exactly
+from mnemiq.sql.identifiers import reference_name, resolve_exactly, resolve_identifier
 from mnemiq.sql.marks import carry, is_marked, mark, marked, parse_one, placed, token_places, unmark
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.qualify import expand_tables, names_one_object, object_key
 from mnemiq.sql.reading import as_duckdb_reads, dotted_map_keys, is_lambda_parameter, map_struct
 from mnemiq.sql.reserved_words import bare_table_reserved, reserved
-from mnemiq.sql.scope import (AMBIGUOUS_SOURCE, INVISIBLE_SOURCE, UNBOUND_SOURCE, KnownColumns, base_tables,
-                              column_tables, cte_references, known_columns, scope_resolved)
+from mnemiq.sql.scope import (AMBIGUOUS_SOURCE, INVISIBLE_SOURCE, MERGED, TWO_READINGS, UNBOUND_SOURCE, KnownColumns,
+                              _from_items,
+                              base_tables, column_tables, cte_references, from_entry, known_columns, scope_resolved)
 from mnemiq.sql.verdict import Refusal, RefusalCode
 
 logger = logging.getLogger(__name__)
@@ -39,7 +40,8 @@ _SUBJECT = "__mnemiq_filtered__"
 # every row, so the fence changes which rows the outer query sees first and never which rows.
 _FENCED = frozenset({"oracle"})
 
-# A row filter runs as its operator wrote it (M222). Its parse is what the validators read; the
+# A row filter runs as its operator wrote it, but for the qualifier written before each name to tie it to
+# its source (`_pinned_filter`). Its parse is what the validators read; the
 # text rides on the parse's root, marked under this key, through the rewrite, to the deciders, which print
 # it in the parse's place (`with_filters_held`, `as_written`). Printed from the parse, a filter
 # loses what sqlglot's tree has no slot for: `list_reverse_sort([id, NULL], 'NULLS FIRST')` reads
@@ -2699,6 +2701,22 @@ def _spelled_name(name: str | exp.Identifier, engine: str | None) -> exp.Identif
     return ident
 
 
+# The words Oracle reads as its own after a qualifier too, which a column of that name is read by only quoted (measured
+# on Oracle Free 23: `S.ROWNUM` and `S.SYSDATE` are ORA-03050, `S."ROWNUM"` the column).
+_ORACLE_OWN_WORDS = frozenset({"SYSDATE", "SYSTIMESTAMP", "CURRENT_DATE", "CURRENT_TIMESTAMP", "LOCALTIMESTAMP"})
+
+
+def _stored_on_oracle(name: str) -> exp.Identifier:
+    """A column of the snapshot, named for Oracle as stored: bare where Oracle reads the bare word as that column (an
+    upper-case name that is no word Oracle answers itself, `authz_guard.ORACLE_ANSWERED`, and reserves none), else
+    quoted."""
+    from mnemiq.sql.authz_guard import ORACLE_ANSWERED  # authz_guard imports this module
+
+    plain = (re.fullmatch(r"[A-Z][A-Z0-9_$#]*", name) is not None and name not in ORACLE_ANSWERED
+             and name not in _ORACLE_OWN_WORDS and not reserved(name, "oracle"))
+    return exp.to_identifier(name, quoted=not plain)
+
+
 def _known_as(table: exp.Table) -> exp.Identifier | str:
     """The identifier a table reference is known by in its query, its alias or else its own name,
     as written, quoting kept."""
@@ -2719,10 +2737,14 @@ def _spelled_table(table: str, engine: str | None) -> exp.Table:
 
 def _derived_table(
     table: str, alias: str | exp.Identifier, cols: set[str], masked_cols: set[str], filt: exp.Expression | None,
-    fence: bool = False, engine: str | None = None, rows_only: str = "",
+    fence: bool = False, engine: str | None = None, rows_only: str = "", pin: exp.Identifier | None = None,
 ) -> exp.Subquery:
     """(SELECT <cols, masked->NULL AS c> FROM table [WHERE filt [AND ROWNUM > 0]]) AS alias; on Oracle, with no column
     to project, a constant named `rows_only`, for a table read for its rows alone none of whose columns may be read.
+
+    With `pin` (`_pin`), the table is read as `table AS pin` and each column projected as `pin.c`, as `filt`'s own
+    names already are (`_pinned_filter`): no other source in reach goes by the pin, so a column the table does not
+    have is the engine's error, never one the engine reads from another source.
 
     `fence` only where there is a filter: a mask removes no row, and a merged mask still reads
     NULL, so only a filter has rows for the outer predicates to reach first (`_FENCED`)."""
@@ -2735,9 +2757,14 @@ def _derived_table(
     for c in sorted(cols):
         if c.lower() in folded_masked:
             projections.append(exp.alias_(exp.null(), c))
+        elif pin is not None and (engine or "").lower() == "oracle":
+            projections.append(exp.column(_stored_on_oracle(c), table=pin.copy()))
         else:
-            projections.append(exp.column(c))
-    inner = exp.select(*projections).from_(_spelled_table(table, engine))
+            projections.append(exp.column(c, table=pin.copy() if pin is not None else None))
+    source = _spelled_table(table, engine)
+    if pin is not None:
+        source.set("alias", exp.TableAlias(this=pin.copy()))
+    inner = exp.select(*projections).from_(source)
     if filt is not None:
         inner = inner.where(filt)
         if fence:
@@ -2748,6 +2775,210 @@ def _derived_table(
 # The name of the constant the policy's derived table projects for a table it may project no column of, where the
 # statement uses no name of it (`_rows_only`).
 ROWS_ONLY = "MNEMIQ_ROW"
+# The alias the policy's derived table reads its table by (`_pin`), and the pattern every such alias matches.
+PIN = "mnemiq_source"
+PIN_NAME = re.compile(r"mnemiq_source(_[1-9]\d*)?", re.IGNORECASE)
+
+
+def _pin(taken: set[str], engine: str | None) -> exp.Identifier:
+    """`PIN`, or `PIN_<n>` for the least n, as a name `taken` does not hold, folded: `taken` is every name the statement
+    and the policy's filters write and every column name of the schema, so no source and no column in reach of a
+    derived table's own names goes by it. Upper case on Oracle, as Oracle folds it, unquoted; the name is added to
+    `taken`."""
+    name, n = PIN, 0
+    while name.lower() in taken:
+        n += 1
+        name = f"{PIN}_{n}"
+    taken.add(name.lower())
+    return exp.to_identifier(name.upper() if (engine or "").lower() == "oracle" else name)
+
+
+def _pins_taken(ast: exp.Expression, policy: AccessPolicy, schema: dict[str, set[str]], dialect: str) -> set[str]:
+    """Every name, folded, that the statement writes, that a row filter of the policy writes, and that the schema
+    holds as a table or a column: what a pin must not be (`_pin`), so no source and no column in reach goes by it."""
+    taken = {identifier.name.lower() for identifier in ast.find_all(exp.Identifier)}
+    for text in policy.row_filters.values():
+        try:
+            taken |= {identifier.name.lower() for identifier in parse_one(text, read=dialect).find_all(exp.Identifier)}
+        except Exception:  # noqa: BLE001 -- a filter that does not parse is refused where it is read
+            continue
+    return taken | {part.lower() for table, names in schema.items() for part in [*table.split("."), *names]}
+
+
+def _pinned_filter(filt: exp.Expression, cols: set[str], dialect: str, policy_schema: dict[str, set[str]] | None,
+                   executes_as: str | None, pin: exp.Identifier, taken: set[str],
+                   name: str) -> exp.Expression | Refusal:
+    """`filt`, a validated row filter (`_validate_filter`), with every name it reads tied to the one source it was
+    validated against: each source of its own queries' FROM, a table, a WITH query's name or a derived table, is
+    given a pin of its own (`_pin`), as an alias where it has none and in place of the alias where it has one, each
+    name written with that source's name or alias is written with the pin, and each bare name is qualified by the pin
+    of its source, its own table's `pin` for a name of the filtered row. A key a USING join names is left as written,
+    as the engine reads it on both sides. The text the filter runs as (`_AS_WRITTEN`) is changed only there, where its
+    parse found each name, and read back to the pinned parse, or refused. No other source in reach goes by a pin, so a
+    column a source does not have is the engine's error, never one the engine reads from another source.
+
+    A filter with a name no pin can tie to one source (one a NATURAL join may merge, one of a source with no name) is
+    refused, for every statement that reads the table, and logged with the word for the operator."""
+    from mnemiq.sql.guard import _a_using_key, _natural
+
+    text = marked(filt, _AS_WRITTEN)
+    prefix = f"SELECT 1 FROM {_SUBJECT} WHERE "
+    wrapped = _parsed(text, dialect, wrapped=True)
+    schema = KnownColumns(policy_schema or {})
+    schema.complete = frozenset(schema)
+    schema[_SUBJECT] = set(cols)
+    engine = executes_as or dialect
+
+    def unpinned(word: str, why: str) -> Refusal:
+        logger.warning("the row filter for %r reads %s, %s, so no pin ties it to one source; every statement that "
+                       "reads the table is refused", name, word, why)
+        return Refusal(
+            code=RefusalCode.POLICY_TARGET_UNSUPPORTED,
+            message=(f"The access policy's row filter for {name!r} reads a name that cannot be tied to the one table "
+                     "it reads, so it cannot be applied as decided. This is a limit of this deployment, not of your "
+                     "grants."),
+            subject=name,
+        )
+
+    placed_at: dict[int, tuple] = {}
+    resolved = column_tables(wrapped, engine, schema, placed=placed_at)
+    if resolved is None:
+        return unpinned("its names", "which cannot be bound to the sources of its queries")
+    places = token_places(prefix + text, dialect)
+    where = wrapped.args["where"].this
+    edits: list[tuple[int, int, str]] = []  # (start, end exclusive, replacement)
+
+    def spelled(identifier: exp.Identifier) -> str:
+        return identifier.sql(dialect=dialect)
+
+    # The source each written qualifier names, read before any alias is changed.
+    written = {id(column): _written_source(column, dialect) for column in where.find_all(exp.Column)
+               if column.table and not isinstance(column.this, exp.Star)}
+    subject = wrapped.args["from_"].this
+    # Each source of the filter's queries' FROM, by its pin: a table or a WITH query read by name, a derived table.
+    pins: dict[int, exp.Identifier] = {}
+    for holder in where.find_all(exp.From, exp.Join):
+        source = holder.this
+        alias = source.args.get("alias")
+        named = alias.this if alias is not None and alias.this is not None else None
+        if isinstance(source, exp.Table) and isinstance(source.this, exp.Identifier):
+            anchor = named if named is not None else source.this
+        elif isinstance(source, exp.Subquery) and named is not None:
+            anchor = named
+        else:
+            continue  # no name to pin: a name read from it is refused below
+        place = placed(anchor, places)
+        if place is None:
+            return unpinned(anchor.sql(dialect=dialect), "whose place in its text cannot be found")
+        own = _pin(taken, engine)
+        pins[id(source)] = own
+        if named is not None:
+            edits.append((place[0], place[1] + 1, spelled(own)))
+            alias.set("this", own.copy())
+        else:
+            edits.append((place[1] + 1, place[1] + 1, " " + spelled(own)))
+            source.set("alias", exp.TableAlias(this=own.copy()))
+
+    def pin_of(source) -> exp.Identifier | None:
+        return pin if source is subject else pins.get(id(source))
+
+    def as_stored(column: exp.Column) -> bool:
+        """On Oracle, a name read through a pin is written quoted as stored where the bare word after a qualifier is
+        no column to Oracle (`_stored_on_oracle`); False where its place in the text is not found."""
+        identifier = column.this
+        if engine.lower() != "oracle" or not isinstance(identifier, exp.Identifier) or identifier.quoted:
+            return True
+        stored = _stored_on_oracle(resolve_identifier(identifier, "oracle"))
+        if not stored.quoted:
+            return True
+        place = placed(identifier, places)
+        if place is None:
+            return False
+        edits.append((place[0], place[1] + 1, spelled(stored)))
+        column.set("this", stored)
+        return True
+
+    for column in list(where.find_all(exp.Column)):
+        if isinstance(column.this, exp.Star):
+            continue
+        if column.table:
+            source = written.get(id(column))
+            own = pin_of(source) if source is not None else None
+            if own is None:
+                if source is not None:
+                    return unpinned(column.sql(dialect=dialect), "which names a source with no name to pin")
+                continue  # a column's field, or a name no source of the filter goes by: read as before
+            first = placed(column.args.get("catalog") or column.args.get("db") or column.args["table"], places)
+            last = placed(column.args["table"], places)
+            if first is None or last is None:
+                return unpinned(column.sql(dialect=dialect), "whose place in its text cannot be found")
+            edits.append((first[0], last[1] + 1, spelled(own)))  # a table's name with its schema too
+            column.set("catalog", None)
+            column.set("db", None)
+            column.set("table", own.copy())
+            if not as_stored(column):
+                return unpinned(column.sql(dialect=dialect), "whose place in its text cannot be found")
+            continue
+        owner = resolved.get(id(column))
+        if not isinstance(owner, str) or owner.startswith("\0"):
+            continue
+        query = column.find_ancestor(exp.Select)
+        if query is not None and _a_using_key(column, query, engine):
+            continue  # read on both sides of the USING join, from its own FROM
+        found = placed_at.get(id(column))
+        if found is not None and found[1] == MERGED:
+            return unpinned(column.sql(dialect=dialect), "which a NATURAL join may merge"
+                            if query is not None and _natural(query) else "which a join merges")
+        entry = _from_items(found[0]).get(found[1]) if found is not None and isinstance(found[1], str) else None
+        own = pin_of(from_entry(entry[0])) if entry is not None else None
+        place = placed(column.this, places)
+        if own is None or place is None:
+            return unpinned(column.sql(dialect=dialect), "which is read from a source with no name to pin"
+                            if place is not None else "whose place in its text cannot be found")
+        if isinstance(column.parent, exp.PropertyEQ) and column.arg_key == "this":
+            # A MAP literal's key: a dotted key is read as its last part alone, so in parentheses (`guard`'s advice).
+            edits.append((place[0], place[0], "(" + spelled(own) + "."))
+            edits.append((place[1] + 1, place[1] + 1, ")"))
+            column.set("table", own.copy())
+            column.replace(exp.Paren(this=column.copy()))
+            continue
+        edits.append((place[0], place[0], spelled(own) + "."))
+        column.set("table", own.copy())
+        if not as_stored(column):
+            return unpinned(column.sql(dialect=dialect), "whose place in its text cannot be found")
+    out = prefix + text
+    for start, stop, segment in sorted(edits, key=lambda edit: (edit[0], edit[1]), reverse=True):
+        out = out[:start] + segment + out[stop:]
+    pinned_text = out[len(prefix):]
+    try:
+        pinned = _parsed(pinned_text, dialect)
+    except Exception:  # noqa: BLE001 -- a text that does not read back is not sent
+        return unpinned("its text as pinned", "which does not read back")
+    if pinned != where:
+        return unpinned("its text as pinned", "which reads back otherwise")
+    mark(pinned, _AS_WRITTEN, pinned_text)
+    return pinned
+
+
+def _written_source(column: exp.Column, dialect: str) -> exp.Expression | None:
+    """The FROM item of the nearest query around `column` that goes by its qualifier, as the engine resolves names: by
+    its alias, or by its table's own name, with the schema written where the qualifier writes one."""
+    qualifier = resolve_identifier(column.args.get("table"), dialect)
+    schema = resolve_identifier(column.args.get("db"), dialect)
+    query = column.find_ancestor(exp.Select)
+    while query is not None:
+        items = [query.args["from_"].this] if query.args.get("from_") else []
+        items += [join.this for join in query.args.get("joins") or ()]
+        for item in items:
+            alias = item.args.get("alias")
+            if alias is not None and alias.this is not None:
+                if schema is None and resolve_identifier(alias.this, dialect) == qualifier:
+                    return item
+            elif isinstance(item, exp.Table) and resolve_identifier(item.this, dialect) == qualifier and (
+                    schema is None or resolve_identifier(item.args.get("db"), dialect) in (None, schema)):
+                return item
+        query = query.find_ancestor(exp.Select)
+    return None
 
 
 def _rows_only(ast: exp.Expression) -> str:
@@ -3019,6 +3250,7 @@ def apply_row_and_mask(
     engine = executes_as or dialect
     oracle = (engine or "").lower() == "oracle"
     schema = known_columns(visible, policy)
+    taken = _pins_taken(ast, policy, schema, dialect)
     own: set[int] = set()
     owners = column_tables(ast, engine, schema, bound_here=own)
     bound = oracle_bound(ast, schema) if oracle else {}
@@ -3031,7 +3263,7 @@ def apply_row_and_mask(
         name = reference_name(column.this, engine).lower()
         binding = bound.get(id(column))
         for tbl, cols in masked_by_table.items():
-            if name in cols and (owner is None or owner in (AMBIGUOUS_SOURCE, UNBOUND_SOURCE, INVISIBLE_SOURCE)
+            if name in cols and (owner is None or owner in (AMBIGUOUS_SOURCE, UNBOUND_SOURCE, INVISIBLE_SOURCE, TWO_READINGS)
                                  or owner.lower() == tbl or id(column) not in own):
                 referenced_masked.add(tbl)  # a qualifier two sources go by: either may be read
             elif binding is not None and binding.kind == "column" and binding.table.lower() == tbl \
@@ -3075,6 +3307,12 @@ def apply_row_and_mask(
                                                       visible[name], executes_as, outer=_names_in(ast), live=live)
             if read_as_column is not None:
                 return read_as_column, []
+        # The table is read by a pin of its own, and each name the filter reads by its source (`_pinned_filter`).
+        pin = _pin(taken, engine)
+        if filt is not None:
+            filt = _pinned_filter(filt, visible[name], dialect, policy.policy_schema, executes_as, pin, taken, name)
+            if isinstance(filt, Refusal):
+                return filt, []
         derived = _derived_table(
             name, _known_as(table_node), visible[name] if projected is None else projected(name),
             # `.lower()`: this dict is keyed folded and `name` is the QUERY's spelling.
@@ -3087,6 +3325,7 @@ def apply_row_and_mask(
             fence=(executes_as or dialect).lower() in _FENCED,
             engine=(executes_as or dialect),
             rows_only=rows_only,
+            pin=pin,
         )
         if (executes_as or dialect).lower() == "oracle":
             _as_written_on_oracle(derived, table_node)
@@ -3106,7 +3345,7 @@ def _as_written_on_oracle(derived: exp.Subquery, table_node: exp.Table) -> None:
     Oracle reads it as the name the grant lists: unquoted where Oracle's fold of the name is measured to be itself
     (`resolve_exactly`), else quoted."""
     table = table_node.copy()
-    table.set("alias", None)
+    table.set("alias", derived.this.args["from_"].this.args.get("alias"))  # the pin, where it reads by one
     derived.this.args["from_"].set("this", table)
     for projection in derived.this.expressions:
         identifier = projection.args.get("alias") if isinstance(projection, exp.Alias) else projection.this
@@ -3199,12 +3438,12 @@ def _unkeyable(asked: exp.Expression, ast: exp.Expression, name: str, visible: d
 
 
 def _keyed_to_the_filtered_rows(where: exp.Expression, target: exp.Table, name: str, columns: set[str],
-                                policy: AccessPolicy, predicate: exp.Expression,
-                                engine: str) -> tuple[exp.Expression, tuple[exp.CTE, exp.CTE]]:
+                                policy: AccessPolicy, predicate: exp.Expression, engine: str,
+                                pin: exp.Identifier) -> tuple[exp.Expression, tuple[exp.CTE, exp.CTE]]:
     """A filtered UPDATE's or DELETE's WHERE, keyed to the rows its filter admits, and the two WITH queries it reads,
     which lead the write:
 
-        WITH mnemiq_fence AS MATERIALIZED (SELECT <row identity>, <columns> FROM <table> WHERE <filter>),
+        WITH mnemiq_fence AS MATERIALIZED (SELECT <row identity>, <columns> FROM <table> AS <pin> WHERE <filter>),
              mnemiq_keys AS MATERIALIZED (SELECT <row identity> FROM mnemiq_fence AS <target> WHERE <where>)
         UPDATE <target> ... WHERE (SELECT COUNT(*) FROM mnemiq_keys) >= 0
                               AND <row identity> IN (SELECT <row identity> FROM mnemiq_keys)
@@ -3214,13 +3453,15 @@ def _keyed_to_the_filtered_rows(where: exp.Expression, target: exp.Table, name: 
     schema or catalog is refused, `_unkeyable`, and each binding is checked, `_bound_past_the_copy`). The keys it
     picks are counted in full before the write reads any row of the table, and the write then changes the rows whose
     identity they hold. SET and RETURNING stay on the write, which reaches only those rows. The copy projects the
-    table's granted columns as the read path's derived table does (`_derived_table`), and
-    `as_sent.outside_the_rewrite` accepts its read of the table as the policy's."""
+    table's granted columns as the read path's derived table does (`_derived_table`), reading its table by `pin` with
+    `predicate` pinned to its sources (`_pinned_filter`), and `as_sent.outside_the_rewrite` accepts its read of the
+    table as the policy's."""
     keys = _ROW_KEYS[engine]
     known_as = _spelled_name(_known_as(target), engine)
     masked = {c for t, c in policy.masked if t.lower() == name.lower()}
-    body = _derived_table(name, _FILTERED_ROWS, columns, masked, predicate, engine=engine).this
-    body.set("expressions", [exp.alias_(exp.column(system), kept) for system, kept in keys] + body.expressions)
+    body = _derived_table(name, _FILTERED_ROWS, columns, masked, predicate, engine=engine, pin=pin).this
+    body.set("expressions", [exp.alias_(exp.column(system, table=pin.copy()), kept) for system, kept in keys]
+             + body.expressions)
     copy = exp.CTE(this=body, alias=exp.TableAlias(this=exp.to_identifier(_FILTERED_ROWS)), materialized=True)
     picked = exp.select(*[exp.column(kept, table=known_as.copy()) for _, kept in keys]).from_(
         exp.Table(this=exp.to_identifier(_FILTERED_ROWS), alias=exp.TableAlias(this=known_as.copy()))).where(where)
@@ -3253,7 +3494,7 @@ def _bound_past_the_copy(ctes: tuple[exp.CTE, exp.CTE], name: str, visible: dict
         if id(column) in named or _in_a_source_body(column, picked):
             continue
         table = bound.get(id(column))
-        if (table is None or table in (AMBIGUOUS_SOURCE, UNBOUND_SOURCE, INVISIBLE_SOURCE)
+        if (table is None or table in (AMBIGUOUS_SOURCE, UNBOUND_SOURCE, INVISIBLE_SOURCE, TWO_READINGS)
                 or table.lower() == name.lower() or table.lower() not in readable):
             return True
     return False
@@ -3406,8 +3647,15 @@ def apply_row_filters_to_write(
     unkeyed = _unkeyable(asked, ast, name, visible, policy, live, engine)
     if unkeyed is not None:
         return unkeyed, []
+    # The copy reads its table by a pin of its own, and each name the filter reads by its source, as a read does.
+    taken = _pins_taken(ast, policy, known_columns(visible, policy), dialect)
+    pin = _pin(taken, engine)
+    pinned = _pinned_filter(predicate, visible.get(name, set()), dialect, policy.policy_schema, executes_as, pin,
+                            taken, name)
+    if isinstance(pinned, Refusal):
+        return pinned, []
     keyed, ctes = _keyed_to_the_filtered_rows(ast.args.get("where").this, target, name, visible.get(name, set()),
-                                              policy, predicate, engine)
+                                              policy, pinned, engine, pin)
     ast.set("where", exp.Where(this=keyed))
     ast.set(_with_arg(type(ast)), exp.With(expressions=list(ctes)))
     if _bound_past_the_copy(ctes, name, visible, policy, engine):

@@ -21,6 +21,7 @@ from sqlglot import exp
 
 from mnemiq.sql.decide import decide
 from mnemiq.sql.policy import AccessPolicy
+from mnemiq.sql.rls import PIN_NAME
 from mnemiq.sql.verdict import Approved, Refusal, RefusalCode
 from tests.test_function_inventory_by_name import _ByName
 
@@ -176,7 +177,8 @@ def test_the_policys_derived_table_reads_the_table_and_is_named_as_the_statement
     quotes included."""
     visible = {"Claim": {"X"}}
     sent = _sent(_decide(sql, visible, AccessPolicy(row_filters={"Claim": "1 = 1"}, policy_schema=visible)))
-    assert [table.sql(dialect="oracle") for table in sent.find_all(exp.Table)] == ['"Claim"'], sent.sql("oracle")
+    assert [table.sql(dialect="oracle") for table in sent.find_all(exp.Table)] == ['"Claim" MNEMIQ_SOURCE'], (
+        sent.sql("oracle"))  # by the policy's pin
 
 
 def test_a_rewrite_that_reads_a_table_by_another_name_than_the_statement_is_refused(monkeypatch):
@@ -482,7 +484,8 @@ def _what_is_sent_reads(sent: exp.Expression, target_sql: str, asked: frozenset[
         wrong.append(f"reads {sorted(unread)}")
     if "C7" in names and not _wrapped_with_null(sent, "T", "C7"):
         wrong.append("reads the masked C7 as stored")
-    qualifiers = {column.table for column in sent.find_all(exp.Column) if column.table}
+    qualifiers = {column.table for column in sent.find_all(exp.Column)
+                  if column.table and not PIN_NAME.fullmatch(column.table)}  # the policy's pins are its own
     if not qualifiers <= {"T", "U"}:
         wrong.append(f"qualified by {sorted(qualifiers - {'T', 'U'})}")
     from mnemiq.sql.reserved_words import reserved
@@ -1154,8 +1157,12 @@ def test_a_rewrite_that_changes_what_a_name_of_the_statement_binds_to_is_refused
         return rewritten, narrowed
 
     monkeypatch.setattr(decide_module, "apply_row_and_mask", capturing)
-    _refused(_decide("SELECT ID FROM ORDERS WHERE EXISTS (SELECT 1 FROM ITEMS WHERE MNEMIQ_ROW = 7)", ROWED,
-                     ROWED_FILTERED), RefusalCode.POLICY_TARGET_UNSUPPORTED)
+    _refused(_decide("SELECT ORDERS.ID FROM ORDERS CROSS JOIN ITEMS WHERE MNEMIQ_ROW = 7", ROWED, ROWED_FILTERED),
+             RefusalCode.POLICY_TARGET_UNSUPPORTED)
+    # Inside a subquery the name is sent qualified by the source it is read from, which no rewrite's output takes.
+    sent = _decide("SELECT ID FROM ORDERS WHERE EXISTS (SELECT 1 FROM ITEMS WHERE MNEMIQ_ROW = 7)", ROWED,
+                   ROWED_FILTERED)
+    assert isinstance(sent, Approved) and "ORDERS.MNEMIQ_ROW = 7" in sent.target_sql, sent
 
 
 # --- a call the rendering sends under another name ---------------------------------------------------------------------
@@ -1823,16 +1830,24 @@ def _write(sql, policy=None):
 ], ids=["update-by-name", "update-by-alias", "delete-by-alias", "a-subquery-by-name"])
 def test_a_column_qualified_with_the_written_table_is_refused_on_oracle_and_written_unqualified_is_not(
         sql, spelled, unqualified):
-    """On Oracle a column qualified with the table an UPDATE or a DELETE writes is refused, saying so and how to write
-    it; the same write naming the column unqualified is approved, the name read as the written table's column."""
+    """On Oracle a column qualified with the table an UPDATE or a DELETE writes is refused in the write's own SET or
+    WHERE, saying so and how to write it; the same write naming the column unqualified is approved, the name read as
+    the written table's column. Inside a subquery the qualifier names the written table, and is approved as written."""
+    if "REF" in unqualified:
+        approved = _write(sql)
+        assert not isinstance(approved, Refusal) and spelled in approved.target_sql, approved
+        # Written bare, it is sent qualified by the written table's name, and held to its policy.
+        approved = _write(unqualified)
+        assert not isinstance(approved, Refusal) and spelled in approved.target_sql, approved
+        denied = _write(unqualified, AccessPolicy(denied={("SINK", "REF")}, policy_schema=WRITTEN))
+        assert isinstance(denied, Refusal) and denied.code is RefusalCode.UNAUTHORIZED_COLUMN, denied
+        return
     refused = _write(sql)
     assert isinstance(refused, Refusal) and refused.code is RefusalCode.UNKNOWN_COLUMN, refused
     assert refused.subject == spelled and "the table this statement writes" in refused.message, refused
-    assert "derived table" not in refused.message and "Name it without one" in refused.message, refused
+    assert "derived table" not in refused.message and "without a qualifier" in refused.message, refused
+    assert "limit of this deployment" in refused.message, refused  # mnemiq's limit, not Oracle's
     assert not isinstance(_write(unqualified), Refusal), unqualified
-    if "REF" in unqualified:  # read as the written table's column, and held to its policy
-        denied = _write(unqualified, AccessPolicy(denied={("SINK", "REF")}, policy_schema=WRITTEN))
-        assert isinstance(denied, Refusal) and denied.code is RefusalCode.UNAUTHORIZED_COLUMN, denied
 
 
 def test_the_same_qualifier_of_a_table_a_write_does_not_write_keeps_its_own_refusal():

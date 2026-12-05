@@ -23,7 +23,7 @@ from mnemiq.sql.identifiers import engine_name, resolve_identifier
 from mnemiq.sql.marks import parse_one
 from mnemiq.sql.qualify import names_one_object, object_key
 from mnemiq.sql.reading import rendered_for
-from mnemiq.sql.rls import _FILTERED_KEYS, _FILTERED_ROWS, _PLACEHOLDER, _ROW_KEYS
+from mnemiq.sql.rls import _FILTERED_KEYS, _FILTERED_ROWS, _PLACEHOLDER, _ROW_KEYS, PIN_NAME
 from mnemiq.sql.scope import base_tables, column_tables, write_clause_tables
 from mnemiq.sql.verdict import Refusal, RefusalCode
 
@@ -198,7 +198,9 @@ def _the_rewrites(table: exp.Table, governed: str, policy, engine: str | None = 
     Oracle the derived table reads the table exactly as the statement wrote it (`rls._as_written_on_oracle`), so the
     table may carry the statement's own AS OF or SAMPLE clause, of literals alone as every table clause is (`guard`'s
     `a_table_clause_not_literal`); and a table read for its rows alone projects the constant `1 AS MNEMIQ_ROW` (or
-    `MNEMIQ_ROW_<n>`, `rls._rows_only`) as its one column. No other clause, alias or projection."""
+    `MNEMIQ_ROW_<n>`, `rls._rows_only`) as its one column. Each reads its table by its pin (`rls._pin`, an unquoted
+    `mnemiq_source` or `mnemiq_source_<n>`) and projects each column, the keyed copy's row identity too, qualified by
+    it; or unaliased, each projected bare. No other clause, alias or projection."""
     source = table.parent
     select = source.parent if isinstance(source, exp.From) else None
     keyed = _the_filtered_copy(select, engine)
@@ -206,7 +208,13 @@ def _the_rewrites(table: exp.Table, governed: str, policy, engine: str | None = 
         return False
     oracle = (engine or "").lower() == "oracle"
     kept = ("this", "db", "catalog", *(_ORACLE_TABLE_CLAUSES if oracle else ()))
-    if any(_held(value) for key, value in table.args.items() if key not in kept):
+    alias = table.args.get("alias")
+    pin = None
+    if alias is not None:
+        pin = alias.this if not alias.columns else None
+        if not (isinstance(pin, exp.Identifier) and not pin.quoted and PIN_NAME.fullmatch(pin.name)):
+            return False
+    if any(_held(value) for key, value in table.args.items() if key not in kept and key != "alias"):
         return False
     if oracle and not all(_literals_only(table.args.get(key)) for key in _ORACLE_TABLE_CLAUSES):
         return False
@@ -218,14 +226,14 @@ def _the_rewrites(table: exp.Table, governed: str, policy, engine: str | None = 
         if position < len(identity):
             system, copied = identity[position]
             if not (isinstance(projection, exp.Alias) and projection.alias == copied
-                    and isinstance(projection.this, exp.Column) and not projection.this.table
-                    and projection.this.name == system):
+                    and isinstance(projection.this, exp.Column) and projection.this.name == system
+                    and _read_by(projection.this, pin)):
                 return False
             continue
         if rows_only or (isinstance(projection, exp.Alias) and isinstance(projection.this, exp.Null)):
             continue
         if not (isinstance(projection, exp.Column) and isinstance(projection.this, exp.Identifier)
-                and not projection.table) or policy.masks(governed, projection.name):
+                and _read_by(projection, pin)) or policy.masks(governed, projection.name):
             return False
     where = select.args.get("where")
     conjuncts = _conjuncts(where.this) if isinstance(where, exp.Where) else []
@@ -233,6 +241,14 @@ def _the_rewrites(table: exp.Table, governed: str, policy, engine: str | None = 
     if any(c not in held and not _a_fence(c) for c in conjuncts):
         return False
     return bool(held) or policy.row_filter_for(governed) is None
+
+
+def _read_by(column: exp.Column, pin: exp.Identifier | None) -> bool:
+    """Whether `column` is qualified by `pin` alone, or, with no pin, is bare."""
+    if pin is None:
+        return not column.args.get("table")
+    return (column.text("table").lower() == pin.name.lower() and not column.args.get("db")
+            and not column.args.get("catalog"))
 
 
 # The clauses of a table reference the Oracle policy's derived table keeps as the statement wrote them: AS OF and SAMPLE.

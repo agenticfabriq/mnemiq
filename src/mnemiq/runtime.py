@@ -36,7 +36,7 @@ from mnemiq.semantic.definition_codes import stale_codes
 from mnemiq.semantic.values import NoValueIndex, ValueIndex, shown
 from mnemiq.sql.views import inventory_for
 from mnemiq.sql.policy import AccessPolicy, build_access_policy
-from mnemiq.sql.schema import visible_schema
+from mnemiq.sql.schema import column_types, visible_schema
 from mnemiq.sql.verdict import ApprovedWrite
 from mnemiq.store.bootstrap import init_store, store_cursor
 from mnemiq.store.control import resolve_version
@@ -682,7 +682,8 @@ class Runtime:
                                # deployment refuses in our vocabulary instead of letting the
                                # read-only attachment raise and calling that a refusal.
                                writes_enabled=bool(
-                                   self.settings and self.settings.write_enabled))
+                                   self.settings and self.settings.write_enabled),
+                               types=column_types(snapshot) if snapshot else None)
         if not isinstance(verdict, ApprovedWrite):
             return WriteResult(approved=False, refusal=verdict.message, target=verdict.subject)
         try:

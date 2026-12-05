@@ -12,6 +12,7 @@ from mnemiq.execute.runner import ExecutionError, run
 from mnemiq.semantic.cards import build_cards
 from mnemiq.sql.decide import decide
 from mnemiq.sql.fanout_check import key_facts
+from mnemiq.sql.schema import column_types
 from mnemiq.sql.verdict import Approved
 
 _MAX_QUESTION = 300
@@ -112,6 +113,7 @@ def enrich_examples(
     # drop a valid current-row example, never keep an inflated one, and a dropped example costs
     # nothing an ask-time refusal would. `guard_on` is for questions, where a refusal does cost.
     keys = key_facts(snapshot) if guard_fanout is not False else None
+    types = column_types(snapshot)
 
     kept: list[Example] = []
     for table in cards:
@@ -125,7 +127,7 @@ def enrich_examples(
             if n >= per_table:
                 break
             verdict = decide(p.sql, visible, adapter=adapter, dialect=dialect, target=dialect,
-                             keys=keys)
+                             keys=keys, types=types)
             if not isinstance(verdict, Approved):
                 continue
             try:

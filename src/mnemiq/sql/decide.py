@@ -35,7 +35,7 @@ from mnemiq.sql.cls import check_cls
 from mnemiq.sql.day_bounds import close_day_bounds
 from mnemiq.sql.fanout_check import KeyFacts, check_fanout
 from mnemiq.sql.guard import (MAX_ROWS, NULL_ORDER_WRITTEN, ROW_CAP, WROTE_LIMIT, check_shape,
-                              live_columns_for_bare_words, niladic_names)
+                              live_columns_for_bare_words, niladic_names, qualify_bound)
 from mnemiq.sql.lambdas import check_lambdas, check_rendered, check_words
 from mnemiq.sql.lint import lint
 from mnemiq.sql.marks import carry, marked, parse_one
@@ -492,6 +492,13 @@ def decide(
                           functions=functions, called=called,
                           scope_resolved=scope_resolved(shaped, target))
     columns = sorted({c.name for c in shaped.find_all(exp.Column)})
+
+    # Each bare name read from one source is sent qualified by it, so the engine reads it from that source or
+    # from none (`qualify_bound`): the statement as asked, the policy's rewrite and the decision of the
+    # statement as rendered all read it so.
+    unpinned = qualify_bound(shaped, target, known_columns(visible, policy), types)
+    if unpinned is not None:
+        return unpinned
 
     narrowed: list = []
     # M51: the statement as asked, kept before any policy rewrite -- what a caller is shown.

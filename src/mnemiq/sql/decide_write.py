@@ -24,7 +24,8 @@ from mnemiq.sql.functions import (
 )
 from mnemiq.sql.cls import check_cls
 from mnemiq.sql.guard import (a_table_clause_not_literal, bound_by_position, lacked_by_the_engine,
-                               live_columns_for_bare_words, misgrouped_set_chain, niladic_names, unnamed_read)
+                               live_columns_for_bare_words, misgrouped_set_chain, niladic_names, qualify_bound,
+                               unnamed_read)
 from mnemiq.sql.lambdas import check_lambdas, check_rendered, check_words
 from mnemiq.sql.marks import RefusedText, parse, refusal_for
 from mnemiq.sql.policy import AccessPolicy
@@ -505,6 +506,7 @@ def decide_write(
     views: dict[str, ViewDefinition] | None = None,
     writes_enabled: bool = False,
     registry: dict[str, str] | None = None,
+    types: dict[str, dict[str, str]] | None = None,
 ) -> ApprovedWrite | Refusal:
     """The deterministic write decider: deployment switch -> shape -> table/column authz ->
     target-writable -> proof.
@@ -531,6 +533,10 @@ def decide_write(
     takes it. The grant check reads it to split a held key into its parts (M226): a federated
     write decided as a single source refuses every catalog-qualified table. The approved write is
     expanded with it, row filters' text included, so it runs in the registered schema (M229).
+
+    `types` is each column's declared type by table (`schema.column_types`), as `decide` takes it: read to tell which
+    columns of a name may hold fields where a name of the write's queries is qualified (`guard.qualify_bound`); None
+    reads every such column as one that may.
     """
     target = target or dialect
     if not writes_enabled:
@@ -588,6 +594,11 @@ def decide_write(
     unplaceable = unplaceable_policy(shaped, policy, target)
     if unplaceable is not None:
         return unplaceable
+    # Each bare name of a query in the write read from one source is sent qualified by it, as on the read path
+    # (`qualify_bound`).
+    unpinned = qualify_bound(shaped, target, known_columns(visible, policy), types)
+    if unpinned is not None:
+        return unpinned
     asked = shaped.copy()  # M51: the write as asked, before the row-filter rewrite
     governed, narrowed = apply_row_filters_to_write(
         shaped, policy, visible, _target_node(shaped), dialect, executes_as=target, live=live)

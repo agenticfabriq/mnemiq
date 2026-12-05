@@ -29,6 +29,7 @@ from mnemiq.sql.scope import (
     AMBIGUOUS_SOURCE,
     GENERATED_NAME,
     INVISIBLE_SOURCE,
+    TWO_READINGS,
     UNBOUND_SOURCE,
     KnownColumns,
     OracleBinding,
@@ -802,7 +803,7 @@ def _check_access(ast: exp.Expression, visible: dict[str, set[str]], dialect: st
             # name (`WITH w(n) AS (SELECT 1) ... SELECT n FROM w`): the nodes it stands for are
             # checked in that scope, and the name says nothing about a base table here.
             continue
-        if isinstance(column.this, exp.Star) and table not in (UNBOUND_SOURCE, AMBIGUOUS_SOURCE, INVISIBLE_SOURCE):
+        if isinstance(column.this, exp.Star) and table not in (UNBOUND_SOURCE, AMBIGUOUS_SOURCE, INVISIBLE_SOURCE, TWO_READINGS):
             if table is not None or id(column) in named or not qualifier:
                 continue  # a star over a source of its FROM: the shape check and the exposure read it
             spelled = column.sql(dialect=dialect)
@@ -975,6 +976,16 @@ def _unbound_source_refusal(column: exp.Column, table: str | None, dialect: str 
             message=(f"{spelled!r} is read through a name more than one source of the query goes by, "
                      "one alias written twice as the engine reads names, so which source it reads "
                      "cannot be told. Give each source an alias of its own."),
+            subject=spelled,
+        )
+    if table == TWO_READINGS:
+        spelled = column.sql(dialect=dialect)
+        return Refusal(
+            code=RefusalCode.UNKNOWN_COLUMN,
+            message=(f"{spelled!r} may be read two ways here: as an output alias or a subquery's row of a query around "
+                     "it, or inside a call this engine does not know, and as a column of another table in reach, "
+                     "which may come to have it. Which one the engine reads cannot be told. Qualify it with the alias "
+                     "of its table, or write out the expression the alias stands for."),
             subject=spelled,
         )
     if table == INVISIBLE_SOURCE:
@@ -1511,8 +1522,9 @@ def _unseen_name(spelled: str) -> Refusal:
 
 def _unbound_qualifier(received: exp.Expression) -> Refusal | None:
     """The refusal of the first name whose qualifier names no source the name can see (`unbound_qualifiers`); where the
-    qualifier is the table an UPDATE or a DELETE writes, by its name or its alias, refused as that (the binding read
-    here does not place a write's own table, so such a name is never read as its column)."""
+    qualifier is the table an UPDATE or a DELETE writes, by its name or its alias, refused as that: in the write's own
+    SET, WHERE or RETURNING the binding read here does not place a write's own table, so such a name is never read as
+    its column there; in a query inside them it is read through the name that table goes by (`unbound_qualifiers`)."""
     unbound = unbound_qualifiers(received, "oracle")
     written = _written_table_names(received)
     for column in received.find_all(exp.Column):
@@ -1538,10 +1550,10 @@ def _written_table_names(received: exp.Expression) -> frozenset[str]:
 def _written_table_qualifier_refusal(spelled: str, qualifier: str) -> Refusal:
     return Refusal(
         code=RefusalCode.UNKNOWN_COLUMN,
-        message=(f"{spelled!r} qualifies a column with {qualifier!r}, the table this statement writes, and on Oracle a "
-                 "column of the written table is not accepted with a qualifier. Name it without one. Inside a subquery "
-                 "an unqualified name is read from the subquery's own tables first, so it reads the written table "
-                 "only where none of them has a column of that name."),
+        message=(f"{spelled!r} qualifies a column with {qualifier!r}, the table this statement writes, in the "
+                 "statement's own SET, WHERE or RETURNING, which this deployment does not accept there. Name the "
+                 "column there without a qualifier; in a subquery, name it by the written table's alias, or by its "
+                 "name where it has none. This is a limit of this deployment, not of your grants."),
         subject=spelled,
     )
 

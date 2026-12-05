@@ -1046,6 +1046,12 @@ AMBIGUOUS_SOURCE = "\0ambiguous-source"
 UNBOUND_SOURCE = "\0unbound-source"
 
 
+# The owner `column_tables` reports for a bare name the engine may read two ways, which no qualifier settles: as an
+# output alias or a derived source's row of an enclosing query while another reading is in reach, or inside a call
+# sqlglot does not model, which may aggregate (`_read_at`, `_read_in_its_own_select`): no table, a refusal.
+TWO_READINGS = "\0two-readings"
+
+
 # The owner `column_tables` reports for a name read where a source of its FROM that holds the bare
 # name, or goes by its qualifier, cannot be seen (`_sight`): no table, a refusal. Every engine
 # measured binds such a name past that source, to an enclosing query, so which column it reads
@@ -1062,6 +1068,9 @@ GENERATED_NAME = "\0generated-name"
 # A projection with no alias, named by the engine itself (`?column?`, a literal's text): the
 # name no reference spells, holding the position among a derived output's names.
 _ENGINE_NAMED = "\0engine-named"
+# Where `column_tables` places a bare name the joins of its scope merge into one column (`_merged_key`): read
+# from no one FROM item, so no qualifier names what the engine reads.
+MERGED = "\0merged"
 # The source of a FROM entry whose name as written another entry of its scope shares (`_exposed_by`).
 _ALIKE = object()
 
@@ -1686,20 +1695,196 @@ def _bound_outward(scope, qualifier: str, column: exp.Column, columns, dialect: 
     return None
 
 
-def _bound_outward_listed(scope, column: exp.Column, columns, dialect: str | None):
+# Where a name no FROM nearer than a SELECT has is read as that SELECT's output alias before a column of a query further
+# out, measured on DuckDB 1.5, SQLite, PostgreSQL 16 and Oracle Free 23 and held to each engine by
+# `tests/test_each_engine_reads_a_name_where_the_guard_reads_it.py` (a column of the SELECT's own FROM is read before
+# either, but for a bare ORDER BY item and a bare HAVING name on DuckDB): by the clause of the SELECT the name sits in
+# (`authz_guard._clause_of`), whether it is the clause's whole item, and, on DuckDB, whether an aggregate of the SELECT
+# holds it, where DuckDB reads none. DuckDB's SELECT list reads an alias of any item, a later one or the item's own
+# being its error. An engine not measured reads it for a bare ORDER BY item alone, as every engine measured does.
+def _alias_first(engine: str, clause: str, bare: bool, aggregated: bool) -> bool:
+    if engine == "duckdb":
+        return not aggregated and (clause in ("select", "where", "order", "qualify", "window", "distinct", "having")
+                                   or (clause == "group" and bare))
+    if engine == "sqlite":
+        return clause in ("where", "group", "having", "order", "join")
+    if engine in ("postgres", "postgresql"):
+        return bare and clause in ("group", "order", "distinct")
+    if engine == "oracle":
+        return clause in ("having", "order", "qualify") or (clause == "group" and bare)
+    return clause == "order" and bare
+
+
+# The clauses of a SELECT from inside a query of which a name may be read as that SELECT's output alias, measured as
+# above (on DuckDB a query in a HAVING reads it as its error; PostgreSQL and Oracle read none). A derived table or a
+# LATERAL in its FROM reads none on any engine measured, and on DuckDB a query in an aggregate of the SELECT none.
+_ALIAS_REACH = {"duckdb": frozenset({"select", "where", "order", "qualify", "window", "distinct", "having"}),
+                "sqlite": frozenset({"where", "group", "having", "order", "join"})}
+
+
+def _calls_between(node: exp.Expression, top: exp.Expression) -> tuple[bool, bool]:
+    """Between `node` and `top` (neither counted): whether an aggregate that is no window function's holds `node`, and
+    whether a call that may be one, which sqlglot does not model, does (`authz_guard._windowed`)."""
+    from mnemiq.sql.authz_guard import _windowed  # authz_guard imports this module
+
+    aggregate = unknown = False
+    probe = node.parent
+    while probe is not None and probe is not top:
+        if isinstance(probe, exp.Anonymous):
+            unknown = True
+        elif isinstance(probe, exp.AggFunc) and not _windowed(probe):
+            aggregate = True
+        probe = probe.parent
+    return aggregate, unknown
+
+
+def _in_an_inner_aggregate(column: exp.Column, node: exp.Expression) -> bool:
+    """Whether a call that aggregates, a window, a FILTER or a call sqlglot does not model holds `column` inside the
+    query `node`: whether the engine reads it at that query's level or at the level of the query it sits in depends on
+    which names that call reads (measured on DuckDB: `(SELECT max(k) FROM other)` reads the enclosing table's `k`, and
+    `(SELECT max(k || other.w) FROM other)` the SELECT's alias), which is not modelled here."""
+    probe = column.parent
+    while probe is not None and probe is not node.parent:
+        if isinstance(probe, (exp.AggFunc, exp.Window, exp.WindowSpec, exp.Filter, exp.Anonymous)):
+            return True
+        probe = probe.parent
+    return False
+
+
+def _alias_read(node: exp.Expression, select: exp.Expression, column: exp.Column, dialect: str | None) -> bool | None:
+    """Whether the engine reads the bare `column`, sitting at `node` of `select` (the column itself in its own SELECT,
+    or the query it sits in, inside `select`), as an output alias of `select` (`_alias_first`, `_ALIAS_REACH`): True,
+    False, or None where this cannot tell (a call sqlglot does not model holds it, which may aggregate; on DuckDB and
+    SQLite, an aggregate of a query inside `select`)."""
+    from mnemiq.sql.authz_guard import _clause_of  # authz_guard imports this module
+
+    if not isinstance(select, exp.Select):
+        return False
+    name = resolve_identifier(column.this, dialect)
+    if not any(isinstance(projection, exp.Alias) and resolve_identifier(projection.args.get("alias"), dialect) == name
+               for projection in select.selects):
+        return False
+    engine = (dialect or "").lower()
+    probe = node
+    while probe is not None and probe is not select:
+        if isinstance(probe.parent, exp.From) or (isinstance(probe.parent, exp.Join) and probe.arg_key == "this"):
+            return False  # a source of its FROM: it reads none of the SELECT's aliases
+        probe = probe.parent
+    if probe is None:
+        return False
+    clause, bare = _clause_of(node, dialect)
+    aggregate, unknown = _calls_between(node, select)
+    duck = engine == "duckdb"
+    if node is column:
+        if not _alias_first(engine, clause, bare, duck and aggregate):
+            return False
+        return None if duck and unknown else True
+    if clause not in _ALIAS_REACH.get(engine, ()) or (duck and aggregate):
+        return False
+    return None if unknown or _in_an_inner_aggregate(column, node) else True
+
+
+def _a_derived_row(scope, column: exp.Column, dialect: str | None, seen=None, came_from=None) -> bool:
+    """Whether, on DuckDB, the bare `column` is read as the whole row of a derived source of `scope`'s FROM called by
+    its name, which DuckDB reads before a column of a query further out (measured: `(SELECT k FROM (SELECT 7 AS a) k)`
+    reads `{'a': 7}`, and so does a query inside it; SQLite, PostgreSQL and Oracle read the enclosing column). A base
+    table's row is refused where it is read (`check_shape`). `seen`, where given, holds the keys the name's place sees."""
+    if (dialect or "").lower() != "duckdb":
+        return False
+    name = resolve_identifier(column.this, dialect)
+    for key, (node, source) in _from_items(scope).items():
+        entry = from_entry(node)
+        if (entry_name(entry, dialect) == name and source is not came_from and base_key(scope, entry, dialect) is None
+                and (seen is None or key in seen)):
+            return True
+    return False
+
+
+def names_given(scope, dialect: str | None, but=None) -> bool:
+    """Whether every source of `scope`'s FROM (but `but`) has names the statement itself gives: a derived source or a
+    WITH query with no star over a table and no value unnested, never a table or a view, whose columns may come to
+    include a name the snapshot does not list (`names_from_a_value`, `_names_from_the_schema`)."""
+    for node, source in _from_items(scope).values():
+        if source is but:
+            continue
+        if (base_key(scope, from_entry(node), dialect) is not None or _names_from_the_schema(source, dialect)
+                or names_from_a_value(source)):
+            return False
+    return True
+
+
+def _read_in_its_own_select(scope, column: exp.Column, columns, dialect: str | None):
+    """Where the engine reads a bare name no source of its scope has from the scope's own SELECT: `_NAMED` as an
+    output alias of it (`_alias_read`), or as the whole row of a derived source of its FROM (`_a_derived_row`); where
+    it cannot be told whether the alias is read and a query around it has the name too, `TWO_READINGS`; else None."""
+    read = _alias_read(column, scope.expression, column, dialect)
+    if read is None:
+        return _NAMED if _bound_outward_listed(scope, column, columns, dialect) is None else ("table", TWO_READINGS)
+    if read or _a_derived_row(scope, column, dialect):
+        return _NAMED
+    return None
+
+
+def _read_at(ancestor, nearer: list, column: exp.Column, columns, dialect: str | None, surely: bool = True):
+    """A name read at an enclosing `ancestor` as its SELECT's alias or a derived source's row: `_NAMED` where it has no
+    other reading in reach, else `TWO_READINGS`. Another reading is a column of a query further out of that name, or one
+    a source of a nearer scope (`nearer`) or of `ancestor`'s own FROM, which the engine reads before the alias or the
+    row, may come to have: any source whose names the statement does not give (`names_given`). Where the alias is not
+    surely what the engine reads (`_alias_read` cannot tell), a source further out that may come to have the name is
+    another reading too: the engine may read the name there (measured on DuckDB: an aggregate of outer names alone is
+    read a query out, `(SELECT max(k))` a column `k` a table around it has gained)."""
+    if not all(names_given(scope, dialect) for scope in [*nearer, ancestor]):
+        return ("table", TWO_READINGS)
+    if _bound_outward_listed(ancestor, column, columns, dialect) is not None \
+            or _read_further_out(ancestor, column, columns, dialect, surely):
+        return ("table", TWO_READINGS)
+    return _NAMED
+
+
+def _read_further_out(scope, column: exp.Column, columns, dialect: str | None, surely: bool) -> bool:
+    """Whether a scope the engine may read the bare `column` from beyond `scope` (`levels_read`: past a derived table
+    too, which `_scopes_read` does not bind a bare name through) may have it: a table the schema lists it on, does not
+    list in full, or a derived source exposes it; and where the reading at `scope` is not sure (`surely` False), any
+    source whose names the statement does not give (`names_given`), and a write's own table."""
+    complete = getattr(columns, "complete", ())
+    for level, came_from in _levels_from(scope, dialect):
+        if isinstance(level.expression, (exp.Update, exp.Delete)):
+            return True
+        for _, node, source in level_sources(level, dialect):
+            if source is came_from:
+                continue
+            key = base_key(level, node, dialect)
+            if key is not None:
+                if not surely or columns is None or key not in columns or key not in complete \
+                        or _schema_lists(columns, key, column, dialect):
+                    return True
+            elif (not surely and (_names_from_the_schema(source, dialect) or names_from_a_value(source))) \
+                    or _exposed(source, column, columns, dialect) is not None:
+                return True
+    return False
+
+
+def _bound_outward_listed(scope, column: exp.Column, columns, dialect: str | None, where: list | None = None):
     """Where the engine binds a bare name no source of its own scope has: the nearest scope it reads
     names from (`_scopes_read`) with a table whose schema lists the name, or another source that
     exposes it, surely (`("first", ...)` is no sure answer); two tables there that list it are the
     engine's ambiguity. A table there listed from the grant alone and lacking the name may hide it,
     and takes it, fail-closed. Only the sources the inner scope sees from where it sits count
     (`_sight`), and one it does not see that may hold the name is `INVISIBLE_SOURCE`, the source
-    the walk comes from excepted. None where no scope the engine reads has it."""
+    the walk comes from excepted. None where no scope the engine reads has it. `where`, where given,
+    gets the scope and the key of the one source of a query's FROM that a base table's binding is
+    read from."""
+    nearer = [scope]  # the scopes the walk has passed, each read before the next
     for came_from, ancestor, seen in _scopes_read(scope, dialect):
         if isinstance(ancestor.expression, (exp.Update, exp.Delete)):
             # A query in an UPDATE's or a DELETE's own clauses reads the write's sources: its target and
             # the items of its FROM or USING that its place sees, bound as the write's own clauses are
             # (`_WriteSources`), so a name the target holds is the target's column, and checked there.
-            return _WriteSources(ancestor.expression, dialect, columns).bind(column, came_from.expression)
+            items: list = []
+            found = _WriteSources(ancestor.expression, dialect, columns).bind(column, came_from.expression, items)
+            if items and where is not None:
+                where.append((ancestor, items[0]))
+            return found
         if not isinstance(ancestor.expression, exp.Query):
             return None  # an INSERT's own scope: its SELECT does not read the target
         names = _scope_names(ancestor, dialect)
@@ -1707,21 +1892,37 @@ def _bound_outward_listed(scope, column: exp.Column, columns, dialect: str | Non
             # The engine passes it over, outward: refused here. Past this, no source the inner
             # scope does not see may hold the name, so the sources below are the seen ones.
             return ("table", INVISIBLE_SOURCE)
-        holders = [key for key in names.bases.values() if _schema_lists(columns, key, column, dialect)]
+        holders = [name for name, key in names.bases.items() if _schema_lists(columns, key, column, dialect)]
         if holders:
-            return ("table", holders[0] if len(holders) == 1 else AMBIGUOUS_SOURCE)
+            if len(holders) == 1 and where is not None:
+                where.append((ancestor, holders[0]))
+            return ("table", names.bases[holders[0]] if len(holders) == 1 else AMBIGUOUS_SOURCE)
         for source in names.others:
             if source is came_from:
                 continue
             found = _exposed(source, column, columns, dialect)
             if found is not None and found[0] != "first":
+                if where is not None and found is not _NAMED:
+                    where.append((ancestor, _key_of(ancestor, source)))
                 return found
-        uncertain = next((key for key in names.bases.values()
+        uncertain = next((name for name, key in names.bases.items()
                           if columns is None or key not in columns
                           or key not in getattr(columns, "complete", ())), None)
         if uncertain is not None:
-            return ("first", uncertain)
+            if where is not None:
+                where.append((ancestor, uncertain))
+            return ("first", names.bases[uncertain])
+        read = _alias_read(came_from.expression, ancestor.expression, column, dialect)
+        if read is not False or _a_derived_row(ancestor, column, dialect, seen, came_from):
+            # read in the enclosing SELECT itself, or, where `read` cannot tell, maybe further out
+            return _read_at(ancestor, nearer, column, columns, dialect, surely=read is not None)
+        nearer.append(ancestor)
     return None
+
+
+def _key_of(scope, source) -> str | None:
+    """The key of the FROM item of `scope` whose source is `source` (`_from_items`), or None."""
+    return next((key for key, (_, found) in _from_items(scope).items() if found is source), None)
 
 
 def _scopes_read(scope, dialect: str | None):
@@ -1943,6 +2144,25 @@ class _OracleScopes:
         scope = self.scope_of(node) if self.ok else None
         return None if scope is None else self.reach(scope, node)
 
+    def reads_the_write(self, node: exp.Expression) -> bool:
+        """Whether the name `node` reads, past every source it can see (`reach`), the table an UPDATE writes from a
+        query in its SET or WHERE, or a DELETE from one in its WHERE: Oracle reads a name there through that table's
+        alias, or its name where it has none (measured on Oracle Free 23)."""
+        scope = self.scope_of(node) if self.ok else None
+        while scope is not None:
+            parent, kind = scope.parent, scope.scope_type
+            if parent is None or kind in (ScopeType.ROOT, ScopeType.CTE):
+                return False
+            write = parent.expression
+            if isinstance(write, (exp.Update, exp.Delete)):
+                place = scope.expression
+                while place.parent is not None and place.parent is not write:
+                    place = place.parent
+                return kind is ScopeType.SUBQUERY and place.parent is write and place.arg_key in (
+                    ("expressions", "where") if isinstance(write, exp.Update) else ("where",))
+            scope = parent
+        return False
+
 
 def unbound_qualifiers(ast: exp.Expression, dialect: str | None = None) -> set[int]:
     """`id(column node)` for every column whose qualifier, read whole, names no source the column can see, as Oracle
@@ -1958,12 +2178,28 @@ def unbound_qualifiers(ast: exp.Expression, dialect: str | None = None) -> set[i
     if not columns:
         return set()
     scopes = _OracleScopes(ast, dialect)
+    written = written_name(ast, dialect)
     unbound: set[int] = set()
     for column in columns:
         reach = scopes.sees(column)
-        if reach is None or not _names_a_source(column, reach, dialect):
-            unbound.add(id(column))
+        if reach is not None and _names_a_source(column, reach, dialect):
+            continue
+        if (reach is not None and written is not None and column.args.get("db") is None
+                and column.args.get("catalog") is None and resolve_identifier(column.args["table"], dialect) == written
+                and scopes.reads_the_write(column)):
+            continue  # the written table, read from a query in the write's own SET or WHERE
+        unbound.add(id(column))
     return unbound
+
+
+def written_name(ast: exp.Expression, dialect: str | None) -> str | None:
+    """The name an UPDATE's or a DELETE's own table goes by, as the engine reads it: its alias where it has one, else
+    its name; None for any other statement."""
+    table = ast.this if isinstance(ast, (exp.Update, exp.Delete)) else None
+    if not isinstance(table, exp.Table):
+        return None
+    alias = table.args.get("alias")
+    return resolve_identifier(alias.this if alias is not None and alias.this is not None else table.this, dialect)
 
 
 def bare_names(ast: exp.Expression) -> list[exp.Expression]:
@@ -2291,7 +2527,8 @@ def _names_a_source(column: exp.Column, reach: list[list[_Exposed]], dialect: st
 def column_tables(ast: exp.Expression, dialect: str | None = None,
                   columns: dict[str, set[str]] | None = None,
                   named: set[int] | None = None,
-                  bound_here: set[int] | None = None) -> dict[int, str] | None:
+                  bound_here: set[int] | None = None,
+                  placed: dict[int, tuple] | None = None) -> dict[int, str] | None:
     """`id(column node)` -> the base table its qualifier names **in that column's own scope**,
     or **None** when the scopes could not be resolved at all. `named`, when given, collects the
     ids of columns that resolve to a named projection of a derived source or a CTE's or
@@ -2301,7 +2538,11 @@ def column_tables(ast: exp.Expression, dialect: str | None = None,
     known statement-wide let `WITH w(secret) AS (SELECT 1) SELECT secret FROM claim` read a hidden
     column). `bound_here`, when given, collects the ids of columns of a scope's own query bound by a
     source of that scope, as against one bound a scope out (by the outward walk, or relisted from a
-    query inside it).
+    query inside it). `placed`, when given, gets for each bare column bound to a base table the FROM
+    item it is read from, as `(scope, key, own)`: the scope whose FROM holds the item, the item's key
+    there (`_from_items`), and the column's own scope; the item is of its own scope, or of the
+    enclosing scope the outward walk bound it in; the key is `MERGED` for a bare name the joins of
+    its own scope merge (`_merged_key`).
 
     None and `{}` are different answers and the difference is the finding. An empty map used to
     mean both "resolved, and no column resolves to a base table" and "the resolver failed", so
@@ -2488,7 +2729,7 @@ def column_tables(ast: exp.Expression, dialect: str | None = None,
                     continue
                 # Past this, no source the position does not see may hold the name: those it sees
                 # are the only holders below.
-                fallback = None
+                fallback = fallback_at = None
                 if bases:
                     # A base table listed with the name binds it, in every scope: the engine
                     # binds a source column before the query's own alias of the same name in
@@ -2523,12 +2764,15 @@ def column_tables(ast: exp.Expression, dialect: str | None = None,
                             holders.append(source)
                         elif others and (columns is None or key not in columns
                                            or key not in getattr(columns, "complete", ())):
-                            fallback = fallback or key
+                            if fallback is None:
+                                fallback, fallback_at = key, source
                     if len(listed_with) == 1:
                         out[id(column)] = listed_with[0]
                         settled.add(id(column))
                         if bound_here is not None:
                             bound_here.add(id(column))
+                        if placed is not None:
+                            placed[id(column)] = (scope, holders[0], scope)
                         continue
                     if listed_with:
                         # Two base tables listed with the name: the engine refuses the reference
@@ -2543,6 +2787,8 @@ def column_tables(ast: exp.Expression, dialect: str | None = None,
                         merged = _merged_key(scope.expression, column, dialect, holders, exposers)
                         out[id(column)] = (listed_with[holders.index(merged)] if merged in holders
                                            else AMBIGUOUS_SOURCE)
+                        if placed is not None and merged in holders:
+                            placed[id(column)] = (scope, MERGED, scope)
                         settled.add(id(column))
                         if bound_here is not None:
                             bound_here.add(id(column))
@@ -2557,11 +2803,15 @@ def column_tables(ast: exp.Expression, dialect: str | None = None,
                         # k LIMIT 1) FROM claim`). A scope with no source at all binds outward
                         # below, as the engine does.
                         if all(key in getattr(columns, "complete", ()) for key in bases.values()):
-                            found = _bound_outward_listed(scope, column, columns, dialect)
+                            where: list = []
+                            found = (_read_in_its_own_select(scope, column, columns, dialect)
+                                     or _bound_outward_listed(scope, column, columns, dialect, where))
                             if found is not None:
                                 settled.add(id(column))
                                 if found is not _NAMED:
                                     out[id(column)] = found[1]
+                                    if placed is not None and where and where[0][1] is not None:
+                                        placed[id(column)] = (*where[0], scope)
                                 elif named is not None:
                                     named.add(id(column))
                         continue
@@ -2575,9 +2825,12 @@ def column_tables(ast: exp.Expression, dialect: str | None = None,
                 # several derived sources the engine binds the bare name to the one that exposes
                 # it (measured; two exposing it is its own error), read here in FROM order
                 # (Codex's fourth review of #167: a second source had switched this binding off).
-                found = next((hit for source in others
-                              if (hit := _exposed(source, column, columns, dialect)) is not None),
-                             None)
+                found = via = None
+                for source in others:
+                    found = _exposed(source, column, columns, dialect)
+                    if found is not None:
+                        via = (scope, _key_of(scope, source))
+                        break
                 if found is None and fallback is not None:
                     # Also where the name is the query's own projection alias, which the engine
                     # reads laterally in the SELECT list, WHERE and GROUP BY only once no source
@@ -2591,16 +2844,21 @@ def column_tables(ast: exp.Expression, dialect: str | None = None,
                     # `policy_schema`, every column of the snapshot, which both shipped deciding
                     # paths pass (`visible_schema` alone marks no table complete; a `decide`
                     # with no policy reads from the grant alone, the review gate).
-                    found = ("first", fallback)
+                    found, via = ("first", fallback), (scope, fallback_at)
                 if found is not None and bound_here is not None:
                     bound_here.add(id(column))
                 if found is None:
-                    found = _bound_outward_listed(scope, column, columns, dialect)
+                    where = []
+                    found = (_read_in_its_own_select(scope, column, columns, dialect)
+                             or _bound_outward_listed(scope, column, columns, dialect, where))
+                    via = where[0] if where else None
                 if found is None:
                     continue
                 settled.add(id(column))
                 if found is not _NAMED:
                     out[id(column)] = found[1]
+                    if placed is not None and via is not None and via[1] is not None:
+                        placed[id(column)] = (*via, scope)
                 elif named is not None:
                     named.add(id(column))
                 continue
@@ -2669,6 +2927,197 @@ def column_tables(ast: exp.Expression, dialect: str | None = None,
                     and resolve_identifier(column.args.get("table"), dialect) == known_as):
                 out[id(column)] = key
     return out
+
+
+def levels_read(scope, dialect: str | None):
+    """Every enclosing scope whose sources the engine may read a name of `scope` from, nearest first: the
+    enclosing query of each scope on the way out that correlates (`_correlates`: a subquery in an expression, a
+    LATERAL, on DuckDB a derived table), the walk going on past one that does not, since a derived table or a CTE
+    body inside a subquery reads the query around that subquery. A top-level CTE body, and a top-level derived
+    table off DuckDB, read none."""
+    for ancestor, _ in _levels_from(scope, dialect):
+        yield ancestor
+
+
+def _levels_from(scope, dialect: str | None):
+    """`levels_read`, each with the scope the walk came from into it: a derived table's or a LATERAL's own, which is
+    no source its own names are read from."""
+    current = scope
+    while current is not None:
+        reads = _correlates(current, dialect)
+        while current.is_set_operation and current.parent is not None:
+            current = current.parent
+        ancestor = current.parent
+        while ancestor is not None and isinstance(ancestor.expression, exp.Lateral):
+            current, ancestor = ancestor, ancestor.parent
+        if ancestor is None:
+            return
+        if reads:
+            yield ancestor, current
+        current = ancestor
+
+
+def sources_seen(scope, dialect: str | None) -> list[tuple[object, list]]:
+    """The scope itself and each scope `levels_read` yields, nearest first, each with its sources (`level_sources`)
+    but the one the walk came from into it."""
+    found = [(scope, level_sources(scope, dialect))]
+    for ancestor, came_from in _levels_from(scope, dialect):
+        found.append((ancestor, [entry for entry in level_sources(ancestor, dialect) if entry[2] is not came_from]))
+    return found
+
+
+def level_sources(level, dialect: str | None, columns=None) -> list[tuple[str | None, exp.Expression, object]]:
+    """Each source a qualifier in `level` (a query's scope, or a write's) can name: `(name, node, source)`, its name
+    as the engine resolves it (`entry_name`), its FROM entry (`from_entry`) and what sqlglot reads behind it (a
+    table, or a derived source's scope; for a write's own source, the node again)."""
+    if isinstance(level.expression, (exp.Update, exp.Delete)):
+        writes = _WriteSources(level.expression, dialect, columns)
+        return [(writes._name_of(item), item, item) for item in writes.items]
+    found = []
+    for node, source in _from_items(level).values():
+        entry = from_entry(node)
+        found.append((entry_name(entry, dialect), entry, source))
+    return found
+
+
+def items_holding(scope, column: exp.Column, columns, dialect: str | None, surely: bool = False) -> int:
+    """How many FROM items of `scope` have, or may have, the bare `column` (`_holds`); `surely`, how many a base
+    table of which the schema lists it with, or a derived source exposing it, has."""
+    bases = _scope_names(scope, dialect).bases
+    if not surely:
+        return sum(1 for key, (_, source) in _from_items(scope).items()
+                   if _holds(key, source, column, columns, bases, dialect))
+    count = 0
+    for key, (_, source) in _from_items(scope).items():
+        table = bases.get(key)
+        if table is not None:
+            count += _schema_lists(columns, table, column, dialect)
+        else:
+            found = _exposed(source, column, columns, dialect)
+            count += found is not None and found[0] != "first"
+    return count
+
+
+def from_entry(node: exp.Expression) -> exp.Expression:
+    """The FROM entry of a node `_from_items` hands: a table as it is, a derived source's query as the aliased
+    parentheses around it (`_from_entry`)."""
+    return node if isinstance(node, exp.Table) else _from_entry(node)
+
+
+def base_key(level, node: exp.Expression, dialect: str | None) -> str | None:
+    """The table a FROM node of `level` reads, where it reads a base table (`_is_base_read`); else None."""
+    if not isinstance(node, exp.Table):
+        return None
+    if isinstance(level.expression, (exp.Update, exp.Delete)) or _is_base_read(node, level, dialect):
+        return object_key(node)
+    return None
+
+
+def _same_table(level, node: exp.Expression, other_level, other: exp.Expression, dialect: str | None) -> bool:
+    """Whether two FROM nodes read one base table, its name's parts compared as the engine resolves them."""
+    if base_key(level, node, dialect) is None or base_key(other_level, other, dialect) is None:
+        return False
+
+    def parts(table: exp.Table) -> tuple:
+        return tuple(resolve_identifier(table.args.get(part), dialect) for part in ("catalog", "db", "this"))
+
+    return parts(node) == parts(other)
+
+
+def names_from_a_value(source) -> bool:
+    """Whether a derived source projects `unnest(...)` of a value: on DuckDB a STRUCT's unnest is a column for each of
+    its fields (measured), so the names it exposes are the value's type's, not the statement's."""
+    expression = getattr(source, "expression", None)
+    if not isinstance(expression, exp.Select):
+        return False
+    return any(isinstance(projection.unalias(), exp.Explode) for projection in expression.selects)
+
+
+def _names_from_the_schema(source, dialect: str | None) -> bool:
+    """Whether a derived source's column names are read from the schema, not from the statement: a star over a
+    table under it (`_output_names` cannot tell them without one), a table function, a write's derived source."""
+    if not hasattr(source, "expression"):
+        return True
+    return _output_names(source, None, dialect, frozenset()) is None
+
+
+# The declared types whose columns a dotted name never reads a field of on DuckDB (measured on 1.5: `q.f` reads the
+# field `f` of a STRUCT, MAP, UNION or JSON column `q`, and is an error over a list, a text or a number). Any other
+# type, and a column of no recorded type, may be read so.
+_NO_FIELDS = re.compile(
+    r"\s*(?:VAR)?CHAR|\s*N?VARCHAR2?|\s*BPCHAR|\s*TEXT|\s*STRING|\s*CHARACTER|\s*N?CLOB|\s*UUID|\s*BLOB|\s*BYTEA"
+    r"|\s*(?:VAR)?BINARY|\s*BIT|\s*BOOL|\s*(?:U?TINY|U?SMALL|U?BIG|U?HUGE|VAR)?INT|\s*UINTEGER|\s*BIGNUM"
+    r"|\s*DECIMAL|\s*NUMERIC|\s*NUMBER|\s*REAL|\s*FLOAT|\s*DOUBLE|\s*BINARY_(?:FLOAT|DOUBLE)|\s*DATE"
+    r"|\s*TIME|\s*INTERVAL|\s*ENUM|\s*LONG|\s*RAW",
+    re.IGNORECASE)
+
+
+def _may_hold_fields(types, key: str, name: exp.Column, dialect: str | None) -> bool:
+    """Whether a listed column of table `key` read by `name` may hold fields a dotted name reads (`_NO_FIELDS`), by
+    its declared type in `types` (table key to column to type); a type not recorded may."""
+    declared = None
+    for column, kind in ((types or {}).get(key) or {}).items():
+        if _schema_lists({key: {column}}, key, name, dialect):
+            declared = kind
+            break
+    if not declared:
+        return True
+    return not declared.rstrip().endswith("]") and _NO_FIELDS.match(declared) is None
+
+
+def holds_a_column_named(level, node: exp.Expression, source, name: exp.Identifier, dialect: str | None,
+                         columns, types=None) -> bool:
+    """Whether the source `node` of `level` has a column called `name` that a dotted name led by `name` may read a
+    field of (`_may_hold_fields`): a base table the schema lists with it, as `fields_as_members` reads a nearer
+    column of a qualifier's name; a derived source exposing it, or whose names cannot be told; a table function,
+    and a write's own derived source, whose names are not read here."""
+    probe = exp.Column(this=name.copy())
+    key = base_key(level, node, dialect)
+    if key is not None:
+        return _schema_lists(columns, key, probe, dialect) and _may_hold_fields(types, key, probe, dialect)
+    if not hasattr(source, "expression"):
+        return isinstance(source, exp.Expression) and not isinstance(source, exp.Table)
+    names = _output_names(source, columns, dialect, frozenset())
+    return names is None or resolve_identifier(name, dialect) in names
+
+
+def another_reading(scope, column: exp.Column, dialect: str | None, columns, types=None,
+                    beside: bool = False) -> str | None:
+    """How the engine may read the qualified `column` of `scope` other than through the nearest source its
+    qualifier names, should that source lack the column: "source" through a source of that name in an enclosing
+    scope the engine reads (`levels_read`), other than the same base table; "column" as the field of a column of
+    that name that may hold fields (`holds_a_column_named`, DuckDB only); or None. A qualifier `q` mnemiq adds must
+    name one source alone: on DuckDB 1.5, SQLite and Oracle Free 23 it may reach a source called `q` further out, and
+    on DuckDB a field of a column `q` (measured); PostgreSQL 16 reads only the nearest source called `q`, so there is
+    none there. Asked only where the nearest source's columns are the schema's word: a base table, or a derived source
+    whose names come from the schema (`_names_from_the_schema`). `beside` asks also about the nearest source's own
+    scope, every source of it included: DuckDB reads `q.x` as a field of a column `q` there too (measured)."""
+    if (dialect or "").lower() in ("postgres", "postgresql"):
+        return None
+    qualifier = resolve_identifier(column.args.get("table"), dialect)
+    duck = (dialect or "").lower() == "duckdb"
+    name = column.args["table"]
+    levels = sources_seen(scope, dialect)
+    for depth, (level, entries) in enumerate(levels):
+        found = [(node, source) for named, node, source in entries if named == qualifier]
+        if not found:
+            continue
+        if len(found) > 1:
+            return None  # one name two sources go by: refused as ambiguous by the binding
+        node, source = found[0]
+        if base_key(level, node, dialect) is None and not _names_from_the_schema(source, dialect):
+            return None  # its names are the statement's own, read by the engine as the binding reads them
+        if beside and duck and any(holds_a_column_named(level, other_node, other, name, dialect, columns, types)
+                                   for _, other_node, other in entries):
+            return "column"
+        for outer, others in levels[depth + 1:]:
+            for named, other_node, other in others:
+                if named == qualifier and not _same_table(level, node, outer, other_node, dialect):
+                    return "source"
+                if duck and holds_a_column_named(outer, other_node, other, name, dialect, columns, types):
+                    return "column"
+        return None
+    return None
 
 
 def _write_from_heads(ast: exp.Expression) -> list[exp.Expression]:
@@ -2747,12 +3196,13 @@ class _WriteSources:
             return "named" if any(_projection_name(p, self.dialect) == name for p in query.selects) else None
         return None
 
-    def bind(self, column: exp.Column, position: exp.Expression):
+    def bind(self, column: exp.Column, position: exp.Expression, where: list | None = None):
         """Where the write's sources bind `column` read at `position` (the column itself, or the query it
         sits in): `("table", key)`, `("table", AMBIGUOUS_SOURCE)` where two sources go by the qualifier
         or hold the bare name, `("table", INVISIBLE_SOURCE)` where a source the position does not see
         does, `_NAMED` for a derived source's own named projection, None where nothing binds it. A table
-        listed from the grant alone may hide any name, and takes a name no source lists, fail-closed."""
+        listed from the grant alone may hide any name, and takes a name no source lists, fail-closed.
+        `where`, where given, gets the one table a bare name's binding is read from."""
         qualifier = resolve_identifier(column.args.get("table"), self.dialect)
         pool = self.items
         seen = _narrowed(position, self.ast, self.sight)
@@ -2776,9 +3226,15 @@ class _WriteSources:
         if len(found) > 1:
             return ("table", AMBIGUOUS_SOURCE)
         if found:
-            return ("table", object_key(found[0][0])) if found[0][1] == "table" else _NAMED
+            if found[0][1] != "table":
+                return _NAMED
+            if where is not None:
+                where.append(found[0][0])
+            return ("table", object_key(found[0][0]))
         maybe = next((item for item in pool if self._holds(item, column) == "maybe"
                       and isinstance(item, exp.Table)), None)
+        if maybe is not None and where is not None:
+            where.append(maybe)
         return ("table", object_key(maybe)) if maybe is not None else None
 
 
@@ -2824,7 +3280,7 @@ def bound_tables(column: exp.Column, resolved: dict[int, str] | None, referenced
     table alone: for a name another binding of the same column also reads (Oracle's, `oracle_bindings`), which the
     policy is asked about beside it, where the two readings differ."""
     table = resolved.get(id(column)) if resolved is not None else None
-    if table is not None and table not in (AMBIGUOUS_SOURCE, UNBOUND_SOURCE, INVISIBLE_SOURCE):
+    if table is not None and table not in (AMBIGUOUS_SOURCE, UNBOUND_SOURCE, INVISIBLE_SOURCE, TWO_READINGS):
         return {table}
     return candidate_tables(column, resolved, referenced, named)
 
@@ -2855,7 +3311,7 @@ def candidate_tables(
         # not an argument for permission.
         return referenced
     table = resolved.get(id(column))
-    if table in (AMBIGUOUS_SOURCE, UNBOUND_SOURCE, INVISIBLE_SOURCE):
+    if table in (AMBIGUOUS_SOURCE, UNBOUND_SOURCE, INVISIBLE_SOURCE, TWO_READINGS):
         return referenced  # a qualifier two sources go by, a star's that names none, one unseen: any may be read
     if table is not None:
         return {table}

@@ -23,7 +23,8 @@ from sqlglot.schema import MappingSchema
 
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.qualify import object_key
-from mnemiq.sql.scope import (AMBIGUOUS_SOURCE, INVISIBLE_SOURCE, UNBOUND_SOURCE, base_tables, column_tables,
+from mnemiq.sql.scope import (AMBIGUOUS_SOURCE, INVISIBLE_SOURCE, TWO_READINGS, UNBOUND_SOURCE, base_tables,
+                              column_tables,
                               known_columns)
 
 # ("filter", object) | ("mask", object) -- option (a), table-granular, matching `Narrowing`.
@@ -161,7 +162,7 @@ def touched(ast: exp.Expression, policy: AccessPolicy, schema=None, dialect=None
         if name not in every_masked_name:
             continue
         owner = None if owners is None else owners.get(id(column))
-        if owner is None or owner in (AMBIGUOUS_SOURCE, UNBOUND_SOURCE, INVISIBLE_SOURCE):
+        if owner is None or owner in (AMBIGUOUS_SOURCE, UNBOUND_SOURCE, INVISIBLE_SOURCE, TWO_READINGS):
             # NOT treated as touching every candidate, and NOT silently skipped. Skipping scores
             # an UNDER-firing build `∅ == ∅` green on this answer -- the more serious direction --
             # and widening it invents an entry the resolver cannot justify. It is a defect in the
