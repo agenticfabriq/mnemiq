@@ -190,11 +190,21 @@ def test_the_same_request_runs_the_same_sql_in_each_mode(plant):
 # --- Review Focus 5: as each role class ----------------------------------------------------------------------------
 
 
-def test_a_row_filtered_identity_gets_its_rows(plant):
+def test_a_row_filtered_identity_gets_its_rows(plant, tmp_path):
+    """On DuckDB over the same SQLite file, as a direct deployment of a SQLite source runs it. A row filter is applied
+    only where the engine fences the policy's derived table, which the native SQLite adapter's engine does not
+    (`rls._unfenced`): there the filtered identity is refused, its rows never read."""
+    from mnemiq.adapters.duckdb import DuckDBAdapter
+
     filtered = GrantSet(frozenset(TABLES), row_filters={"inspection": "station_id = 1"})
-    agent, _, synth = _agent(plant, [_reply(BY_STATION)])
+    attached = DuckDBAdapter(attach_target=str(tmp_path / "plant.sqlite"), attach_type="SQLITE", extension="sqlite",
+                             catalog="src", table_schema="main", fk_via_postgres=False, read_only=True)
+    agent, _, synth = _agent(attached, [_reply(BY_STATION)])
     answer = _ask(agent, grants=filtered)
     assert answer.metrics and "S1" in synth.calls[0]["rendered"] and "S2" not in synth.calls[0]["rendered"]
+    agent, _, synth = _agent(plant, [_reply(BY_STATION)])
+    answer = _ask(agent, grants=filtered)
+    assert answer.metrics == () and "cannot be applied on this source" in answer.answer and not synth.calls, answer
 
 
 def test_an_ungranted_identity_is_never_offered_the_metric(plant):

@@ -53,11 +53,11 @@ def test_every_filtered_reference_is_fenced():
     assert verdict.target_sql.count("ROWNUM > 0") == 3, verdict.target_sql
 
 
-def test_a_duckdb_read_is_not_fenced():
-    """DuckDB applies the policy first (pinned by the repair-feedback suite's filter-order matrix),
-    and ROWNUM is not DuckDB's."""
+def test_a_duckdb_read_is_fenced_by_offset_not_rownum():
+    """ROWNUM is not DuckDB's: its fence is OFFSET 0 (`test_a_filtered_table_is_read_through_a_fenced_derived_table`)."""
     verdict = _read("SELECT id FROM CLAIM WHERE amount > 5", "duckdb")
     assert isinstance(verdict, Approved) and "ROWNUM" not in verdict.target_sql.upper()
+    assert "\n) OFFSET 0) AS CLAIM" in verdict.target_sql, verdict.target_sql
 
 
 def test_a_mask_alone_is_not_fenced():
