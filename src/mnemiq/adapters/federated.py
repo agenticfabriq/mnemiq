@@ -142,7 +142,7 @@ class FederatedAdapter:
         """A write, `sql`, reading and writing `catalogs` as it is sent (`ApprovedWrite.catalogs`, spelled as this
         federation's registry spells them), run after a setup that takes a connection to each, a `USE` of each: a source
         the write cannot reach is found there, before the write is sent, and raised as `SourceNotReached`
-        (`admitted_cursor`), so the write is answered as not applied. The setup then resets the search path, which
+        (`admitted_cursor`), so the write is answered as not sent. The setup then resets the search path, which
         returns the call to the catalog, schema and empty search path it started with; the call's transaction keeps the
         connections it took. A federated statement names every table with its catalog and schema, so no `USE` binds a
         name in it differently, and a context function reads what it reads without the setup. A catalog this

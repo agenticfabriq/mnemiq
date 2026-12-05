@@ -753,14 +753,22 @@ def test_a_call_with_no_time_left_once_its_setup_is_done_is_answered_as_the_sour
         time.sleep(0.6)
     assert isinstance(setup.call.raised, SourceUnavailableError), setup.call.raised
 
-def test_a_write_that_finds_no_connection_in_time_is_not_sent_and_says_the_source_did_not_answer():
-    """The run of an approved write that finds no connection free in time: the caller is told the source did not
-    answer and the write was not sent, never that the source rejected it, and nothing tries it again."""
-    from mnemiq.adapters.base import NoConnectionInTime
+@pytest.mark.parametrize("fault", ["no slot in time", "setup refused", "scan refused"])
+def test_a_write_that_finds_no_connection_is_answered_by_whether_it_was_sent(fault):
+    """The run of an approved write that finds no connection: never told the source rejected it, and run once. Before
+    it was sent -- no slot in time, or its setup refused -- the caller is told it was not sent and may be sent again.
+    After -- a connection its statement's scan needed, refused -- that its transaction was rolled back, so it was not
+    applied, and to check before sending it again, with no promise that it may be."""
+    from mnemiq.adapters.base import NoConnectionInTime, SourceNotReached, SourceStoppedAnswering
     from mnemiq.authz.grants import GrantSet
     from mnemiq.contract import Column, IdentityContext, Snapshot
-    from mnemiq.runtime import WRITE_NOT_APPLIED, Runtime
+    from mnemiq.runtime import WRITE_NOT_APPLIED, WRITE_NOT_SENT, Runtime
 
+    raised, answer = {
+        "no slot in time": (NoConnectionInTime("no connection to the source came free within 30s"), WRITE_NOT_SENT),
+        "setup refused": (SourceNotReached("the call could not reach the source"), WRITE_NOT_SENT),
+        "scan refused": (SourceStoppedAnswering("the source stopped answering"), WRITE_NOT_APPLIED),
+    }[fault]
     snapshot = Snapshot(version="v1", source_id="tally", created_at="t", columns=[
         Column(id="tally.id", object_id="tally", name="id"), Column(id="tally.n", object_id="tally", name="n")])
 
@@ -778,15 +786,58 @@ def test_a_write_that_finds_no_connection_in_time_is_not_sent_and_says_the_sourc
             if sql.startswith("EXPLAIN"):
                 return []
             self.runs += 1
-            raise NoConnectionInTime("no connection to the source came free within 30s")
+            raise raised
 
     adapter = _NoConnection()
     runtime = Runtime(con=None, snapshot=snapshot, adapter=adapter, agent=None, embedder=None, authz=_Writer(),
                       settings=_WritesEnabled())
     result = runtime.write("UPDATE tally SET n = n + 1 WHERE id = 1",
                            IdentityContext(tenant_id="t", principal_id="writer", roles=["writer"]))
-    assert (result.approved, result.refusal, adapter.runs) == (False, WRITE_NOT_APPLIED, 1)
-    assert "did not answer" in WRITE_NOT_APPLIED and "rejected" not in WRITE_NOT_APPLIED
+    assert (result.approved, result.refusal, adapter.runs) == (False, answer, 1)
+    assert "rejected" not in answer
+    assert "was not sent" in WRITE_NOT_SENT and "may be sent again" in WRITE_NOT_SENT
+    assert "rolled back" in WRITE_NOT_APPLIED and "check before sending it again" in WRITE_NOT_APPLIED
+    assert "may be sent again" not in WRITE_NOT_APPLIED
+
+
+def test_a_connect_refused_is_read_by_where_the_call_met_it():
+    """A connect the scanner reports refused in a call's setup is `SourceNotReached`, nothing sent; in its statement,
+    `SourceStoppedAnswering`, the statement sent and failed whole; both read as the source not answering. Any other
+    I/O fault of the statement is raised as it is."""
+    from mnemiq.adapters.base import NoConnectionInTime, SourceNotReached, SourceStoppedAnswering
+    from mnemiq.adapters.duckdb import execute_rows_bounded, unavailable_fault
+
+    refused = 'IO Error: Unable to connect to Postgres at "<connection string withheld: host=h port=5432 dbname=d>"'
+
+    class _Refusing:
+        def __init__(self, at: str, message: str = refused) -> None:
+            self.at, self.message = at, message
+
+        def cursor(self):  # each call runs on a cursor of the connection: this one stands in for both
+            return self
+
+        def close(self):
+            pass
+
+        def interrupt(self):
+            pass
+
+        def execute(self, sql, *args):
+            if (self.at == "setup" and sql.startswith("USE")) or (self.at == "statement" and sql == "SELECT 1"):
+                raise duckdb.IOException(self.message)
+            return self
+
+    with pytest.raises(SourceNotReached) as setup:
+        execute_rows_bounded(_Refusing("setup"), "SELECT 1", timeout_s=5, setup=("USE src.public",))
+    with pytest.raises(SourceStoppedAnswering) as statement:
+        execute_rows_bounded(_Refusing("statement"), "SELECT 1", timeout_s=5, setup=("USE src.public",))
+    assert not isinstance(statement.value, NoConnectionInTime), "a statement that was sent is not one not let in"
+    assert unavailable_fault(setup.value) and unavailable_fault(statement.value)
+    assert "Unable to connect to Postgres" in str(statement.value), "the source's own words are kept"
+    with pytest.raises(duckdb.IOException, match="permission denied"):
+        execute_rows_bounded(_Refusing("statement", "IO Error: permission denied for table t"), "SELECT 1",
+                             timeout_s=5, setup=("USE src.public",))
+
 
 # A PostgreSQL source attached through DuckDB, on a database made for this module on the server
 # MNEMIQ_TEST_PG_KEYS_DSN names (tests/pg_server.py): skipped without one, failed where the switch says they must run.
@@ -1510,7 +1561,7 @@ def test_a_write_the_server_has_no_connection_left_for_is_not_sent_and_says_so(p
     from mnemiq.authz.grants import GrantSet
     from mnemiq.contract import IdentityContext
     from mnemiq.enrichment.pipeline import enrich_structural
-    from mnemiq.runtime import WRITE_NOT_APPLIED, Runtime
+    from mnemiq.runtime import WRITE_NOT_SENT, Runtime
 
     with psycopg.connect(postgres_big, autocommit=True) as con:
         con.execute("DELETE FROM tally")
@@ -1544,8 +1595,8 @@ def test_a_write_the_server_has_no_connection_left_for_is_not_sent_and_says_so(p
         full = Runtime(con=None, snapshot=snapshot, adapter=_FullWhenTheWriteRuns(), agent=None, embedder=None,
                        authz=_Writer(), settings=_WritesEnabled())
         result = full.write("UPDATE tally SET n = n + 1 WHERE id = 1", who)
-        assert (result.approved, result.refusal) == (False, WRITE_NOT_APPLIED), result.refusal
-        assert "could be opened" in WRITE_NOT_APPLIED
+        assert (result.approved, result.refusal) == (False, WRITE_NOT_SENT), result.refusal
+        assert "could be opened" in result.refusal and "was not sent" in result.refusal
         assert writer.execute("SELECT n FROM tally WHERE id = 1") == [(0,)], "the write was not sent"
         assert not [r for r in caplog.records if _password_of(dsn) in r.getMessage()], "a connection string got out"
         room = Runtime(con=None, snapshot=snapshot, adapter=writer, agent=None, embedder=None, authz=_Writer(),
@@ -1570,7 +1621,7 @@ def test_a_federated_write_the_server_has_no_connection_left_for_is_not_sent_and
     from mnemiq.authz.grants import GrantSet
     from mnemiq.contract import Column, IdentityContext, Snapshot
     from mnemiq.execute.runner import SourceUnavailableError, run
-    from mnemiq.runtime import WRITE_NOT_APPLIED, Runtime
+    from mnemiq.runtime import WRITE_NOT_SENT, Runtime
 
     with psycopg.connect(postgres_big, autocommit=True) as con:
         con.execute("DELETE FROM tally")
@@ -1625,12 +1676,13 @@ def test_a_federated_write_the_server_has_no_connection_left_for_is_not_sent_and
         full = Runtime(con=None, snapshot=snapshot, adapter=_FullWhenTheWriteRuns(), agent=None, embedder=None,
                        authz=_Writer(), settings=_WritesEnabled())
         result = full.write("UPDATE pg.tally SET n = n + 1 WHERE id = 1", who)
-        assert (result.approved, result.refusal) == (False, WRITE_NOT_APPLIED), result.refusal
+        assert (result.approved, result.refusal) == (False, WRITE_NOT_SENT), result.refusal
         assert federation.execute("SELECT n FROM pg.public.tally WHERE id = 1") == [(0,)], "the write was not sent"
         notes = "INSERT INTO lite.note SELECT id, label FROM lite.claim"
         filtered = Runtime(con=None, snapshot=snapshot, adapter=_FullWhenTheWriteRuns(), agent=None, embedder=None,
                            authz=_FilteredReader(), settings=_WritesEnabled()).write(notes, who)
-        assert (filtered.approved, filtered.refusal) == (False, WRITE_NOT_APPLIED), filtered.refusal
+        assert (filtered.approved, filtered.refusal) == (False, WRITE_NOT_SENT), filtered.refusal
+        assert "was not sent" in filtered.refusal
         assert federation.execute("SELECT count(*) FROM lite.main.note") == [(0,)], "the write was not sent"
         with pytest.raises(SourceUnavailableError):
             at_the_limit(lambda: run(federation, "SELECT count(*) FROM pg.public.claim", timeout_s=10))
@@ -1650,9 +1702,9 @@ def test_a_federated_write_whose_scan_is_refused_a_connection_is_not_applied_and
     """A federation of the PostgreSQL source, as a role the server lets hold two connections, and a SQLite file. A write
     summing the large table into the SQLite file, while another client holds the role's second connection: its setup
     takes the pool's one, and its statement's scan asks for one more for a further task, which the server refuses. The
-    statement fails whole and its transaction is rolled back, so the caller is told the source did not answer and the
-    write was not applied, never that the source rejected it, and no row is in the file. With room, it is applied
-    once."""
+    statement fails whole and its transaction is rolled back, so the caller is told the source stopped answering while
+    the write ran and it was not applied -- to check before sending it again, since it had been sent -- never that the
+    source rejected it, and no row is in the file. With room, it is applied once."""
     import psycopg
 
     from mnemiq.authz.grants import GrantSet
@@ -1685,6 +1737,7 @@ def test_a_federated_write_whose_scan_is_refused_a_connection_is_not_applied_and
         with psycopg.connect(dsn, autocommit=True):
             result = runtime.write(summing, who)
         assert (result.approved, result.refusal) == (False, WRITE_NOT_APPLIED), result.refusal
+        assert "check before sending it again" in result.refusal and "may be sent again" not in result.refusal
         assert federation.execute("SELECT count(*) FROM lite.main.agg") == [(0,)], "the write was not applied"
         assert runtime.write(summing, who).approved, "applied once there is room"
         assert federation.execute("SELECT count(*), sum(n) FROM lite.main.agg") == [(97, BIG_ROWS)]

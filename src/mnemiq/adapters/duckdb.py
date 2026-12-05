@@ -12,7 +12,8 @@ from contextlib import contextmanager, nullcontext
 import duckdb
 import pyarrow as pa
 
-from mnemiq.adapters.base import NoConnectionInTime, QueryCancelled, QueryTimedOut, SourceNotReached
+from mnemiq.adapters.base import (NoConnectionInTime, QueryCancelled, QueryTimedOut, SourceNotReached,
+                                  SourceStoppedAnswering)
 from mnemiq.adapters.pg_keys import DECLARED_KEYS
 from mnemiq.duckdb_extensions import connect_duckdb, load_extension, lock_configuration, statement_cursor
 from mnemiq.redact import connection_strings_withheld
@@ -150,14 +151,14 @@ def bounded_dsn(dsn: str, statement_timeout_s: float | None) -> str:
         return dsn
     from psycopg.conninfo import make_conninfo
 
-    if _SERVICEFILE.search(dsn):
+    parsed = _as_libpq_reads(dsn)
+    if parsed is None or "servicefile" in parsed:
         # libpq 18's keyword, which psycopg's parser rejects outright: this DSN cannot be rebuilt
         # here at all, so it is left as configured rather than refused at startup.
         logger.warning("the Postgres DSN names a service file (`servicefile=`), which this engine "
                        "cannot rewrite, so no server-side statement timeout is added. Put "
                        "`-c statement_timeout=...` in the service's options instead.")
         return dsn
-    parsed = parse_dsn(dsn)
     service = parsed.get("service") or os.environ.get("PGSERVICE")
     if service and "options" not in parsed:
         logger.warning(
@@ -176,6 +177,19 @@ def bounded_dsn(dsn: str, statement_timeout_s: float | None) -> str:
 _SERVICEFILE = re.compile(r"(?:^|[\s?&])servicefile\s*=", re.IGNORECASE)  # keyword or URI form
 
 
+def _as_libpq_reads(dsn: str) -> dict | None:
+    """`dsn`'s settings as libpq's parser reads them (`parse_dsn`), so a word inside a quoted value -- an
+    `application_name` holding `servicefile=` -- is never taken for a setting. None for a DSN naming a `servicefile`,
+    which psycopg's parser refuses outright, so this engine can neither read nor rewrite it; any other DSN the parser
+    refuses raises `UnparseableDSN`."""
+    try:
+        return parse_dsn(dsn)
+    except UnparseableDSN:
+        if _SERVICEFILE.search(dsn):
+            return None
+        raise
+
+
 def connect_bounded(dsn: str, statement_timeout_s: float | None) -> str:
     """`dsn` with libpq's `connect_timeout` no longer than the statement time limit, for every connection the scanner
     opens from it. A call that opens a connection of its own (`bound_pool`) does so in its setup, which DuckDB's
@@ -186,18 +200,23 @@ def connect_bounded(dsn: str, statement_timeout_s: float | None) -> str:
     service (`service=`, or PGSERVICE) takes its connect bound from the service, as `bounded_dsn` leaves it its
     options: a keyword here would override the service's own `connect_timeout` -- measured, libpq read a service's 2
     as 30 -- so its DSN is left as it is unless it sets one itself; so is a `servicefile=` DSN, which this engine
-    cannot rewrite."""
-    if not statement_timeout_s or _SERVICEFILE.search(dsn):
+    cannot rewrite. Each is read as libpq reads the DSN (`_as_libpq_reads`): an explicitly empty `connect_timeout`
+    sets no bound there, and PGCONNECT_TIMEOUT is read only where the DSN has none, so ours stands in for both."""
+    if not statement_timeout_s:
         return dsn
     from psycopg.conninfo import make_conninfo
 
-    parsed = parse_dsn(dsn)
+    parsed = _as_libpq_reads(dsn)
+    if parsed is None or "servicefile" in parsed:
+        return dsn
     if (parsed.get("service") or os.environ.get("PGSERVICE")) and "connect_timeout" not in parsed:
         return dsn
     bound = max(1, math.floor(statement_timeout_s))
-    own = parsed.get("connect_timeout") or os.environ.get("PGCONNECT_TIMEOUT")
+    # By the key's presence, as libpq reads it: an explicitly empty value sets no bound, and PGCONNECT_TIMEOUT is read
+    # only where the DSN has no `connect_timeout` at all.
+    own = parsed["connect_timeout"] if "connect_timeout" in parsed else os.environ.get("PGCONNECT_TIMEOUT")
     try:
-        if own is not None and 0 < int(own) <= bound:
+        if own and 0 < int(own) <= bound:
             return dsn
     except ValueError:  # not a number libpq reads: ours stands in its place
         pass
@@ -334,8 +353,8 @@ def attach_postgres(con, target: str, catalog: str, clause: str,
     """
     known = [target]  # and each bounded string, once made: each is what an ATTACH below can quote
     with source_faults(con, known, statement_excerpts=True, clear_frames=True):
-        if statement_timeout_s and not _SERVICEFILE.search(target):
-            parse_dsn(target)  # first: an unparseable DSN fails before any connection
+        if statement_timeout_s:
+            _as_libpq_reads(target)  # first: an unparseable DSN fails before any connection
         attached = connect_bounded(target, statement_timeout_s)  # every connection's connect bounded, from the first
         if attached != target:
             known.append(attached)
@@ -440,7 +459,7 @@ def admitted_cursor(con, setup: Sequence[str], admission, timeout_s: float | Non
     write reads as it is sent (`FederatedAdapter.execute_write`) -- is where a call on an attached Postgres source takes
     its connection, before any statement of its caller is sent. A setup that cannot reach the source (a connect refused,
     the server's connections used up among other causes) raises `SourceNotReached`, so a write is answered as not
-    applied and may be sent again, never as refused by the source."""
+    sent and may be sent again, never as refused by the source."""
     with (source_faults(con), admission.admitted(timeout_s),
           statement_cursor(con, transaction=admission.pooled) as cursor):
         try:
@@ -479,12 +498,13 @@ def _bounded(con, setup: Sequence[str], sql: str, timeout_s: float | None, fetch
                 return fetch(cursor.execute(sql))
             except duckdb.IOException as exc:
                 # A connection a statement's scan asked for, refused: the statement failed whole and the call's
-                # transaction is rolled back, so nothing it wrote is applied (measured, a write failing part-way left
-                # no row in SQLite or PostgreSQL), and it may simply be sent again.
+                # transaction is rolled back, so nothing it wrote in it is applied (measured, a write failing
+                # part-way left no row in SQLite or PostgreSQL). The statement had been sent, though: what it set off
+                # outside its transaction may have happened.
                 if _CONNECT_REFUSED not in str(exc):
                     raise
-                raise SourceNotReached(f"the call could not reach the source while its statement ran, so the "
-                                       f"statement did not complete: {exc}") from exc
+                raise SourceStoppedAnswering(f"the source stopped answering while the call's statement ran, so the "
+                                             f"statement did not complete: {exc}") from exc
             except duckdb.InterruptException as exc:
                 # Only the call's own timer interrupts its cursor.
                 if timeout_s is not None and waited >= _WAITED_MOST * timeout_s:

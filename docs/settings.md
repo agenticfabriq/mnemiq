@@ -391,9 +391,11 @@ server allows fewer connections. Each new connection waits for the server to acc
 limit (libpq's `connect_timeout`, which waits at least 2 s, for each address it tries; a shorter one of your own is
 kept). A source named by a connection service takes it from the service: put `connect_timeout` there. A call that needs
 a new connection when the server has none left, a statement already running among them, is answered as the source not
-answering. A write is one transaction, rolled back whole if it fails before it commits, so a write that finds no
-connection, before it is sent or for a scan while it runs, is not applied, and the caller is told the source did not
-answer and may send it again.
+answering. A write that finds no connection before it is sent is not sent, and the caller is told the source did not
+answer and may send it again. A write is one transaction, rolled back whole if it fails before it commits, so one whose
+scan finds no connection while it runs is not applied; but it had been sent, so the caller is told to check before
+sending it again: what it set off outside its transaction, a trigger's call out or a sequence's advance, may have
+happened.
 
 **A source that cannot be connected to** is named in errors by where it is, never by its connection string:
 `<connection string withheld: host=… port=… dbname=…>` for a PostgreSQL DSN libpq's parser reads. A connection string

@@ -13,7 +13,7 @@ from mnemiq.metrics.step import LLMMetricStep
 from mnemiq.agent.modes import DEFAULT_MODE, MODES, Mode, build_agent, card_styles, modes_for
 from mnemiq.agent.route import Router, StaticRouter, UnknownMode
 from mnemiq.assembly import build_components
-from mnemiq.adapters.base import NoConnectionInTime
+from mnemiq.adapters.base import NoConnectionInTime, SourceStoppedAnswering
 from mnemiq.authz.grants import UNAVAILABLE, AuthzProvider, DenyAll, FileAuthzProvider, GrantSet
 from mnemiq.cache.store import L1Cache, NullCache, TwoTierCache
 from mnemiq.config import DEFAULT_RETRIEVAL_K, Settings
@@ -72,10 +72,16 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# The refusal a write gets when it had no connection to the source it needed -- none came free within the time it may
-# wait, or one it opened was refused before the write committed -- so nothing of it was applied.
-WRITE_NOT_APPLIED = ("the source did not answer: no connection to it came free in time or could be opened, so the "
-                     "write was not applied; try it again")
+# The refusal a write gets when it had no connection to the source before it was sent -- none came free within the
+# time it may wait, or the one its setup opened was refused -- so nothing of it ran.
+WRITE_NOT_SENT = ("the source did not answer: no connection to it came free in time or could be opened, so the write "
+                  "was not sent; it may be sent again")
+# The refusal a write gets when the source stopped answering while it ran -- a connection its statement needed was
+# refused -- so its transaction was rolled back; but it had been sent, so what it set off outside the transaction may
+# have happened, and no retry is promised.
+WRITE_NOT_APPLIED = ("the source stopped answering while the write ran; its transaction was rolled back, so it was not "
+                     "applied, but anything it set off outside the transaction may have happened: check before "
+                     "sending it again")
 
 # The modes Superset mode does not offer. A deployment in that mode has no agent for them, and its router refuses them.
 _NOT_OFFERED_IN_SUPERSET_MODE = frozenset({"deep"})
@@ -693,12 +699,18 @@ class Runtime:
         try:
             result = (write(verdict.target_sql, verdict.catalogs) if write is not None
                       else self.adapter.execute(verdict.target_sql))
-        except NoConnectionInTime:
-            # No connection to the source came free within the time a write may wait, or one it opened was refused
-            # before it committed: nothing of it was applied, so it is not the source's refusal, and the same write
-            # may simply be sent again.
-            logger.warning("a write had no connection to the source; nothing was written")
+        except SourceStoppedAnswering:
+            # The source stopped answering while the write ran: its transaction was rolled back, so it is not the
+            # source's refusal; but it had been sent, so what it set off outside the transaction may have happened.
+            logger.warning("a write's source stopped answering while it ran; its transaction was rolled back")
             return WriteResult(approved=False, refusal=WRITE_NOT_APPLIED, target=verdict.target,
+                               plan_sql=verdict.plan_sql, target_sql=verdict.target_sql, asked_sql=verdict.asked_sql,
+                               narrowed=getattr(verdict, "narrowed", None))
+        except NoConnectionInTime:
+            # No connection to the source came free within the time a write may wait, or the one its setup opened was
+            # refused: nothing of it ran, so it is not the source's refusal, and the same write may be sent again.
+            logger.warning("a write had no connection to the source; nothing was sent")
+            return WriteResult(approved=False, refusal=WRITE_NOT_SENT, target=verdict.target,
                                plan_sql=verdict.plan_sql, target_sql=verdict.target_sql, asked_sql=verdict.asked_sql,
                                narrowed=getattr(verdict, "narrowed", None))
         except Exception as exc:  # the read-only attach backstop rejects the write here
