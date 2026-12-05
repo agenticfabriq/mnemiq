@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class MeasureExpr(BaseModel):
@@ -16,5 +16,5 @@ class CodedValue(BaseModel):
 
 
 class JoinKey(BaseModel):
-    left: str
-    right: str
+    left: str = Field(description="a column of the relationship's `from` table, as the table spells it, unqualified")
+    right: str = Field(description="a column of the relationship's `to` table, as the table spells it, unqualified")

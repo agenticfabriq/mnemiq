@@ -1,0 +1,54 @@
+[
+  {
+    "envelope": {
+      "object_id": "claim_amount_to_claim",
+      "object_type": "relationship",
+      "provenance": {
+        "certified_at": "2026-12-04T00:00:00Z",
+        "certifier": "semantic-admin@acme.com",
+        "evidence_ref": null,
+        "status": "certified"
+      },
+      "source_system": "authored",
+      "version": "sha256:3c471f5cf8a7d692fc01ea32e4600dc4e120759666b355876159aaab35e290ed"
+    },
+    "payload": {
+      "cardinality": "many_to_one",
+      "from": "claim_amount",
+      "id": "claim_amount_to_claim",
+      "join_keys": [
+        {
+          "left": "claim_id",
+          "right": "claim_id"
+        }
+      ],
+      "to": "claim"
+    }
+  },
+  {
+    "envelope": {
+      "object_id": "usage.rel.claim.policy.52149cf8",
+      "object_type": "relationship",
+      "provenance": {
+        "certified_at": "2026-12-04T00:00:00Z",
+        "certifier": "semantic-admin@acme.com",
+        "evidence_ref": "query_log.q_avg_settlement_by_region",
+        "status": "certified"
+      },
+      "source_system": "authored",
+      "version": "sha256:b696549c8bba6a56d211b90537fd943940331024e203ec1c8c0ef714a51fdc65"
+    },
+    "payload": {
+      "cardinality": "many_to_one",
+      "from": "claim",
+      "id": "usage.rel.claim.policy.52149cf8",
+      "join_keys": [
+        {
+          "left": "policy_id",
+          "right": "policy_id"
+        }
+      ],
+      "to": "policy"
+    }
+  }
+]
