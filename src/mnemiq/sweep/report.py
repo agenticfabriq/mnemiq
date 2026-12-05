@@ -238,8 +238,8 @@ def _opened(open_source, settings, where: str, control: Control):
         raise
     except Exception as exc:  # noqa: BLE001 -- an attach error can quote a DSN, so none is passed on as it is
         said = redact.scrub_credentials(scrub_credentials(str(exc), settings))
-        raise SweepConfigError(f"{where}'s source cannot be opened to grade the control {control.name!r}: "
-                               f"{said}") from None
+    # Raised after the `except`, so the attach error is not kept as its context.
+    raise SweepConfigError(f"{where}'s source cannot be opened to grade the control {control.name!r}: {said}")
 
 
 def grade_control(cfg: SweepConfig, control: Control) -> list[dict]:

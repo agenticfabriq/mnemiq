@@ -38,9 +38,10 @@ class ExecutionError(Exception):
 
     @property
     def full_text(self) -> str:
-        """The whole of it, credentials included -- for the operator's log only, never a prompt.
-        The operator holds the credential already, and a log scrubbed like the prompt would hide
-        which connection failed from the one person who can fix it."""
+        """The whole of it -- for the operator's log only, never a prompt. Not scrubbed like the
+        prompt, so the operator reads the source's every word; a connection string is not among
+        them, since the adapter withheld it where the error entered mnemiq, naming the source by
+        host and database in its place (`mnemiq.redact.withhold_connection_strings`)."""
         return f"{self.message} {self.source_detail}" if self.source_detail else self.message
 
 
