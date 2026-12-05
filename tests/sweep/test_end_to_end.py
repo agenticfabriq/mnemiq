@@ -273,8 +273,9 @@ def test_a_control_whose_source_cannot_be_opened_is_refused_without_its_password
     said = capfd.readouterr()
     assert "cannot be opened to grade the control 'current'" in said.err
     assert "SECRETPW" not in said.out + said.err and "Traceback" not in said.err
-    # The attach error is passed on, its DSN without the password: the scrub ran on the text that holds it.
-    assert "postgresql://***@127.0.0.1:1/library" in said.err
+    # The attach error is passed on, naming the source by host and database: its connection string, password and all,
+    # was withheld where the error entered mnemiq.
+    assert "<connection string withheld: host=127.0.0.1 port=1 dbname=library>" in said.err
 
 
 def test_a_report_under_a_fixed_count_of_runs_reads_no_other_configs_sweep(tmp_path, capsys):

@@ -243,5 +243,24 @@
       "postgres": "SELECT COUNT(*) AS inspection_count FROM inspection AS t0 WHERE t0.inspected_on >= CAST(DATE_TRUNC('WEEK', CURRENT_DATE) AS DATE) AND t0.inspected_on < CAST((CAST(DATE_TRUNC('WEEK', CURRENT_DATE) AS DATE)) + INTERVAL '7 DAY' AS DATE)",
       "oracle": "SELECT COUNT(*) AS inspection_count FROM inspection t0 WHERE t0.inspected_on >= TRUNC(CURRENT_DATE, 'IW') AND t0.inspected_on < (TRUNC(CURRENT_DATE, 'IW')) + 7"
     }
+  },
+  {
+    "name": "a_metrics_own_filter_drops_a_row",
+    "products": [
+      "mnemiq",
+      "verity"
+    ],
+    "request": {
+      "metrics": [
+        "defect_rate"
+      ]
+    },
+    "reference": "SELECT AVG(CASE WHEN i.grade_code <> 'G0' THEN 1.0 ELSE 0.0 END) AS defect_rate FROM inspection i WHERE i.station_id IS NOT NULL",
+    "sql": {
+      "duckdb": "SELECT AVG(CASE WHEN t0.grade_code <> 'G0' THEN 1.0 ELSE 0.0 END) AS defect_rate FROM inspection AS t0 WHERE (NOT t0.station_id IS NULL)",
+      "sqlite": "SELECT AVG(CASE WHEN t0.grade_code <> 'G0' THEN 1.0 ELSE 0.0 END) AS defect_rate FROM inspection AS t0 WHERE (NOT t0.station_id IS NULL)",
+      "postgres": "SELECT AVG(CASE WHEN t0.grade_code <> 'G0' THEN 1.0 ELSE 0.0 END) AS defect_rate FROM inspection AS t0 WHERE (t0.station_id IS NOT NULL)",
+      "oracle": "SELECT AVG(CASE WHEN t0.grade_code <> 'G0' THEN 1.0 ELSE 0.0 END) AS defect_rate FROM inspection t0 WHERE (NOT t0.station_id IS NULL)"
+    }
   }
 ]

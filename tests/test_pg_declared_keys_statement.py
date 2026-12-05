@@ -50,7 +50,11 @@ class _Recording:
         self.params.append(params)
         if self.error is not None:
             raise self.error
-        if "pg_constraint" in sql:
+        if "duckdb_databases()" in sql:
+            # What an error passing a call asks, for the connection strings to withhold: as DuckDB answers with no
+            # Postgres catalog attached, no rows.
+            self._rows = []
+        elif "pg_constraint" in sql:
             if self.key_error is not None:
                 raise self.key_error
             self._rows = []
