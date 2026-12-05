@@ -12,6 +12,7 @@ Enrichment, the index build, the records fetch and the model are stubbed here; t
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -54,18 +55,26 @@ CASES = [
 
 
 class FakeRuntime:
-    """Answers every question, spending 100 prompt and 10 completion tokens each time."""
+    """Answers every question, spending 100 prompt and 10 completion tokens each time, on a profile whose model
+    is not the environment's."""
 
     adapter = object()
+    default_profile = "mnemiq-qwen32b"
+    router = SimpleNamespace(default="instant")
 
-    def __init__(self) -> None:
+    def __init__(self, name: str = "", answered: list[str] | None = None) -> None:
         self.calls = 0
+        self.name = name
+        self.answered = answered if answered is not None else []
+        self.profiles = {"mnemiq-qwen32b": SimpleNamespace(
+            version="sha256:profile", settings=Settings(llm_model="qwen2.5-coder-32b"))}
 
     def usage(self, profile: str | None = None) -> Usage:
         return Usage(calls=self.calls, prompt_tokens=100 * self.calls, completion_tokens=10 * self.calls)
 
     def ask(self, question, identity):
         self.calls += 1
+        self.answered.append(self.name)
         return question
 
 
@@ -76,6 +85,7 @@ class Harness:
         self.feeds = feeds
         self.unreadable = unreadable
         self.seen: list[Settings] = []
+        self.answered: list[str] = []  # which arm answered, in the order answers were asked
         self.enriched = 0
         self.built: list[str] = []
         self.runtimes: dict[str, FakeRuntime] = {}
@@ -99,8 +109,9 @@ class Harness:
 
     def runtime(self, settings: Settings) -> FakeRuntime:
         self.seen.append(settings)
-        runtime = FakeRuntime()
-        self.runtimes[Path(settings.store_path).stem] = runtime
+        name = Path(settings.store_path).stem
+        runtime = FakeRuntime(name, self.answered)
+        self.runtimes[name] = runtime
         return runtime
 
     def run_case(self, case, engine, adapter) -> CaseResult:
@@ -110,9 +121,9 @@ class Harness:
             return CaseResult(case_id=case.id, outcome=Outcome.CORRECT, sql="select 1", ms=1500.0)
         return CaseResult(case_id=case.id, outcome=Outcome.DEFERRED_CORRECTLY, ms=500.0)
 
-    def run(self, tmp_path: Path, repeats: int = 3, base: Settings | None = None):
+    def run(self, tmp_path: Path, repeats: int = 3, base: Settings | None = None, authz_path: str = "authz.json"):
         return run_measurement(
-            base or Settings(), CASES, store_dir=tmp_path, without_url=WITHOUT, with_url=WITH, authz_path="",
+            base or Settings(), CASES, store_dir=tmp_path, without_url=WITHOUT, with_url=WITH, authz_path=authz_path,
             repeats=repeats, source_id="acme", questions_sha256="abc",
             enrich=self.enrich, build=self.build, fetch=self.fetch, runtime_factory=self.runtime,
             run_case=self.run_case,
@@ -205,3 +216,43 @@ def test_each_arm_uses_its_own_store_and_no_deployment_state(tmp_path):
         assert settings.answer_log_path is None
         assert settings.binding_suggestions_path is None
         assert Path(settings.store_path).parent == tmp_path / "run"
+
+
+def test_the_run_names_the_profile_model_and_mode_that_answered(tmp_path):
+    # The environment's model is not the one that answered: the profile's is.
+    run = Harness({WITHOUT: [], WITH: [_relationship("sha256:new")]}).run(
+        tmp_path, base=Settings(llm_model="environment-model")).to_json()
+    assert run["model"] == "qwen2.5-coder-32b"
+    assert run["profile"] == "mnemiq-qwen32b"
+    assert run["profile_version"] == "sha256:profile"
+    assert run["mode"] == "instant"
+
+
+def test_a_run_with_no_access_policy_is_refused(tmp_path):
+    # With none, every answer is refused in both arms, and the batch would read as needed by no question.
+    with pytest.raises(MeasurementRefused, match="access policy"):
+        Harness({WITHOUT: [], WITH: [_relationship("sha256:new")]}).run(tmp_path, authz_path="")
+
+
+def test_the_arms_take_turns(tmp_path):
+    # A model server warms up and caches: an arm that always answered second would look faster.
+    harness = Harness({WITHOUT: [], WITH: [_relationship("sha256:new")]})
+    harness.run(tmp_path, repeats=3)
+    pairs = [tuple(harness.answered[i:i + 2]) for i in range(0, len(harness.answered), 2)]
+    assert len(pairs) == len(CASES) * 3
+    assert all(sorted(pair) == ["with", "without"] for pair in pairs)
+    assert [pair[0] for pair in pairs[:2]] == ["without", "with"]
+    assert sum(pair[0] == "with" for pair in pairs) == len(pairs) // 2
+
+
+def test_arms_on_different_models_are_refused(tmp_path):
+    class TwoModels(Harness):
+        def runtime(self, settings):
+            runtime = super().runtime(settings)
+            if Path(settings.store_path).stem == "with":
+                runtime.profiles = {"mnemiq-qwen32b": SimpleNamespace(
+                    version="sha256:profile", settings=Settings(llm_model="another-model"))}
+            return runtime
+
+    with pytest.raises(MeasurementRefused, match="different profiles, models or modes"):
+        TwoModels({WITHOUT: [], WITH: [_relationship("sha256:new")]}).run(tmp_path)

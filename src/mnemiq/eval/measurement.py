@@ -7,8 +7,14 @@ cost and said, so the service can credit each record with the answers that used 
 
 **One enrichment.** Enrichment asks the model to describe every column, so two enrichments differ by
 more than the records and would swamp a record's effect. The source is enriched once with no records;
-each arm is a copy of that store with its feed's certified records laid on it, as `enrich` lays them
-(after the descriptions are written), and its index built.
+each arm is a copy of that store with its feed's certified records laid on it by the function `enrich`
+lays them with, and its index built. `enrich` lays them BEFORE describing, so there they also shape
+the descriptions (a certified column is not re-described; a certified relationship informs the
+foreign-key map the describer reads). Here neither arm's descriptions see any record: what the arms
+differ by is the records alone, and a record's effect through the descriptions is not measured.
+
+**The arms take turns.** Each question's answers alternate which arm goes first, so a model server's
+warm-up and caching favour neither arm's seconds.
 
 **The arms differ by the feed's extra records, or the run is refused.** Fetching records fails soft
 by design: an unreachable feed serves what was cached, or nothing. A "with" arm that read no more than
@@ -49,6 +55,7 @@ class MeasurementRun:
 
     model: str | None
     profile: str | None
+    profile_version: str | None
     mode: str | None
     dialect: str | None
     engine_commit: str | None
@@ -61,6 +68,7 @@ class MeasurementRun:
             "version": 1,
             "model": self.model,
             "profile": self.profile,
+            "profile_version": self.profile_version,
             "mode": self.mode,
             "dialect": self.dialect,
             "engine_commit": self.engine_commit,
@@ -95,29 +103,53 @@ def check_arms(without: Snapshot, with_: Snapshot, without_set: CertifiedSet, wi
         raise MeasurementRefused(f"the with arm lacks records the without arm holds: {stray}")
 
 
-def answer_cases(runtime: Any, cases: Sequence[EvaluationCase], repeats: int, *,
-                 identity: IdentityContext = IDENTITY,
-                 run_case: Callable[..., Any] = harness_run_case) -> list[dict[str, Any]]:
-    """Each case answered `repeats` times: its outcome, seconds, the tokens it spent and its SQL."""
+def answer_once(runtime: Any, case: EvaluationCase, *, identity: IdentityContext = IDENTITY,
+                run_case: Callable[..., Any] = harness_run_case) -> dict[str, Any]:
+    """One answer to `case`: its outcome, seconds, the tokens it alone spent and its SQL."""
     def engine(question: str):
         return runtime.ask(question, identity)
 
-    answered = []
+    before = runtime.usage()
+    result = run_case(case, engine, runtime.adapter)
+    after = runtime.usage()
+    return {
+        "outcome": result.outcome.value,
+        "seconds": round(result.ms / 1000, 3),
+        "prompt_tokens": after.prompt_tokens - before.prompt_tokens,
+        "completion_tokens": after.completion_tokens - before.completion_tokens,
+        "sql": result.sql or None,
+    }
+
+
+def answer_in_turns(runtimes: dict[str, Any], cases: Sequence[EvaluationCase], repeats: int, *,
+                    identity: IdentityContext = IDENTITY,
+                    run_case: Callable[..., Any] = harness_run_case) -> dict[str, list[dict[str, Any]]]:
+    """Each case answered `repeats` times in each arm, the arm that goes first alternating."""
+    names = list(runtimes)
+    answered: dict[str, list[dict[str, Any]]] = {name: [] for name in names}
+    turn = 0
     for case in cases:
-        answers = []
+        answers: dict[str, list[dict[str, Any]]] = {name: [] for name in names}
         for _ in range(repeats):
-            before = runtime.usage()
-            result = run_case(case, engine, runtime.adapter)
-            after = runtime.usage()
-            answers.append({
-                "outcome": result.outcome.value,
-                "seconds": round(result.ms / 1000, 3),
-                "prompt_tokens": after.prompt_tokens - before.prompt_tokens,
-                "completion_tokens": after.completion_tokens - before.completion_tokens,
-                "sql": result.sql or None,
-            })
-        answered.append({"case_id": case.id, "answerable": case.answerable, "repeats": answers})
+            for name in names[turn % 2:] + names[:turn % 2]:
+                answers[name].append(answer_once(runtimes[name], case, identity=identity, run_case=run_case))
+            turn += 1
+        for name in names:
+            answered[name].append({"case_id": case.id, "answerable": case.answerable, "repeats": answers[name]})
     return answered
+
+
+def run_details(runtime: Any) -> dict[str, str | None]:
+    """What answered: the runtime's default profile, its version and model, and the mode a question is
+    answered in when it names none. Read from the runtime, since a profile sets its own model."""
+    loaded = (getattr(runtime, "profiles", None) or {}).get(getattr(runtime, "default_profile", None))
+    router = getattr(runtime, "router", None)
+    return {
+        "profile": getattr(runtime, "default_profile", None) if loaded is not None else None,
+        "profile_version": getattr(loaded, "version", None),
+        "model": getattr(getattr(loaded, "settings", None), "llm_model", None),
+        "mode": getattr(router, "default", None),
+    }
 
 
 def _build_runtime(settings: Settings) -> Any:
@@ -147,6 +179,10 @@ def run_measurement(base: Settings, cases: Sequence[EvaluationCase], *, store_di
                     run_case: Callable[..., Any] = harness_run_case) -> MeasurementRun:
     """Enrich once, lay each feed's records on a copy, check the arms differ by the feed's extra
     records alone, then answer every case `repeats` times in each arm."""
+    if not authz_path:
+        # With none, every answer is refused in both arms (`DenyAll`), and the batch reads as needed
+        # by no question.
+        raise MeasurementRefused("no access policy: every answer would be refused")
     store_dir.mkdir(parents=True, exist_ok=True)
     # A fresh run every time: a store or watermark left from an earlier run would let an arm answer
     # from that run's records (see `run_ablation`).
@@ -196,16 +232,19 @@ def run_measurement(base: Settings, cases: Sequence[EvaluationCase], *, store_di
         arms[name] = (settings, snapshot, certified)
     check_arms(arms[WITHOUT][1], arms[WITH][1], arms[WITHOUT][2], arms[WITH][2])
 
-    results: dict[str, dict[str, Any]] = {}
-    dialect = None
-    for name, (settings, snapshot, _certified) in arms.items():
-        runtime = runtime_factory(settings)
-        dialect = dialect or getattr(runtime.adapter, "dialect", None)
-        results[name] = {
+    runtimes = {name: runtime_factory(settings) for name, (settings, _snapshot, _certified) in arms.items()}
+    details = {name: run_details(runtime) for name, runtime in runtimes.items()}
+    if details[WITHOUT] != details[WITH]:
+        raise MeasurementRefused(f"the arms answer on different profiles, models or modes: {details}")
+    answered = answer_in_turns(runtimes, cases, repeats, identity=identity, run_case=run_case)
+    results = {
+        name: {
             "records_url": settings.verity_records_url,
             "certified_refs": sorted([list(ref) for ref in _refs(snapshot)]),
-            "cases": answer_cases(runtime, cases, repeats, identity=identity, run_case=run_case),
+            "cases": answered[name],
         }
-    return MeasurementRun(model=base.llm_model, profile=base.profiles_path, mode=base.default_mode,
-                          dialect=dialect, engine_commit=base.engine_commit,
-                          questions_sha256=questions_sha256, repeats=repeats, arms=results)
+        for name, (settings, snapshot, _certified) in arms.items()
+    }
+    return MeasurementRun(**details[WITHOUT], dialect=getattr(runtimes[WITHOUT].adapter, "dialect", None),
+                          engine_commit=base.engine_commit, questions_sha256=questions_sha256,
+                          repeats=repeats, arms=results)

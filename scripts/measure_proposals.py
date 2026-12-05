@@ -45,7 +45,8 @@ def main() -> int:
     parser.add_argument("--store-dir", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path, help="write the results file here")
     parser.add_argument("--repeats", type=int, default=3, help="answers per question per arm")
-    parser.add_argument("--authz", default="", help="the access policy every answer is asked under")
+    parser.add_argument("--authz", default=None,
+                        help="the access policy every answer is asked under (default: MNEMIQ_AUTHZ_PATH)")
     args = parser.parse_args()
 
     cases = load_cases(args.questions)
@@ -56,7 +57,7 @@ def main() -> int:
     print(f"repeats:   {args.repeats}", flush=True)
     run = run_measurement(
         base, cases, store_dir=args.store_dir, without_url=args.without_url, with_url=args.with_url,
-        authz_path=args.authz, repeats=args.repeats,
+        authz_path=args.authz or base.authz_path or "", repeats=args.repeats,
         questions_sha256=hashlib.sha256(args.questions.read_bytes()).hexdigest(),
     )
     args.out.write_text(json.dumps(run.to_json(), indent=2) + "\n")
