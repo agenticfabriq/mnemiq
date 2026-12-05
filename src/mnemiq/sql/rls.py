@@ -20,7 +20,7 @@ from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.qualify import expand_tables, names_one_object, object_key
 from mnemiq.sql.reading import as_duckdb_reads, dotted_map_keys, is_lambda_parameter, map_struct
 from mnemiq.sql.reserved_words import bare_table_reserved, reserved
-from mnemiq.sql.scope import (AMBIGUOUS_SOURCE, INVISIBLE_SOURCE, MERGED, TWO_READINGS, UNBOUND_SOURCE, KnownColumns,
+from mnemiq.sql.scope import (MERGED, NO_ONE_TABLE, KnownColumns,
                               _from_items,
                               base_tables, column_tables, cte_references, from_entry, known_columns, scope_resolved)
 from mnemiq.sql.verdict import Refusal, RefusalCode
@@ -3263,7 +3263,7 @@ def apply_row_and_mask(
         name = reference_name(column.this, engine).lower()
         binding = bound.get(id(column))
         for tbl, cols in masked_by_table.items():
-            if name in cols and (owner is None or owner in (AMBIGUOUS_SOURCE, UNBOUND_SOURCE, INVISIBLE_SOURCE, TWO_READINGS)
+            if name in cols and (owner is None or owner in NO_ONE_TABLE
                                  or owner.lower() == tbl or id(column) not in own):
                 referenced_masked.add(tbl)  # a qualifier two sources go by: either may be read
             elif binding is not None and binding.kind == "column" and binding.table.lower() == tbl \
@@ -3494,7 +3494,7 @@ def _bound_past_the_copy(ctes: tuple[exp.CTE, exp.CTE], name: str, visible: dict
         if id(column) in named or _in_a_source_body(column, picked):
             continue
         table = bound.get(id(column))
-        if (table is None or table in (AMBIGUOUS_SOURCE, UNBOUND_SOURCE, INVISIBLE_SOURCE, TWO_READINGS)
+        if (table is None or table in NO_ONE_TABLE
                 or table.lower() == name.lower() or table.lower() not in readable):
             return True
     return False

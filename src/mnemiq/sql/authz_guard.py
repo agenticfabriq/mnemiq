@@ -29,6 +29,9 @@ from mnemiq.sql.scope import (
     AMBIGUOUS_SOURCE,
     GENERATED_NAME,
     INVISIBLE_SOURCE,
+    NO_ONE_TABLE,
+    NOT_IN_THE_NEAREST,
+    UNTOLD_OUTPUT,
     TWO_READINGS,
     UNBOUND_SOURCE,
     KnownColumns,
@@ -803,7 +806,7 @@ def _check_access(ast: exp.Expression, visible: dict[str, set[str]], dialect: st
             # name (`WITH w(n) AS (SELECT 1) ... SELECT n FROM w`): the nodes it stands for are
             # checked in that scope, and the name says nothing about a base table here.
             continue
-        if isinstance(column.this, exp.Star) and table not in (UNBOUND_SOURCE, AMBIGUOUS_SOURCE, INVISIBLE_SOURCE, TWO_READINGS):
+        if isinstance(column.this, exp.Star) and table not in NO_ONE_TABLE:
             if table is not None or id(column) in named or not qualifier:
                 continue  # a star over a source of its FROM: the shape check and the exposure read it
             spelled = column.sql(dialect=dialect)
@@ -982,10 +985,41 @@ def _unbound_source_refusal(column: exp.Column, table: str | None, dialect: str 
         spelled = column.sql(dialect=dialect)
         return Refusal(
             code=RefusalCode.UNKNOWN_COLUMN,
-            message=(f"{spelled!r} may be read two ways here: as an output alias or a subquery's row of a query around "
-                     "it, or inside a call this engine does not know, and as a column of another table in reach, "
-                     "which may come to have it. Which one the engine reads cannot be told. Qualify it with the alias "
-                     "of its table, or write out the expression the alias stands for."),
+            message=(f"{spelled!r} may be read two ways here: as an output alias, a subquery's row or a column a "
+                     "subquery names itself, of a query around it, or inside a call this engine does not know, and as "
+                     "a column of another table in reach, which may come to have it. Which one the engine reads cannot "
+                     "be told. Qualify it with the alias of its table or subquery, or write out the expression the "
+                     "alias stands for."),
+            subject=spelled,
+        )
+    if table == NOT_IN_THE_NEAREST:
+        spelled = column.sql(dialect=dialect)
+        return Refusal(
+            code=RefusalCode.UNKNOWN_COLUMN,
+            message=(f"{spelled!r}: the nearest table or subquery called {qualifier!r} has no column {column.name!r}, "
+                     "and this engine reads a qualified name from the nearest source of that name alone. Qualify it "
+                     "by the source you mean, under an alias no nearer source has."),
+            subject=spelled,
+        )
+    if table == UNTOLD_OUTPUT and not qualifier:
+        spelled = column.sql(dialect=dialect)
+        return Refusal(
+            code=RefusalCode.UNKNOWN_COLUMN,
+            message=(f"{spelled!r} is read past a subquery with a column named by the engine itself, or with columns "
+                     "that cannot be listed (a COLUMNS pattern, a set operation BY NAME, a `*` over such a subquery), "
+                     "which may be the one this reads, so where it is read cannot be told. Give that column an alias "
+                     "or name the columns, or qualify the name with the alias of its table."),
+            subject=spelled,
+        )
+    if table == UNTOLD_OUTPUT:
+        spelled = column.sql(dialect=dialect)
+        return Refusal(
+            code=RefusalCode.UNKNOWN_COLUMN,
+            message=(f"{spelled!r}: the nearest table or subquery called {qualifier!r} has a column named by the "
+                     "engine itself, or columns that cannot be listed (a COLUMNS pattern, a set operation BY NAME, a "
+                     "`*` over such a subquery), which may be the one this reads, so where it is read cannot be told. "
+                     "Give that column an alias or name the columns, or qualify the name by the source you mean, under "
+                     "an alias no nearer source has."),
             subject=spelled,
         )
     if table == INVISIBLE_SOURCE:

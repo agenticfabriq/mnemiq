@@ -17,6 +17,20 @@ Each statement is decided, too, and what is sent must hold on the engine:
 - where the snapshot lists `k` on a nearer table that does not have it, and the guard reads the name from that table,
   it is the engine's error.
 
+A name may also be written with a qualifier that names a source in more than one query (`d.k`, `d` a source of the
+subquery and of the query around it): the guard reads it from one of them, and what is sent must read it from that
+one on each engine (`name_readings.WRITTEN`), whatever the other has:
+- on a current snapshot it returns what the statement as written returns;
+- on PostgreSQL, which reads such a name from the nearest source of its name alone, a name meant for `o d` past a
+  nearer `d` that has no `k` is refused, in every state, and the statement as written fails;
+- where the snapshot lists `t.k` and `t` has none, it is the engine's error, never `o.k`;
+- where the guard reads `o.k` past a nearer source and `t` has come to have a `k` the snapshot does not list, it
+  returns `o.k`, never `t.k`;
+- with `o.k` left out of the grant it is approved only where the guard reads the name from `t`;
+- each is approved on DuckDB and SQLite, and on PostgreSQL each but those refused above: a name two sources go by is
+  no reason to refuse; on Oracle each meant for `t` is approved, and each meant for `o` is refused (the check of the
+  statement Oracle receives reads no qualifier past a nearer source of its name).
+
 DuckDB and SQLite run in process; PostgreSQL on the server MNEMIQ_TEST_PG_KEYS_DSN names (`tests/pg_server.py`);
 Oracle where MNEMIQ_ORACLE_TEST_DSN is set (integration).
 """
@@ -34,7 +48,8 @@ from mnemiq.sql.decide import decide
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.scope import KnownColumns, _alias_read, column_tables
 from mnemiq.sql.verdict import Approved
-from tests.name_readings import SCHEMA, cells, reading, render, setup, supported
+from tests.name_readings import (SCHEMA, cells, reading, render, render_written, setup, supported, written_cells,
+                                 written_gain, written_schema, written_source, written_states, written_supported)
 from tests.pg_server import server_dsn
 
 ORACLE_DSN = os.environ.get("MNEMIQ_ORACLE_TEST_DSN")
@@ -219,9 +234,95 @@ def _check(engine_name: str):
     assert not wrong, "\n".join(wrong)
 
 
+def _written_binding(engine: str, sql: str, schema: dict[str, set[str]], qualifier: str) -> str | None:
+    """The table the guard reads the cell's `k` written with `qualifier` from, or `t` where it reads it as a nearer
+    derived table's column (whose own nodes read `t`)."""
+    tree = sqlglot.parse_one(sql.upper() if engine == "oracle" else sql, read=engine)
+    columns = KnownColumns(_keyed(engine, schema))
+    columns.complete = frozenset(columns)
+    named: set[int] = set()
+    bound = column_tables(tree, engine, columns, named=named) or {}
+    found = [column for column in tree.find_all(exp.Column)
+             if column.name.lower() == "k" and column.table.lower() == qualifier]
+    if len(found) != 1:
+        return None
+    return "t" if id(found[0]) in named else str(bound.get(id(found[0])) or "").lower()
+
+
+def _alike(one, other) -> bool:
+    return one == other or (isinstance(one, Exception) and isinstance(other, Exception))
+
+
+def _check_written(engine_name: str):
+    engine = _Engine(engine_name)
+    wrong: list[str] = []
+    try:
+        for cell in written_cells():
+            if not written_supported(cell, engine_name):
+                continue
+            label = f"{engine_name} | {cell.shape}"
+            sql, apart = render_written(cell, engine_name), render_written(cell, engine_name, apart=True)
+            source = written_source(cell, engine_name)
+            fresh = None
+            for state in written_states(cell):
+                schema = written_schema(cell, state)
+                bound = _written_binding(engine_name, sql, schema,
+                                         "t" if cell.shape == "a table by its own name" else "d")
+                # a `d` cell may be bound to the table a star in it reaches, fail-closed, but never to the outer `o`
+                if (bound != source) if source is not None else \
+                        (bound == "o" if cell.meant in ("d", "n") else (bound or "").isalpha()):
+                    wrong.append(f"{label} | {state}: the guard reads the name from {bound!r}, not {source!r}")
+                engine.fill(written_gain(cell, state))
+                written, meant = engine.run(sql), engine.run(apart)
+                verdict = _decide(engine_name, sql, schema)
+                if source is None and cell.meant in ("d", "n"):
+                    # Read where the guard cannot place it (past t, which reads it instead once it has one, for `d`):
+                    # refused in every state.
+                    if isinstance(written, Exception) or (cell.meant == "d" and state == "gained"
+                                                          and _alike(written, fresh)):
+                        wrong.append(f"{label} | {state}: as written {written}, fresh {fresh}")
+                    fresh = written
+                    if isinstance(verdict, Approved):
+                        wrong.append(f"{label} | {state}: approved, {verdict.target_sql!r}")
+                    continue
+                if source is None:
+                    # No source has it on this engine: the statement as written fails, and is refused.
+                    if state == "fresh" and not isinstance(written, Exception):
+                        wrong.append(f"{label}: as written it runs, {written}")
+                    if isinstance(verdict, Approved):
+                        wrong.append(f"{label} | {state}: approved, {verdict.target_sql!r}")
+                    continue
+                oracle_refuses = engine_name == "oracle" and cell.meant == "o"
+                if isinstance(verdict, Approved) == oracle_refuses:
+                    wrong.append(f"{label} | {state}: " + (f"approved, {verdict.target_sql!r}" if oracle_refuses
+                                                          else f"{verdict.code.value}, {verdict.message}"))
+                if not isinstance(verdict, Approved):
+                    continue
+                sent = engine.run(verdict.target_sql)
+                if not _alike(sent, meant):
+                    wrong.append(f"{label} | {state}: sent {verdict.target_sql!r} returns {sent}, {cell.meant}.k "
+                                 f"read alone returns {meant}")
+                if state == "fresh" and not _alike(sent, written):
+                    wrong.append(f"{label}: sent {verdict.target_sql!r} returns {sent}, as written {written}")
+                if state != "fresh" and isinstance(sent, Exception) != (cell.meant == "t"):
+                    wrong.append(f"{label} | {state}: sent {verdict.target_sql!r} returns {sent}")
+            hidden = _decide(engine_name, sql, written_schema(cell, "fresh"),
+                             {**written_schema(cell, "fresh"), "o": {"id"}})
+            if isinstance(hidden, Approved) and cell.meant == "o":
+                wrong.append(f"{label}: approved without o.k, which the guard reads")
+    finally:
+        engine.close()
+    assert not wrong, "\n".join(wrong)
+
+
 @pytest.mark.parametrize("engine", ["duckdb", "sqlite"])
 def test_the_guard_reads_a_name_where_the_engine_does_in_process(engine):
     _check(engine)
+
+
+@pytest.mark.parametrize("engine", ["duckdb", "sqlite"])
+def test_a_written_qualifier_is_read_from_the_source_the_guard_reads_in_process(engine):
+    _check_written(engine)
 
 
 def test_the_guard_reads_a_name_where_postgresql_does():
@@ -230,10 +331,22 @@ def test_the_guard_reads_a_name_where_postgresql_does():
     _check("postgres")
 
 
+def test_a_written_qualifier_is_read_from_the_source_the_guard_reads_on_postgresql():
+    pytest.importorskip("psycopg")
+    server_dsn()
+    _check_written("postgres")
+
+
 @pytest.mark.integration
 @pytest.mark.skipif(not ORACLE_DSN, reason="set MNEMIQ_ORACLE_TEST_DSN to run against Oracle")
 def test_the_guard_reads_a_name_where_oracle_does():
     _check("oracle")
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(not ORACLE_DSN, reason="set MNEMIQ_ORACLE_TEST_DSN to run against Oracle")
+def test_a_written_qualifier_is_read_from_the_source_the_guard_reads_on_oracle():
+    _check_written("oracle")
 
 
 def test_the_ci_job_with_a_postgresql_server_runs_this_module():

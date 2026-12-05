@@ -1432,66 +1432,49 @@ def qualify_bound(ast: exp.Expression, dialect: str | None, columns: dict[str, s
     should the item lack the column (`scope.another_reading`): another source of that name in an enclosing scope,
     or, on DuckDB, a column of that name that may hold fields, in the item's scope or an enclosing one, which DuckDB
     reads `q.x` as a field of (`types`, each table's declared column types, tells which may; a column of no
-    recorded type may). Where no qualifier does, the name is refused: the engine could read it from another source
-    than the one every check read it from. Unless it is read from the outermost scope of the walk past sources
-    whose names the statement itself gives (`_nothing_else_reads_it`): nothing lies beyond, and nothing nearer comes
-    to have the name, so as written it reads that source alone.
+    recorded type may). Where the item's own name does not, the item is renamed apart first (`_renamed_apart`), and
+    the name is qualified by the item's new name; so is every item a qualifier written in the statement is read from
+    where that qualifier does not name it alone. Where no qualifier names the item alone (it has no name, or is no
+    item of a scope the walk passes), the name is refused: the engine could read it from another source than the one
+    every check read it from. Unless it is read from the outermost scope of the walk past sources whose names the
+    statement itself gives (`_nothing_else_reads_it`): nothing lies beyond, and nothing nearer comes to have the
+    name, so as written it reads that source alone.
 
-    Each name qualified is bound again: where the statement as qualified binds any column otherwise than the
-    statement decided, it is refused as not sent as decided."""
+    The statement as renamed is bound again, and so is each name qualified: where either binds any column otherwise
+    than the statement decided, it is refused as not sent as decided."""
     named: set[int] = set()
     placed: dict[int, tuple] = {}
-    resolved = column_tables(ast, dialect, columns, named=named, placed=placed)
-    root = _bound_root(ast, dialect) if resolved else None
-    if root is None:
+    items: dict[int, tuple] = {}
+    resolved = column_tables(ast, dialect, columns, named=named, placed=placed, items=items)
+    if resolved is None:
         return None
-    owners = {id(scope.expression): scope for scope in root.traverse()}
-    for column in list(ast.find_all(exp.Column)):
-        table = resolved.get(id(column))
-        if column.table or not isinstance(table, str) or table.startswith("\0") \
-                or column.find_ancestor(exp.Star) is not None:
-            continue
-        own = owners.get(id(column.find_ancestor(exp.Select, exp.SetOperation)))
-        if own is None or not isinstance(own.expression, exp.Select) or next(levels_read(own, dialect), None) is None:
-            continue  # no enclosing query the engine reads names from: it binds the name here or fails
-        if id(column) not in placed:
-            return _not_pinned(column, dialect, None)  # bound to a table, from no FROM item this can name
-        level, item, own = placed[id(column)]  # `own` as the binding's own scopes hold it
-        if _a_field_star(column):
-            # Read from its own FROM alone, and named by no qualifier: as written where no other source of that FROM
-            # may come to have a column of its name.
-            source = _from_items(level).get(item, (None, None))[1] if isinstance(item, str) else None
-            if level is own and names_given(own, dialect, but=source):
-                continue
-            return _not_pinned(column, dialect, "a star over its fields reads it from any source of its FROM that "
-                                                "has it, and no qualifier may stand before such a star")
-        if _reads_an_output_name(column, own.expression, dialect) \
-                or _a_using_key(column, own.expression, dialect):
-            continue
-        if _a_value_may_name_it(column, own, level, dialect, resolved, types):
+    # A source whose name, as a qualifier, would not name it alone is renamed apart first (`_renamed_apart`): one a
+    # written qualifier reads, and one a bare name below would be qualified by.
+    renamed = _renamed_apart(ast, dialect, columns, types, resolved, named, items,
+                             _bare_plans(ast, dialect, columns, types, resolved, placed))
+    if isinstance(renamed, Refusal):
+        return renamed
+    if renamed:
+        # Bound again as renamed: each name binds as it did as written, or the statement is not sent.
+        again: set[int] = set()
+        placed = {}
+        rebound = column_tables(ast, dialect, columns, named=again, placed=placed)
+        if rebound is None or again != named or rebound != resolved:
+            logger.warning("a statement whose sources were renamed apart binds otherwise as renamed; not sent")
             return Refusal(
-                code=RefusalCode.UNKNOWN_COLUMN,
-                message=(f"{column.sql(dialect=dialect)!r} may be a field of the value a subquery around it unnests, "
-                         "or a column of a table further out; which one the engine reads cannot be told. Read the "
-                         "field from its column (`column.field`), or qualify the name with the alias of its table."),
-                subject=column.name,
+                code=RefusalCode.UNPRINTABLE_FOR_TARGET,
+                message=("This statement, with each source that shares a name with another renamed apart, would bind "
+                         "otherwise, so it cannot be sent as decided. Give each source an alias no other source of "
+                         "the statement has."),
             )
-        if _natural(own.expression) and items_holding(own, column, columns, dialect) > 1:
-            return _not_pinned(column, dialect, "a NATURAL join may merge it, and no USING names it")
-        if level is own and items_holding(own, column, columns, dialect, surely=True) > 1:
-            return Refusal(
-                code=RefusalCode.UNKNOWN_COLUMN,
-                message=(f"{column.sql(dialect=dialect)!r} is a column of more than one source of its FROM, which the "
-                         "engine reads as ambiguous. Qualify it with the alias of the one it means."),
-                subject=column.name,
-            )
-        qualifier = _pinning_qualifier(column, level, item, own, dialect, columns, types)
-        if qualifier is None and _nothing_else_reads_it(own, level, dialect):
-            continue  # read from the outermost scope, past sources whose names are the statement's own
-        if qualifier is None:
+    for column, plan in _bare_plans(ast, dialect, columns, types, resolved, placed):
+        if isinstance(plan, Refusal):
+            return plan
+        if isinstance(plan, tuple):
             return _not_pinned(column, dialect, None)
-        column.set("table", qualifier)
-    again: set[int] = set()
+        if plan is not None:
+            column.set("table", plan)
+    again = set()
     rebound = column_tables(ast, dialect, columns, named=again)
     if rebound is None or again != named or any(rebound.get(key) != value for key, value in resolved.items()):
         logger.warning("a name qualified by its binding binds otherwise as qualified; not sent")
@@ -1501,6 +1484,71 @@ def qualify_bound(ast: exp.Expression, dialect: str | None, columns: dict[str, s
                      "it cannot be sent as decided. Qualify each column with the alias of its table."),
         )
     return None
+
+
+def _bare_plans(ast: exp.Expression, dialect: str | None, columns, types, resolved: dict, placed: dict) -> list:
+    """What `qualify_bound` does with each bare name the binding (`resolved`, `placed`) reads from a table, in a scope
+    that reads names from an enclosing query, as `(column, plan)`: None to send it as written, a qualifier, a
+    Refusal, or `(level, key)`, the FROM item it is read from where that item's own name would not name it alone
+    but the item could be renamed apart (`_renamed_apart`). Empty where no scope is bound."""
+    root = _bound_root(ast, dialect) if resolved else None
+    if root is None:
+        return []
+    owners = {id(scope.expression): scope for scope in root.traverse()}
+    plans: list = []
+    for column in list(ast.find_all(exp.Column)):
+        table = resolved.get(id(column))
+        if column.table or not isinstance(table, str) or table.startswith("\0") \
+                or column.find_ancestor(exp.Star) is not None:
+            continue
+        own = owners.get(id(column.find_ancestor(exp.Select, exp.SetOperation)))
+        if own is None or not isinstance(own.expression, exp.Select) or next(levels_read(own, dialect), None) is None:
+            continue  # no enclosing query the engine reads names from: it binds the name here or fails
+        plans.append((column, _bare_plan(column, dialect, columns, types, resolved, placed)))
+    return plans
+
+
+def _bare_plan(column: exp.Column, dialect: str | None, columns, types, resolved: dict, placed: dict):
+    """`_bare_plans`' answer for one bare name."""
+    if id(column) not in placed:
+        return _not_pinned(column, dialect, None)  # bound to a table, from no FROM item this can name
+    level, item, own = placed[id(column)]  # `own` as the binding's own scopes hold it
+    if _a_field_star(column):
+        # Read from its own FROM alone, and named by no qualifier: as written where no other source of that FROM
+        # may come to have a column of its name.
+        source = _from_items(level).get(item, (None, None))[1] if isinstance(item, str) else None
+        if level is own and names_given(own, dialect, but=source):
+            return None
+        return _not_pinned(column, dialect, "a star over its fields reads it from any source of its FROM that "
+                                            "has it, and no qualifier may stand before such a star")
+    if _reads_an_output_name(column, own.expression, dialect) \
+            or _a_using_key(column, own.expression, dialect):
+        return None
+    if _a_value_may_name_it(column, own, level, dialect, resolved, types):
+        return Refusal(
+            code=RefusalCode.UNKNOWN_COLUMN,
+            message=(f"{column.sql(dialect=dialect)!r} may be a field of the value a subquery around it unnests, "
+                     "or a column of a table further out; which one the engine reads cannot be told. Read the "
+                     "field from its column (`column.field`), or qualify the name with the alias of its table."),
+            subject=column.name,
+        )
+    if _natural(own.expression) and items_holding(own, column, columns, dialect) > 1:
+        return _not_pinned(column, dialect, "a NATURAL join may merge it, and no USING names it")
+    if level is own and items_holding(own, column, columns, dialect, surely=True) > 1:
+        return Refusal(
+            code=RefusalCode.UNKNOWN_COLUMN,
+            message=(f"{column.sql(dialect=dialect)!r} is a column of more than one source of its FROM, which the "
+                     "engine reads as ambiguous. Qualify it with the alias of the one it means."),
+            subject=column.name,
+        )
+    qualifier = _pinning_qualifier(column, level, item, own, dialect, columns, types)
+    if qualifier is None and _nothing_else_reads_it(own, level, dialect):
+        return None  # read from the outermost scope, past sources whose names are the statement's own
+    if qualifier is None:
+        if isinstance(item, str) and _renameable(_entry_of(level, item), dialect):
+            return (level, item)
+        return _not_pinned(column, dialect, None)
+    return qualifier
 
 
 def _reads_an_output_name(column: exp.Column, select: exp.Select, dialect: str | None) -> bool:
@@ -1575,19 +1623,167 @@ def _pinning_qualifier(column: exp.Column, level, item, own, dialect: str | None
         return None  # an item with no name: no qualifier reads it
     if not isinstance(identifier, exp.Identifier) or (node.args.get("pivots")):
         return None
-    name = resolve_identifier(identifier, dialect)
+    probe = exp.Column(this=column.this.copy(), table=identifier.copy())
+    return identifier.copy() if _names_it_alone(probe, node, level, own, dialect, columns, types) else None
+
+
+def _names_it_alone(column: exp.Column, node: exp.Expression, level, own, dialect: str | None, columns,
+                    types) -> bool:
+    """Whether the qualifier of `column`, a name of the scope `own`, names the FROM entry `node` of `level` alone
+    wherever the engine looks for it: `level` is on the walk out of `own` (`sources_seen`), no source of a scope the
+    walk passes before it and no other source of its FROM goes by the qualifier, and the engine has no other reading
+    of it should `node` lack the column (`scope.another_reading`)."""
+    name = resolve_identifier(column.args.get("table"), dialect)
     walk = sources_seen(own, dialect)
     depth = next((index for index, (scope, _) in enumerate(walk) if scope is level), None)
     if depth is None:
-        return None
+        return False
     for index, (_, entries) in enumerate(walk[:depth + 1]):
         holders = [other for named, other, _ in entries if named == name]
         if len(holders) != (1 if index == depth else 0) or (index == depth and holders[0] is not node):
-            return None  # another source goes by the name, there or nearer
-    probe = exp.Column(this=column.this.copy(), table=identifier.copy())
-    if another_reading(own, probe, dialect, columns, types, beside=True) is not None:
-        return None
-    return identifier.copy()
+            return False  # another source goes by the name, there or nearer
+    return another_reading(own, column, dialect, columns, types, beside=True) is None
+
+
+# The alias a FROM item is renamed to where its name, written as a qualifier, does not name it alone (`_renamed_apart`),
+# and `<ALIAS>_<n>` after it: a name no identifier of the statement and no table or column of the schema has.
+ALIAS = "mnemiq_alias"
+
+
+def _renamed_apart(ast: exp.Expression, dialect: str | None, columns, types, resolved: dict, named: set[int],
+                   items: dict[int, tuple], plans: list) -> bool | Refusal:
+    """Rename apart, in place, each FROM item a written qualifier is read from (`column_tables`' `items`) where that
+    qualifier does not name it alone wherever the engine looks (`_names_it_alone`): another source of a scope in reach
+    goes by the same name, or on DuckDB a column of that name may hold fields; and each item a bare name is read from
+    whose own name would not name it alone as the qualifier `qualify_bound` adds (`_bare_plans`, a plan of `(level,
+    key)`). The item takes a fresh alias (`ALIAS`), and every qualifier the binding reads from it (a star over it, and
+    a star's EXCLUDE, RENAME or REPLACE item naming it, among them) is written with that alias, so the engine reads
+    each such name from that item or from none: a column the schema lists on an item that no longer has it is then
+    the engine's error, never a column of another source of the same name, and a column a nearer source of that name
+    comes to have cannot take it (measured on DuckDB 1.5, SQLite and Oracle Free 23, which read `q.x` from an
+    enclosing `q` where the nearest `q` lacks `x`, and PostgreSQL 16, which reads it from the nearest `q` alone).
+    Where the qualifier is read from a write's own target, the sources nearer it that go by its name are renamed
+    instead, so the target keeps the name its own clauses read it by.
+
+    Refused (UNKNOWN_COLUMN) where an item cannot be renamed so: one this cannot name, a pivoted one, or one whose
+    query reads its name otherwise than through a qualifier the binding read from it (bare, as its row or otherwise,
+    or as a qualifier the binding read from no item). True where an item was renamed, False where none was."""
+    chosen: dict[int, tuple] = {}  # id(FROM entry) -> (scope, key, entry, why): the items to rename
+    for column, plan in plans:
+        if isinstance(plan, tuple):
+            level, key = plan
+            entry = _entry_of(level, key)
+            chosen.setdefault(id(entry), (level, key, entry, column))
+    for column in ast.find_all(exp.Column):
+        found = items.get(id(column))
+        if found is None or not column.table or not isinstance(column.this, exp.Identifier):
+            continue
+        level, key, own = found
+        if own is None:
+            continue  # a write's own clause: no query is nearer it, and no scope beyond it
+        if level is None:
+            # Read from a write's own target: each source of a query nearer it going by the qualifier is renamed.
+            name = resolve_identifier(column.args.get("table"), dialect)
+            for scope, entries in sources_seen(own, dialect):
+                for entry_named, entry, _ in entries:
+                    if entry_named == name:
+                        nearer = _key_for(scope, entry)
+                        if nearer is not None:
+                            chosen.setdefault(id(entry), (scope, nearer, entry, column))
+            continue
+        entry = _entry_of(level, key)
+        if entry is None:
+            return _not_renamed(column, dialect)  # read from an item this cannot name
+        if _names_it_alone(column, entry, level, own, dialect, columns, types):
+            continue
+        chosen.setdefault(id(entry), (level, key, entry, column))
+    if not chosen:
+        return False
+    taken = {identifier.name.lower() for identifier in ast.find_all(exp.Identifier)}
+    taken |= {part.lower() for table, names in (columns or {}).items() for part in [*table.split("."), *names]}
+    for level, key, entry, column in chosen.values():
+        refusal = _rename_item(ast, level, key, entry, column, dialect, resolved, named, items, taken)
+        if refusal is not None:
+            return refusal
+    return True
+
+
+def _renameable(entry: exp.Expression | None, dialect: str | None) -> bool:
+    """Whether a FROM entry can take an alias of its own: a table, or an aliased source; never a pivoted one, whose
+    name is its PIVOT's alias."""
+    if entry is None or entry_name(entry, dialect) is None or entry.args.get("pivots"):
+        return False
+    alias = entry.args.get("alias")
+    return isinstance(entry, exp.Table) or (alias is not None and alias.this is not None)
+
+
+def _entry_of(level, key) -> exp.Expression | None:
+    """The FROM entry of the item `key` of `level` (`_from_items`), or None."""
+    found = _from_items(level).get(key)
+    return from_entry(found[0]) if found is not None else None
+
+
+def _key_for(level, entry: exp.Expression) -> str | None:
+    """The key of the FROM item of `level` whose entry is `entry`, or None."""
+    return next((key for key, (node, _) in _from_items(level).items() if from_entry(node) is entry), None)
+
+
+def _fresh_alias(taken: set[str], dialect: str | None) -> exp.Identifier:
+    """`ALIAS`, or `ALIAS_<n>` for the least n, as a name `taken` does not hold, folded; upper case on Oracle, as
+    Oracle folds it, unquoted. The name is added to `taken`."""
+    name, n = ALIAS, 0
+    while name.lower() in taken:
+        n += 1
+        name = f"{ALIAS}_{n}"
+    taken.add(name.lower())
+    return exp.to_identifier(name.upper() if (dialect or "").lower() == "oracle" else name)
+
+
+def _rename_item(ast: exp.Expression, level, key, entry: exp.Expression, why: exp.Column, dialect: str | None,
+                 resolved: dict, named: set[int], items: dict[int, tuple], taken: set[str]) -> Refusal | None:
+    """Give the FROM item `key` of `level`, whose entry is `entry`, a fresh alias, and write every name the binding
+    reads through it with that alias (`_renamed_apart`); a Refusal where that cannot be done so, nothing changed."""
+    old = entry_name(entry, dialect)
+    if old is None or entry.args.get("pivots"):
+        return _not_renamed(why, dialect)
+    references = [column for column in ast.find_all(exp.Column)
+                  if (found := items.get(id(column))) is not None and found[0] is level and found[1] == key]
+    for column in level.expression.find_all(exp.Column):
+        if any(column is other for other in references):
+            continue
+        if column.table and resolve_identifier(column.args.get("table"), dialect) == old \
+                and id(column) not in items:
+            return _not_renamed(why, dialect)  # a qualifier of its name the binding read from no item
+        if not column.table and isinstance(column.this, exp.Identifier) \
+                and resolve_identifier(column.this, dialect) == old:
+            table = resolved.get(id(column))
+            if id(column) in named or not isinstance(table, str) or table.startswith("\0"):
+                return _not_renamed(why, dialect)  # its name read bare, as a row or otherwise
+    fresh = _fresh_alias(taken, dialect)
+    alias = entry.args.get("alias")
+    if alias is not None and alias.this is not None:
+        alias.set("this", fresh)
+    elif isinstance(entry, exp.Table):
+        entry.set("alias", exp.TableAlias(this=fresh))
+    else:
+        return _not_renamed(why, dialect)
+    for column in references:
+        column.set("table", fresh.copy())
+        column.set("db", None)
+        column.set("catalog", None)
+    return None
+
+
+def _not_renamed(column: exp.Column, dialect: str | None) -> Refusal:
+    """The refusal of a qualified name whose source shares its name with another source in reach and cannot be
+    renamed apart (`_renamed_apart`)."""
+    return Refusal(
+        code=RefusalCode.UNKNOWN_COLUMN,
+        message=(f"{column.sql(dialect=dialect)!r} names a source by a name another source of the statement goes by, "
+                 "and the engine may read it from either. Give each source an alias no other source of the statement "
+                 "has."),
+        subject=column.table,
+    )
 
 
 def _a_value_may_name_it(column: exp.Column, own, level, dialect: str | None, resolved: dict, types) -> bool:

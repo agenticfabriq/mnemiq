@@ -83,13 +83,15 @@ def test_a_projection_without_an_alias_exposes_no_name():
     # an unaliased projection keeps its position among the output's names, so a column list
     # names it and an honest `_N` column beside it is no generated name (the gate's round);
     # unlisted, the engine's own name may twin a column's (DuckDB names `(secret)` `secret`), so
-    # a `_N` reference beside one is the engine's own and refused (the gate's second round)
+    # a `_N` reference beside one is the engine's own and refused (the gate's second round); PostgreSQL
+    # names the literal `?column?` and renames no duplicate, so there `secret_1` is the column itself
     granted = {"claim": {"id", "secret_1"}}
     for dialect in ("postgres", "duckdb"):
         assert isinstance(decide("WITH w(a, secret_1) AS (SELECT 1, secret_1 FROM claim) SELECT w.secret_1 FROM w",
                                  granted, dialect=dialect, target=dialect), Approved), dialect
-        assert isinstance(decide("SELECT d.secret_1 FROM (SELECT 1, secret_1 FROM claim) d",
-                                 granted, dialect=dialect, target=dialect), Refusal), dialect
+        verdict = decide("SELECT d.secret_1 FROM (SELECT 1, secret_1 FROM claim) d", granted, dialect=dialect,
+                         target=dialect)
+        assert isinstance(verdict, Approved if dialect == "postgres" else Refusal), (dialect, verdict)
     assert duck.execute("SELECT d.secret_1 FROM (SELECT 'SAFE' AS secret, (secret) FROM claim) d").fetchall() == [(41,)]
     for sql in ("SELECT d.secret_1 FROM (SELECT 'SAFE' AS secret, (secret) FROM claim) d",
                 "SELECT d.secret_1 FROM (SELECT 'SAFE' AS secret, ((c.secret)) FROM claim c) d"):

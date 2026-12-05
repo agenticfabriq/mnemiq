@@ -401,8 +401,10 @@ def test_a_write_s_json_arrow_is_checked_as_columns(sql, engine, variant):
 
 
 def test_a_json_arrow_over_a_granted_column_reads_as_the_engine_reads_it(con):
+    # `c` names claim and is wide's JSON column too, so DuckDB may read `c.secret` as that column's field: claim is
+    # renamed apart, and `secret` read from it by its new name.
     verdict = _decide(ARROW_READS[0], "duckdb", "none")
-    assert isinstance(verdict, Approved) and "w.c -> c.secret" in verdict.target_sql, verdict
+    assert isinstance(verdict, Approved) and "w.c -> mnemiq_alias.secret" in verdict.target_sql, verdict
     assert con.execute(verdict.target_sql).fetchall() == [('"yes"',)]
 
 
