@@ -72,26 +72,33 @@ class FakeRuntime:
 class Harness:
     """The stubs a run is given, and what they saw."""
 
-    def __init__(self, feeds: dict[str, list[CertifiedRecord]]) -> None:
+    def __init__(self, feeds: dict[str, list[CertifiedRecord]], unreadable: frozenset[str] = frozenset()) -> None:
         self.feeds = feeds
+        self.unreadable = unreadable
+        self.seen: list[Settings] = []
         self.enriched = 0
         self.built: list[str] = []
         self.runtimes: dict[str, FakeRuntime] = {}
         self.cases_run = 0
 
     def enrich(self, settings: Settings) -> int:
+        self.seen.append(settings)
         self.enriched += 1
         save_snapshot(init_store(settings.store_path), _snapshot())
         return 0
 
     def build(self, settings: Settings) -> int:
+        self.seen.append(settings)
         self.built.append(Path(settings.store_path).name)
         return 0
 
     def fetch(self, settings: Settings) -> CertifiedSet:
-        return CertifiedSet(records=list(self.feeds[settings.verity_records_url]))
+        self.seen.append(settings)
+        url = settings.verity_records_url
+        return CertifiedSet(records=list(self.feeds[url]), available=url not in self.unreadable)
 
     def runtime(self, settings: Settings) -> FakeRuntime:
+        self.seen.append(settings)
         runtime = FakeRuntime()
         self.runtimes[Path(settings.store_path).stem] = runtime
         return runtime
@@ -103,9 +110,9 @@ class Harness:
             return CaseResult(case_id=case.id, outcome=Outcome.CORRECT, sql="select 1", ms=1500.0)
         return CaseResult(case_id=case.id, outcome=Outcome.DEFERRED_CORRECTLY, ms=500.0)
 
-    def run(self, tmp_path: Path, repeats: int = 3):
+    def run(self, tmp_path: Path, repeats: int = 3, base: Settings | None = None):
         return run_measurement(
-            Settings(), CASES, store_dir=tmp_path, without_url=WITHOUT, with_url=WITH, authz_path="",
+            base or Settings(), CASES, store_dir=tmp_path, without_url=WITHOUT, with_url=WITH, authz_path="",
             repeats=repeats, source_id="acme", questions_sha256="abc",
             enrich=self.enrich, build=self.build, fetch=self.fetch, runtime_factory=self.runtime,
             run_case=self.run_case,
@@ -172,3 +179,29 @@ def test_the_results_file_has_its_shape(tmp_path):
     assert run["arms"]["with"]["records_url"] == WITH
     assert [case["case_id"] for case in run["arms"]["without"]["cases"]] == ["held_out_01", "held_out_33"]
     assert [case["answerable"] for case in run["arms"]["with"]["cases"]] == [True, False]
+
+
+def test_an_unreadable_feed_is_refused(tmp_path):
+    # A "without" feed that could not be read serves nothing; measured, the whole certified corpus
+    # would count as the batch's records, and the run would measure losing it.
+    harness = Harness({WITHOUT: [], WITH: [_relationship("sha256:certified"), _relationship("sha256:new")]},
+                      unreadable=frozenset({WITHOUT}))
+    with pytest.raises(MeasurementRefused, match="could not be read"):
+        harness.run(tmp_path)
+
+
+def test_each_arm_uses_its_own_store_and_no_deployment_state(tmp_path):
+    # A deployment's control database holds the version pointer the runtime answers from and the
+    # shared cache; its log and suggestion paths are outside the run. None of them may reach an arm.
+    elsewhere = tmp_path / "deployment"
+    base = Settings(control_dsn="postgresql://deployment.test/control",
+                    answer_log_path=str(elsewhere / "answers.jsonl"),
+                    binding_suggestions_path=str(elsewhere / "suggestions.json"))
+    harness = Harness({WITHOUT: [], WITH: [_relationship("sha256:new")]})
+    harness.run(tmp_path / "run", base=base)
+    assert harness.seen
+    for settings in harness.seen:
+        assert settings.control_dsn is None
+        assert settings.answer_log_path is None
+        assert settings.binding_suggestions_path is None
+        assert Path(settings.store_path).parent == tmp_path / "run"

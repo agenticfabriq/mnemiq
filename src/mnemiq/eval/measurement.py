@@ -155,8 +155,13 @@ def run_measurement(base: Settings, cases: Sequence[EvaluationCase], *, store_di
             stale.unlink(missing_ok=True)
 
     def settings_for(name: str, url: str | None) -> Settings:
+        # Nothing a deployment shares reaches an arm. With a control database the runtime answers
+        # from the version that database points at, not the arm's own store, and `build` publishes
+        # each arm's snapshot to it; its cache would carry answers between arms. The answer log and
+        # binding suggestions default to beside each arm's store, inside `store_dir`.
         return arm_settings(base, name=name, store_dir=store_dir, records_url=url, traces_url=None,
-                            authz_path=authz_path)
+                            authz_path=authz_path).model_copy(update={
+                                "control_dsn": None, "answer_log_path": None, "binding_suggestions_path": None})
 
     enriched = settings_for(ENRICHED, None)
     if enrich(enriched) != 0:
@@ -177,6 +182,10 @@ def run_measurement(base: Settings, cases: Sequence[EvaluationCase], *, store_di
         settings = settings_for(name, url)
         shutil.copyfile(enriched.store_path, settings.store_path)
         certified = fetch(settings)
+        if not certified.available:
+            # A feed that fails soft reads as empty: measured, the other arm's whole corpus would
+            # count as the difference.
+            raise MeasurementRefused(f"{name}: its records feed could not be read ({url})")
         snapshot, _protected = apply_certified_set(plain.model_copy(deep=True), certified)
         snapshot.version = content_version(snapshot)
         con = init_store(settings.store_path, local_only=settings.local_only)
