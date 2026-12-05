@@ -267,7 +267,8 @@ def _get(client, build_id: str, token: str | None = None):
 def _stored(store, client, token: str | None = None, plan=ONE_BAR, **more):
     """A build of `plan` started in the store directly, for the person `token` names, as the start route would."""
     tenant, principal = _whoami(client, token or _token())
-    started = start_build(store, tenant=tenant, principal=principal, goal=GOAL, plan=plan, **more)
+    started = start_build(store, tenant=tenant, principal=principal, goal=GOAL,
+                          plan=dataclasses.replace(plan, measures_decided=True), **more)
     return store.load_build(tenant, started.build_id, principal)
 
 

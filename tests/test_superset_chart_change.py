@@ -10,6 +10,7 @@ client and adapter, the model replaced by `FakeInterpreter`.
 from __future__ import annotations
 
 import ast
+import dataclasses
 import json
 from pathlib import Path
 
@@ -83,7 +84,9 @@ def _adapter(fake, token: str = TOKEN) -> SupersetSqlAdapter:
 
 
 def _built(fake, store, plan: BuildPlan = TWO) -> dict:
-    state = start_build(store, tenant=TENANT, principal=PRINCIPAL, goal="a goal", plan=plan)
+    """The plan built to the end; it stands for one the plan check returned (`BuildPlan.measures_decided`)."""
+    state = start_build(store, tenant=TENANT, principal=PRINCIPAL, goal="a goal",
+                        plan=dataclasses.replace(plan, measures_decided=True))
     for _ in range(20):
         adapter = _adapter(fake)
         build = store.load_build(TENANT, state.build_id, PRINCIPAL)
