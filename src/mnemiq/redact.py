@@ -23,8 +23,10 @@ launder. Two grammars, never a guess at what looks secret:
     ambiguous this reads more as secret, never less: a scrubber's error should hide repair input,
     not show a credential.
 
-The server log keeps the full error (`ExecutionError.full_text`): it is the operator's record,
-and the operator holds the credential anyway.
+A connection string never reaches the model, the caller or the log: `withhold_connection_strings`
+takes it out where a driver's error enters mnemiq (`withhold_from`, at each adapter's connect and
+call), so every text made from that error, the server log's `ExecutionError.full_text` among them,
+names the source by host and database and carries no user, password or option.
 
 The access policy is the other thing a source's words can carry (Codex's reviews of #152 and #153).
 The source runs the policy's rewrite, so under a policy `policy_safe_detail` lets the model read the
@@ -34,6 +36,9 @@ engine's error class and nothing else of the source's. Same log rule: the operat
 from __future__ import annotations
 
 import re
+import traceback
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 
 _URI_USERINFO = re.compile(r"(?P<scheme>\b[A-Za-z][A-Za-z0-9+.\-]*://)[^\s?#]+@")
 _PASSWORD_KEY = re.compile(r"(?i)[\"']?\b\w*(?:password|passwd|pwd)[\"']?\s*[=:]")
@@ -85,6 +90,181 @@ def _value_end(text: str, value: int) -> int | None:
     while end < len(text) and text[end] not in _BARE_END:
         end += 2 if text[end] == "\\" else 1  # libpq's backslash escape: `\ ` is in the value
     return min(end, len(text)) if end > value else None
+
+
+# What a connection string becomes in a driver's error. It names where the source is -- host, port, database, service --
+# and nothing of who connects or how: no user, password or option. Keys by allow-list, and a value only when it is
+# plain (letters, digits and `._-:,/[]%`), so no value shown can hold a key=value pair or a URI of its own.
+WITHHELD = "connection string withheld"
+_SHOWN_KEYS = ("host", "hostaddr", "port", "dbname", "service")
+_PLAIN_VALUE = re.compile(r"[\w.\-:,/\[\]%]{1,255}")
+# The rest of a message that quotes a connection string this cannot read, or could not tell where one ends.
+_WITHHELD_TO_THE_END = f"<{WITHHELD}, with the rest of this message>"
+# Where a driver quotes a connection string, or a token of one a credential can reach, right after its own words;
+# withheld from there to the end of the message wherever what follows is not a placeholder or an empty quoted string.
+# The Postgres scanner's connect error quotes the string it attached by. python-oracledb's catalogue has eight messages
+# that quote a token of a connect string a credential can reach, each here by its code: an alias it cannot find
+# (DPY-4000, which a leading `@` with a config directory reaches, the password after the `@`), a descriptor
+# (DPY-4017), a string it cannot parse (DPY-4018, which a `user/password@` string reaches), a descriptor with no
+# address (DPY-2049, unquoted, to the end of its message), a protocol handler's argument, the string after
+# `protocol://` (DPY-2056), a network name (DPY-3029), a protocol (DPY-4021) and an option's value it cannot read as
+# one of its choices (DPY-4022, unquoted). Its other messages name parsed fields -- a service, a SID, a host, a port, a
+# file -- or what the server sent, none of which a credential reaches.
+_QUOTED_AFTER = (
+    'Unable to connect to Postgres at "',
+    'DPY-4000: unable to find "',
+    'DPY-4017: invalid connect descriptor "',
+    'DPY-4018: cannot parse connect string "',
+    "DPY-2049: no addresses are defined in connect descriptor: ",
+    'DPY-2056: registered handler for protocol "',
+    'DPY-3029: "',
+    'DPY-4021: invalid protocol "',
+    "DPY-4022: invalid value for enumeration ",
+)
+# DuckDB's excerpt of a statement it could not parse, a window of the statement's own text: of an ATTACH, a window of
+# its connection string, which can begin or end inside the password.
+_STATEMENT_EXCERPT = re.compile(r"\n+LINE \d+:")
+
+
+def _placeholder(connection_string: str) -> str | None:
+    """What `connection_string` is shown as: its host, port, database and service, as libpq's parser reads them; None
+    where that parser cannot read it -- an Oracle connect string, an unparseable PostgreSQL one -- and nothing of it can
+    be shown."""
+    from psycopg.conninfo import conninfo_to_dict
+
+    try:
+        parsed = conninfo_to_dict(connection_string)
+    except Exception:  # noqa: BLE001 -- its message can quote the string, and is not kept
+        return None
+    named = " ".join(f"{key}={parsed[key]}" for key in _SHOWN_KEYS
+                     if isinstance(parsed.get(key), str) and _PLAIN_VALUE.fullmatch(parsed[key]))
+    return f"<{WITHHELD}: {named}>" if named else f"<{WITHHELD}>"
+
+
+def withhold_connection_strings(text: str, connection_strings: Iterable[str] = (), *,
+                                statement_excerpts: bool = False) -> str:
+    """`text` with no connection string in it.
+
+    Each of `connection_strings` becomes a placeholder naming its host, port, database and service, wherever it
+    appears, in every spelling a driver may quote: as given, stripped of surrounding whitespace (python-oracledb strips
+    a connect string before quoting it), and either as an SQL string literal spells it (a `'` doubled). One libpq's
+    parser cannot read is withheld with everything after it: the parser's own words about such a string quote pieces
+    of it. Then wherever a driver quotes a string whole (`_QUOTED_AFTER`) and the string is not one of these -- the
+    connection could not be asked what it attached, or the door was not told -- the text is withheld from that string
+    to the end, since nothing marks where a string holding `": ` ends. With
+    `statement_excerpts`, for the statements that carry a connection string (an ATTACH), DuckDB's excerpt of the
+    statement goes too. Last, any credential field or URI userinfo left (`scrub_credentials`).
+
+    Every other word stays, the driver's diagnosis above all -- `password authentication failed for user "reader"`,
+    `Connection refused`, `too many connections` -- since it is what the operator acts on."""
+    for string in sorted({s for s in connection_strings if s}, key=len, reverse=True):
+        shown = _placeholder(string)
+        spellings = (spelling for written in (string, string.strip())
+                     for spelling in (written, written.replace("'", "''")) if spelling)
+        for spelling in dict.fromkeys(spellings):
+            at = text.find(spelling)
+            if at < 0:
+                continue
+            if shown is None:
+                return scrub_credentials(text[:at]) + _WITHHELD_TO_THE_END
+            text = text.replace(spelling, shown)
+    if statement_excerpts and (excerpt := _STATEMENT_EXCERPT.search(text)):
+        text = text[:excerpt.start()] + "\n(the statement's excerpt is withheld: the statement holds a connection string)"
+    cut = None
+    for words in _QUOTED_AFTER:
+        start = 0
+        while (at := text.find(words, start)) >= 0:
+            start = at + len(words)
+            # A placeholder is already the string withheld, and an empty quoted string (libpq's environment) is no
+            # secret: a quote that closes at once, the message ending or going on after it. A string that only begins
+            # with a quote (`"scott"/"…"@…`) is not one.
+            if text.startswith(f"<{WITHHELD}", start) or (
+                    words.endswith('"') and text.startswith('"', start) and text[start + 1:start + 2] in ("", ":", " ", "\n")):
+                continue
+            cut = start if cut is None else min(cut, start)
+            break
+    if cut is not None:
+        return scrub_credentials(text[:cut]) + _WITHHELD_TO_THE_END
+    return scrub_credentials(text)
+
+
+def withhold_from(exc: BaseException, connection_strings: Iterable[str] = (), *,
+                  statement_excerpts: bool = False, clear_frames: bool = False) -> None:
+    """Take every connection string out of `exc`'s text, in place (`withhold_connection_strings`), and out of each
+    exception it carries as its cause or context, a context `from None` suppresses included. In place, so its type,
+    traceback and attributes stay, and with them each reading of it: whether the source answered, a timeout, a cancel.
+    A copy raised in its stead would carry the original as its `__context__`, which hiding from a printed traceback
+    does not remove.
+
+    The text is rewritten where the exception makes it from: a driver's payload where its one argument is one -- a
+    python-oracledb error's `_Error`, whose `message` is rewritten so its `full_code`, `code` and `isrecoverable`
+    stay -- else its arguments. An exception whose text is made from neither keeps it; none of DuckDB's, psycopg's or
+    python-oracledb's is. And a connection an exception keeps -- psycopg keeps the one a connect failed on, the password
+    among its settings -- is let go, as psycopg lets it go itself when it pickles one.
+
+    With `clear_frames`, at a door where a connection is made, the frames of each exception's traceback that have
+    finished -- the driver's, below the door -- are cleared of their locals (`traceback.clear_frames`), keeping their
+    file and line for a traceback: the driver's `connect` held the string as an argument, a pool's `acquire` as the
+    pool's own. The frames still running hold it as mnemiq does, as an argument or a setting in memory: clearing a
+    running frame is refused, and those keep theirs. A statement's door clears nothing: its errors keep their locals
+    for whoever debugs them, and no frame below it holds a connection string."""
+    strings = tuple(connection_strings)
+    seen: set[int] = set()
+    pending: list[BaseException | None] = [exc]
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        try:
+            text = str(current)
+        except Exception:  # noqa: BLE001 -- a text that cannot be made shows nothing
+            text = None
+        if text is not None:
+            clean = withhold_connection_strings(text, strings, statement_excerpts=statement_excerpts)
+            if clean != text:
+                _rewrite(current, clean)
+        if getattr(current, "_pgconn", None) is not None:
+            current._pgconn = None
+        if clear_frames:
+            traceback.clear_frames(current.__traceback__)
+        pending += [current.__cause__, current.__context__]
+
+
+def _rewrite(exc: BaseException, clean: str) -> None:
+    """`exc`'s text made `clean`: in its payload when its one argument is a driver's object holding a `message`, so
+    the payload's other fields stay; else as its arguments."""
+    payload = exc.args[0] if len(exc.args) == 1 else None
+    if payload is not None and not isinstance(payload, str) and isinstance(getattr(payload, "message", None), str):
+        try:
+            payload.message = clean
+        except Exception:  # noqa: BLE001 -- a payload that will not take it: the arguments are replaced instead
+            pass
+        else:
+            if str(exc) == clean:
+                return
+    exc.args = (clean,)
+
+
+@contextmanager
+def connection_strings_withheld(known: Iterable[str] = (), *, attached: Callable[[], Iterable[str]] | None = None,
+                                statement_excerpts: bool = False, clear_frames: bool = False) -> Iterator[None]:
+    """The door a driver's error enters mnemiq by: whatever is raised inside leaves with no connection string in it
+    (`withhold_from`), so no caller has to remember to scrub one. `known` is read when the error passes, so a string
+    made inside the block can join it; `attached`, where given, is asked then for the strings a connection attached
+    by. `clear_frames` at a door where a connection is made: the driver's finished frames are cleared of their locals
+    (`withhold_from`)."""
+    try:
+        yield
+    except Exception as exc:
+        found = list(known)
+        if attached is not None:
+            try:
+                found += attached()
+            except Exception:  # noqa: BLE001 -- not asked: the scanner's message is withheld by its shape instead
+                pass
+        withhold_from(exc, found, statement_excerpts=statement_excerpts, clear_frames=clear_frames)
+        raise
 
 
 # Each engine's own class, read only at the very start where that engine writes it, so neither

@@ -14,6 +14,7 @@ import pyarrow as pa
 from mnemiq.adapters.base import NoConnectionInTime, QueryCancelled, QueryTimedOut
 from mnemiq.adapters.pg_keys import DECLARED_KEYS
 from mnemiq.duckdb_extensions import connect_duckdb, load_extension, lock_configuration, statement_cursor
+from mnemiq.redact import connection_strings_withheld
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +94,29 @@ def attach_literal(target: str) -> str:
     return "'" + target.replace("'", "''") + "'"
 
 
+def attached_connection_strings(con) -> list[str]:
+    """The connection strings `con`'s Postgres catalogs were attached by, as DuckDB lists them: the very text the
+    scanner quotes when a connect fails (`Unable to connect to Postgres at "<it>"`), its password included. Read from
+    DuckDB when an error passes, so a call's door knows them without any caller passing them."""
+    cursor = con.cursor()
+    try:
+        return [path for (path,) in cursor.execute(
+            "SELECT path FROM duckdb_databases() WHERE type = 'postgres'").fetchall() if path]
+    finally:
+        cursor.close()
+
+
+def source_faults(con, known: Sequence[str] = (), *, statement_excerpts: bool = False, clear_frames: bool = False):
+    """The door the scanner's errors enter mnemiq by on `con`: what is raised inside leaves with every connection string
+    `con` attached by, and each of `known`, withheld (`connection_strings_withheld`). A connect that fails -- the server
+    down, a password refused, its connections used up -- raises the scanner's `IOException` quoting the attach string,
+    password and all, from whichever statement needed a connection; through this door it names the source by host and
+    database instead. Every adapter call on `con` passes it (`admitted_cursor`), and so does every attach
+    (`attach_postgres`), which also clears the finished frames below it (`clear_frames`)."""
+    return connection_strings_withheld(known, attached=lambda: attached_connection_strings(con),
+                                       statement_excerpts=statement_excerpts, clear_frames=clear_frames)
+
+
 class UnparseableDSN(ValueError):
     """A Postgres DSN libpq's parser cannot read. Its message never quotes the DSN."""
 
@@ -132,7 +156,7 @@ def bounded_dsn(dsn: str, statement_timeout_s: float | None) -> str:
                        "cannot rewrite, so no server-side statement timeout is added. Put "
                        "`-c statement_timeout=...` in the service's options instead.")
         return dsn
-    parsed = _parsed(dsn)
+    parsed = parse_dsn(dsn)
     service = parsed.get("service") or os.environ.get("PGSERVICE")
     if service and "options" not in parsed:
         logger.warning(
@@ -151,14 +175,17 @@ def bounded_dsn(dsn: str, statement_timeout_s: float | None) -> str:
 _SERVICEFILE = re.compile(r"(?:^|[\s?&])servicefile\s*=", re.IGNORECASE)  # keyword or URI form
 
 
-def _parsed(dsn: str) -> dict:
+def parse_dsn(dsn: str) -> dict:
+    """`dsn`'s settings as libpq's parser reads them, or `UnparseableDSN`. The parser's own error quotes the piece of
+    the DSN it stopped at (`missing "=" after "<piece>"`), which can be part of a password, so it is not kept: the
+    refusal is raised after its `except` block, where it carries no context, and its words are ours."""
     from psycopg.conninfo import conninfo_to_dict
 
     try:
         return conninfo_to_dict(dsn)
-    except Exception:  # noqa: BLE001 -- the parser's message can quote the DSN, credentials and all
-        raise UnparseableDSN("the Postgres DSN could not be parsed to add a statement timeout; "
-                             "check its syntax") from None
+    except Exception:  # noqa: BLE001 -- any parser error: refused below, in words of our own
+        pass
+    raise UnparseableDSN("the Postgres DSN could not be parsed: libpq's parser refuses it; check its syntax")
 
 
 # The most pooled connections to an attached Postgres source, unless a deployment sets its own (`pg_pool_max`): the
@@ -254,26 +281,32 @@ def attach_postgres(con, target: str, catalog: str, clause: str,
     blind. The source is attached as configured and its effective limit read; it is re-attached
     with `bounded_dsn`'s DSN only where that limit is off or looser, or cannot be read. The limit
     is read first, so a service whose own options carry a tight enough limit raises no warning.
+
+    Through `source_faults`, with both strings it attaches by: a connect that fails here, or a statement DuckDB cannot
+    parse (whose excerpt is a window of the ATTACH, connection string and all), raises with the string withheld.
     """
-    if statement_timeout_s and not _SERVICEFILE.search(target):
-        _parsed(target)  # first: an unparseable DSN fails before any connection
-    bound_pool(con, pool_max, statement_timeout_s)
-    con.execute(f"ATTACH {attach_literal(target)} AS {catalog} {clause}")
-    if not statement_timeout_s:
-        return
-    probe = "SELECT setting FROM pg_settings WHERE name = 'statement_timeout'"
-    try:
-        (setting,) = con.execute(f"SELECT * FROM postgres_query({attach_literal(catalog)}, "
-                                 f"{attach_literal(probe)})").fetchone()
-        if 0 < int(setting) <= statement_timeout_s * 1000:
-            return  # the source's own limit is tighter; ours would only raise it
-    except Exception:  # noqa: BLE001 -- unreadable: the DSN alone decides
-        pass
-    bounded = bounded_dsn(target, statement_timeout_s)
-    if bounded == target:
-        return
-    con.execute(f"DETACH {catalog}")
-    con.execute(f"ATTACH {attach_literal(bounded)} AS {catalog} {clause}")
+    known = [target]  # and the bounded string, once made: each is what an ATTACH below can quote
+    with source_faults(con, known, statement_excerpts=True, clear_frames=True):
+        if statement_timeout_s and not _SERVICEFILE.search(target):
+            parse_dsn(target)  # first: an unparseable DSN fails before any connection
+        bound_pool(con, pool_max, statement_timeout_s)
+        con.execute(f"ATTACH {attach_literal(target)} AS {catalog} {clause}")
+        if not statement_timeout_s:
+            return
+        probe = "SELECT setting FROM pg_settings WHERE name = 'statement_timeout'"
+        try:
+            (setting,) = con.execute(f"SELECT * FROM postgres_query({attach_literal(catalog)}, "
+                                     f"{attach_literal(probe)})").fetchone()
+            if 0 < int(setting) <= statement_timeout_s * 1000:
+                return  # the source's own limit is tighter; ours would only raise it
+        except Exception:  # noqa: BLE001 -- unreadable: the DSN alone decides
+            pass
+        bounded = bounded_dsn(target, statement_timeout_s)
+        if bounded == target:
+            return
+        known.append(bounded)
+        con.execute(f"DETACH {catalog}")
+        con.execute(f"ATTACH {attach_literal(bounded)} AS {catalog} {clause}")
 
 
 def _postgres_query(catalog: str, sql: str) -> str:
@@ -346,9 +379,12 @@ def admitted_cursor(con, setup: Sequence[str], admission, timeout_s: float | Non
                     ) -> Iterator[duckdb.DuckDBPyConnection]:
     """A call's cursor of `con` (`statement_cursor`, `setup` run on it first) once `admission` lets the call in, within
     `timeout_s` or, without one, the statement limit; a transaction of its own where a pooled source is attached. The
-    scanner's pool timeout, met anywhere in the call, is raised as `NoConnectionInTime`, as a call not let in is."""
+    scanner's pool timeout, met anywhere in the call, is raised as `NoConnectionInTime`, as a call not let in is. Every
+    error the call raises, its setup's and its caller's statements' included, leaves through `source_faults`, with no
+    connection string in it."""
     try:
-        with admission.admitted(timeout_s), statement_cursor(con, setup, transaction=admission.pooled) as cursor:
+        with (source_faults(con), admission.admitted(timeout_s),
+              statement_cursor(con, setup, transaction=admission.pooled) as cursor):
             yield cursor
     except duckdb.Error as exc:
         if _pool_timed_out(exc):
@@ -473,8 +509,9 @@ class DuckDBAdapter:
         else:
             self._con.execute(f"ATTACH {attach_literal(attach_target)} AS {catalog} {clause}")
         self._connection_state = (f"USE {catalog}.{table_schema}",)
-        for statement in self._connection_state:
-            self._con.execute(statement)
+        with source_faults(self._con, clear_frames=True):  # a USE of a Postgres catalog can be the statement that connects
+            for statement in self._connection_state:
+                self._con.execute(statement)
         lock_configuration(self._con, local_only=local_only)
 
     @contextmanager
@@ -803,9 +840,12 @@ class DuckDBAdapter:
                     rows = cur.execute(
                         f"SELECT * FROM postgres_query('{self._catalog}', $q${_PG_VIEW_QUERY}$q$)"
                     ).fetchall()
-            except NoConnectionInTime:
-                raise  # the source not answering, as every read reports it: never a failed read of its views
             except Exception as exc:  # the caller records `discover:views` failed
+                if unavailable_fault(exc):
+                    # The source not answering -- a connect refused, no connection in time -- raised as every read
+                    # raises it (`list_columns`), so the proof seam and the runner read it as unavailable, never as a
+                    # failed read of its views.
+                    raise
                 raise RuntimeError(f"could not read view definitions from Postgres: {exc}") from exc
             return [(r[0], r[1], "postgres") for r in rows]
         try:
@@ -814,9 +854,9 @@ class DuckDBAdapter:
                     "SELECT view_name, sql FROM duckdb_views() WHERE NOT internal "
                     f"AND schema_name = '{self._table_schema}' ORDER BY view_name"
                 ).fetchall()
-        except NoConnectionInTime:
-            raise
         except Exception as exc:  # the caller records `discover:views` failed
+            if unavailable_fault(exc):
+                raise
             raise RuntimeError(f"could not read view definitions from DuckDB: {exc}") from exc
         return [(r[0], r[1], "duckdb") for r in rows]
 

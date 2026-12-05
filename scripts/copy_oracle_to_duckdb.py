@@ -346,8 +346,12 @@ def copy_table(conn, duck, owner: str, table: str, batch_rows: int) -> int:
 
 def connect(spec: SourceSpec, settings: Settings):
     """A python-oracledb connection to the source, with credentials passed as `OracleAdapter` passes them: the
-    directory and wallet location only when a config directory is set, the wallet password only when given."""
+    directory and wallet location only when a config directory is set, the wallet password only when given. Made
+    through the adapter's door (`connect_string_withheld`), so a connect string holding credentials never reaches the
+    script's traceback."""
     import oracledb
+
+    from mnemiq.adapters.oracle import connect_string_withheld
 
     extra: dict[str, str] = {}
     if settings.oracle_config_dir:
@@ -355,7 +359,9 @@ def connect(spec: SourceSpec, settings: Settings):
         extra["wallet_location"] = settings.oracle_config_dir
     if settings.oracle_wallet_password:
         extra["wallet_password"] = settings.oracle_wallet_password
-    return oracledb.connect(user=settings.oracle_user, password=settings.oracle_password, dsn=spec.target, **extra)
+    with connect_string_withheld(spec.target):
+        return oracledb.connect(user=settings.oracle_user, password=settings.oracle_password, dsn=spec.target,
+                                **extra)
 
 
 class _Refused(Exception):

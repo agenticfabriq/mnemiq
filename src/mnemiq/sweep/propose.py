@@ -666,13 +666,15 @@ def _versions(cfg: SweepConfig, path: Path, dialects: dict, *, starters: Path | 
             raise _Stale(f"the engine refuses the proposed profile, so its version cannot be recomputed: "
                          f"{scrub_credentials(str(exc), settings)}") from None
         if db_id not in dialects:
+            said = None
             try:
                 adapter = source_adapter(settings, read_only=True)
             except Exception as exc:  # noqa: BLE001 -- an attach error can quote a DSN, so none is passed on as it is
-                where = f"the deployment for {db_id!r}" if db_id is not None else "the deployment"
                 said = redact.scrub_credentials(scrub_credentials(str(exc), settings))
+            if said is not None:  # raised after the `except`, so the attach error is not kept as its context
+                where = f"the deployment for {db_id!r}" if db_id is not None else "the deployment"
                 raise SweepConfigError(f"{where}'s source cannot be opened to read its dialect, which a profile's "
-                                       f"version holds: {said}") from None
+                                       f"version holds: {said}")
             try:
                 dialects[db_id] = getattr(adapter, "dialect", "duckdb")
             finally:

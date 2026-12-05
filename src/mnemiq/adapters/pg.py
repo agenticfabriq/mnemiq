@@ -28,9 +28,17 @@ class PostgresAdapter:
     dialect = "postgres"
 
     def __init__(self, dsn: str) -> None:
+        """Connected through the door every driver's connect error passes (`connection_strings_withheld`). The DSN is
+        parsed first, inside it: libpq's parser quotes the piece of a DSN it stopped at (`missing "=" after "<piece>"`),
+        which can be part of a password, and `UnparseableDSN` quotes none of it."""
         import psycopg
 
-        self._con = psycopg.connect(dsn, autocommit=True)
+        from mnemiq.adapters.duckdb import parse_dsn
+        from mnemiq.redact import connection_strings_withheld
+
+        with connection_strings_withheld([dsn], clear_frames=True):
+            parse_dsn(dsn)
+            self._con = psycopg.connect(dsn, autocommit=True)
 
     def execute(self, sql: str, timeout_s: float | None = None) -> list[tuple]:
         """Rows for `sql`; with `timeout_s`, bounded by the server's statement timeout for this statement alone (RESET

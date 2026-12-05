@@ -13,9 +13,19 @@ import pyarrow as pa
 
 from mnemiq.adapters.base import QueryCancelled, QueryTimedOut
 from mnemiq.adapters.dictionary import ColumnStatistics, DictionaryFacts, HistogramEndpoint, TableSize
+from mnemiq.redact import connection_strings_withheld
 from mnemiq.sql.functions import CalledFunctions, split_qualified
 
 logger = logging.getLogger(__name__)
+
+
+def connect_string_withheld(dsn: str):
+    """The door a python-oracledb connection is made through (`connection_strings_withheld`): the pool's creation and
+    each acquisition from it, here and in any script that connects as the adapter does. `dsn` is known to it whatever
+    it holds -- `user/password@…` written in it, or an Easy Connect option such as `?wallet_password=` -- and is
+    withheld wherever it appears, with the rest of that message; the driver's messages that quote a connect string are
+    withheld by their shapes as well (`_QUOTED_AFTER`). The driver's finished frames, which held it, are cleared."""
+    return connection_strings_withheld([dsn], clear_frames=True)
 
 
 class DriverMissing(RuntimeError):
@@ -61,6 +71,9 @@ class OracleAdapter:
     # change it (Codex's reviews). A writable adapter runs a caller's ALTER, and one `over()`
     # someone else's connection leaves their session as it is, so neither says so.
     gregorian_calendar = False
+    # The connect string the pool was made with, known to each acquisition's door (`_lease`). An adapter made otherwise
+    # has none: its door withholds a quoted connect string by its shape alone.
+    _connect_string = ""
 
     def __init__(self, dsn: str, user: str, password: str, schema: str | None = None,
                  read_only: bool = True, config_dir: str | None = None,
@@ -154,17 +167,22 @@ class OracleAdapter:
         # `getmode=TIMEDWAIT` with `wait_timeout` is what bounds the wait. Measured: a max=1 pool
         # raises DPY-4005 after the timeout rather than blocking, so exhaustion becomes an error a
         # caller can see instead of a hang nobody can attribute.
-        self._pool = oracledb.create_pool(
-            user=user, password=password, dsn=dsn,
-            min=1, max=max(1, pool_max), increment=1,
-            getmode=oracledb.POOL_GETMODE_TIMEDWAIT,
-            wait_timeout=max(1, int(acquire_timeout_s * 1000)),
-            # A pooled connection outlives the request that used it, so it can be dead in the pool
-            # while the server looks healthy. `ping_interval` is the driver's check for that, and
-            # it is the replacement path this adapter previously did not have at all: a dropped
-            # connection left the Runtime with nothing.
-            ping_interval=60,
-            session_callback=self._configure_session, **extra)
+        #
+        # Made through the door every driver's connect error passes (`connect_string_withheld`), as each acquisition
+        # from it is (`_lease`).
+        self._connect_string = dsn
+        with connect_string_withheld(dsn):
+            self._pool = oracledb.create_pool(
+                user=user, password=password, dsn=dsn,
+                min=1, max=max(1, pool_max), increment=1,
+                getmode=oracledb.POOL_GETMODE_TIMEDWAIT,
+                wait_timeout=max(1, int(acquire_timeout_s * 1000)),
+                # A pooled connection outlives the request that used it, so it can be dead in the pool
+                # while the server looks healthy. `ping_interval` is the driver's check for that, and
+                # it is the replacement path this adapter previously did not have at all: a dropped
+                # connection left the Runtime with nothing.
+                ping_interval=60,
+                session_callback=self._configure_session, **extra)
         self._con = None  # `over()` sets this; a pooled adapter has no one connection
         self.gregorian_calendar = read_only  # see the class attribute and `_pin_calendar`
         self._closed = False
@@ -383,7 +401,10 @@ class OracleAdapter:
         # Bounded by `wait_timeout`: DPY-4005 rather than an unbounded wait. Measured on a max=1
         # pool, which raised after the configured 1.5s instead of blocking.
         try:
-            con = self._pool.acquire()
+            # Through the pool's door: a connection the pool makes here, or makes again after its ping found one dead,
+            # fails with the connect string in the driver's frames.
+            with connect_string_withheld(self._connect_string):
+                con = self._pool.acquire()
         except (self._oracledb.Error, OSError) as exc:
             # No session was had, so no statement was asked: the fault is the source's whatever
             # its code, and `unavailable_fault` reads the mark before any code list (Codex's

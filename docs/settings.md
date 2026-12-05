@@ -370,6 +370,15 @@ title, answered empty without asking the engine. The question is the last user m
 | `superset_currency` | `"USD"` | In Superset mode, the ISO 4217 code (`USD`, `EUR`) a currency measure is shown in: three capital letters, never a symbol, since Superset's renderer drops a symbol that is not a code. |
 | `MNEMIQ_SUPERSET_SERVICE_KEY_FILE` | unset | Not a server setting: `mnemiq enrich` and `mnemiq refresh` read it in Superset mode, and nothing else does. The file holding the API key of the Superset user enrichment reads the source as: a regular file that grants its group and others nothing (for example `chmod 600`; `0400` passes too), at most 64 KiB, holding one key. See [superset.md](superset.md#the-service-key). |
 
+**A source that cannot be connected to** is named in errors by where it is, never by its connection string:
+`<connection string withheld: host=… port=… dbname=…>` for a PostgreSQL DSN libpq's parser reads. A connection string
+it cannot read, and every Oracle connect string the driver quotes, is withheld with the rest of that message. No
+connection string or password reaches an error's text, any exception in its chain, an attribute one of them keeps, a
+log line, a refusal, an answer or a record; and where a connection is made, the driver's own traceback frames are
+cleared of their locals. mnemiq still holds each source's connection string in memory, as any client of a database
+does, so a tool that captures the local variables of a traceback's frames, as some error trackers can, would capture
+it from mnemiq's own frames. Configure such a tracker not to capture frame locals, or to scrub them.
+
 ### The store and what built it
 
 | Setting | Default | What it does |
