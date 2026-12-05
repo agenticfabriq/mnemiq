@@ -297,7 +297,7 @@ class Settings(BaseSettings):
     llm_api_key: str | None = Field(default=None, description="chat/generation API key")
     llm_model: str | None = Field(default=None, description="chat/generation model id")
     pg_dsn: str | None = Field(default=None, description="source Postgres DSN")
-    pg_pool_max: int = Field(default=12, ge=1, description="most pooled connections to each Postgres source attached through DuckDB, and calls running on it at once; a call waits to run no longer than its own time limit (one without, the statement time limit); while a statement scanning a large table holds pooled connections a call let in can wait for one up to the statement time limit; either way it is then answered as the source not answering; a statement scanning several large tables opens more connections, for those scans")
+    pg_pool_max: int | None = Field(default=None, ge=1, description="calls running at once on each Postgres source attached through DuckDB, and the connections its pool keeps open; unset, 90 // (1 + DuckDB's threads counted up to 8), at most 12 (12 at 6 threads or fewer, 11 at 7, 10 at 8 or more); a call waits to be let in no longer than its own time limit (one without, the statement time limit), then is answered as the source not answering; a call let in takes a free pooled connection or opens one of its own, one beyond pg_pool_max closed when the call ends; the server holds at most pg_pool_max x (2 + k) - 1 connections to the source, k the most scans of large tables (2,000 pages or more) in one statement reading the source more than once; a call needing a new connection when the server has none left is answered as the source not answering")
     oracle_user: str | None = Field(default=None, description="source Oracle user (Easy Connect carries no credentials)")
     oracle_password: str | None = Field(default=None, description="source Oracle password")
     oracle_config_dir: str | None = Field(default=None, description="directory holding tnsnames.ora and, for a TLS target, the wallet; on-prem TNS aliases and Autonomous mTLS both use it")
@@ -670,6 +670,15 @@ class Settings(BaseSettings):
                                tables=_manifest_tables(d), **_manifest_profile(d)) for d in raw]
         return [SourceSpec(id=self.source_id or "acme", kind="postgres",
                            target=self.pg_dsn or "", catalog="src", schema="public")]
+
+    @field_validator("pg_pool_max", mode="before")
+    @classmethod
+    def _blank_pool_is_unset(cls, value):
+        # `.env.example` renders this unset default as `MNEMIQ_PG_POOL_MAX=`, and a sourced copy sets the variable to
+        # "", which an optional int refuses, failing every boot: blank reads as unset, the default derived.
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
     @field_validator("guard_fanout", mode="before")
     @classmethod

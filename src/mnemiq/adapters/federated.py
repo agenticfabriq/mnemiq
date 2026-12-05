@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 import pyarrow as pa
 
 from mnemiq.adapters.duckdb import (
-    PG_POOL_MAX,
     UNBOUNDED,
     Admission,
     UnparseableDSN,
@@ -15,6 +16,7 @@ from mnemiq.adapters.duckdb import (
     duckdb_user_functions,
     execute_bounded,
     execute_rows_bounded,
+    pg_pool_max_for,
     unavailable_fault,
 )
 from mnemiq.config import SourceSpec
@@ -24,6 +26,12 @@ from mnemiq.duckdb_extensions import (
     load_extension,
     lock_configuration,
 )
+
+
+def _identifier(name: str) -> str:
+    """`name` as a DuckDB quoted identifier, an embedded double quote doubled."""
+    return '"' + name.replace('"', '""') + '"'
+
 
 _EXT = {"postgres": (SOURCE_EXTENSIONS["postgres"], "POSTGRES"),
         "sqlite": (SOURCE_EXTENSIONS["sqlite"], "SQLITE")}
@@ -40,12 +48,12 @@ class FederatedAdapter:
     Used only when >=2 sources are configured; a single source keeps the DuckDBAdapter path."""
 
     dialect = "duckdb"
-    # Who may run at once (`Admission`): each attached Postgres source's pooled connections; any number otherwise.
+    # Who may run at once (`Admission`): `pg_pool_max` calls where a Postgres source is attached; any number otherwise.
     _admission = UNBOUNDED
 
     def __init__(
         self, specs: list[SourceSpec], read_only: bool = True, *, local_only: bool = False,
-        statement_timeout_s: float | None = None, pg_pool_max: int = PG_POOL_MAX,
+        statement_timeout_s: float | None = None, pg_pool_max: int | None = None,
     ) -> None:
         self.registry: dict[str, str] = {s.catalog: s.schema for s in specs}
         self.catalogs = frozenset(self.registry)
@@ -62,6 +70,7 @@ class FederatedAdapter:
                     "source, or reach it through a source DuckDB can attach."
                 )
         self._con = connect_duckdb(local_only=local_only)
+        slots = pg_pool_max_for(self._con, pg_pool_max)
         loaded: set[str] = set()
         for spec in specs:
             ext, attach_type = _EXT[spec.kind]
@@ -73,14 +82,14 @@ class FederatedAdapter:
             if attach_type == "POSTGRES":
                 try:
                     attach_postgres(self._con, spec.target, spec.catalog, clause,
-                                    statement_timeout_s, pg_pool_max)
+                                    statement_timeout_s, slots)
                 except UnparseableDSN as exc:  # name the source, as the single-source door does
                     raise UnparseableDSN(f"source {spec.id!r}: {exc}") from None
             else:
                 self._con.execute(f"ATTACH {attach_literal(spec.target)} AS {spec.catalog} {clause}")
         if any(spec.kind == "postgres" for spec in specs):
-            # One slot per pooled connection: a call takes one from each Postgres source it reads, each pool this size.
-            self._admission = Admission(pg_pool_max, statement_timeout_s)
+            # One slot per call, each Postgres source's pool this size: a call holds one connection of each it reads.
+            self._admission = Admission(slots, statement_timeout_s)
         # No single USE: every query is catalog-qualified (catalog.schema.table). So nothing sets
         # this connection's own state, and each call's cursor (`statement_cursor`) needs none: it
         # reads the attached catalogs as this connection does.
@@ -128,6 +137,23 @@ class FederatedAdapter:
 
     def execute(self, sql: str, timeout_s: float | None = None) -> list[tuple]:
         return execute_rows_bounded(self._con, sql, timeout_s, admission=self._admission)
+
+    def execute_write(self, sql: str, catalogs: Iterable[str], timeout_s: float | None = None) -> list[tuple]:
+        """A write, `sql`, reading and writing `catalogs` as it is sent (`ApprovedWrite.catalogs`, spelled as this
+        federation's registry spells them), run after a setup that takes a connection to each, a `USE` of each: a source
+        the write cannot reach is found there, before the write is sent, and raised as `SourceNotReached`
+        (`admitted_cursor`), so the write is answered as not applied. The setup then resets the search path, which
+        returns the call to the catalog, schema and empty search path it started with; the call's transaction keeps the
+        connections it took. A federated statement names every table with its catalog and schema, so no `USE` binds a
+        name in it differently, and a context function reads what it reads without the setup. A catalog this
+        federation does not attach is refused before anything is sent."""
+        taken = sorted(set(catalogs))
+        unknown = [catalog for catalog in taken if catalog not in self.registry]
+        if unknown:
+            raise LookupError(f"the write names catalogs this federation does not attach: {', '.join(unknown)}")
+        setup = tuple(f"USE {_identifier(catalog)}.{_identifier(self.registry[catalog])}" for catalog in taken)
+        return execute_rows_bounded(self._con, sql, timeout_s, (*setup, "RESET search_path") if setup else (),
+                                    admission=self._admission)
 
     def execute_arrow(self, sql: str, timeout_s: float | None = None) -> pa.Table:
         return execute_bounded(self._con, sql, timeout_s, admission=self._admission)

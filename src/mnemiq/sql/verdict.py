@@ -301,6 +301,10 @@ class ApprovedWrite:
     narrowed: list | None = None
     # M51, as on `Approved`: the write as asked, before the row-filter rewrite.
     asked_sql: str | None = None
+    # The catalogs of a federated write as it is sent, a catalog its row filters read included, each once; none on a
+    # single source. A federation takes a connection to each before the write is sent
+    # (`FederatedAdapter.execute_write`). `tables` is the write as asked, for the record.
+    catalogs: tuple[str, ...] = ()
 
 
 Verdict = Approved | Refusal

@@ -72,9 +72,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# The refusal a write gets when no connection to the source came free within the time it may wait: it was never sent.
-WRITE_NOT_SENT = ("the source did not answer: no connection to it came free in time, so the write was not sent; "
-                  "try it again")
+# The refusal a write gets when it had no connection to the source it needed -- none came free within the time it may
+# wait, or one it opened was refused before the write committed -- so nothing of it was applied.
+WRITE_NOT_APPLIED = ("the source did not answer: no connection to it came free in time or could be opened, so the "
+                     "write was not applied; try it again")
 
 # The modes Superset mode does not offer. A deployment in that mode has no agent for them, and its router refuses them.
 _NOT_OFFERED_IN_SUPERSET_MODE = frozenset({"deep"})
@@ -686,13 +687,18 @@ class Runtime:
                                types=column_types(snapshot) if snapshot else None)
         if not isinstance(verdict, ApprovedWrite):
             return WriteResult(approved=False, refusal=verdict.message, target=verdict.subject)
+        # An adapter that takes a write's connections before sending it (a federation) is given the catalogs the write
+        # reads and writes as it is sent.
+        write = getattr(self.adapter, "execute_write", None)
         try:
-            result = self.adapter.execute(verdict.target_sql)
+            result = (write(verdict.target_sql, verdict.catalogs) if write is not None
+                      else self.adapter.execute(verdict.target_sql))
         except NoConnectionInTime:
-            # No connection to the source came free within the time a write may wait: it was never sent, so it is not
-            # the source's refusal, and the same write may simply be sent again.
-            logger.warning("a write found no connection to the source free in time; nothing was written")
-            return WriteResult(approved=False, refusal=WRITE_NOT_SENT, target=verdict.target,
+            # No connection to the source came free within the time a write may wait, or one it opened was refused
+            # before it committed: nothing of it was applied, so it is not the source's refusal, and the same write
+            # may simply be sent again.
+            logger.warning("a write had no connection to the source; nothing was written")
+            return WriteResult(approved=False, refusal=WRITE_NOT_APPLIED, target=verdict.target,
                                plan_sql=verdict.plan_sql, target_sql=verdict.target_sql, asked_sql=verdict.asked_sql,
                                narrowed=getattr(verdict, "narrowed", None))
         except Exception as exc:  # the read-only attach backstop rejects the write here

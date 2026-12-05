@@ -616,6 +616,10 @@ def decide_write(
     # schema and changed a same-named table there (M229). No-op on a single source.
     expand_tables(shaped, registry or {})
     expand_tables(asked, registry or {})
+    # The catalogs of the write as sent: of the governed tree `target_sql` is rendered from, so a catalog the write
+    # reads only through a row filter is one of them.
+    catalogs = (tuple(sorted({table.catalog for table in shaped.find_all(exp.Table) if table.catalog}))
+                if registry else ())
 
     # The write as asked first, then the governed one: a rewrite the target cannot print where the
     # write prints is the policy's refusal, not the model's (Codex's forty-seventh review of #160).
@@ -652,4 +656,4 @@ def decide_write(
             return refused
 
     return ApprovedWrite(plan_sql=plan_sql, target_sql=target_sql, target=tgt, tables=tables,
-                         narrowed=narrowed, asked_sql=asked_sql)
+                         narrowed=narrowed, asked_sql=asked_sql, catalogs=catalogs)

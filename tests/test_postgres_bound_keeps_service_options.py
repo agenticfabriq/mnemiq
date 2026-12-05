@@ -63,6 +63,57 @@ def test_a_service_without_options_in_its_dsn_is_left_unbounded(dsn, env, monkey
     assert any("statement timeout" in r.getMessage() for r in caplog.records)
 
 
+def _libpq_reads_connect_timeout(dsn: str) -> str | None:
+    """The `connect_timeout` libpq takes `dsn` to set, a service file's included: its own reading of the DSN as it
+    starts a connection, which it ends before anything is sent."""
+    from psycopg import pq
+
+    conn = pq.PGconn.connect_start(dsn.encode())
+    try:
+        values = {option.keyword.decode(): option.val for option in conn.info}
+    finally:
+        conn.finish()
+    return values["connect_timeout"].decode() if values["connect_timeout"] else None
+
+
+@pytest.mark.parametrize("dsn,env", [("service=prod", None), ("dbname=x", "prod")])
+def test_a_service_keeps_its_own_connect_timeout(dsn, env, tmp_path, monkeypatch):
+    """A connection service supplies its own `connect_timeout`, which a keyword in the DSN would override: the connect
+    bound leaves the DSN as configured, and libpq still reads the service's 2, where the statement limit is 30 s."""
+    from mnemiq.adapters.duckdb import connect_bounded
+
+    (tmp_path / "pg_service.conf").write_text("[prod]\nhost=127.0.0.1\nport=1\ndbname=x\nconnect_timeout=2\n")
+    monkeypatch.setenv("PGSERVICEFILE", str(tmp_path / "pg_service.conf"))
+    monkeypatch.delenv("PGCONNECT_TIMEOUT", raising=False)
+    if env:
+        monkeypatch.setenv("PGSERVICE", env)
+    assert connect_bounded(dsn, 30) == dsn
+    assert _libpq_reads_connect_timeout(connect_bounded(dsn, 30)) == "2"
+
+
+def test_a_service_dsn_s_own_connect_timeout_is_bounded(tmp_path, monkeypatch):
+    """A DSN that names a service and sets its own `connect_timeout` is known exactly: a longer one than the
+    statement limit is bounded to it."""
+    from mnemiq.adapters.duckdb import connect_bounded
+
+    (tmp_path / "pg_service.conf").write_text("[prod]\nhost=127.0.0.1\nport=1\ndbname=x\nconnect_timeout=2\n")
+    monkeypatch.setenv("PGSERVICEFILE", str(tmp_path / "pg_service.conf"))
+    monkeypatch.delenv("PGCONNECT_TIMEOUT", raising=False)
+    assert _libpq_reads_connect_timeout(connect_bounded("service=prod connect_timeout=60", 30)) == "30"
+
+
+@pytest.mark.parametrize("limit,bound", [(30, "30"), (2.5, "2"), (3.9, "3"), (0.5, "1")])
+def test_the_connect_bound_is_the_statement_limit_s_whole_seconds(limit, bound, monkeypatch):
+    """No longer than the statement limit: its whole seconds, at least 1 (libpq waits at least 2 s whatever is set). A
+    shorter one of the operator's is kept, a longer one bounded."""
+    from mnemiq.adapters.duckdb import connect_bounded
+
+    monkeypatch.delenv("PGCONNECT_TIMEOUT", raising=False)
+    assert _libpq_reads_connect_timeout(connect_bounded("host=127.0.0.1 port=1 dbname=x", limit)) == bound
+    assert _libpq_reads_connect_timeout(connect_bounded("host=127.0.0.1 port=1 dbname=x connect_timeout=1", 30)) == "1"
+    assert _libpq_reads_connect_timeout(connect_bounded("host=127.0.0.1 port=1 dbname=x connect_timeout=60", 30)) == "30"
+
+
 def test_a_plain_dsn_still_carries_pgoptions(monkeypatch):
     monkeypatch.setenv("PGOPTIONS", "-c work_mem=64MB")
     assert _options(bounded_dsn("host=h", 30)) == "-c statement_timeout=30000 -c work_mem=64MB"

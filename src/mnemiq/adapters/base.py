@@ -33,6 +33,13 @@ class NoConnectionInTime(ConnectionError):
     runner read as the source not answering, never as a fault of the statement."""
 
 
+class SourceNotReached(NoConnectionInTime):
+    """An adapter's own word that a call could not open a connection it needed to the source -- refused, the server's
+    connections used up among other causes, or not answered within the connect's time limit -- before its transaction
+    committed: in its setup, so none of its statements was sent, or for a further task of a statement's scan, so the
+    statement failed whole and the transaction was rolled back. A `NoConnectionInTime`: nothing was written."""
+
+
 class SourceAdapter(Protocol):
     # The SQL dialect this adapter actually executes. The engine transpiles its plan
     # (written in duckdb) to this before running -- so a SQLite source receives SQLite,

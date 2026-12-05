@@ -24,6 +24,7 @@ import logging
 import socket
 import sqlite3
 import threading
+import time
 import traceback
 import uuid
 from collections.abc import Callable, Iterator
@@ -619,7 +620,8 @@ def _sqlite(tmp_path: Path) -> str:
 
 class _Relay:
     """A TCP relay to the server, the address the adapter connects to: `stop` closes its listener and every connection
-    it relays, as a server going down does, and a connect after is refused."""
+    it relays, as a server going down does, and a connect after is refused. After `stall`, a connection is accepted
+    and never answered, as a server that has stopped responding does; those it relays already go on."""
 
     def __init__(self, host: str, port: int) -> None:
         self._target = (host, port)
@@ -629,7 +631,11 @@ class _Relay:
         self._open: list[socket.socket] = []
         self._lock = threading.Lock()
         self._stopped = threading.Event()
+        self._stalled = threading.Event()
         threading.Thread(target=self._accept, daemon=True).start()
+
+    def stall(self) -> None:
+        self._stalled.set()
 
     def _accept(self) -> None:
         while not self._stopped.is_set():
@@ -639,6 +645,10 @@ class _Relay:
                 continue
             except OSError:
                 return
+            if self._stalled.is_set():
+                with self._lock:
+                    self._open.append(client)  # held open, never answered, until `stop`
+                continue
             try:
                 upstream = socket.create_connection(self._target)
             except OSError:
@@ -871,6 +881,56 @@ def test_a_run(failing, caplog):
     assert isinstance(outcome, SourceUnavailableError)
     _check(source, caplog, outcome, outcome.message, outcome.source_detail, outcome.repair_text, outcome.full_text)
     assert source.placeholder in outcome.full_text  # the operator still reads which source failed
+
+
+def test_a_connect_refused_in_a_calls_setup_leaves_no_local_holding_the_string(source):
+    """A call whose setup is refused its connection: the error it raises names the source without its string, and no
+    frame from the call's door down -- the door's own frame included, finished once the error has left it -- keeps
+    the string in a local, for a tool that captures a traceback's frame locals to read."""
+    from mnemiq.adapters.base import SourceNotReached
+
+    adapter = _attached(source)
+    _connections_used_up(source)
+    try:
+        with pytest.raises(SourceNotReached) as raised:
+            adapter.execute(QUERY)
+    finally:
+        source.admin_run(f"ALTER ROLE {source.role} CONNECTION LIMIT -1")
+    assert source.placeholder in str(raised.value)
+    frames = []
+    for member in _chain(raised.value):
+        tb, at_or_below = member.__traceback__, False
+        while tb is not None:
+            at_or_below = at_or_below or tb.tb_frame.f_code.co_name == "admitted_cursor"
+            if at_or_below:
+                frames.append(tb.tb_frame)
+            tb = tb.tb_next
+    assert any(frame.f_code.co_name == "admitted_cursor" for frame in frames), "the door's frame is in the chain"
+    assert not _a_local_holds(frames, PASSWORD), "a frame from the door down keeps the string in a local"
+
+
+def test_a_connect_the_server_never_answers_ends_within_the_connect_limit(source):
+    """Attached with a statement time limit of 3 s, its pool's one connection held by a call: the server then accepts
+    connections and never answers. A run given 1 s opens a connection of its own in its setup, and is answered as the
+    source not answering once libpq gives up the connect, at the statement limit (3 s), not left waiting on it; and its
+    slot is let go."""
+    from mnemiq.adapters.duckdb import admitted_cursor
+    from mnemiq.execute.runner import SourceUnavailableError, run
+    from tests.concurrency import Call
+
+    adapter = DuckDBAdapter.postgres(source.dsn, statement_timeout_s=3.0, pg_pool_max=2)
+    with admitted_cursor(adapter._con, adapter._connection_state, adapter._admission) as holding:
+        holding.execute("SELECT count(*) FROM claim").fetchall()
+        source.relay.stall()
+        started = time.monotonic()
+        stalled = Call(lambda: run(adapter, QUERY, timeout_s=1.0))
+        ended = stalled.join(20)
+        took = time.monotonic() - started
+    assert ended, "the call waited on a connect the server never answered"
+    assert isinstance(stalled.raised, SourceUnavailableError), stalled.raised
+    assert took < 1.0 + 3.0 + 1.5, f"the call ended after {took:.2f}s"
+    with adapter._admission.admitted(0.5), adapter._admission.admitted(0.5):
+        pass  # both slots free: the call let its slot go
 
 
 def test_a_proof(failing, caplog):

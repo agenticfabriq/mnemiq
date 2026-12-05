@@ -57,8 +57,9 @@ def test_the_default_postgres_source_attaches_exactly_as_before(recorded):
         "fk_via_postgres": True, "read_only": True, "local_only": False,
         # Unbounded: enrich and refresh call this without a timeout, as before M152.
         "statement_timeout_s": None,
-        # The deployment's bound on the source's connections at once, the scanner's own 12 unless it sets one.
-        "pg_pool_max": 12,
+        # The deployment's calls at once on the source, unset unless it sets one: the adapter sizes it from DuckDB's
+        # threads.
+        "pg_pool_max": None,
     }
 
 
