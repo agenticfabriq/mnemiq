@@ -613,10 +613,12 @@ _MEANING_AS_STATED = ("description", "semantic_type", "code_scheme")
 
 def _relationship_key_complaint(relationship: Relationship, columns_by_table: dict[str, set[str]]) -> str | None:
     """Why `relationship` cannot be read as a join, if it cannot: a key that is not a column of its side's table
-    (`left` of `from`, `right` of `to`, compared ignoring case), worded as the operator's metrics file words it."""
+    (`left` of `from`, `right` of `to`, compared ignoring case), worded as the operator's metrics file words it. A
+    side whose table this snapshot does not hold is another source's to read, not this one's."""
     for key in relationship.join_keys:
         for name, table in ((key.left, relationship.from_), (key.right, relationship.to)):
-            if name.lower() not in columns_by_table.get(table.lower(), set()):
+            columns = columns_by_table.get(table.lower())
+            if columns is not None and name.lower() not in columns:
                 return f"its key '{name}' is not a column of table '{table}'"
     return None
 
@@ -783,6 +785,17 @@ def apply_certified(snapshot: Snapshot, records: list[CertifiedRecord]) -> Snaps
                 kind="certified_pii_downgrade_refused",
                 status="refused",
                 checkpoints=sorted(refused_downgrades),
+            )
+        )
+    if refused:
+        new_jobs.append(
+            Job(
+                id="certified:relationship_key_refused",
+                source_id=snapshot.source_id,
+                kind="certified_relationship_key_refused",
+                status="refused",
+                detail="a certified relationship's join key is not a column of its side's table, so it is not applied",
+                checkpoints=sorted(refused),
             )
         )
     if unresolved_dimensions:

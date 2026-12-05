@@ -24,9 +24,9 @@ from mnemiq.metrics.request import CheckedRequest, MetricRequest, check_request
 from mnemiq.semantic.cards import build_cards
 from tests.metrics.conftest import EVERYONE, RELATIONSHIPS, Values, packet, snapshot
 
-# Verity's /open payload for two certified relationships, copied byte for byte from Verity's own
-# contract test (crates/service_api/tests/fixtures/open_relationships.json), so the two ends read
-# one payload. A change on either side changes this hash.
+# Verity's /open payload for two certified relationships, copied byte for byte from the fixture
+# Verity's own contract test reads, so the two ends read one payload. A change on either side
+# changes this hash.
 VERITY_OPEN = Path(__file__).parent / "fixtures" / "verity_open_relationships.json"
 VERITY_OPEN_SHA256 = "ce3d6c41a584c6e87e3287580624c5fbcd8705227f069b02e0dea3fd0c30d80d"
 
@@ -52,6 +52,28 @@ def test_a_certified_key_that_is_not_a_column_is_refused(caplog):
     assert ("relationship", "inspection_station") not in {
         (ref.object_type, ref.object_id) for ref in snap.certified_refs}
     assert "its key 'inspection.station_id' is not a column of table 'inspection'" in caplog.text
+
+
+def test_a_refused_relationship_is_listed_with_the_records_that_could_not_be_read():
+    snap = apply_certified(_plant_without_the_station_join(),
+                           [_record("inspection.station_id", "station.station_id")])
+    refused = [job for job in snap.jobs if job.id == "certified:relationship_key_refused"]
+    assert len(refused) == 1
+    assert refused[0].status == "refused"
+    assert refused[0].checkpoints == ["inspection_station"]
+
+
+def test_a_relationship_between_tables_this_source_lacks_is_not_refused():
+    # Another source's join: its tables are not this snapshot's, so its keys are not this check's to read.
+    elsewhere = CertifiedRecord(
+        envelope=RecordEnvelope(object_type="relationship", object_id="ledger_to_account",
+                                version="sha256:" + "c" * 64, source_system="verity"),
+        payload=Relationship(id="ledger_to_account", from_="ledger", to="account",
+                             cardinality="many_to_one", join_keys=[{"left": "account_id", "right": "account_id"}]),
+    )
+    snap = apply_certified(_plant_without_the_station_join(), [elsewhere])
+    assert "ledger_to_account" in {r.id for r in snap.relationships}
+    assert not [job for job in snap.jobs if job.id == "certified:relationship_key_refused"]
 
 
 def test_a_certified_key_on_the_right_is_checked_too(caplog):
