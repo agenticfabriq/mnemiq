@@ -38,7 +38,23 @@ _SUBJECT = "__mnemiq_filtered__"
 # before the policy's: measured on Oracle Free 23, where a `NO_MERGE` hint did not stop it. A view
 # reading ROWNUM is neither merged nor has predicates pushed into it, and `ROWNUM > 0` holds for
 # every row, so the fence changes which rows the outer query sees first and never which rows.
-_FENCED = frozenset({"oracle"})
+# PostgreSQL pulls a derived table up into the query around it and pushes that query's conditions
+# into it, so the caller's condition can run on a row before the filter that removes it: measured
+# on PostgreSQL 16 under a filter holding an IN, EXISTS or NOT EXISTS subquery, `= ANY (ARRAY(...))`
+# or a function call, depending on the plan. A query with an OFFSET is neither pulled up nor has
+# conditions pushed into it, and OFFSET 0 skips no row, so the fence there is OFFSET 0, on every
+# filtered derived table, whatever its filter's shape. DuckDB pushes the caller's conditions into
+# a derived table and below the joins its filter's subqueries become, and into a MATERIALIZED WITH
+# as well: measured on DuckDB 1.5.4, in memory and over an attached PostgreSQL, a condition that
+# fails on a value (`chr`, `substring`) under an IN, EXISTS, NOT IN, NOT EXISTS or scalar subquery,
+# or an OR with one. It evaluated none of them inside a query with an OFFSET, so the fence there is
+# OFFSET 0 as well: on every filtered derived table DuckDB runs, its own tables, attached ones and a
+# federation's alike.
+# A row filter is applied on these engines alone: on any other, a statement reading a filtered table is refused
+# (`_unfenced`), and on DuckDB only while this process's DuckDB holds the fence's check (`_duckdb_keeps_the_fence`).
+_FENCED = frozenset({"oracle", "postgres", "duckdb"})
+# The engines whose fence is OFFSET 0 (`_derived_table`); Oracle's is `ROWNUM > 0`.
+OFFSET_FENCED = frozenset({"postgres", "duckdb"})
 
 # A row filter runs as its operator wrote it, but for the qualifier written before each name to tie it to
 # its source (`_pinned_filter`). Its parse is what the validators read; the
@@ -2739,15 +2755,17 @@ def _derived_table(
     table: str, alias: str | exp.Identifier, cols: set[str], masked_cols: set[str], filt: exp.Expression | None,
     fence: bool = False, engine: str | None = None, rows_only: str = "", pin: exp.Identifier | None = None,
 ) -> exp.Subquery:
-    """(SELECT <cols, masked->NULL AS c> FROM table [WHERE filt [AND ROWNUM > 0]]) AS alias; on Oracle, with no column
-    to project, a constant named `rows_only`, for a table read for its rows alone none of whose columns may be read.
+    """(SELECT <cols, masked->NULL AS c> FROM table [WHERE filt [AND ROWNUM > 0] [OFFSET 0]]) AS alias; on Oracle, with
+    no column to project, a constant named `rows_only`, for a table read for its rows alone none of whose columns may be
+    read.
 
     With `pin` (`_pin`), the table is read as `table AS pin` and each column projected as `pin.c`, as `filt`'s own
     names already are (`_pinned_filter`): no other source in reach goes by the pin, so a column the table does not
     have is the engine's error, never one the engine reads from another source.
 
     `fence` only where there is a filter: a mask removes no row, and a merged mask still reads
-    NULL, so only a filter has rows for the outer predicates to reach first (`_FENCED`)."""
+    NULL, so only a filter has rows for the outer predicates to reach first (`_FENCED`). The fence is
+    `AND ROWNUM > 0` on Oracle and `OFFSET 0` on PostgreSQL and DuckDB (`OFFSET_FENCED`)."""
     projections: list[exp.Expression] = []
     if not cols and (engine or "").lower() == "oracle":
         projections.append(exp.alias_(exp.Literal.number(1), rows_only or ROWS_ONLY))
@@ -2767,7 +2785,9 @@ def _derived_table(
     inner = exp.select(*projections).from_(source)
     if filt is not None:
         inner = inner.where(filt)
-        if fence:
+        if fence and (engine or "").lower() in OFFSET_FENCED:
+            inner.set("offset", exp.Offset(expression=exp.Literal.number(0)))
+        elif fence:
             inner = inner.where(exp.GT(this=exp.column("ROWNUM"), expression=exp.Literal.number(0)))
     return exp.Subquery(this=inner, alias=exp.TableAlias(this=_spelled_name(alias, engine)))
 
@@ -3180,6 +3200,98 @@ def _decided_as_its_engine(name: str, dialect: str | None, executes_as: str | No
     )
 
 
+def _unfenced(name: str, engine: str | None) -> Refusal | None:
+    """The refusal of a row filter where the engine that runs the statement applies none: one outside `_FENCED`, or
+    DuckDB where this process's DuckDB does not keep the fence (`_duckdb_keeps_the_fence`). A row filter is applied
+    only as a fenced derived table, so a statement reading the filtered table is refused there, and a mask alone is
+    not. None where the filter is applied."""
+    engine = (engine or "").lower()
+    if engine in _FENCED and (engine != "duckdb" or _duckdb_keeps_the_fence()):
+        return None
+    logger.warning("the row filter for %r is not applied on %s, which has no fence for its derived table here; every "
+                   "statement reading the table is refused", name, engine or "an unnamed engine")
+    return Refusal(
+        code=RefusalCode.POLICY_TARGET_UNSUPPORTED,
+        message=(f"The row-access policy for {name!r} cannot be applied on this source, so a statement reading it is "
+                 "refused. This is a limit of this deployment, not of your grants."),
+        subject=name,
+    )
+
+
+# The DuckDB check's answer once it is definite (`_duckdb_keeps_the_fence`): empty until then.
+_FENCE_CHECKED: list[bool] = []
+_FENCE_LOCK = threading.Lock()
+
+
+def _duckdb_keeps_the_fence() -> bool:
+    """Whether this process's DuckDB keeps the fence (`_FENCED`): the check's answer (`_check_the_duckdb_fence`), kept
+    once it is definite. A check that could not be run, its connection or its table failing, or DuckDB interrupted or
+    out of memory, answers False for the read that asked, and runs again for the next."""
+    if _FENCE_CHECKED:
+        return _FENCE_CHECKED[0]
+    with _FENCE_LOCK:
+        if not _FENCE_CHECKED:
+            held = _check_the_duckdb_fence()
+            if held is None:
+                return False
+            _FENCE_CHECKED.append(held)
+        return _FENCE_CHECKED[0]
+
+
+def _forget_the_fence_check() -> None:
+    """Forget the check's answer, so the next read checks again."""
+    with _FENCE_LOCK:
+        _FENCE_CHECKED.clear()
+
+
+def _check_the_duckdb_fence() -> bool | None:
+    """The check, on two rows of its own in memory: the policy's derived table as `_derived_table` builds it, under a
+    NOT EXISTS filter that admits one of them, read under a condition that fails on the other's value only, answers the
+    admitted row; and the plan DuckDB makes of it keeps a LIMIT, the OFFSET, between the filter and the condition.
+    True or False where DuckDB answered the probe, an error of its own included (False); None where the check could
+    not be run. Each answer but True is logged."""
+    import duckdb
+
+    from mnemiq.duckdb_extensions import connect_duckdb
+
+    pin = exp.to_identifier(PIN)
+    filt = parse_one(f"NOT EXISTS (SELECT 1 FROM mnemiq_fence_grant AS g WHERE g.id <> {PIN}.id)", read="duckdb")
+    derived = _derived_table("mnemiq_fence_probe", "probe", {"id", "note"}, set(), filt, fence=True, engine="duckdb",
+                             pin=pin)
+    probe = exp.select(exp.column("id", table="probe")).from_(derived).where(
+        parse_one("chr(CASE WHEN probe.note = 'hidden' THEN -1 ELSE 65 END) <> ''", read="duckdb")).sql(dialect="duckdb")
+    transient = (duckdb.InterruptException, duckdb.OutOfMemoryException)
+    try:
+        con = connect_duckdb(local_only=True)  # the check loads no extension, and so installs none
+        try:
+            con.execute("CREATE TABLE mnemiq_fence_probe (id INTEGER, note VARCHAR)")
+            con.execute("INSERT INTO mnemiq_fence_probe VALUES (1, 'hidden'), (2, 'shown')")
+            con.execute("CREATE TABLE mnemiq_fence_grant (id INTEGER)")
+            con.execute("INSERT INTO mnemiq_fence_grant VALUES (2)")
+            try:
+                plan = "\n".join(str(cell) for row in con.execute("EXPLAIN " + probe).fetchall() for cell in row)
+                answer = con.execute(probe).fetchall()
+            except transient:
+                raise
+            except duckdb.Error as exc:  # DuckDB's own answer to the probe: the fence did not hold it
+                logger.warning("DuckDB %s: the fence of a row filter's derived table did not hold its check (%s); "
+                               "every statement reading a table with a row filter is refused", duckdb.__version__, exc)
+                return False
+        finally:
+            con.close()
+    except Exception as exc:  # noqa: BLE001 -- a check not run is no answer: this read is refused, the next asks again
+        logger.warning("DuckDB %s: the check of the fence of a row filter's derived table could not be run (%s); this "
+                       "statement is refused, and the next that reads a table with a row filter checks again",
+                       duckdb.__version__, exc)
+        return None
+    held = answer == [(2,)] and "LIMIT" in plan.upper()
+    if not held:
+        logger.warning("DuckDB %s: the fence of a row filter's derived table did not hold its check (answer %r, a "
+                       "LIMIT in the plan: %s); every statement reading a table with a row filter is refused",
+                       duckdb.__version__, answer, "LIMIT" in plan.upper())
+    return held
+
+
 def apply_row_and_mask(
     ast: exp.Expression,
     policy: AccessPolicy,
@@ -3307,6 +3419,10 @@ def apply_row_and_mask(
                                                       visible[name], executes_as, outer=_names_in(ast), live=live)
             if read_as_column is not None:
                 return read_as_column, []
+            # A valid filter, applied only where the engine fences its derived table.
+            unfenced = _unfenced(name, engine)
+            if unfenced is not None:
+                return unfenced, []
         # The table is read by a pin of its own, and each name the filter reads by its source (`_pinned_filter`).
         pin = _pin(taken, engine)
         if filt is not None:
@@ -3581,9 +3697,10 @@ def apply_row_filters_to_write(
     WHERE is keyed to the rows the filter admits (`_keyed_to_the_filtered_rows`), with a predicate
     that went through the SAME `_validate_filter`, which is what closes the validation half rather
     than patching its five symptoms one at a time. Keyed on PostgreSQL only, by its row identity
-    (`_ROW_KEYS`); every other engine, DuckDB and Oracle (`_FENCED`, M160) among them, refuses a
-    filtered UPDATE or DELETE, and so does PostgreSQL where it cannot key one (`_unkeyable`) or a
-    column of the keyed write's condition binds past the copy (`_bound_past_the_copy`).
+    (`_ROW_KEYS`); every other engine, DuckDB and Oracle among them, refuses a filtered UPDATE or
+    DELETE, and so does PostgreSQL where it cannot key one (`_unkeyable`) or a column of the keyed
+    write's condition binds past the copy (`_bound_past_the_copy`). Fencing the target's derived
+    table is no part of it: the target is not read through one (`_FENCED` fences the reads).
 
     An INSERT target is exempt: a plain INSERT does not read its target, and filtering rows on the
     way IN is not what a row filter means. An INSERT that does read its target's rows is refused

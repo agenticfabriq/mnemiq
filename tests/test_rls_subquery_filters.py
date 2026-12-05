@@ -77,7 +77,7 @@ def test_the_callers_own_reference_to_that_table_is_still_filtered():
         policy(row_filters={"payment": CHILD, "customer": "store_id = 1"}),
     )
     rendered = out.sql(dialect=DIALECT)
-    assert "FROM customer WHERE store_id = 1) AS c" in unpinned(rendered.replace("\n", " "))
+    assert "FROM customer WHERE store_id = 1 OFFSET 0) AS c" in unpinned(rendered.replace("\n", " "))
 
 
 def test_a_filter_may_name_a_table_the_caller_cannot_see():

@@ -508,8 +508,9 @@ PLACEHOLDER = "mnemiq_row_filter_0123456789abcdef"
 
 @pytest.mark.parametrize("text,variant", [
     ("SELECT c.id FROM (SELECT id, NULL AS secret, note, tags FROM claim) AS c", "masked"),
-    (f"SELECT c.id FROM (SELECT id, secret, note, tags FROM claim WHERE {PLACEHOLDER}) AS c", "rowfilter"),
-    (f"SELECT c.id FROM (SELECT id, NULL AS secret, note, tags FROM claim WHERE {PLACEHOLDER}) AS c", "masked+rf"),
+    (f"SELECT c.id FROM (SELECT id, secret, note, tags FROM claim WHERE {PLACEHOLDER} OFFSET 0) AS c", "rowfilter"),
+    (f"SELECT c.id FROM (SELECT id, NULL AS secret, note, tags FROM claim WHERE {PLACEHOLDER} OFFSET 0) AS c",
+     "masked+rf"),
     (f"SELECT c.id FROM (SELECT id, note FROM claim WHERE {PLACEHOLDER} AND ROWNUM > 0) c", "rowfilter"),
     (f"UPDATE claim SET note = 'x' WHERE id = 2 AND {PLACEHOLDER}", "rowfilter"),
     ("SELECT c.id FROM other AS c", "masked+rf"),

@@ -20,10 +20,10 @@ import sqlglot
 from sqlglot import exp
 
 from mnemiq.sql.identifiers import engine_name, resolve_identifier
-from mnemiq.sql.marks import parse_one
+from mnemiq.sql.marks import parse_one, placed, token_places
 from mnemiq.sql.qualify import names_one_object, object_key
 from mnemiq.sql.reading import rendered_for
-from mnemiq.sql.rls import _FILTERED_KEYS, _FILTERED_ROWS, _PLACEHOLDER, _ROW_KEYS, PIN_NAME
+from mnemiq.sql.rls import _FILTERED_KEYS, _FILTERED_ROWS, _PLACEHOLDER, _ROW_KEYS, OFFSET_FENCED, PIN_NAME
 from mnemiq.sql.scope import base_tables, column_tables, write_clause_tables
 from mnemiq.sql.verdict import Refusal, RefusalCode
 
@@ -172,9 +172,11 @@ def outside_the_rewrite(text: str, engine: str | None, policy, narrowed,
     except sqlglot.errors.SqlglotError:
         return not_read_back(engine)
     written = _write_target(tree)
+    # Each token of the text, by its place: an OFFSET fence is read from the text as written (`_an_offset_fence`).
+    tokens = sorted(token_places(text, engine).items())
     for table in base_tables(tree, engine):
         governed = names.get(object_key(table).lower())
-        if governed is None or table is written or _the_rewrites(table, governed, policy, engine):
+        if governed is None or table is written or _the_rewrites(table, governed, policy, engine, tokens):
             continue
         return Refusal(code=RefusalCode.UNMODELLED_CALL,
                        message=(f"The statement as rendered for {engine_name(engine)} reads `{governed}` other than "
@@ -191,7 +193,8 @@ def _write_target(tree: exp.Expression) -> exp.Table | None:
     return target if isinstance(target, exp.Table) else None
 
 
-def _the_rewrites(table: exp.Table, governed: str, policy, engine: str | None = None) -> bool:
+def _the_rewrites(table: exp.Table, governed: str, policy, engine: str | None = None,
+                  tokens: list | None = None) -> bool:
     """Whether `table` is read by the policy's derived table over it (`rls._derived_table`, as printed), or by the
     filtered copy a keyed UPDATE or DELETE reads (`rls._keyed_to_the_filtered_rows`): the same query, as the first of
     the write's two MATERIALIZED WITH queries (`_the_filtered_copy`), projecting the engine's row identity first. On
@@ -200,11 +203,18 @@ def _the_rewrites(table: exp.Table, governed: str, policy, engine: str | None = 
     `a_table_clause_not_literal`); and a table read for its rows alone projects the constant `1 AS MNEMIQ_ROW` (or
     `MNEMIQ_ROW_<n>`, `rls._rows_only`) as its one column. Each reads its table by its pin (`rls._pin`, an unquoted
     `mnemiq_source` or `mnemiq_source_<n>`) and projects each column, the keyed copy's row identity too, qualified by
-    it; or unaliased, each projected bare. No other clause, alias or projection."""
+    it; or unaliased, each projected bare. On PostgreSQL and DuckDB the derived table of a table with a row filter
+    ends in `OFFSET 0`, written so in the text (`tokens`, `_an_offset_fence`; `rls.OFFSET_FENCED`), and is not the
+    rewrite's without it; on Oracle it holds `ROWNUM > 0` beside its filter (`_a_fence`), and on no other engine. No
+    other clause, alias or projection."""
     source = table.parent
     select = source.parent if isinstance(source, exp.From) else None
     keyed = _the_filtered_copy(select, engine)
     if not isinstance(select, exp.Select) or not (isinstance(select.parent, exp.Subquery) or keyed):
+        return False
+    fenced = ((engine or "").lower() in OFFSET_FENCED and not keyed
+              and policy.row_filter_for(governed) is not None)
+    if fenced and not _an_offset_fence(select.args.get("offset"), tokens):
         return False
     oracle = (engine or "").lower() == "oracle"
     kept = ("this", "db", "catalog", *(_ORACLE_TABLE_CLAUSES if oracle else ()))
@@ -218,7 +228,8 @@ def _the_rewrites(table: exp.Table, governed: str, policy, engine: str | None = 
         return False
     if oracle and not all(_literals_only(table.args.get(key)) for key in _ORACLE_TABLE_CLAUSES):
         return False
-    if any(_held(value) for key, value in select.args.items() if key not in _FILTER_CLAUSES):
+    if any(_held(value) for key, value in select.args.items()
+           if key not in _FILTER_CLAUSES and not (fenced and key == "offset")):
         return False
     rows_only = oracle and len(select.expressions) == 1 and _rows_only_constant(select.expressions[0])
     identity = list(_ROW_KEYS[engine.lower()]) if keyed else []
@@ -238,7 +249,7 @@ def _the_rewrites(table: exp.Table, governed: str, policy, engine: str | None = 
     where = select.args.get("where")
     conjuncts = _conjuncts(where.this) if isinstance(where, exp.Where) else []
     held = [c for c in conjuncts if isinstance(c, exp.Column) and not c.table and _PLACEHOLDER.fullmatch(c.name)]
-    if any(c not in held and not _a_fence(c) for c in conjuncts):
+    if any(c not in held and not (oracle and _a_fence(c)) for c in conjuncts):
         return False
     return bool(held) or policy.row_filter_for(governed) is None
 
@@ -309,6 +320,22 @@ def _a_fence(node: exp.Expression) -> bool:
     """`ROWNUM > 0`, which the rewrite adds after a row filter on an engine whose optimizer must not reach past it."""
     return (isinstance(node, exp.GT) and isinstance(node.this, exp.Column) and node.this.name.upper() == "ROWNUM"
             and not node.this.table and isinstance(node.expression, exp.Literal) and node.expression.name == "0")
+
+
+def _an_offset_fence(node, tokens: list | None) -> bool:
+    """`OFFSET 0`, the number zero alone, which the rewrite ends a filtered derived table with on PostgreSQL and
+    DuckDB: so in the parse, and so in the text, `tokens` (each token's place and text, in order), where the zero
+    follows `OFFSET` and the derived table's closing parenthesis follows the zero. The parse reads `OFFSET 0 ROWS` as
+    `OFFSET 0`; the text tells them apart. False without the text."""
+    if not (isinstance(node, exp.Offset) and not any(_held(value) for key, value in node.args.items()
+                                                     if key != "expression")
+            and isinstance(node.expression, exp.Literal) and not node.expression.is_string
+            and node.expression.name == "0") or not tokens:
+        return False
+    place = placed(node.expression)
+    at = None if place is None else next((i for i, (where, _) in enumerate(tokens) if where == place), None)
+    return (at is not None and 0 < at < len(tokens) - 1 and tokens[at][1] == "0"
+            and tokens[at - 1][1].upper() == "OFFSET" and tokens[at + 1][1] == ")")
 
 
 def _order(pair) -> tuple[str, str]:

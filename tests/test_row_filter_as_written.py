@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import re
 
-import sqlite3
 
 import duckdb
 import pytest
@@ -102,19 +101,21 @@ def test_a_filter_s_or_stays_inside_its_parentheses():
     assert "((REGION = 'west' OR REGION = 'east'\n)) AND ROWNUM > 0" in unpinned(fenced.target_sql), fenced.target_sql
 
 
-@pytest.mark.parametrize("engine", ["duckdb", "sqlite"])
-def test_a_line_comment_in_a_filter_ends_at_its_closing_line(engine):
+def test_a_line_comment_in_a_filter_ends_at_its_closing_line():
     policy = _filtered("region = 'west' -- the west team")
-    verdict = decide("SELECT id FROM claim WHERE id < 3 ORDER BY id", SCHEMA, dialect=engine, target=engine,
+    verdict = decide("SELECT id FROM claim WHERE id < 3 ORDER BY id", SCHEMA, dialect="duckdb", target="duckdb",
                      policy=policy)
     assert isinstance(verdict, Approved), verdict
-    if engine == "duckdb":
-        rows = _duck().execute(verdict.target_sql).fetchall()
-    else:
-        con = sqlite3.connect(":memory:")
-        con.executescript(ROWS.replace("VARCHAR", "TEXT") + ";")
-        rows = con.execute(verdict.target_sql).fetchall()
+    rows = _duck().execute(verdict.target_sql).fetchall()
     assert rows == [(1,)], verdict.target_sql  # the statement's own WHERE and ORDER BY survive
+
+
+def test_on_sqlite_a_filter_with_a_line_comment_is_valid_and_applied_nowhere():
+    """SQLite fences no derived table, so a valid filter is refused there as the engine's (`rls._unfenced`)."""
+    verdict = decide("SELECT id FROM claim WHERE id < 3 ORDER BY id", SCHEMA, dialect="sqlite", target="sqlite",
+                     policy=_filtered("region = 'west' -- the west team"))
+    assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.POLICY_TARGET_UNSUPPORTED, verdict
+    assert "cannot be applied on this source" in verdict.message, verdict.message
 
 
 def test_a_closing_semicolon_is_left_off():
@@ -363,6 +364,10 @@ def test_isnull_passes(dialect, sql):
     policy = AccessPolicy(row_filters={"claim": filt}, policy_schema=schema)
     if sql.startswith("SELECT"):
         verdict = decide(sql, schema, dialect=dialect, target=dialect, policy=policy)
+        if dialect == "sqlite":  # the filter is valid; SQLite fences no derived table, so none is applied there
+            assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.POLICY_TARGET_UNSUPPORTED, verdict
+            assert "cannot be applied on this source" in verdict.message, verdict.message
+            return
     else:
         grants = GrantSet(frozenset(schema), writable=frozenset(schema), row_filters={"claim": filt})
         verdict = decide_write(sql, schema, grants, dialect=dialect, target=dialect, writes_enabled=True, policy=policy)
@@ -625,7 +630,11 @@ def test_a_collation_name_is_no_date_part(engine, statement):
     policy = AccessPolicy(row_filters={"claim": "region COLLATE nocase = 'west'"}, policy_schema=schema)
     if statement.startswith("SELECT"):
         verdict = decide(statement, schema, dialect=engine, target=engine, policy=policy)
-        assert isinstance(verdict, Approved), verdict
+        if engine == "sqlite":  # the filter is valid; SQLite fences no derived table, so none is applied there
+            assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.POLICY_TARGET_UNSUPPORTED, verdict
+            assert "cannot be applied on this source" in verdict.message, verdict.message
+        else:
+            assert isinstance(verdict, Approved), verdict
     else:
         verdict = decide_write(statement, schema, GrantSet(frozenset(schema), writable=frozenset(schema)),
                                policy=policy, dialect=engine, writes_enabled=True)

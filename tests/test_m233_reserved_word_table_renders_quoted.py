@@ -91,13 +91,21 @@ def test_a_dotted_reserved_name_quotes_only_the_reserved_part() -> None:
     assert '"cat"' not in out, out
 
 
-def test_a_reserved_word_table_runs_on_native_sqlite_under_a_filter() -> None:
+def test_a_reserved_word_table_runs_on_native_sqlite_through_a_derived_table() -> None:
     import sqlite3
     import tempfile
 
-    # SQLite's native adapter (eval runners) and a sqlite-decided path: `null` is reserved as a
-    # bare table on SQLite, so the governed query must render quoted there too.
-    governed = _governed_sql("null", "flag", {"null": {"id", "flag"}}, "sqlite")
+    from mnemiq.sql.rls import _derived_table
+
+    # SQLite's native adapter (eval runners): `null` is reserved as a bare table on SQLite, so a derived table over
+    # it must render quoted there too. A row filter itself is applied on no SQLite statement (SQLite fences no
+    # derived table), so the derived table is built directly, as the rewrite builds it.
+    derived = _derived_table("null", "null", {"id", "flag"}, set(), sqlglot.parse_one("flag"), engine="sqlite")
+    governed = sqlglot.exp.select("id").from_(derived).sql(dialect="sqlite")
+    refused, _ = apply_row_and_mask(sqlglot.parse_one('SELECT id FROM "null"', read="sqlite"),
+                                    AccessPolicy(row_filters={"null": "flag"}), {"null": {"id", "flag"}},
+                                    dialect="sqlite")
+    assert not isinstance(refused, sqlglot.exp.Expression), refused
     path = f"{tempfile.mkdtemp()}/x.db"
     w = sqlite3.connect(path)
     w.execute('CREATE TABLE "null"(id INTEGER, flag INTEGER)')
