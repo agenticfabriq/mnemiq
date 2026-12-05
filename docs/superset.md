@@ -388,8 +388,8 @@ still to come. In short:
     dataset this build makes is a measure of its own. So a planned measure that takes a kept name with another
     definition, or a kept label under another name, goes back to the model once for a name and label of its own (in
     words that say nothing of a measure the builder may not be told of), and the plan is refused if it still does. The
-    measure the dashboard keeps, planned again as it is (its kind, dataset and expression), is that measure, and the new
-    charts join it.
+    measure the dashboard keeps, planned again as it is (its kind, dataset and expression as mnemiq decided it), is that
+    measure, and the new charts join it.
   - Before anything is planned, mnemiq asks Superset whether the person may build at all; one who may not is
     refused with a 403 as a non-builder, and nothing about a dashboard they named is read. Then, with a
     `dashboard_id`, it asks whether they edit that dashboard. One they cannot read, or one that does not exist, is a
@@ -423,19 +423,25 @@ still to come. In short:
     the one number the chart `value_chart_id` shows, under that chart's own filters. Both are null when there is no
     value.
   - `POST .../measures/{name}/edit` takes `{label, expression, kind, currency?, description?}`. The new definition
-    passes mnemiq's measure checks first, and its label may be no other measure's on the dashboard. Every copy on a
-    chart that still matches the kept definition changes, and each changed chart is checked again; a copy changed by
-    hand is left and named. When a chart keeps changing under the edit, the charts already changed are put back and
-    the dashboard keeps the old definition, so its copies never differ.
+    passes mnemiq's measure checks first, and is written and kept as mnemiq decided it (see "A measure is sent as mnemiq
+    decided it" below); its label may be no other measure's on the dashboard. Every copy on a chart that still matches
+    the kept definition changes, and each changed chart is checked again; a copy changed by hand is left and named. When
+    a chart keeps changing under the edit, the charts already changed are put back and the dashboard keeps the old
+    definition, so its copies never differ.
   - `POST .../measures/{name}/remove` takes `{chart_ids}`, the charts the person was shown, and answers 409 with the
     charts the measure has now when they differ. It moves the charts that still show the measure to Superset's trash
     (or deletes them for good where Superset keeps none, and says so), leaves a chart changed by hand and names it,
     takes a chart the person does not edit off the dashboard instead and names it with its dataset and editors,
     names a chart a report holds and leaves it, and deletes a dataset mnemiq made for the measure once no chart uses
     it. A chart already in Superset's trash is no longer listed, and is taken off the layout as gone.
-  - `POST .../measures/{name}/save` adds the measure to its dataset as a saved metric, then switches every matching
-    copy to it. Asked again, it switches what is left onto a saved metric of the measure's own definition; one of the
-    name with another definition refuses it.
+  - `POST .../measures/{name}/save` decides the measure as the person saving it, adds it to its dataset as a saved
+    metric as decided (a measure mnemiq refuses is not saved, and the answer says why), then switches every matching
+    copy to it, the one a chart ranks its groups by too, and the condition a chart with a row limit leaves out groups by
+    (`HAVING (<measure>) IS NOT NULL`) to the saved metric's text as Superset holds it. Once every chart the measure is
+    kept on is switched, none of them taken off the dashboard, the dashboard keeps the measure as saved. Asked again, it
+    switches what is left onto a saved metric of the measure's own definition; one of the name with another definition
+    refuses it. A measure that is already another saved metric of its dataset, one a build reused, is refused: there is
+    nothing to save.
   - Each action first asks whether the person edits every chart it would change (and, to save, the dataset). Edit
     and Save change nothing unless they edit every chart that shows the measure, and name that chart's editors, so
     the copies never split. No action runs while a build is building on the dashboard (409). Each answers
@@ -457,6 +463,18 @@ still to come. In short:
   - A request for a chart the dashboard lacks is planned onto it and started as a build (`added`, as the start
     route answers it), which the client runs step by step. When that planning fails, what the request changed is
     still answered, and `added` holds the failure's status and sentence.
+- **A measure is sent as mnemiq decided it.** Each measure's statement over its dataset is decided under the builder's
+  grants, and what Superset is sent (the chart's SQL metric, the definition the dashboard keeps, a saved metric) is that
+  approved statement's own expression, printed for the database as mnemiq printed the statement it checked: a name a
+  subquery reads from a table is qualified by that table, and a literal is spelled as the database receives it. The plan
+  shows each measure so. A saved metric stands in for a written measure only where it says what was decided. A bare date
+  compared directly with a column that holds a time of day (a timestamp, and on Oracle a `DATE` too) is read as the
+  whole day it names, and the measure is sent so: `issued <= '2024-01-31'` is sent as `issued < '2024-02-01'`, so the
+  measure counts what mnemiq's own value check counts, where the text as written would stop at that day's midnight. A
+  measure is refused, for the repair, where it holds a comment or a value mnemiq prints as a template marker, and, where
+  a chart of a type Superset's MCP makes plots it (every type but funnel and sankey), where that MCP would save its SQL
+  metric as other text or refuse it (an HTML entity such as `&amp;`, or `;`, `--`, `/*` or a DDL or DML word even inside
+  a quoted value).
 - **Values a plan's repair is told.** The planning prompt holds no value read from the data's rows. When a plan
   filters on a value no row the builder can read holds, up to 20 values of that column, one the plan itself filtered,
   read as the builder, go to the one repair prompt and to the refused plan's answer: a hosted planning model sees them.
@@ -516,12 +534,12 @@ still to come. In short:
   - Building onto a dashboard, the prompt shows the dashboard's kept measures by name and label only, and the model
     gives a new measure a new name and label.
 - **A saved metric on a made dataset.** A plan may name a saved metric of a table instead of writing its own measure,
-  and where that table's charts need another table, mnemiq carries the metric onto the made dataset as its table
-  defines it. It prints the metric's expression twice from one parse: once with each column named by its table's
-  place in the join, which it decides under the builder's grants as it decides every measure, and once naming each
-  column as the made dataset does (`<table>_<column>` for a column two tables share), which the chart sends as its SQL
-  metric, labelled with the metric's verbose name. Its values are its table's, so none is probed. It is refused, and
-  the repair told why, where it would not mean what its table defines:
+  and where that table's charts need another table, mnemiq carries the metric onto the made dataset as its table defines
+  it. It prints the metric's expression twice from one parse: once with each column named by its table's place in the
+  join, which it decides under the builder's grants as it decides every measure, and once naming each column as the made
+  dataset does (`<table>_<column>` for a column two tables share), which mnemiq decides over the made dataset and the
+  chart sends, as decided, as its SQL metric, labelled with the metric's verbose name. Its values are its table's, so
+  none is probed. It is refused, and the repair told why, where it would not mean what its table defines:
   - its expression reads anything but its own table's columns;
   - its expression names none of its table's columns (`count`, `COUNT(*)`), so it counts the rows it is given, and the
     join's rows are not its table's. A dataset mnemiq makes has exactly its base's rows, each once, when every far

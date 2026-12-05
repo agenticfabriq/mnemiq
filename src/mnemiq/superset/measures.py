@@ -4,6 +4,12 @@ A measure is a definition, never a value. Its statement is decided under the ask
 ask-path statement meets (authorization, and the fan-out guard where it is on), and its value is computed through
 Superset as whoever asks, each time, and handed back without being kept.
 
+A measure approved is the measure as the deciders decided it (`MeasureApproved`): its expression is the approved
+statement's own, printed as that statement prints it, and that text is what a builder sends Superset. A measure whose
+decided text is not the measure over its dataset as Superset runs it is refused (`check_measure`), never sent as
+written; where a chart Superset's MCP makes would plot it, so is one that MCP would save as other text or refuse
+(`sql_text_problem`, which the plan check asks).
+
 Whether an expression aggregates is read as Superset reads it (an aggregate function not directly under a window),
 and fails closed: a function mnemiq does not model, or SQL that does not parse, is "cannot tell", and the measure is
 refused rather than guessed at.
@@ -11,8 +17,9 @@ refused rather than guessed at.
 
 from __future__ import annotations
 
+import html
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from enum import Enum, StrEnum
 
@@ -22,15 +29,15 @@ from sqlglot import exp
 from mnemiq.authz.grants import GrantSet
 from mnemiq.contract import Snapshot
 from mnemiq.execute.runner import run
-from mnemiq.sql.marks import parse_one
+from mnemiq.sql.marks import parse_one, token_places
 from mnemiq.superset.adapter import JINJA_DELIMITERS
 from mnemiq.superset.history import Decided, decide_statement, run_decided
 from mnemiq.superset.settings import superset_dialect
 from mnemiq.sql.verdict import Approved, Refusal
 
-__all__ = ["Aggregation", "Decided", "Measure", "MeasureKind", "MeasureRefused", "aggregates", "check_measure",
-           "display_format", "measure_statement", "measure_value", "run_decided", "scales_by_100",
-           "superset_text_problem"]
+__all__ = ["Aggregation", "Decided", "Measure", "MeasureApproved", "MeasureKind", "MeasureRefused", "aggregates",
+           "check_measure", "display_format", "measure_statement", "measure_value", "run_decided", "scales_by_100",
+           "sql_text_problem", "superset_text_problem"]
 
 _NAME = re.compile(r"^[a-z][a-z0-9_]{0,62}$")
 _CURRENCY = re.compile(r"^[A-Z]{3}$")
@@ -69,6 +76,16 @@ class MeasureRefused:
 
     reason: str
     repairable: bool = True
+
+
+@dataclass(frozen=True)
+class MeasureApproved:
+    """A measure the deciders approved: `measure` with its expression as they decided it, the text a builder sends
+    Superset (a chart's SQL metric, a saved metric), and `approved`, the statement they approved, the measure over its
+    dataset (`measure_statement`)."""
+
+    measure: Measure
+    approved: Approved
 
 
 _FORMATS = {
@@ -258,10 +275,71 @@ def superset_text_problem(text: str, what: str) -> str | None:
     return None
 
 
+# What rc2's MCP does to an SQL metric's text (`ColumnRef.sanitize_sql`, which calls `sanitize_sql_expression` in
+# `superset/mcp_service/utils/sanitization.py`): it strips the ends, removes zero-width, control and line-separator
+# characters, unescapes HTML entities, and refuses a text over 2000 characters, an HTML tag-like construct, `;`, `--`,
+# `/*` or `*/` anywhere (a quoted value too), a DDL or DML keyword as a word, and two stored procedures by name.
+_RC2_SQL_MAX = 2000
+_RC2_SQL_REMOVED = re.compile(r"[\u200B-\u200D\uFEFF\u0000-\u0008\u000B\u000C\u000E-\u001F\u0085\u2028\u2029]")
+_RC2_SQL_TAG = re.compile(r"<\s*/?\s*[a-zA-Z][\w-]*\s*(?:>|\s+[\w-]+\s*=|/>)", re.IGNORECASE)
+_RC2_SQL_KEYWORD = re.compile(r"\b(DROP|DELETE|INSERT|UPDATE|CREATE|ALTER|EXEC|EXECUTE|GRANT|REVOKE|TRUNCATE|MERGE)\b",
+                              re.IGNORECASE)
+
+
+def sql_text_problem(text: str) -> str | None:
+    """Why rc2's MCP would save `text`, a measure's SQL sent as a chart's SQL metric in the chart config it validates,
+    as other text, or refuse it; None when it keeps it as written. The reason is mnemiq's and does not repeat the
+    text."""
+    what = "the expression"
+    if text != text.strip():
+        return f"{what} starts or ends with a space, which Superset removes; write it without one"
+    if len(text) > _RC2_SQL_MAX:
+        return f"{what} is longer than the {_RC2_SQL_MAX} characters Superset keeps for an SQL metric; write it shorter"
+    if _RC2_SQL_REMOVED.search(text):
+        return f"{what} holds a control, zero-width or line-separator character, which Superset removes"
+    if html.unescape(text) != text:
+        return (f"{what} holds an HTML entity (such as &amp;), which Superset saves as the character it names; write "
+                "the character itself")
+    if _RC2_SQL_TAG.search(text):
+        return f"{what} holds a construct shaped as an HTML tag, which Superset refuses in an SQL metric"
+    if ";" in text:
+        return f"{what} holds ;, which Superset refuses in an SQL metric even inside a quoted value"
+    if "--" in text or "/*" in text or "*/" in text:
+        return f"{what} holds -- or /* or */, which Superset refuses in an SQL metric even inside a quoted value"
+    if (keyword := _RC2_SQL_KEYWORD.search(text)) is not None:
+        return (f"{what} holds the word {keyword.group(0).upper()}, which Superset refuses in an SQL metric even "
+                "inside a quoted value")
+    if "xp_cmdshell" in text.lower() or "sp_executesql" in text.lower():
+        return f"{what} names a stored procedure Superset refuses in an SQL metric"
+    return None
+
+
+def _marker_as_printed(expression: str) -> str | None:
+    """A template marker `expression` spells once printed as the deciders print it, an escape string decoded (`E'\\x7b`
+    printed as `{`), or None; None too where it does not read as SQL (its own check says why). The text as written is
+    held to the markers first (`_marker`)."""
+    try:
+        printed = parse_one(f"SELECT {expression}", read=superset_dialect()).sql(dialect=superset_dialect())
+    except (sqlglot.errors.SqlglotError, ValueError):
+        return None
+    return _marker(printed)
+
+
+def _holds_a_comment(expression: str) -> bool:
+    """Whether `expression` holds an SQL comment, as Superset mode's dialect reads one: a character, not a space, that
+    no token of it covers (`token_places`). False where it does not read as SQL (its own check says why)."""
+    try:
+        places = token_places(expression, superset_dialect())
+    except sqlglot.errors.SqlglotError:
+        return False
+    covered = {offset for start, end in places for offset in range(start, end + 1)}
+    return any(not character.isspace() and offset not in covered for offset, character in enumerate(expression))
+
+
 def check_measure(measure: Measure, *, source: str, dimension_names: tuple[str, ...] = (), adapter,
-                  snapshot: Snapshot, grants: GrantSet, guard_fanout: bool | None) -> Approved | MeasureRefused:
-    """The measure's statement, approved, or the reason it is refused. Nothing is sent to Superset except the
-    deciders' own probe."""
+                  snapshot: Snapshot, grants: GrantSet, guard_fanout: bool | None) -> MeasureApproved | MeasureRefused:
+    """The measure as the deciders decided it over `source`, with the statement they approved, or the reason it is
+    refused (`_as_decided` among them). Nothing is sent to Superset except the deciders' own probe."""
     if not _NAME.match(measure.name):
         return MeasureRefused(f"the measure name {measure.name!r} must be lower case letters, digits and _, starting "
                               "with a letter, at most 63 characters")
@@ -272,6 +350,12 @@ def check_measure(measure: Measure, *, source: str, dimension_names: tuple[str, 
                               f"without {found}")
     if (problem := superset_text_problem(measure.label, "the measure's label")) is not None:
         return MeasureRefused(problem)
+    if (found := _marker_as_printed(measure.expression)) is not None:
+        return MeasureRefused(f"the measure holds a value that mnemiq prints as {found}, which Superset reads as a "
+                              f"template marker; write the value so that it does not spell {found}")
+    if _holds_a_comment(measure.expression):
+        return MeasureRefused("the expression holds a comment, which Superset refuses in an SQL metric; remove the "
+                              "comment")
     if measure.currency is not None and not _CURRENCY.match(measure.currency):
         return MeasureRefused(f"the currency {measure.currency!r} must be an ISO 4217 code such as USD, never a "
                               "symbol")
@@ -288,7 +372,54 @@ def check_measure(measure: Measure, *, source: str, dimension_names: tuple[str, 
                                guard_fanout=guard_fanout)
     if isinstance(verdict, Refusal):
         return MeasureRefused(f"{verdict.code.value}: {verdict.message}", repairable=verdict.repairable)
-    return verdict
+    decided = _as_decided(verdict, source, adapter.dialect)
+    if isinstance(decided, MeasureRefused):
+        return decided
+    return MeasureApproved(replace(measure, expression=decided), verdict)
+
+
+# Why a measure the deciders approved is not sent: Superset would run another measure than the one they checked.
+_READ_OTHERWISE = ("the statement mnemiq checked reads its dataset otherwise than Superset reads it, so the measure "
+                   "Superset would run is not the one mnemiq checked")
+_NOT_PRINTED = ("mnemiq cannot write the expression it checked back as one measure for Superset; write it with plain "
+                "names and standard SQL")
+# What the approved statement of a measure over its dataset holds: its one expression, its FROM, and the row cap.
+_STATEMENT_PARTS = frozenset({"expressions", "from_", "joins", "limit"})
+
+
+def _from_clause(select: exp.Select, dialect: str) -> str:
+    """`select`'s FROM and joins, printed in `dialect` under a bare `SELECT 1`."""
+    joins = [join.copy() for join in select.args.get("joins") or []]
+    source = select.args.get("from_")
+    return exp.Select(expressions=[exp.Literal.number(1)], from_=source.copy() if source is not None else None,
+                      joins=joins or None).sql(dialect=dialect)
+
+
+def _as_decided(approved: Approved, source: str, dialect: str) -> str | MeasureRefused:
+    """The measure's expression as the deciders decided it: the one expression of the statement they approved, the
+    measure over `source` (`measure_statement`), printed in `dialect` as that statement prints it. Superset is sent this
+    text: a name a subquery reads from a table is qualified by that table, a literal is spelled as the engine receives
+    it, and a bare date compared with a column that holds a time of day bounds the whole day it names, as the deciders
+    read it (`close_day_bounds`), so the measure counts what mnemiq's own answers and value check count.
+
+    Refused where Superset would run another measure: the statement reads `source` otherwise than as given (a rewrite
+    around the dataset, which Superset does not run), or the expression does not print back as the approved
+    statement's own text."""
+    try:
+        tree = parse_one(approved.target_sql, read=dialect)
+        given = parse_one(f"SELECT 1 FROM {source}", read=dialect)
+    except sqlglot.errors.SqlglotError:
+        return MeasureRefused(_NOT_PRINTED)
+    if not isinstance(tree, exp.Select) or not isinstance(given, exp.Select) or len(tree.expressions) != 1 \
+            or not isinstance(tree.expressions[0], exp.Alias) \
+            or {key for key, value in tree.args.items() if value} - _STATEMENT_PARTS:
+        return MeasureRefused(_NOT_PRINTED)
+    if _from_clause(tree, dialect) != _from_clause(given, dialect):
+        return MeasureRefused(_READ_OTHERWISE, repairable=False)
+    expression = tree.expressions[0].this.sql(dialect=dialect)
+    if not approved.target_sql.startswith(f"SELECT {expression} AS "):
+        return MeasureRefused(_NOT_PRINTED)
+    return expression
 
 
 def measure_value(approved: Approved, adapter, timeout_s: float) -> float | None:

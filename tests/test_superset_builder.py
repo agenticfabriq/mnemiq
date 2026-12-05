@@ -107,7 +107,9 @@ def _adapter(fake, token: str = TOKEN, *, timeout_s: float = 10.0) -> SupersetSq
 
 
 def _start(store, plan: BuildPlan = SIX, *, dashboard_id: int | None = None, goal: str = GOAL) -> BuildState:
-    return start_build(store, tenant=TENANT, principal=PRINCIPAL, goal=goal, plan=plan, dashboard_id=dashboard_id)
+    """A build of `plan`, which stands for a plan the plan check returned (`BuildPlan.measures_decided`)."""
+    return start_build(store, tenant=TENANT, principal=PRINCIPAL, goal=goal,
+                       plan=dataclasses.replace(plan, measures_decided=True), dashboard_id=dashboard_id)
 
 
 def _next(store, build_id: str, adapter: SupersetSqlAdapter, settings: Settings = SETTINGS, **more) -> BuildState:
@@ -924,7 +926,7 @@ def test_a_datasets_sql_mnemiq_does_not_send_fails_its_step(fake, world, store, 
     assert world.calls("create_dataset") == []
     reread = build_state(store, store.load_build(TENANT, build, PRINCIPAL))
     assert reread.message == ("this build stopped at its step 'dataset_1': mnemiq did not send the SQL of a dataset "
-                              "the build makes"), reread.message
+                              "or a measure the build makes"), reread.message
 
 
 # A virtual dataset's SQL on Oracle, as the build decides it, and as `for_superset` sends it.
@@ -1512,6 +1514,122 @@ def test_a_joined_tables_saved_metric_is_built_as_the_join_names_its_columns(fak
     [kept] = store.measures_for(TENANT, final.dashboard_id)
     assert kept.measure == dataclasses.replace(measure, dataset_id=made, asked_by=PRINCIPAL)
     assert kept.measure.description == "The saved metric 'active_premium' of 'policy', carried onto the join."
+
+
+def test_a_written_measure_is_built_as_the_deciders_decided_it(fake, world, store):
+    """A measure the model writes with a subquery is planned, built, kept and checked as the deciders decided it: each
+    name its subquery reads qualified by the source they read it from, its own table's and the dataset's alike. The
+    chart's SQL metric is that text, so what Superset runs is what was checked, and the dashboard keeps that
+    definition."""
+    from mnemiq.superset.planner import FakePlanner, plan_build
+
+    written = Measure(name="regional_top_claim", label="Largest regional claim", kind=MeasureKind.CURRENCY,
+                      expression="MAX((SELECT max(amount) FROM claim WHERE claim_region = region))",
+                      dataset_id=POLICY_DATASET, description="", asked_by="", currency="USD")
+    decided = 'MAX((SELECT MAX(claim.amount) FROM claim WHERE claim.claim_region = "policy".region))'
+    planned = BuildPlan(charts=(_chart("top_claim_kpi", Family.BIG_NUMBER, "Largest regional claim", POLICY_DATASET,
+                                       (WrittenRef(written),)),), measures=(written,))
+    adapter = _adapter(fake)
+    plan = plan_build(GOAL, planner=FakePlanner(planned), client=adapter.client, adapter=adapter, snapshot=SNAPSHOT,
+                      grants=GRANTS, settings=SETTINGS)
+    assert isinstance(plan, BuildPlan), plan
+    [measure] = plan.measures
+    assert measure == dataclasses.replace(written, expression=decided)
+    assert plan.charts[0].measures == (WrittenRef(measure),)
+    final = _run(store, _start(store, plan).build_id, _adapter(fake))[-1]
+    assert final.status == "done", final
+    [request] = [call.request for call in world.calls("create_chart")]
+    assert request["config"]["metric"] == {"sql_expression": decided, "label": "Largest regional claim"}
+    chart_id = _step(final, "top_claim_kpi").object_id
+    assert world.charts[chart_id]["params"]["metric"]["sqlExpression"] == decided
+    assert final.checks == {chart_id: ChartStatus.CHECKED}, final.message
+    [kept] = store.measures_for(TENANT, final.dashboard_id)
+    assert kept.measure == dataclasses.replace(measure, asked_by=PRINCIPAL)
+
+
+def test_a_bare_date_bound_is_built_bounding_the_whole_day(fake, world, store):
+    """A measure that ends a range on a bare date against a timestamp column is built as the deciders read it, the
+    range ending before the next day: the chart's SQL metric is that text, so the chart counts the policy written that
+    afternoon (two in all, where the text as written counts one), and its value check, mnemiq's own statement,
+    agrees."""
+    from mnemiq.superset.planner import FakePlanner, plan_build
+
+    written = Measure(name="early_policies", label="Early policies", kind=MeasureKind.COUNT,
+                      expression="COUNT(CASE WHEN issued <= '2026-01-19' THEN 1 END)", dataset_id=POLICY_DATASET,
+                      description="", asked_by="")
+    decided = "COUNT(CASE WHEN issued < '2026-01-20' THEN 1 END)"
+    planned = BuildPlan(charts=(_chart("early_kpi", Family.BIG_NUMBER, "Early policies", POLICY_DATASET,
+                                       (WrittenRef(written),)),), measures=(written,))
+    adapter = _adapter(fake)
+    plan = plan_build(GOAL, planner=FakePlanner(planned), client=adapter.client, adapter=adapter, snapshot=SNAPSHOT,
+                      grants=GRANTS, settings=SETTINGS)
+    assert isinstance(plan, BuildPlan), plan
+    assert [m.expression for m in plan.measures] == [decided]
+    final = _run(store, _start(store, plan).build_id, _adapter(fake))[-1]
+    assert final.status == "done", final
+    [request] = [call.request for call in world.calls("create_chart")]
+    assert request["config"]["metric"] == {"sql_expression": decided, "label": "Early policies"}
+    chart_id = _step(final, "early_kpi").object_id
+    assert final.checks == {chart_id: ChartStatus.CHECKED}, final.message
+    shown = _adapter(fake).client.call("get_chart_data", {"identifier": chart_id})
+    assert [row["Early policies"] for row in shown["data"]] == [2]
+    [kept] = store.measures_for(TENANT, final.dashboard_id)
+    assert kept.measure.expression == decided
+
+
+def _kept_as_written(store, plan: BuildPlan) -> str:
+    """A build of `plan` kept as a plan was kept before plans held their measures as the deciders decided them."""
+    return store.create_build(TENANT, PRINCIPAL, GOAL, {**plan_to_json(plan), "format": 1}, build_steps(plan)).build_id
+
+
+def test_a_plan_kept_as_written_is_built_only_where_its_measures_are_decided_as_kept(fake, world, store):
+    """A plan kept before plans held their measures as decided is decided again at each chart: a chart whose measures
+    the deciders decide as the plan holds them (on a table's dataset, or one the build made) is made as before; one
+    whose measure they decide otherwise is not made, and the step stops saying to plan again, so nothing is sent as
+    written."""
+    final = _run(store, _kept_as_written(store, SIX), _adapter(fake))[-1]
+    assert final.status == "done", final
+    written = Measure(name="regional_top_claim", label="Largest regional claim", kind=MeasureKind.CURRENCY,
+                      expression="MAX((SELECT max(amount) FROM claim WHERE claim_region = region))",
+                      dataset_id=POLICY_DATASET, description="", asked_by="", currency="USD")
+    legacy = BuildPlan(charts=(_chart("top_claim_kpi", Family.BIG_NUMBER, "Largest regional claim", POLICY_DATASET,
+                                      (WrittenRef(written),)),), measures=(written,))
+    made = len(world.calls("create_chart"))
+    stopped = _run(store, _kept_as_written(store, legacy), _adapter(fake))[-1]
+    assert stopped.status == "failed" and _step(stopped, "top_claim_kpi").reason == "statement_refused", stopped
+    assert "plan the dashboard again" in stopped.message, stopped.message
+    assert len(world.calls("create_chart")) == made
+
+
+def test_a_plan_the_check_did_not_return_is_decided_again_at_its_build(fake, world, store):
+    """A plan built without the plan check (a draft, a plan made in code) does not hold its measures as decided, so its
+    build decides each again before it sends it: one written with a subquery's names bare is not sent so, and the step
+    stops."""
+    written = Measure(name="regional_top_claim", label="Largest regional claim", kind=MeasureKind.CURRENCY,
+                      expression="MAX((SELECT max(amount) FROM claim WHERE claim_region = region))",
+                      dataset_id=POLICY_DATASET, description="", asked_by="", currency="USD")
+    unchecked = BuildPlan(charts=(_chart("top_claim_kpi", Family.BIG_NUMBER, "Largest regional claim", POLICY_DATASET,
+                                         (WrittenRef(written),)),), measures=(written,))
+    assert unchecked.measures_decided is False
+    state = start_build(store, tenant=TENANT, principal=PRINCIPAL, goal=GOAL, plan=unchecked)
+    stopped = _run(store, state.build_id, _adapter(fake))[-1]
+    assert stopped.status == "failed" and _step(stopped, "top_claim_kpi").reason == "statement_refused", stopped
+    assert world.calls("create_chart") == []
+
+
+@pytest.mark.parametrize("family, made", [(Family.BAR, False), (Family.FUNNEL, True)])
+def test_a_plan_decided_again_at_its_build_is_held_to_what_superset_s_mcp_keeps(fake, world, store, family, made):
+    """Decided again at its build, a plan's measure is held, as the plan check holds it, to what Superset's MCP keeps
+    of a chart config's SQL metric where that MCP makes the chart (a bar), and not where the extension makes it from
+    its own form data (a funnel)."""
+    granted = dataclasses.replace(POLICIES, name="granted", label="Granted",
+                                  expression="COUNT(CASE WHEN channel = 'Grant' THEN policy_id END)")
+    unchecked = BuildPlan(charts=(_chart("granted_chart", family, "Granted", POLICY_DATASET, (WrittenRef(granted),),
+                                         dimensions=("region",)),), measures=(granted,))
+    state = start_build(store, tenant=TENANT, principal=PRINCIPAL, goal=GOAL, plan=unchecked)
+    final = _run(store, state.build_id, _adapter(fake))[-1]
+    assert (final.status == "done") is made, final
+    assert len(world.calls("create_chart")) == int(made)
 
 
 # --- The same build on the Postgres store: the builder joined to the store it runs on in a deployment, with

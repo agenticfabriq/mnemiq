@@ -1329,8 +1329,8 @@ SNAPSHOT_HAND_OFFS = {
     # The build routes plan, step, check and run again from the snapshot `builder_grants` resolved their grants against,
     # never from a second read of the runtime's.
     "server": set(),
-    "superset": {("run", "check_chart"), ("asking", "visible_schema"), ("asking", "check_chart"),
-                 ("asking", "check_measure"), ("asking", "run_decided")},
+    "superset": {("run", "check_chart"), ("run", "check_measure"), ("asking", "visible_schema"),
+                 ("asking", "check_chart"), ("asking", "check_measure"), ("asking", "run_decided")},
 }
 
 

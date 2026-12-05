@@ -10,16 +10,19 @@ then acts on it as one person or another through the real client and adapter.
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import json
 
 import pytest
 
+from mnemiq.authz.grants import GrantSet
 from mnemiq.config import Settings
+from mnemiq.contract import Column
 from mnemiq.superset.adapter import SupersetSqlAdapter
 from mnemiq.superset.builder import next_step, start_build
 from mnemiq.superset.chart_check import ChartStatus
-from mnemiq.superset.charts import Family, WrittenRef
+from mnemiq.superset.charts import Family, SavedRef, WrittenRef
 from mnemiq.superset.client import DelegatedToken, SupersetMcp
 from mnemiq.superset.measure_actions import (
     VIRTUAL_NO_VALUE,
@@ -96,8 +99,11 @@ def _adapter(fake, token: str = TOKEN) -> SupersetSqlAdapter:
 
 
 def _built(fake, store, plan: BuildPlan) -> dict:
-    """The plan built to the end as the builder: each planned chart's id by its key, and the dashboard's id."""
-    state = start_build(store, tenant=TENANT, principal=PRINCIPAL, goal="a goal", plan=plan)
+    """The plan built to the end as the builder: each planned chart's id by its key, and the dashboard's id. The plan
+    stands for one the plan check returned (`BuildPlan.measures_decided`), so its measures are sent as it holds them:
+    a test's measure as written stands for one a build kept before builds sent measures as decided."""
+    state = start_build(store, tenant=TENANT, principal=PRINCIPAL, goal="a goal",
+                        plan=dataclasses.replace(plan, measures_decided=True))
     for _ in range(20):
         adapter = _adapter(fake)
         build = store.load_build(TENANT, state.build_id, PRINCIPAL)
@@ -299,6 +305,249 @@ def test_an_edit_of_the_kind_rewrites_the_charts_format(fake, world, store):
     assert world.charts[built["policies_by_channel"]]["params"]["number_format"] == ",.2f"
 
 
+# A definition whose subquery the deciders qualify: as written, and as they decide it over policy's dataset.
+REGIONAL_CLAIMS = "MAX((SELECT COUNT(claim_id) FROM claim WHERE claim_region = region))"
+REGIONAL_CLAIMS_DECIDED = 'MAX((SELECT COUNT(claim.claim_id) FROM claim WHERE claim.claim_region = "policy".region))'
+
+
+def test_an_edit_is_written_into_the_charts_as_the_deciders_decided_it(fake, world, store):
+    """The new definition goes into every copy, and into the measure the dashboard keeps, as the deciders decided it:
+    each name its subquery reads qualified by the source they read it from, so what Superset runs is what was
+    checked."""
+    built = _built(fake, store, THREE_OF_POLICIES)
+    result = edit_measure(_asking(fake, store, built["dashboard"]), "policies", label="Policies",
+                          expression=REGIONAL_CLAIMS, kind=MeasureKind.COUNT, currency=None, description="")
+    charts = (built["policies_by_region"], built["policies_by_status"], built["policies_by_channel"])
+    assert result.changed == charts, result
+    for chart_id in charts:
+        assert _metric(world, chart_id)["sqlExpression"] == REGIONAL_CLAIMS_DECIDED
+    kept = _kept(store, built["dashboard"])["policies"]
+    assert kept.measure.expression == REGIONAL_CLAIMS_DECIDED
+    assert kept.check_status == {chart_id: ChartStatus.CHECKED for chart_id in charts}
+
+
+def test_save_saves_the_measure_as_the_deciders_decide_it(fake, world, store):
+    """Save decides the measure as the person saving it and saves that text: a measure the dashboard keeps as it was
+    written (a subquery's names bare, as a build before this one kept it) becomes a saved metric each of whose names
+    is qualified by the source it is read from, and every copy switches to it."""
+    written = dataclasses.replace(POLICIES, expression=REGIONAL_CLAIMS)
+    built = _built(fake, store, BuildPlan(charts=(dataclasses.replace(BY_REGION, measures=(WrittenRef(written),)),),
+                                          measures=(written,)))
+    world.datasets[POLICY_DATASET]["editors"].append("builder")
+    result = save_measure(_asking(fake, store, built["dashboard"]), "policies")
+    [saved] = [m for m in world.datasets[POLICY_DATASET]["metrics"] if m["metric_name"] == "policies"]
+    assert saved["expression"] == REGIONAL_CLAIMS_DECIDED
+    region = built["policies_by_region"]
+    assert result.changed == (region,) and _metric(world, region) == "policies"
+    kept = _kept(store, built["dashboard"])["policies"]
+    assert kept.measure.expression == REGIONAL_CLAIMS_DECIDED and kept.saved_metric == "policies"
+
+
+def _leave_out(world, chart_id: int) -> str:
+    [condition] = [item["sqlExpression"] for item in world.charts[chart_id]["params"].get("adhoc_filters") or []
+                   if item.get("clause") == "HAVING"]
+    return condition
+
+
+def test_save_writes_the_decided_text_into_each_switched_charts_leave_out_condition(fake, world, store):
+    """A chart made with a row limit leaves out the groups its measure has no value for, by a HAVING condition of the
+    measure's own text. Saving a measure kept as written switches each copy to the saved metric and makes that
+    condition the saved metric's text too, so no condition runs a text the deciders did not approve. A chart that kept
+    changing is switched by the save asked again, which finds it by the definition still kept; once every copy is
+    switched, the dashboard keeps the measure as saved."""
+    written = dataclasses.replace(POLICIES, expression=REGIONAL_CLAIMS)
+    charts = tuple(dataclasses.replace(chart, measures=(WrittenRef(written),), row_limit=5)
+                   for chart in (BY_REGION, BY_STATUS))
+    built = _built(fake, store, BuildPlan(charts=charts, measures=(written,)))
+    world.datasets[POLICY_DATASET]["editors"].append("builder")
+    first, restless = built["policies_by_region"], built["policies_by_status"]
+    assert _leave_out(world, first) == f"({REGIONAL_CLAIMS}) IS NOT NULL"
+
+    def hand_edit(request, _world):
+        if request.get("chart_id") == restless:
+            world.charts[restless]["changed_on"] = world._stamp()
+
+    world.hooks["patch_chart"] = Hook(before=hand_edit)
+    result = save_measure(_asking(fake, store, built["dashboard"]), "policies")
+    assert result.changed == (first,) and result.could_not_read == (restless,), result
+    assert _metric(world, first) == "policies"
+    assert _leave_out(world, first) == f"({REGIONAL_CLAIMS_DECIDED}) IS NOT NULL"
+    assert _kept(store, built["dashboard"])["policies"].measure.expression == REGIONAL_CLAIMS
+    del world.hooks["patch_chart"]
+    result = save_measure(_asking(fake, store, built["dashboard"]), "policies")
+    assert result.changed == (restless,), result
+    assert _metric(world, restless) == "policies"
+    assert _leave_out(world, restless) == f"({REGIONAL_CLAIMS_DECIDED}) IS NOT NULL"
+    kept = _kept(store, built["dashboard"])["policies"]
+    assert kept.measure.expression == REGIONAL_CLAIMS_DECIDED and kept.saved_metric == "policies"
+
+
+def test_a_save_the_deciders_refuse_saves_nothing(fake, world, store):
+    """A measure the deciders refuse as the person saving it (here a table they may not read) is not saved, and no
+    chart is switched: Superset is sent no text mnemiq did not approve."""
+    built = _built(fake, store, THREE_OF_POLICIES)
+    world.datasets[POLICY_DATASET]["editors"].append("builder")
+    metrics = [dict(m) for m in world.datasets[POLICY_DATASET]["metrics"]]
+    asking = dataclasses.replace(_asking(fake, store, built["dashboard"]), grants=GrantSet(frozenset({"claim"})))
+    with pytest.raises(ActionRefused, match="unauthorized_table"):
+        save_measure(asking, "policies")
+    assert world.datasets[POLICY_DATASET]["metrics"] == metrics
+    assert "patch_chart" not in _tools(fake) and "add_saved_metric" not in _tools(fake)
+    assert _kept(store, built["dashboard"])["policies"].saved_metric is None
+
+
+def _two_ranked_charts(fake, store, world) -> tuple[dict, int, int]:
+    """Two bar charts of the measure kept as written (a subquery's names bare), each with a row limit, so each leaves
+    out the groups the measure has no value for; the builder edits the dataset."""
+    written = dataclasses.replace(POLICIES, expression=REGIONAL_CLAIMS)
+    charts = tuple(dataclasses.replace(chart, measures=(WrittenRef(written),), row_limit=5)
+                   for chart in (BY_REGION, BY_STATUS))
+    built = _built(fake, store, BuildPlan(charts=charts, measures=(written,)))
+    world.datasets[POLICY_DATASET]["editors"].append("builder")
+    return built, built["policies_by_region"], built["policies_by_status"]
+
+
+def test_a_save_asked_again_switches_nothing_when_the_deciders_now_decide_otherwise(fake, world, store):
+    """Asked again after a chart kept changing, a save decides the measure again; where the snapshot changed so that it
+    now decides another text than the metric it saved (here a column the subquery's own table came to have, which a
+    bare name there then reads), it is refused and switches nothing: no chart, condition or kept definition takes a
+    text other than the saved metric's."""
+    built, first, restless = _two_ranked_charts(fake, store, world)
+
+    def hand_edit(request, _world):
+        if request.get("chart_id") == restless:
+            world.charts[restless]["changed_on"] = world._stamp()
+
+    world.hooks["patch_chart"] = Hook(before=hand_edit)
+    save_measure(_asking(fake, store, built["dashboard"]), "policies")
+    del world.hooks["patch_chart"]
+    before = json.dumps(world.charts[restless]["params"], sort_keys=True)
+    drifted = SNAPSHOT.model_copy(update={"columns": [
+        *SNAPSHOT.columns, Column(id="claim.region", object_id="claim", name="region", data_type="VARCHAR")]})
+    asking = dataclasses.replace(_asking(fake, store, built["dashboard"]), snapshot=drifted)
+    with pytest.raises(ActionRefused, match="another definition"):
+        save_measure(asking, "policies")
+    assert json.dumps(world.charts[restless]["params"], sort_keys=True) == before
+    [saved] = [m for m in world.datasets[POLICY_DATASET]["metrics"] if m["metric_name"] == "policies"]
+    assert saved["expression"] == REGIONAL_CLAIMS_DECIDED
+    assert _kept(store, built["dashboard"])["policies"].measure.expression == REGIONAL_CLAIMS
+
+
+@pytest.mark.parametrize("key", ["timeseries_limit_metric", "series_limit_metric"])
+def test_save_switches_the_copy_a_chart_ranks_its_groups_by(fake, world, store, key):
+    """A copy of the measure a chart ranks its groups by is switched to the saved metric with the copy it shows, so the
+    chart never ranks by a text the saved metric is not. Left behind alone (here put back by hand after a save), it is
+    still a copy, and a save asked again switches it."""
+    built, first, _ = _two_ranked_charts(fake, store, world)
+    world.charts[first]["params"][key] = copy.deepcopy(_metric(world, first))
+    save_measure(_asking(fake, store, built["dashboard"]), "policies")
+    params = world.charts[first]["params"]
+    assert _metric(world, first) == "policies" and params[key] == "policies"
+    params[key] = {"expressionType": "SQL", "sqlExpression": REGIONAL_CLAIMS_DECIDED, "label": "Policies",
+                   "hasCustomLabel": True}
+    result = save_measure(_asking(fake, store, built["dashboard"]), "policies")
+    assert first in result.changed and world.charts[first]["params"][key] == "policies", result
+
+
+# A count ending its range on a bare date against `policy.issued`, a timestamp: as written, and as the deciders read it,
+# the whole day. Two policies were written by the end of 2026-01-19, one of them that afternoon.
+EARLY = "COUNT(CASE WHEN issued <= '2026-01-19' THEN 1 END)"
+EARLY_DECIDED = "COUNT(CASE WHEN issued < '2026-01-20' THEN 1 END)"
+
+
+def test_an_edit_to_a_bare_date_bound_is_written_bounding_the_whole_day(fake, world, store):
+    """An edit to a definition ending on a bare date writes it as the deciders read it into every copy and its leave-out
+    condition, and keeps it so: each chart then counts the whole day, as mnemiq's value check and listed value do."""
+    built, first, second = _two_ranked_charts(fake, store, world)
+    result = edit_measure(_asking(fake, store, built["dashboard"]), "policies", label="Policies", expression=EARLY,
+                          kind=MeasureKind.COUNT, currency=None, description="")
+    assert result.changed == (first, second), result
+    for chart_id in (first, second):
+        assert _metric(world, chart_id)["sqlExpression"] == EARLY_DECIDED
+        assert _leave_out(world, chart_id) == f"({EARLY_DECIDED}) IS NOT NULL"
+    kept = _kept(store, built["dashboard"])["policies"]
+    assert kept.measure.expression == EARLY_DECIDED
+    assert kept.check_status == {first: ChartStatus.CHECKED, second: ChartStatus.CHECKED}
+    [listed] = list_measures(_asking(fake, store, built["dashboard"]))
+    assert listed.value == 2.0, listed
+
+
+def test_save_of_a_bare_date_bound_saves_it_bounding_the_whole_day(fake, world, store):
+    """A measure kept as written with a bare-date bound is saved as the deciders read it, and each switched chart's
+    leave-out condition and the kept definition become that text."""
+    written = dataclasses.replace(POLICIES, expression=EARLY)
+    charts = tuple(dataclasses.replace(chart, measures=(WrittenRef(written),), row_limit=5)
+                   for chart in (BY_REGION, BY_STATUS))
+    built = _built(fake, store, BuildPlan(charts=charts, measures=(written,)))
+    world.datasets[POLICY_DATASET]["editors"].append("builder")
+    save_measure(_asking(fake, store, built["dashboard"]), "policies")
+    [saved] = [m for m in world.datasets[POLICY_DATASET]["metrics"] if m["metric_name"] == "policies"]
+    assert saved["expression"] == EARLY_DECIDED
+    for chart_id in (built["policies_by_region"], built["policies_by_status"]):
+        assert _metric(world, chart_id) == "policies"
+        assert _leave_out(world, chart_id) == f"({EARLY_DECIDED}) IS NOT NULL"
+    assert _kept(store, built["dashboard"])["policies"].measure.expression == EARLY_DECIDED
+
+
+@pytest.mark.parametrize("key", ["timeseries_limit_metric", "series_limit_metric"])
+def test_an_edit_writes_the_decided_text_into_the_copy_a_chart_ranks_its_groups_by(fake, world, store, key):
+    """A copy of the measure a chart ranks its groups by is edited with the copy it shows, to the text the deciders
+    decided, so the chart never ranks by a text they did not check."""
+    built, first, _ = _two_ranked_charts(fake, store, world)
+    world.charts[first]["params"][key] = copy.deepcopy(_metric(world, first))
+    edit_measure(_asking(fake, store, built["dashboard"]), "policies", label="Policies", expression=EARLY,
+                 kind=MeasureKind.COUNT, currency=None, description="")
+    assert world.charts[first]["params"][key]["sqlExpression"] == EARLY_DECIDED
+
+
+def test_save_of_a_measure_that_is_another_saved_metric_is_refused(fake, world, store):
+    """A chart a build made on a saved metric it reused keeps that metric as a measure of the dashboard; saving it is
+    refused, since it is a saved metric already, and nothing is switched to a metric of its dashboard name."""
+    total = _chart("total_kpi", Family.BIG_NUMBER, "Total premium", POLICY_DATASET,
+                   (SavedRef("total_premium", MeasureKind.CURRENCY),))
+    built = _built(fake, store, BuildPlan(charts=(total,), measures=()))
+    world.datasets[POLICY_DATASET]["editors"].append("builder")
+    [name] = _kept(store, built["dashboard"])
+    since = len(fake.calls)
+    with pytest.raises(ActionRefused, match="saved metric 'total_premium' of its dataset already"):
+        save_measure(_asking(fake, store, built["dashboard"]), name)
+    assert not {"patch_chart", "add_saved_metric"} & set(_tools(fake, since))
+    assert _kept(store, built["dashboard"])[name].saved_metric == "total_premium"
+    assert _metric(world, built["total_kpi"]) == "total_premium"
+
+
+def test_save_writes_the_leave_out_condition_from_the_metric_as_superset_holds_it(fake, world, store):
+    """Where the dataset already holds the measure's saved metric in another spelling of the decided text (a save whose
+    answer was lost, written back by Superset), the switched charts' leave-out conditions, and the kept definition, are
+    that text as Superset holds it, so the condition says what the metric it ranks by says."""
+    built, first, second = _two_ranked_charts(fake, store, world)
+    held = REGIONAL_CLAIMS_DECIDED.replace("MAX(", "max(").replace("COUNT(", "count(").replace("SELECT", "select")
+    world.datasets[POLICY_DATASET]["metrics"].append(
+        {"metric_name": "policies", "expression": held, "verbose_name": "Policies", "d3format": ",d", "currency": None,
+         "certified_by": None, "certification_details": None, "warning_text": None, "description": None})
+    result = save_measure(_asking(fake, store, built["dashboard"]), "policies")
+    assert result.changed == (first, second), result
+    for chart_id in (first, second):
+        assert _leave_out(world, chart_id) == f"({held}) IS NOT NULL"
+    assert _kept(store, built["dashboard"])["policies"].measure.expression == held
+
+
+def test_save_keeps_the_measure_as_written_while_a_chart_of_it_is_off_the_layout(fake, world, store):
+    """A chart the measure is kept on that someone took off the dashboard is not read, so it may still hold a copy as
+    written: the save switches the charts the dashboard places, and the dashboard keeps the definition it had, so a
+    save asked again once the chart is back finds its copy."""
+    built, first, off = _two_ranked_charts(fake, store, world)
+    dashboard = world.dashboards[built["dashboard"]]
+    layout = json.loads(dashboard["position_json"])
+    dashboard["position_json"] = json.dumps({key: node for key, node in layout.items() if not (
+        isinstance(node, dict) and node.get("type") == "CHART" and node["meta"]["chartId"] == off)})
+    result = save_measure(_asking(fake, store, built["dashboard"]), "policies")
+    assert result.changed == (first,), result
+    assert _metric(world, off)["sqlExpression"] == REGIONAL_CLAIMS
+    kept = _kept(store, built["dashboard"])["policies"]
+    assert kept.measure.expression == REGIONAL_CLAIMS and kept.saved_metric == "policies"
+
+
 # --- remove
 
 
@@ -323,8 +572,8 @@ def test_a_build_onto_the_dashboard_after_a_remove_lays_out(fake, world, store):
     charts = (built["policies_by_region"], built["policies_by_status"], built["policies_by_channel"])
     remove_measure(_asking(fake, store, built["dashboard"]), "policies", chart_ids=charts)
     assert set(world.trashed) == set(charts) and set(charts) <= set(world.dashboards[built["dashboard"]]["members"])
-    state = start_build(store, tenant=TENANT, principal=PRINCIPAL, goal="claims", plan=CLAIMS,
-                        dashboard_id=built["dashboard"])
+    state = start_build(store, tenant=TENANT, principal=PRINCIPAL, goal="claims",
+                        plan=dataclasses.replace(CLAIMS, measures_decided=True), dashboard_id=built["dashboard"])
     for _ in range(20):
         adapter = _adapter(fake)
         build = store.load_build(TENANT, state.build_id, PRINCIPAL)

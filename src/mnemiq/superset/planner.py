@@ -15,21 +15,22 @@ part refused goes back to the model with mnemiq's own reason, which names what t
 said, those values aside.
 
 **What is checked.** Each written measure meets `check_measure`, its statement decided under the builder's grants as
-every ask-path statement is, then the values it filters on (`absent_literals`), and then `reusable`: a saved metric on
-its dataset that says the same thing replaces it. Each chart meets `plan_refusal` and the plan's own rules here (its
-key, its columns, its filters, the saved metrics it names, no negated filter beside `IS NULL` on one column), then the
-values its filters compare a column with, and then whether a column it filters with `!=`, `NOT IN` or `NOT LIKE` holds
-NULL, which such a filter leaves out. A refused part goes back to the model once; refused again, it refuses the plan,
-and the reason names it.
+every ask-path statement is, and from then on is the measure as the deciders decided it, the text the build sends
+Superset: a measure the dashboard keeps under its name must be that definition. Then come the values it filters on
+(`absent_literals`), and then `reusable`: a saved metric on its dataset whose text says the same thing as decided
+replaces it. Each chart meets `plan_refusal` and the plan's own rules here (its key, its columns, its filters, the saved
+metrics it names, no negated filter beside `IS NULL` on one column), then the values its filters compare a column with,
+and then whether a column it filters with `!=`, `NOT IN` or `NOT LIKE` holds NULL, which such a filter leaves out. A
+refused part goes back to the model once; refused again, it refuses the plan, and the reason names it.
 
-**A joined table's saved metric on a join** is carried onto it as its table defines it (`carry`), once for each
-metric, kind, table and join. It is refused where its table is on a side an outer join may fill with NULL, where the
-fan-out guard is on and the join does not leave its table's rows at their own grain (`tables_off_their_grain`),
-whatever it aggregates, and where its expression reads anything but its own table's columns, or names none of them
-(a count of rows) on a join whose rows are not its table's. Otherwise its expression is printed with each column named
-as the joined dataset names it, which the chart sends, and decided by `check_measure` over the dataset as Superset reads
-it. It is then a written measure of the plan, under the plan's name for it and its metric's verbose name, but for its
-values, which are its table's and never probed. A table with no dataset has no saved metric but the count Superset
+**A joined table's saved metric on a join** is carried onto it as its table defines it (`carry`), once for each metric,
+kind, table and join. It is refused where its table is on a side an outer join may fill with NULL, where the fan-out
+guard is on and the join does not leave its table's rows at their own grain (`tables_off_their_grain`), whatever it
+aggregates, and where its expression reads anything but its own table's columns, or names none of them (a count of rows)
+on a join whose rows are not its table's. Otherwise its expression is printed with each column named as the joined
+dataset names it and decided by `check_measure` over the dataset as Superset reads it, and the chart sends it as
+decided. It is then a written measure of the plan, under the plan's name for it and its metric's verbose name, but for
+its values, which are its table's and never probed. A table with no dataset has no saved metric but the count Superset
 gives the dataset the build makes for it (`COUNT_METRIC`): on a join whose rows are that table's, the chart plots the
 join's own count, which is that one, and nothing is carried.
 
@@ -78,7 +79,7 @@ from mnemiq.sql.schema import column_types, visible_schema
 from mnemiq.superset.adapter import JINJA_DELIMITERS
 from mnemiq.superset.chart_check import read_dataset_facts
 from mnemiq.superset.chart_form import DatasetFacts, NotCheckable
-from mnemiq.superset.charts import ChartSpec, Family, Filter, SavedRef, WrittenRef, plan_refusal
+from mnemiq.superset.charts import EXTENSION_FAMILIES, ChartSpec, Family, Filter, SavedRef, WrittenRef, plan_refusal
 from mnemiq.superset.dashboard_charts import LeftOut, leave_out_shown, read_dashboard_charts
 from mnemiq.superset.extension import table_rules_apply
 from mnemiq.superset.grants import ListedDataset, UnreadableAnswer, read_datasets, table_bindings
@@ -86,7 +87,7 @@ from mnemiq.superset.literals import NEGATED_OPERATORS, Absent, Probes, absent_l
     probe_withheld, unique_live
 from mnemiq.superset.marker import format_marker
 from mnemiq.superset.measures import MAX_LABEL, Measure, MeasureKind, MeasureRefused, check_measure, scales_by_100, \
-    superset_text_problem
+    sql_text_problem, superset_text_problem
 from mnemiq.superset.names import UnreadableStatement, from_superset, stored_name, superset_name
 from mnemiq.superset.plan_rows import Link, Refusal, Types, Unique, aggregated, base_among, base_of, chain, column_of, \
     column_text, edges, far_side, join_text, links_of, mistyped, qualified, qualify, read_join, rewrite
@@ -222,6 +223,10 @@ class BuildPlan:
     # Built onto a dashboard: each planned chart the dashboard already shows, left out of `charts`, with the chart that
     # shows it (`dashboard_charts.leave_out_shown`). Answered with the plan, never kept with the build.
     left_out: tuple[LeftOut, ...] = ()
+    # Whether each written measure is the text the deciders decided (`check_measure`), which the build sends as it is:
+    # True only for a plan the plan check returned, or one kept so. Any other (a draft, a plan kept before plans held
+    # their measures so) has each decided again at its build before it is sent.
+    measures_decided: bool = False
 
     @property
     def awaiting_choice(self) -> bool:
@@ -1613,12 +1618,19 @@ def _check(plan: BuildPlan, catalogue: _Catalogue, context: PlanContext, *, adap
     # join, decided against the columns of every chart that plots it.
     to_carry: dict[tuple[str, MeasureKind, str, int], SavedRef] = {}
     carried_columns: dict[tuple[str, MeasureKind, str, int], set[str]] = {}
+    # Each measure a chart Superset's MCP makes plots (every family but the extension's own), by its name or carried
+    # key: that MCP saves its SQL metric's text only as `sql_text_problem` reads it.
+    through_mcp: set[str | tuple[str, MeasureKind, str, int]] = set()
     for chart in plan.charts:
         for ref in chart.measures:
             if isinstance(ref, SavedRef) and ref.table is not None:
                 key = (ref.name, ref.kind, ref.table, chart.dataset_id)
                 to_carry.setdefault(key, ref)
                 carried_columns.setdefault(key, set()).update(_chart_columns(chart))
+                if chart.family not in EXTENSION_FAMILIES:
+                    through_mcp.add(key)
+            elif isinstance(ref, WrittenRef) and chart.family not in EXTENSION_FAMILIES:
+                through_mcp.add(ref.measure.name)
     if len(measures) + len(to_carry) > MAX_MEASURES:
         refuse("the plan", f"it writes {len(measures) + len(to_carry)} measures; a plan writes at most "
                            f"{MAX_MEASURES}")
@@ -1699,6 +1711,8 @@ def _check(plan: BuildPlan, catalogue: _Catalogue, context: PlanContext, *, adap
     kept_labels = {m.label.strip().casefold(): m for m in on_dashboard}
     reused: dict[str, SavedRef] = {}
     kept: list[Measure] = []
+    # Each written measure the deciders approved, as they decided it, by name: what a chart that plots it sends.
+    decided: dict[str, Measure] = {}
     columns_of: dict[str, set[str]] = {}
     # The joined tables each planned join's measures and charts read, so a join only one of them is read from is
     # refused: a virtual dataset is made only where a join is needed.
@@ -1718,12 +1732,6 @@ def _check(plan: BuildPlan, catalogue: _Catalogue, context: PlanContext, *, adap
                          " give each measure a label of its own")
             continue
         labels[measure.label.strip().casefold()] = measure.name
-        held = kept_names.get(measure.name.casefold())
-        if held is not None and not same_definition(held, measure):
-            # Its definition is not said: its dataset may be no table this builder can read.
-            refuse(part, "this dashboard keeps a measure of this name with another definition, and keeps one "
-                         "definition for each name: give this measure a name and a label this dashboard does not keep")
-            continue
         other = kept_labels.get(measure.label.strip().casefold())
         if other is not None and other.name.casefold() != measure.name.casefold():
             refuse(part, f"its label {measure.label!r} is one this dashboard keeps on another measure: give this "
@@ -1748,13 +1756,26 @@ def _check(plan: BuildPlan, catalogue: _Catalogue, context: PlanContext, *, adap
         if isinstance(verdict, MeasureRefused):
             refuse(part, verdict.reason, repairable=verdict.repairable)
             continue
+        # From here on the measure is the one the deciders decided, the text the build sends Superset: a kept measure
+        # and a saved metric are held to that text, never to the text as written.
+        measure, approved = verdict.measure, verdict.approved
+        decided[measure.name] = measure
+        if measure.name in through_mcp and (problem := sql_text_problem(measure.expression)) is not None:
+            refuse(part, problem)
+            continue
+        held = kept_names.get(measure.name.casefold())
+        if held is not None and not same_definition(held, measure):
+            # Its definition is not said: its dataset may be no table this builder can read.
+            refuse(part, "this dashboard keeps a measure of this name with another definition, and keeps one "
+                         "definition for each name: give this measure a name and a label this dashboard does not keep")
+            continue
         # Both checks, so a measure refused for both is told both in its one repair.
         scaled = measure.kind is MeasureKind.PERCENT and scales_by_100(measure.expression)
         if scaled:
             refuse(part, "a percent measure is a fraction from 0 to 1, which Superset shows as a percent: write it "
                          "without multiplying by 100")
-        absent = absent_literals(verdict.asked_sql, adapter=adapter, snapshot=snapshot, grants=grants,
-                                 timeout_s=DEFAULT_TIMEOUT_S, probes=probes) if verdict.asked_sql else []
+        absent = absent_literals(approved.asked_sql, adapter=adapter, snapshot=snapshot, grants=grants,
+                                 timeout_s=DEFAULT_TIMEOUT_S, probes=probes) if approved.asked_sql else []
         for reason in dict.fromkeys(_absent_reason(item) for item in absent):
             refuse(part, reason)
         if scaled or absent:
@@ -1772,7 +1793,7 @@ def _check(plan: BuildPlan, catalogue: _Catalogue, context: PlanContext, *, adap
                 break
         else:
             kept.append(measure)
-    by_name = {measure.name: measure for measure in measures}
+    by_name = {measure.name: decided.get(measure.name, measure) for measure in measures}
 
     # Each joined table's saved metric on a join: carried as its table defines it (`_carried`), held apart from every
     # name and label of the plan, decided over the join as a written measure is (its values are its table's, so none is
@@ -1842,7 +1863,7 @@ def _check(plan: BuildPlan, catalogue: _Catalogue, context: PlanContext, *, adap
                          "this measure a name this dashboard does not keep")
             continue
         names[name.casefold()], labels[label.casefold()] = name, name
-        # Decided as the chart sends it: each column named as the dataset names it, over the dataset's SELECT.
+        # Decided over the dataset's SELECT, each column named as the dataset names it; the chart sends it as decided.
         measure = Measure(name=name, label=label, expression=rendered.superset, kind=ref.kind, dataset_id=placeholder,
                           description=f"The saved metric {metric.name!r} of {ref.table!r}, carried onto the join.",
                           asked_by="", currency=_carried_currency(metric))
@@ -1851,8 +1872,11 @@ def _check(plan: BuildPlan, catalogue: _Catalogue, context: PlanContext, *, adap
         if isinstance(verdict, MeasureRefused):
             refuse(part, verdict.reason, repairable=verdict.repairable)
             continue
-        kept.append(measure)
-        carried[key] = WrittenRef(measure)
+        if key in through_mcp and (problem := sql_text_problem(verdict.measure.expression)) is not None:
+            refuse(part, problem)
+            continue
+        kept.append(verdict.measure)
+        carried[key] = WrittenRef(verdict.measure)
 
     # Each chart, with the measures it plots as the build will send them.
     charts: list[ChartSpec] = []
@@ -1972,7 +1996,7 @@ def _check(plan: BuildPlan, catalogue: _Catalogue, context: PlanContext, *, adap
         raise AssertionError("a joined table's saved metric reached a checked plan without being carried")
     still = {m.dataset_id for m in kept} | {chart.dataset_id for chart in charts}
     return BuildPlan(charts=tuple(charts), measures=tuple(kept), reuse_candidates=plan.reuse_candidates,
-                     reuse_reason=plan.reuse_reason,
+                     reuse_reason=plan.reuse_reason, measures_decided=True,
                      datasets=tuple(rows[d.placeholder].planned for d in plan.datasets if d.placeholder in still))
 
 
@@ -2127,8 +2151,10 @@ def with_made_datasets(plan: BuildPlan, made: Mapping[str, int]) -> BuildPlan:
     return replace(plan, charts=charts, measures=tuple(measure(m) for m in plan.measures))
 
 
-# A stored plan's own version, read back by `plan_from_json`.
-_FORMAT = 1
+# A stored plan's own version, read back by `plan_from_json`: 2 holds each written measure as the deciders decided it;
+# a plan kept at 1 holds them as written, and is read back as not decided (`BuildPlan.measures_decided`).
+_FORMAT = 2
+_AS_WRITTEN_FORMAT = 1
 
 # One JSON value in `PLAN_JSON_SHAPE`: a string, a number, a bool or null.
 SCALAR = "scalar"
@@ -2161,7 +2187,7 @@ def plan_to_json(plan: BuildPlan) -> dict:
                                                                                               ref.measure.name}
 
     return {
-        "format": _FORMAT,
+        "format": _FORMAT if plan.measures_decided else _AS_WRITTEN_FORMAT,
         "measures": [{"name": m.name, "label": m.label, "expression": m.expression, "kind": m.kind.value,
                       "dataset_id": m.dataset_id, "description": m.description, "asked_by": m.asked_by,
                       "currency": m.currency} for m in plan.measures],
@@ -2178,7 +2204,7 @@ def plan_to_json(plan: BuildPlan) -> dict:
 
 def plan_from_json(doc: Mapping[str, Any]) -> BuildPlan:
     """The plan `plan_to_json` kept. Raises ValueError for a document it did not write."""
-    if not isinstance(doc, Mapping) or doc.get("format") != _FORMAT:
+    if not isinstance(doc, Mapping) or doc.get("format") not in (_FORMAT, _AS_WRITTEN_FORMAT):
         raise ValueError("not a plan this version of mnemiq keeps")
     try:
         measures = tuple(Measure(name=m["name"], label=m["label"], expression=m["expression"],
@@ -2202,6 +2228,7 @@ def plan_from_json(doc: Mapping[str, Any]) -> BuildPlan:
         datasets = tuple(PlannedDataset(**d) for d in doc["datasets"])
         reuse = doc["reuse"]
         return BuildPlan(charts=charts, measures=measures, reuse_candidates=tuple(reuse["candidates"]),
-                         reuse_reason=reuse["reason"], datasets=datasets)
+                         reuse_reason=reuse["reason"], datasets=datasets,
+                         measures_decided=doc["format"] == _FORMAT)
     except (KeyError, TypeError) as exc:
         raise ValueError("a kept plan is missing a part") from exc

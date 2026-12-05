@@ -25,13 +25,15 @@ edit every chart holding a copy, and name that chart's editors, so the copies ne
 off the dashboard instead and names it with its dataset. A chart whose settings cannot be read whole is named and left
 as it is; a chart Superset no longer holds is gone. No action runs while a build is building on the dashboard (the
 route refuses it), since a build keeps the dashboard's measures as it last writes them.
-- **Edit** writes the new definition into every copy (`patch_chart`, only the keys it touches), and checks each chart
-  it changed again.
+- **Edit** writes the new definition into every copy (`patch_chart`, only the keys it touches) as the deciders decided
+  it (`check_measure`), keeps it so, and checks each chart it changed again.
 - **Remove** deletes the charts that show the measure (MCP's `delete_chart`, which moves them to Superset's trash),
   after the person saw which: the ids it is sent must be the measure's charts now. A chart the person does not edit is
   taken off the dashboard instead and named; one a report holds is named and left. A dataset mnemiq made for the
   measure is deleted once no chart uses it (`delete_dataset`).
-- **Save** adds the measure to its dataset as a saved metric (`add_saved_metric`), then switches every copy to it.
+- **Save** decides the measure as the person saving it and adds it to its dataset as a saved metric as decided
+  (`add_saved_metric`), then switches every copy, and its leave-out condition, to it; the dashboard keeps the measure
+  as saved once every copy is switched.
 
 Editors' labels go only to the answer, for the panel: never to a model.
 """
@@ -482,6 +484,10 @@ _FORMAT_KEY = {"echarts_timeseries_line": "y_axis_format", "echarts_timeseries_b
                "pivot_table_v2": "value_format"}
 
 
+# The keys a chart ranks its groups by a metric under: a copy of the measure there is written as every other copy is.
+_RANKED_BY = ("timeseries_limit_metric", "series_limit_metric")
+
+
 def _replaced(item: dict, new: Measure) -> dict:
     return {**item, "sqlExpression": new.expression, "label": new.label, "hasCustomLabel": True}
 
@@ -509,6 +515,21 @@ def _format_set(viz_type: str, form: dict, old: Measure, new: Measure, currency:
     return {key: fmt, "currency_format": shown}
 
 
+def _having_rewritten(form: dict, old: str, new: str) -> list | None:
+    """The chart's filters with each HAVING condition that leaves out the groups the measure `old` (its SQL) has no
+    value for (`not_null_condition`, as the extension writes it) made the one of `new`; None when it holds none."""
+    old_condition = not_null_condition(old.strip())
+    filters = form.get("adhoc_filters") if isinstance(form.get("adhoc_filters"), list) else []
+
+    def leaves_out(item) -> bool:
+        return isinstance(item, dict) and item.get("clause") == "HAVING" \
+            and str(item.get("sqlExpression", "")).strip() == old_condition
+
+    if not any(leaves_out(item) for item in filters):
+        return None
+    return [{**item, "sqlExpression": not_null_condition(new)} if leaves_out(item) else item for item in filters]
+
+
 def _edit_set(viz_type: str, form: dict, row, new: Measure, currency: str | None) -> dict | str | None:
     """The params keys that make every copy on the chart `new`; None when it holds no copy now."""
     places = _copies(form, row)
@@ -522,17 +543,11 @@ def _edit_set(viz_type: str, form: dict, row, new: Measure, currency: str | None
             items = list(to_set.get(key) or form[key])
             items[index] = _replaced(items[index], new)
             to_set[key] = items
-    for key in ("timeseries_limit_metric", "series_limit_metric"):
+    for key in _RANKED_BY:
         if _is_copy(form.get(key), row):
             to_set[key] = _replaced(form[key], new)
-    old_condition = not_null_condition(row.measure.expression.strip())
-    filters = form.get("adhoc_filters") if isinstance(form.get("adhoc_filters"), list) else []
-    if any(isinstance(f, dict) and f.get("clause") == "HAVING" and str(f.get("sqlExpression", "")).strip()
-           == old_condition for f in filters):
-        to_set["adhoc_filters"] = [
-            {**f, "sqlExpression": not_null_condition(new.expression)}
-            if isinstance(f, dict) and f.get("clause") == "HAVING"
-            and str(f.get("sqlExpression", "")).strip() == old_condition else f for f in filters]
+    if (having := _having_rewritten(form, row.measure.expression, new.expression)) is not None:
+        to_set["adhoc_filters"] = having
     formats = _format_set(viz_type, form, row.measure, new, currency)
     if isinstance(formats, str):
         return formats
@@ -546,13 +561,13 @@ def _source(asking: Asking, row, facts) -> str:
     if facts.is_virtual:
         if row.measure.dataset_id not in row.made_dataset_ids or not facts.sql:
             raise ActionRefused("The measure's dataset is virtual and not one mnemiq made for this dashboard, so "
-                                "mnemiq cannot check a new definition on it; nothing was changed.")
+                                "mnemiq cannot check the measure on it; nothing was changed.")
         # Superset holds the SQL in its own spelling, as the build sent it; the deciders read each table as stored.
         try:
             return f'({from_superset(facts.sql)}) AS "virtual_table"'
         except UnreadableStatement:
-            raise ActionRefused("mnemiq could not read the SQL of the measure's dataset, so it cannot check a new "
-                                "definition on it; nothing was changed.") from None
+            raise ActionRefused("mnemiq could not read the SQL of the measure's dataset, so it cannot check the "
+                                "measure on it; nothing was changed.") from None
     return _quoted(facts.table)
 
 
@@ -607,6 +622,8 @@ def edit_measure(asking: Asking, name: str, *, label: str, expression: str, kind
                             guard_fanout=asking.settings.guard_fanout)
     if isinstance(checked, MeasureRefused):
         raise ActionRefused(f"The new definition is refused, so nothing was changed: {checked.reason}.")
+    # The new definition as the deciders decided it: what every copy is written with, and what the dashboard keeps.
+    new = checked.measure
     deployment = asking.settings.superset_currency
     plans: dict[int, dict] = {}
     for chart_id in copies.holding:
@@ -776,14 +793,17 @@ def _take_off(asking: Asking, chart_ids: set[int]) -> None:
 # ---------------------------------------------------------------- save
 
 
-def _switch(read: ChartRead, row, name: str) -> dict | None:
-    """The params keys that make each written copy on the chart the saved metric `name`; None when it holds none."""
+def _switch(read: ChartRead, row, name: str, saved_as: str) -> dict | None:
+    """The params keys that make each written copy on the chart, those it ranks its groups by among them, the saved
+    metric `name`, whose expression is `saved_as`, and the chart's leave-out condition that expression's where it is not
+    the copy's own; None when it holds no copy left to switch."""
     form = read.form_data or {}
     places = [(key, index) for key, index in _copies(form, row)
               if (form[key] if index is None else form[key][index]) != name]
-    if not places:
+    ranked_by = [key for key in _RANKED_BY if form.get(key) != name and _is_copy(form.get(key), row)]
+    if not places and not ranked_by:
         return None
-    to_set: dict = {}
+    to_set: dict = {key: name for key in ranked_by}
     for key, index in places:
         if index is None:
             to_set[key] = name
@@ -796,16 +816,24 @@ def _switch(read: ChartRead, row, name: str) -> dict | None:
         if row.measure.label in config:
             config[name] = config.pop(row.measure.label)
             to_set["column_config"] = config
+    if not_null_condition(saved_as) != not_null_condition(row.measure.expression.strip()) \
+            and (having := _having_rewritten(form, row.measure.expression, saved_as)) is not None:
+        to_set["adhoc_filters"] = having
     return to_set
 
 
 def save_measure(asking: Asking, name: str) -> ActionResult:
-    """Save measure `name` on its dataset as a saved metric, then switch every copy to it. Like Edit, it changes
-    nothing unless the person edits the dataset and every chart holding a copy, and names whom to ask otherwise, so
-    the copies never split. Asked again (an earlier save whose answer was lost, or copies that could not be switched),
-    it switches what is left, onto a saved metric of the measure's own definition."""
+    """Save measure `name` on its dataset as a saved metric, its expression as the deciders decide it as the person
+    saving it (a measure they refuse is not saved), then switch every copy to it. Like Edit, it changes nothing unless
+    the person edits the dataset and every chart holding a copy, and names whom to ask otherwise, so the copies never
+    split. Asked again (an earlier save whose answer was lost, or copies that could not be switched), it switches what
+    is left, onto a saved metric of the measure's own definition. A measure that is another saved metric of its
+    dataset already, one a build reused, is refused: there is nothing to save."""
     row = _row(asking, name)
     measure = row.measure
+    if row.saved_metric not in (None, measure.name):
+        raise ActionRefused(f"This measure is the saved metric {row.saved_metric!r} of its dataset already, so there "
+                            "is nothing to save.")
     dataset_editors = _editorship(asking, dataset_ids=(measure.dataset_id,))
     blocked = _not_editors(dataset_editors, "dataset", (measure.dataset_id,))
     if blocked:
@@ -814,30 +842,50 @@ def save_measure(asking: Asking, name: str) -> ActionResult:
                                                              "measure's dataset", result))
     placed = _placed(asking)
     copies = _the_copies(asking, row, placed)
-    switching = {chart_id: switch for chart_id in copies.holding
-                 if (switch := _switch(copies.reads[chart_id], row, measure.name)) is not None}
+    switching = [chart_id for chart_id in copies.holding
+                 if _switch(copies.reads[chart_id], row, measure.name, measure.expression) is not None]
     editorship = _editorship(asking, chart_ids=switching)
     not_editor = _not_editors(editorship, "chart", switching, measure.dataset_id)
     if not_editor:
         result = ActionResult(left_by_hand=copies.by_hand, not_editor=not_editor, could_not_read=copies.unreadable)
         return dataclasses.replace(result, message=_sentence("Nothing was saved, since this person does not edit "
                                                              "every chart that shows the measure", result))
-    if row.saved_metric is None:
-        fmt, shown = display_format(measure.kind, measure.currency or (
-            asking.settings.superset_currency if measure.kind is MeasureKind.CURRENCY else None))
-        metric = {"metric_name": measure.name, "expression": measure.expression, "verbose_name": measure.label,
-                  "d3format": fmt, "description": measure.description or None, "currency": shown}
-        _add_metric(asking, measure.dataset_id, metric)
+    # Decided as the person saving it, a save asked again too: the saved metric, and the leave-out condition of each
+    # copy switched to it, are the text the deciders approved.
+    checked = check_measure(measure, source=_source(asking, row, read_dataset_facts(asking.client, measure.dataset_id)),
+                            adapter=asking.adapter, snapshot=asking.snapshot, grants=asking.grants,
+                            guard_fanout=asking.settings.guard_fanout)
+    if isinstance(checked, MeasureRefused):
+        raise ActionRefused(f"The measure is refused, so nothing was saved: {checked.reason}.")
+    fmt, shown = display_format(measure.kind, measure.currency or (
+        asking.settings.superset_currency if measure.kind is MeasureKind.CURRENCY else None))
+    metric = {"metric_name": measure.name, "expression": checked.measure.expression, "verbose_name": measure.label,
+              "d3format": fmt, "description": measure.description or None, "currency": shown}
+    # Asked again, the metric saved before must say what is decided now, or nothing more is switched to it
+    # (`_add_metric` refuses another definition under its name); its text as Superset holds it is the one each switched
+    # copy's leave-out condition, and the dashboard, take.
+    saved_as = _add_metric(asking, measure.dataset_id, metric)
     saved_row = dataclasses.replace(row, saved_metric=measure.name)
     _put(asking, row, saved_metric=measure.name)
+
+    def switch(read: ChartRead) -> dict | None:
+        return _switch(read, row, measure.name, saved_as)
+
     switched, failed = [], []
-    for chart_id, to_set in switching.items():
-        outcome = _patch(asking, chart_id, copies.reads[chart_id], to_set,
-                         again=lambda read: _switch(read, row, measure.name))
+    for chart_id in switching:
+        read = copies.reads[chart_id]
+        outcome = _patch(asking, chart_id, read, switch(read), again=switch)
         (switched if outcome == "ok" else failed).append(chart_id)
+    # The dashboard keeps the measure as saved once no copy of it as kept before may be left to switch, a chart taken
+    # off the layout among them: until then a save asked again finds those copies by the definition kept.
+    kept_as = dataclasses.replace(measure, expression=saved_as)
+    off_the_layout = [chart_id for chart_id in row.chart_ids if chart_id not in placed]
+    settled = kept_as if kept_as != measure and not failed and not copies.unreadable and not off_the_layout else None
     if switched:
         status = {**row.check_status, **_recheck(asking, switched, measure.dataset_id)}
-        _put(asking, saved_row, check_status=status, saved_metric=measure.name)
+        _put(asking, saved_row, measure=settled, check_status=status, saved_metric=measure.name)
+    elif settled is not None:
+        _put(asking, saved_row, measure=settled, saved_metric=measure.name)
     result = ActionResult(changed=tuple(switched), left_by_hand=copies.by_hand,
                           could_not_read=(*copies.unreadable, *failed))
     said = (f"The measure {name!r} is saved on dataset {measure.dataset_id}, and {len(switched)} chart"
@@ -847,10 +895,11 @@ def save_measure(asking: Asking, name: str) -> ActionResult:
     return dataclasses.replace(result, message=_sentence(said, result))
 
 
-def _add_metric(asking: Asking, dataset_id: int, metric: dict) -> None:
-    """The saved metric added to the dataset, read and sent again once when the dataset changed meanwhile. One the
-    dataset already holds under the name with the same definition (an earlier save whose answer was lost) is taken
-    as saved; one with another definition refuses the save."""
+def _add_metric(asking: Asking, dataset_id: int, metric: dict) -> str:
+    """The saved metric added to the dataset, read and sent again once when the dataset changed meanwhile, and its
+    expression as the dataset holds it. One the dataset already holds under the name with the same definition (an
+    earlier save whose answer was lost) is taken as saved, in its own spelling; one with another definition refuses
+    the save."""
     for _ in range(2):
         info = asking.client.call("get_dataset_info", {"identifier": dataset_id,
                                                        "select_columns": ["id", "changed_on", "metrics"]})
@@ -860,13 +909,13 @@ def _add_metric(asking: Asking, dataset_id: int, metric: dict) -> None:
         held = {m.get("metric_name"): m.get("expression") for m in info.get("metrics") or [] if isinstance(m, dict)}
         if metric["metric_name"] in held:
             if _definition(str(held[metric["metric_name"]] or "")) == _definition(metric["expression"]):
-                return
+                return str(held[metric["metric_name"]])
             raise ActionRefused(f"Dataset {dataset_id} already has a saved metric named {metric['metric_name']!r} "
                                 "with another definition, so nothing was saved.")
         answer = call_tool(asking.client, "add_saved_metric", {"dataset_id": dataset_id, "metric": metric,
                                                                "expect_changed_on": changed_on})
         if answer.get("ok") is True:
-            return
+            return metric["expression"]
         if answer.get("refused") == "row_level":
             raise ActionRefused("Superset reads the measure as giving one value per row, so it was not saved.")
         if not answer.get("stale") and not answer.get("exists"):
