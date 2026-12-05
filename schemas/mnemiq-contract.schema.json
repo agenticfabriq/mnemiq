@@ -581,10 +581,12 @@
       "JoinKey": {
         "properties": {
           "left": {
+            "description": "a column of the relationship's `from` table, as the table spells it, unqualified",
             "title": "Left",
             "type": "string"
           },
           "right": {
+            "description": "a column of the relationship's `to` table, as the table spells it, unqualified",
             "title": "Right",
             "type": "string"
           }
@@ -1814,10 +1816,12 @@
       "JoinKey": {
         "properties": {
           "left": {
+            "description": "a column of the relationship's `from` table, as the table spells it, unqualified",
             "title": "Left",
             "type": "string"
           },
           "right": {
+            "description": "a column of the relationship's `to` table, as the table spells it, unqualified",
             "title": "Right",
             "type": "string"
           }
