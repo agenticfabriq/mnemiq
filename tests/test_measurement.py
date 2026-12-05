@@ -1,0 +1,258 @@
+"""Measuring a batch of records: the same questions, answered without and with them.
+
+`run_measurement` enriches the source once, with no records, and lays each feed's certified records
+on its own copy of that store -- so the two arms differ by the records alone, not by two rounds of
+model-written descriptions. It refuses a run whose arms differ by anything but the records the
+"with" feed adds, answers every question `repeats` times in each arm, and writes one results file:
+per arm, per question, per repeat, the outcome, seconds, tokens and SQL.
+
+Enrichment, the index build, the records fetch and the model are stubbed here; the store is real.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from mnemiq.config import Settings
+from mnemiq.contract import Column, EvaluationCase
+from mnemiq.contract.records import CertifiedRecord, RecordEnvelope
+from mnemiq.contract.semantic import Relationship, Snapshot
+from mnemiq.enrichment.certified import CertifiedSet
+from mnemiq.eval.harness import CaseResult, Outcome
+from mnemiq.eval.measurement import MeasurementRefused, run_measurement
+from mnemiq.runtime import Usage
+from mnemiq.store.bootstrap import init_store
+from mnemiq.store.snapshot_store import current_version, load_snapshot, save_snapshot
+
+WITHOUT = "http://verity.test/api/semantic/records/open"
+WITH = "http://verity.test/api/proposals/measurements/m1/records"
+
+
+def _snapshot() -> Snapshot:
+    columns = [Column(id=f"{table}.{name}", object_id=table, name=name, data_type="text")
+               for table, names in {"claim": ["claim_id", "policy_id"], "policy": ["policy_id", "region"]}.items()
+               for name in names]
+    return Snapshot(version="v1", source_id="acme", created_at="2026-12-04T00:00:00Z", columns=columns)
+
+
+def _relationship(version: str) -> CertifiedRecord:
+    return CertifiedRecord(
+        envelope=RecordEnvelope(object_type="relationship", object_id="claim_to_policy",
+                                version=version, source_system="verity"),
+        payload=Relationship(id="claim_to_policy", from_="claim", to="policy", cardinality="many_to_one",
+                             join_keys=[{"left": "policy_id", "right": "policy_id"}]),
+    )
+
+
+CASES = [
+    EvaluationCase(id="held_out_01", question="How many claims per region?",
+                   gold_sql="select p.region, count(*) from claim c join policy p on c.policy_id = p.policy_id group by 1"),
+    EvaluationCase(id="held_out_33", question="What is each claimant's credit score?", answerable=False),
+]
+
+
+class FakeRuntime:
+    """Answers every question, spending 100 prompt and 10 completion tokens each time, on a profile whose model
+    is not the environment's."""
+
+    adapter = object()
+    default_profile = "mnemiq-qwen32b"
+    router = SimpleNamespace(default="instant")
+
+    def __init__(self, name: str = "", answered: list[str] | None = None) -> None:
+        self.calls = 0
+        self.name = name
+        self.answered = answered if answered is not None else []
+        self.profiles = {"mnemiq-qwen32b": SimpleNamespace(
+            version="sha256:profile", settings=Settings(llm_model="qwen2.5-coder-32b"))}
+
+    def usage(self, profile: str | None = None) -> Usage:
+        return Usage(calls=self.calls, prompt_tokens=100 * self.calls, completion_tokens=10 * self.calls)
+
+    def ask(self, question, identity):
+        self.calls += 1
+        self.answered.append(self.name)
+        return question
+
+
+class Harness:
+    """The stubs a run is given, and what they saw."""
+
+    def __init__(self, feeds: dict[str, list[CertifiedRecord]], unreadable: frozenset[str] = frozenset()) -> None:
+        self.feeds = feeds
+        self.unreadable = unreadable
+        self.seen: list[Settings] = []
+        self.answered: list[str] = []  # which arm answered, in the order answers were asked
+        self.enriched = 0
+        self.built: list[str] = []
+        self.runtimes: dict[str, FakeRuntime] = {}
+        self.cases_run = 0
+
+    def enrich(self, settings: Settings) -> int:
+        self.seen.append(settings)
+        self.enriched += 1
+        save_snapshot(init_store(settings.store_path), _snapshot())
+        return 0
+
+    def build(self, settings: Settings) -> int:
+        self.seen.append(settings)
+        self.built.append(Path(settings.store_path).name)
+        return 0
+
+    def fetch(self, settings: Settings) -> CertifiedSet:
+        self.seen.append(settings)
+        url = settings.verity_records_url
+        return CertifiedSet(records=list(self.feeds[url]), available=url not in self.unreadable)
+
+    def runtime(self, settings: Settings) -> FakeRuntime:
+        self.seen.append(settings)
+        name = Path(settings.store_path).stem
+        runtime = FakeRuntime(name, self.answered)
+        self.runtimes[name] = runtime
+        return runtime
+
+    def run_case(self, case, engine, adapter) -> CaseResult:
+        self.cases_run += 1
+        engine(case.question)
+        if case.answerable:
+            return CaseResult(case_id=case.id, outcome=Outcome.CORRECT, sql="select 1", ms=1500.0)
+        return CaseResult(case_id=case.id, outcome=Outcome.DEFERRED_CORRECTLY, ms=500.0)
+
+    def run(self, tmp_path: Path, repeats: int = 3, base: Settings | None = None, authz_path: str = "authz.json"):
+        return run_measurement(
+            base or Settings(), CASES, store_dir=tmp_path, without_url=WITHOUT, with_url=WITH, authz_path=authz_path,
+            repeats=repeats, source_id="acme", questions_sha256="abc",
+            enrich=self.enrich, build=self.build, fetch=self.fetch, runtime_factory=self.runtime,
+            run_case=self.run_case,
+        )
+
+
+def _relationships(store: Path) -> set[str]:
+    con = init_store(str(store))
+    snapshot = load_snapshot(con, current_version(con, "acme"))
+    return {r.id for r in snapshot.relationships}
+
+
+def test_both_arms_answer_from_one_enrichment(tmp_path):
+    harness = Harness({WITHOUT: [], WITH: [_relationship("sha256:new")]})
+    harness.run(tmp_path)
+    assert harness.enriched == 1
+    assert sorted(harness.built) == ["with.duckdb", "without.duckdb"]
+    assert _relationships(tmp_path / "without.duckdb") == set()
+    assert _relationships(tmp_path / "with.duckdb") == {"claim_to_policy"}
+
+
+def test_the_with_arm_differs_by_exactly_the_feeds_extra_records(tmp_path):
+    run = Harness({WITHOUT: [], WITH: [_relationship("sha256:new")]}).run(tmp_path).to_json()
+    without = {tuple(ref) for ref in run["arms"]["without"]["certified_refs"]}
+    with_ = {tuple(ref) for ref in run["arms"]["with"]["certified_refs"]}
+    assert with_ - without == {("relationship", "claim_to_policy", "sha256:new")}
+    assert without - with_ == set()
+
+
+def test_a_with_feed_that_adds_nothing_is_refused(tmp_path):
+    # A feed that could not be read answers what `/open` answers, fail-soft; measured, the batch
+    # would read as having no effect.
+    same = [_relationship("sha256:certified")]
+    with pytest.raises(MeasurementRefused, match="adds nothing"):
+        Harness({WITHOUT: same, WITH: same}).run(tmp_path)
+
+
+def test_each_case_is_answered_repeats_times_per_arm(tmp_path):
+    harness = Harness({WITHOUT: [], WITH: [_relationship("sha256:new")]})
+    run = harness.run(tmp_path, repeats=3).to_json()
+    assert harness.cases_run == len(CASES) * 3 * 2
+    for arm in ("without", "with"):
+        assert [len(case["repeats"]) for case in run["arms"][arm]["cases"]] == [3, 3]
+
+
+def test_seconds_and_tokens_are_recorded_per_answer(tmp_path):
+    run = Harness({WITHOUT: [], WITH: [_relationship("sha256:new")]}).run(tmp_path).to_json()
+    answered, declined = run["arms"]["with"]["cases"]
+    assert answered["repeats"][0] == {"outcome": "correct", "seconds": 1.5, "prompt_tokens": 100,
+                                      "completion_tokens": 10, "sql": "select 1"}
+    # Each answer's own tokens, not the runtime's running total.
+    assert [r["prompt_tokens"] for r in answered["repeats"] + declined["repeats"]] == [100] * 6
+    assert declined["repeats"][0]["sql"] is None
+    assert declined["repeats"][0]["outcome"] == "deferred_correctly"
+
+
+def test_the_results_file_has_its_shape(tmp_path):
+    run = Harness({WITHOUT: [], WITH: [_relationship("sha256:new")]}).run(tmp_path).to_json()
+    assert run["version"] == 1
+    assert run["repeats"] == 3
+    assert run["questions_sha256"] == "abc"
+    assert set(run) >= {"model", "profile", "mode", "dialect", "engine_commit", "arms"}
+    assert run["arms"]["without"]["records_url"] == WITHOUT
+    assert run["arms"]["with"]["records_url"] == WITH
+    assert [case["case_id"] for case in run["arms"]["without"]["cases"]] == ["held_out_01", "held_out_33"]
+    assert [case["answerable"] for case in run["arms"]["with"]["cases"]] == [True, False]
+
+
+def test_an_unreadable_feed_is_refused(tmp_path):
+    # A "without" feed that could not be read serves nothing; measured, the whole certified corpus
+    # would count as the batch's records, and the run would measure losing it.
+    harness = Harness({WITHOUT: [], WITH: [_relationship("sha256:certified"), _relationship("sha256:new")]},
+                      unreadable=frozenset({WITHOUT}))
+    with pytest.raises(MeasurementRefused, match="could not be read"):
+        harness.run(tmp_path)
+
+
+def test_each_arm_uses_its_own_store_and_no_deployment_state(tmp_path):
+    # A deployment's control database holds the version pointer the runtime answers from and the
+    # shared cache; its log and suggestion paths are outside the run. None of them may reach an arm.
+    elsewhere = tmp_path / "deployment"
+    base = Settings(control_dsn="postgresql://deployment.test/control",
+                    answer_log_path=str(elsewhere / "answers.jsonl"),
+                    binding_suggestions_path=str(elsewhere / "suggestions.json"))
+    harness = Harness({WITHOUT: [], WITH: [_relationship("sha256:new")]})
+    harness.run(tmp_path / "run", base=base)
+    assert harness.seen
+    for settings in harness.seen:
+        assert settings.control_dsn is None
+        assert settings.answer_log_path is None
+        assert settings.binding_suggestions_path is None
+        assert Path(settings.store_path).parent == tmp_path / "run"
+
+
+def test_the_run_names_the_profile_model_and_mode_that_answered(tmp_path):
+    # The environment's model is not the one that answered: the profile's is.
+    run = Harness({WITHOUT: [], WITH: [_relationship("sha256:new")]}).run(
+        tmp_path, base=Settings(llm_model="environment-model")).to_json()
+    assert run["model"] == "qwen2.5-coder-32b"
+    assert run["profile"] == "mnemiq-qwen32b"
+    assert run["profile_version"] == "sha256:profile"
+    assert run["mode"] == "instant"
+
+
+def test_a_run_with_no_access_policy_is_refused(tmp_path):
+    # With none, every answer is refused in both arms, and the batch would read as needed by no question.
+    with pytest.raises(MeasurementRefused, match="access policy"):
+        Harness({WITHOUT: [], WITH: [_relationship("sha256:new")]}).run(tmp_path, authz_path="")
+
+
+def test_the_arms_take_turns(tmp_path):
+    # A model server warms up and caches: an arm that always answered second would look faster.
+    harness = Harness({WITHOUT: [], WITH: [_relationship("sha256:new")]})
+    harness.run(tmp_path, repeats=3)
+    pairs = [tuple(harness.answered[i:i + 2]) for i in range(0, len(harness.answered), 2)]
+    assert len(pairs) == len(CASES) * 3
+    assert all(sorted(pair) == ["with", "without"] for pair in pairs)
+    assert [pair[0] for pair in pairs[:2]] == ["without", "with"]
+    assert sum(pair[0] == "with" for pair in pairs) == len(pairs) // 2
+
+
+def test_arms_on_different_models_are_refused(tmp_path):
+    class TwoModels(Harness):
+        def runtime(self, settings):
+            runtime = super().runtime(settings)
+            if Path(settings.store_path).stem == "with":
+                runtime.profiles = {"mnemiq-qwen32b": SimpleNamespace(
+                    version="sha256:profile", settings=Settings(llm_model="another-model"))}
+            return runtime
+
+    with pytest.raises(MeasurementRefused, match="different profiles, models or modes"):
+        TwoModels({WITHOUT: [], WITH: [_relationship("sha256:new")]}).run(tmp_path)
