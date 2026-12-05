@@ -79,13 +79,22 @@ def test_decided_as_the_engine_that_runs_it_the_filter_applies(filt):
     assert duck.execute(verdict.target_sql).fetchall() == []  # the row the filter excludes stays out
 
 
-@pytest.mark.parametrize("engine", ["duckdb", "postgres", "sqlite", "oracle"])
-def test_every_engine_decided_as_itself_applies_its_filter(engine):
+@pytest.mark.parametrize("engine", ["duckdb", "postgres", "oracle"])
+def test_an_engine_decided_as_itself_applies_its_filter(engine):
     # The shipped doors' shape: the adapter's dialect for both.
     verdict = decide("SELECT id FROM claim", SCHEMA, dialect=engine, target=engine,
                      policy=_filtered("region = 'west'"))
     assert isinstance(verdict, Approved), (engine, verdict)
     assert as_stored("region = 'west'", engine, "region") in verdict.target_sql, verdict.target_sql
+
+
+@pytest.mark.parametrize("engine", ["sqlite", "mysql"])
+def test_an_engine_that_fences_no_derived_table_applies_no_filter(engine):
+    """A row filter is applied only as a derived table the engine runs apart from the statement around it (`rls`'s
+    `_FENCED`); decided as itself, an engine outside it refuses the filtered read as the deployment's limit."""
+    verdict = decide("SELECT id FROM claim", SCHEMA, dialect=engine, target=engine,
+                     policy=_filtered("region = 'west'"))
+    assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.POLICY_TARGET_UNSUPPORTED, (engine, verdict)
 
 
 def test_decide_s_default_pair_is_another_dialect():

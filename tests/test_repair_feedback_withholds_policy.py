@@ -228,8 +228,9 @@ def test_no_detail_stays_none():
 
 
 # M160's channel on DuckDB: whether an error fires at all says whether a removed row exists, if the
-# caller's predicate ever runs on one. Oracle does (measured by the e2e lane); DuckDB keeps no promise
-# not to, and this holds that it filters by the policy first. Every row but one is hidden by each
+# caller's predicate ever runs on one. Oracle does (measured by the e2e lane); on DuckDB the filtered
+# table is read through a derived table ending in OFFSET 0, which DuckDB pushes no condition into,
+# and this holds that it filters by the policy first. Every row but one is hidden by each
 # policy below, and every hidden row would fail the caller's cast, so an engine upgrade that
 # reorders the two turns this red rather than opening the channel quietly.
 HIDING = ["region = 'west'", "region LIKE 'w%'", "length(region) = 4", "upper(region) = 'WEST'",

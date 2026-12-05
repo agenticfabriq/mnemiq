@@ -429,13 +429,13 @@ _ENTITLED = "id IN (SELECT id FROM entitlement WHERE who = 'u')"
 # still satisfy both. Pinning the predicate's position is what distinguishes them.
 _PROVENANCE_SHAPES = [
     ("insert", "INSERT INTO scratch (id, amount) SELECT id, amount FROM claim",
-     {"claim": _ENTITLED}, ["claim", "scratch"], f"WHERE ({_ENTITLED}\n)) AS claim",
+     {"claim": _ENTITLED}, ["claim", "scratch"], f"WHERE ({_ENTITLED}\n) OFFSET 0) AS claim",
      f"AND ({_ENTITLED}"),
     ("update", "UPDATE scratch SET amount = 0 WHERE id IN (SELECT id FROM claim)",
-     {"claim": _ENTITLED}, ["claim", "scratch"], f"WHERE ({_ENTITLED}\n)) AS claim",
+     {"claim": _ENTITLED}, ["claim", "scratch"], f"WHERE ({_ENTITLED}\n) OFFSET 0) AS claim",
      f"AND ({_ENTITLED}"),
     ("delete", "DELETE FROM scratch WHERE id IN (SELECT id FROM claim)",
-     {"claim": _ENTITLED}, ["claim", "scratch"], f"WHERE ({_ENTITLED}\n)) AS claim",
+     {"claim": _ENTITLED}, ["claim", "scratch"], f"WHERE ({_ENTITLED}\n) OFFSET 0) AS claim",
      f"AND ({_ENTITLED}"),
     ("update_target_filtered", "UPDATE scratch SET amount = 0 WHERE id IN (SELECT id FROM claim)",
      # Anchored on the filtered copy of the TARGET the keyed write reads (`FROM scratch WHERE`),

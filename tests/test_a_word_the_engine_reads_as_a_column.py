@@ -266,13 +266,20 @@ def test_a_quoted_niladic_column_in_a_filter_is_a_column_and_passes():
         assert _duck().execute(verdict.target_sql).fetchall() == [(1,)], filt
 
 
+def _valid_but_not_applied_on_sqlite(verdict):
+    """A filter the checks accept, refused only because SQLite fences no derived table, so no row filter is applied
+    there (`rls._unfenced`): never as a filter that is not valid."""
+    assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.POLICY_TARGET_UNSUPPORTED, verdict
+    assert "cannot be applied on this source" in verdict.message, verdict.message
+
+
 def test_a_row_filter_naming_true_on_sqlite_is_refused_where_its_table_has_the_column():
     verdict = decide("SELECT id FROM kw", SQLITE_SCHEMA, dialect="sqlite", target="sqlite",
                      policy=_filtered("kw", "true = 'withheld'", SQLITE_SCHEMA))
     assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.INVALID_ROW_FILTER, verdict
     plain = decide("SELECT id FROM plain", SQLITE_SCHEMA, dialect="sqlite", target="sqlite",
                    policy=_filtered("plain", "true", SQLITE_SCHEMA))
-    assert isinstance(plain, Approved), plain
+    _valid_but_not_applied_on_sqlite(plain)
 
 
 def test_the_write_path_refuses_the_same_filter():
@@ -339,8 +346,7 @@ def test_a_filter_word_the_parse_reads_as_a_column_is_checked_as_one_and_passes(
     schema = {"kw": {"id", "localtimestamp"}}
     verdict = decide("SELECT id FROM kw", schema, dialect="sqlite", target="sqlite",
                      policy=AccessPolicy(policy_schema=schema, row_filters={"kw": "localtimestamp = 'withheld'"}))
-    assert isinstance(verdict, Approved), verdict
-    assert _sqlite(("localtimestamp",)).execute(verdict.target_sql).fetchall() == [(1,)]
+    _valid_but_not_applied_on_sqlite(verdict)
 
 
 def _joined(key_in_plain):
@@ -721,7 +727,7 @@ def test_on_sqlite_a_word_before_a_dot_is_the_reference_and_a_keyword_elsewhere_
     assert isinstance(refused, Refusal) and refused.code is RefusalCode.INVALID_ROW_FILTER, refused
     passed = decide('SELECT id FROM "true"', {"true": {"id", "flag"}}, dialect="sqlite", target="sqlite",
                     policy=AccessPolicy(policy_schema={"true": {"id", "flag"}}, row_filters={"true": "flag IS TRUE"}))
-    assert isinstance(passed, Approved), passed
+    _valid_but_not_applied_on_sqlite(passed)
 
 
 def test_a_reference_after_non_ascii_text_is_placed_in_characters():
