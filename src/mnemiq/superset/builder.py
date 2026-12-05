@@ -54,7 +54,7 @@ from mnemiq.superset.build_store import (
     StepState,
     StoredBuild,
 )
-from mnemiq.superset.chart_check import ChartStatus, check_chart
+from mnemiq.superset.chart_check import ChartStatus, NotCheckable, check_chart, read_dataset_facts
 from mnemiq.superset.charts import (
     EXTENSION_FAMILIES,
     ChartSpec,
@@ -68,10 +68,11 @@ from mnemiq.superset.client import SupersetToolError, SupersetUnavailable
 from mnemiq.superset.extension import call_tool, dashboard_editorship
 from mnemiq.superset.layout import layout_chart_ids, layout_positions
 from mnemiq.superset.marker import format_marker
-from mnemiq.superset.measures import Measure
-from mnemiq.superset.names import RefusedStatement, UnreadableStatement, for_superset, superset_name
+from mnemiq.superset.measures import Measure, MeasureRefused, check_measure, sql_text_problem
+from mnemiq.superset.names import RefusedStatement, UnreadableStatement, for_superset, stored_name, superset_name
 from mnemiq.superset.payload import SupersetAccessRefused, SupersetQueryFailed
-from mnemiq.superset.planner import SCALAR, BuildPlan, PlannedDataset, plan_from_json, plan_to_json, with_made_datasets
+from mnemiq.superset.planner import SCALAR, BuildPlan, PlannedDataset, _quoted, plan_from_json, plan_to_json, \
+    with_made_datasets
 from mnemiq.superset.saved_metrics import SavedMetric, read_saved_metrics, same_definition
 
 __all__ = ["DASHBOARD_TITLE_MAX", "BuildBusy", "BuildState", "build_state", "build_steps", "next_step",
@@ -109,7 +110,7 @@ _REASON_SAID = {
     "busy": "Superset was busy with an object of the step",
     "superset_silent": "Superset did not answer a call of the step in time",
     "lease_passed": "the step ran past its lease",
-    "statement_refused": "mnemiq did not send the SQL of a dataset the build makes",
+    "statement_refused": "mnemiq did not send the SQL of a dataset or a measure the build makes",
 }
 
 
@@ -646,12 +647,49 @@ def _run_chart(run: _Run) -> _Outcome:
     saved = run.saved(spec.dataset_id) if any(isinstance(ref, SavedRef) for ref in spec.measures) else {}
     currency = run.settings.superset_currency
     _held_to_the_dashboards_measures(run, (spec,), stops=f"the chart {spec.title!r} is not made")
+    if not run.plan.measures_decided:
+        _decided_again(run, spec, measures)
     requested = extension_chart_request if spec.family in EXTENSION_FAMILIES else config_chart_request
     request = {**requested(spec, measures, saved, currency=currency), "dashboard_id": dashboard_id,
                "marker": _marker(build, spec.key, dashboard_id)}
     chart_id = _created(run, "create_chart", request, made="chart_id", what=f"the chart {spec.title!r}")
     _keep_measures(run, spec, chart_id, saved)
     return _Outcome(DONE, chart_id)
+
+
+def _decided_again(run: _Run, spec: ChartSpec, measures: Mapping[str, Measure]) -> None:
+    """For a plan kept before plans held their measures as the deciders decided them: each measure the chart writes,
+    decided again over its dataset as the plan check decides one (`check_measure`). The chart is made only where that
+    is the text the plan holds, so nothing is sent as written; otherwise the step stops, saying to plan again."""
+    for ref in spec.measures:
+        if not isinstance(ref, WrittenRef):
+            continue
+        measure = measures.get(ref.measure.name, ref.measure)
+        source = _measure_source(run, measure.dataset_id)
+        run.renew()
+        checked = check_measure(measure, source=source, adapter=run.adapter, snapshot=run.snapshot, grants=run.grants,
+                                guard_fanout=run.settings.guard_fanout)
+        if isinstance(checked, MeasureRefused) or checked.measure.expression != measure.expression \
+                or spec.family not in EXTENSION_FAMILIES and sql_text_problem(measure.expression) is not None:
+            raise _Stop("statement_refused", f"the chart {spec.title!r} is not made: its measure {measure.name!r} was "
+                                             "planned as written, which is not the text mnemiq sends for it; plan the "
+                                             "dashboard again")
+
+
+def _measure_source(run: _Run, dataset_id: int) -> str:
+    """The dataset `dataset_id` as the plan check read it, as the FROM of a measure's statement: a dataset the build
+    made, from the plan (its SQL as Superset reads a virtual one, or its table); any other, its table as stored."""
+    made = {step.object_id: step.key for step in run.build.steps
+            if step.kind == "dataset" and step.object_id is not None}
+    if dataset_id in made:
+        planned = _planned(run.plan, made[dataset_id])
+        return f'({planned.sql}) AS "virtual_table"' if planned.virtual else _quoted(planned.table_name)
+    run.renew()
+    facts = read_dataset_facts(run.client, dataset_id)
+    if isinstance(facts, NotCheckable) or facts.is_virtual or not facts.table:
+        raise _Stop("statement_refused", f"mnemiq could not read dataset {dataset_id} as a table, so it did not send "
+                                         "the measures planned on it; plan the dashboard again")
+    return _quoted(stored_name(facts.table))
 
 
 def _held_to_the_dashboards_measures(run: _Run, specs: Sequence[ChartSpec], *, stops: str) -> None:

@@ -3,6 +3,7 @@ ask-path statement meets. Run against `FakeSuperset` where the deciders need an 
 
 from __future__ import annotations
 
+import dataclasses
 import re
 import shlex
 from pathlib import Path
@@ -18,6 +19,7 @@ from mnemiq.superset.client import DelegatedToken, SupersetMcp
 from mnemiq.superset.measures import (
     Aggregation,
     Measure,
+    MeasureApproved,
     MeasureKind,
     MeasureRefused,
     aggregates,
@@ -26,7 +28,7 @@ from mnemiq.superset.measures import (
     measure_statement,
     measure_value,
 )
-from mnemiq.sql.verdict import Approved, Refusal
+from mnemiq.sql.verdict import Refusal
 from mnemiq.superset.history import run_decided, superset_history
 from tests import test_superset_history as history_tests
 from tests.superset_fake import FakeSuperset
@@ -136,13 +138,13 @@ def test_a_label_rc2_would_change_or_refuse_is_refused(adapter, case):
 
 @pytest.mark.parametrize("label", KEPT_BY_RC2)
 def test_a_label_rc2_keeps_is_approved(adapter, label):
-    assert isinstance(_check(adapter, _measure(label=label)), Approved)
+    assert isinstance(_check(adapter, _measure(label=label)), MeasureApproved)
 
 
 def test_label_colliding_with_a_dimension_is_refused(adapter):
     refused = _check(adapter, _measure(label="Region"), dimension_names=("region",))
     assert isinstance(refused, MeasureRefused) and "dimension" in refused.reason
-    assert isinstance(_check(adapter, _measure(label="Region"), dimension_names=("state",)), Approved)
+    assert isinstance(_check(adapter, _measure(label="Region"), dimension_names=("state",)), MeasureApproved)
 
 
 def test_display_formats():
@@ -160,7 +162,7 @@ def test_percent_never_carries_a_currency():
 def test_currency_must_be_iso(adapter):
     refused = _check(adapter, _measure(currency="$"))
     assert isinstance(refused, MeasureRefused) and "ISO 4217" in refused.reason
-    assert isinstance(_check(adapter, _measure(currency="EUR")), Approved)
+    assert isinstance(_check(adapter, _measure(currency="EUR")), MeasureApproved)
 
 
 def test_the_setting_is_an_iso_code(monkeypatch):
@@ -204,7 +206,7 @@ def test_an_oracle_measure_statement_groups_by_expressions(superset_oracle):
 
 
 def test_check_measure_approves_a_granted_measure(adapter):
-    assert isinstance(_check(adapter, _measure()), Approved)
+    assert isinstance(_check(adapter, _measure()), MeasureApproved)
 
 
 def test_check_measure_runs_the_deciders(adapter):
@@ -214,7 +216,166 @@ def test_check_measure_runs_the_deciders(adapter):
     join = "fact_claim c JOIN fact_premium p ON c.policy_id = p.policy_id"
     refused = _check(adapter, fanout, source=join, guard=True)
     assert isinstance(refused, MeasureRefused) and "fan_out" in refused.reason
-    assert isinstance(_check(adapter, fanout, source=join, guard=False), Approved)
+    assert isinstance(_check(adapter, fanout, source=join, guard=False), MeasureApproved)
+
+
+CLAIM_TOO = GrantSet(frozenset({"policy", "claim"}))
+# The test snapshot with a column that holds a time of day.
+ISSUED = Snapshot(version="v1", source_id="only", created_at="t", columns=[
+    *SNAPSHOT.columns, Column(id="policy.issued", object_id="policy", name="issued", data_type="TIMESTAMP")])
+
+
+def test_an_approved_measure_is_sent_as_the_deciders_decided_it(adapter):
+    """A measure is what Superset is sent, so the approved measure carries its expression as the deciders decided it:
+    a name its subquery reads is qualified by the source they read it from, and the expression is the approved
+    statement's own text. Its other parts are as written."""
+    written = _measure(expression="MAX((SELECT max(amount) FROM claim))")
+    checked = _check(adapter, written, grants=CLAIM_TOO)
+    assert isinstance(checked, MeasureApproved), checked
+    assert checked.measure == dataclasses.replace(written, expression="MAX((SELECT MAX(claim.amount) FROM claim))")
+    assert checked.approved.target_sql.startswith(f"SELECT {checked.measure.expression} AS total_premium FROM policy ")
+
+
+def test_a_name_a_subquery_reads_from_the_dataset_is_sent_qualified_by_it(adapter):
+    """A subquery's name that the deciders read from the measure's dataset is sent qualified by the dataset, so
+    Superset reads it there or nowhere, never from a nearer table that has or comes to have a column of that name."""
+    checked = _check(adapter, _measure(expression="SUM(premium) + MAX((SELECT max(region) FROM claim))"),
+                     grants=CLAIM_TOO)
+    assert isinstance(checked, MeasureApproved), checked
+    assert checked.measure.expression == "SUM(premium) + MAX((SELECT MAX(policy.region) FROM claim))"
+
+
+@pytest.mark.parametrize("expression", ["SUM(premium)", "COUNT(DISTINCT region)", "SUM(premium) / NULLIF(COUNT(*), 0)",
+                                        'SUM("premium")'])
+def test_a_measure_the_deciders_read_as_written_is_sent_as_written(adapter, expression):
+    checked = _check(adapter, _measure(expression=expression))
+    assert isinstance(checked, MeasureApproved), checked
+    assert checked.measure.expression == expression
+
+
+@pytest.mark.parametrize("expression, decided", [
+    ("COUNT(CASE WHEN issued <= '2026-01-31' THEN 1 END)", "COUNT(CASE WHEN issued < '2026-02-01' THEN 1 END)"),
+    ("SUM(premium) FILTER (WHERE issued = '2026-01-31')",
+     "SUM(premium) FILTER(WHERE (issued >= '2026-01-31' AND issued < '2026-02-01'))"),
+])
+def test_a_bare_date_is_sent_bounding_the_whole_day_as_the_deciders_read_it(adapter, expression, decided):
+    """The deciders read a column holding a time of day compared with a bare date as that whole day, and the measure is
+    sent so: its range ends before the next day, not at the day's midnight, so a chart of it counts what mnemiq's own
+    answers and value check count. Written with the next day's start, it is sent as written."""
+    checked = check_measure(_measure(expression=expression), source="policy", adapter=adapter, snapshot=ISSUED,
+                            grants=GRANTS, guard_fanout=False)
+    assert isinstance(checked, MeasureApproved), checked
+    assert checked.measure.expression == decided and checked.approved.day_bounds == 1
+    assert checked.approved.target_sql.startswith(f"SELECT {decided} AS total_premium FROM policy ")
+    fixed = "COUNT(CASE WHEN issued >= '2026-01-31' AND issued < '2026-02-01' THEN 1 END)"
+    checked = check_measure(_measure(expression=fixed), source="policy", adapter=adapter, snapshot=ISSUED,
+                            grants=GRANTS, guard_fanout=False)
+    assert isinstance(checked, MeasureApproved) and checked.measure.expression == fixed, checked
+
+
+def test_a_measure_whose_dataset_the_deciders_read_otherwise_is_refused(adapter):
+    """Superset runs a measure over its dataset as Superset reads it, so a statement the deciders approved over the
+    dataset read otherwise (here a row filter of mnemiq's own, which Superset mode never sets) is not one to send."""
+    filtered = GrantSet(frozenset({"policy"}), row_filters={"policy": "region = 'east'"})
+    refused = _check(adapter, _measure(), grants=filtered)
+    assert isinstance(refused, MeasureRefused) and not refused.repairable, refused
+    assert "reads its dataset otherwise than Superset" in refused.reason
+
+
+def test_an_approved_text_that_does_not_print_back_as_itself_is_refused():
+    """Superset is sent the approved statement's own expression or nothing: an approved text whose expression does not
+    print back as that text (here written with spaces no printer writes, standing for a printer that does not read
+    back what it wrote) is refused, never sent as another text."""
+    from mnemiq.sql.verdict import Approved
+    from mnemiq.superset.measures import _as_decided
+
+    sent = "SELECT SUM( premium ) AS total_premium FROM policy LIMIT 1000"
+    refused = _as_decided(Approved(plan_sql=sent, target_sql=sent, asked_sql=sent, day_bounds=0), "policy",
+                          "postgres")
+    assert isinstance(refused, MeasureRefused) and "cannot write the expression it checked back" in refused.reason
+    printed = "SELECT SUM(premium) AS total_premium FROM policy LIMIT 1000"
+    assert _as_decided(Approved(plan_sql=printed, target_sql=printed, asked_sql=printed, day_bounds=0), "policy",
+                       "postgres") == "SUM(premium)"
+
+
+@pytest.mark.parametrize("expression", ["SUM(premium) /* note */", "/* note */ SUM(premium)", "SUM(premium) -- note",
+                                        "SUM(premium /* note */)"])
+def test_a_comment_is_refused_naming_it(adapter, expression):
+    """Superset refuses comment syntax in an SQL metric, and the deciders would print a comment elsewhere or not at all:
+    a measure holding one, wherever it stands, is refused, saying to remove it, never sent without it."""
+    refused = _check(adapter, _measure(expression=expression))
+    assert isinstance(refused, MeasureRefused) and refused.repairable, refused
+    assert "remove the comment" in refused.reason
+
+
+@pytest.mark.parametrize("expression, said", [
+    ("SUM(CASE WHEN region = 'R&amp;D' THEN premium END)", "HTML entity"),
+    ("SUM(CASE WHEN region = 'a;b' THEN premium END)", "holds ;"),
+    ("SUM(CASE WHEN region = 'x--y' THEN premium END)", "holds -- or /* or */"),
+    ("SUM(CASE WHEN region = 'a/*b' THEN premium END)", "holds -- or /* or */"),
+    ("SUM(CASE WHEN region = 'merge' THEN premium END)", "the word MERGE"),
+    ("SUM(CASE WHEN region = '<b>' THEN premium END)", "HTML tag"),
+])
+def test_a_text_superset_s_mcp_would_change_or_refuse_is_named(expression, said):
+    """rc2's MCP saves a chart config's SQL metric as other text (an HTML entity unescaped) or refuses it (`;`, comment
+    syntax, a DDL or DML word, a tag, even inside a quoted value): `sql_text_problem` says which, as
+    `superset_text_problem` does for a label. The plan check asks it of a measure such a chart plots."""
+    from mnemiq.superset.measures import sql_text_problem
+
+    assert said in (sql_text_problem(expression) or ""), expression
+
+
+def test_a_value_mnemiq_prints_as_a_template_marker_is_refused_naming_it(adapter):
+    """An escape string printed as the deciders print it, decoded, can spell a marker the text as written does not:
+    `E'\\x7b\\x7b 1 \\x7d\\x7d'` prints as `e'{{ 1 }}'`, which Superset renders as a template. Refused before it is
+    decided, saying so, rather than refused by the proof for a reason it does not name."""
+    escaped = "MAX(CASE WHEN region = E'\\x7b\\x7b 1 \\x7d\\x7d' THEN premium END)"
+    refused = _check(adapter, _measure(expression=escaped))
+    assert isinstance(refused, MeasureRefused) and refused.repairable, refused
+    assert "template marker" in refused.reason and "{{" in refused.reason, refused.reason
+
+
+def test_the_texts_superset_keeps_pass_its_check():
+    from mnemiq.superset.measures import sql_text_problem
+
+    for kept in ("SUM(premium)", "SUM(CASE WHEN a < b AND b <> c THEN 1 END)", "COUNT(created_at)", "SUM(x) / 2",
+                 "MAX((SELECT MAX(claim.amount) FROM claim))", "SUM(CASE WHEN region = 'R&D' THEN 1 END)"):
+        assert sql_text_problem(kept) is None, kept
+    assert sql_text_problem("x" * 2001) is not None and sql_text_problem(" SUM(x)") is not None
+    assert sql_text_problem("SUM(x)\u200b") is not None and sql_text_problem("SUM(xp_cmdshell)") is not None
+
+
+ORACLE_SNAPSHOT = Snapshot(version="v1", source_id="only", created_at="t", columns=[
+    Column(id=f"{table}.{name}", object_id=table, name=name, data_type=kind) for table, name, kind in [
+        ("POLICY", "REGION", "VARCHAR2"), ("POLICY", "PREMIUM", "NUMBER"), ("POLICY", "ISSUED_ON", "DATE"),
+        ("POLICY", "ISSUED", "TIMESTAMP"), ("CLAIM", "AMOUNT", "NUMBER")]])
+
+
+@pytest.mark.parametrize("expression, decided", [
+    ("MAX((SELECT MAX(AMOUNT) FROM CLAIM))", "MAX((SELECT MAX(CLAIM.AMOUNT) FROM CLAIM))"),
+    ("SUM(PREMIUM) + MAX((SELECT MAX(REGION) FROM CLAIM))",
+     'SUM(PREMIUM) + MAX((SELECT MAX("POLICY".REGION) FROM CLAIM))'),
+    ("COUNT(CASE WHEN ISSUED < TIMESTAMP '2026-02-01 00:00:00' THEN 1 END)",
+     "COUNT(CASE WHEN ISSUED < TO_TIMESTAMP('2026-02-01 00:00:00', 'YYYY-MM-DD HH24:MI:SS.FF6') THEN 1 END)"),
+    ("COUNT(CASE WHEN ISSUED_ON = DATE '2026-01-05' THEN 1 END)",
+     "COUNT(CASE WHEN (ISSUED_ON >= TO_DATE('2026-01-05', 'YYYY-MM-DD') AND ISSUED_ON < TO_DATE('2026-01-06', "
+     "'YYYY-MM-DD')) THEN 1 END)"),
+    ("COUNT(CASE WHEN ISSUED <= DATE '2026-01-31' THEN 1 END)",
+     "COUNT(CASE WHEN ISSUED < TO_DATE('2026-02-01', 'YYYY-MM-DD') THEN 1 END)"),
+])
+def test_an_oracle_measure_is_sent_as_the_deciders_decided_it_for_oracle(superset_oracle, expression, decided):
+    """On Oracle the expression sent is the statement the deciders approved as Oracle receives it: a subquery's names
+    qualified, a typed literal as Oracle reads it. A DATE column holds a time of day on Oracle, so a bare date compared
+    with one bounds the whole day, as on a timestamp."""
+    from tests.superset_fake import RecordingClient, as_superset_runs
+
+    adapter = SupersetSqlAdapter(RecordingClient(as_superset_runs(EMPTY)), database_id=7, schema="PUBLIC")
+    checked = check_measure(_measure(expression=expression), source='"POLICY"', adapter=adapter,
+                            snapshot=ORACLE_SNAPSHOT, grants=GrantSet(frozenset({"POLICY", "CLAIM"})),
+                            guard_fanout=False)
+    assert isinstance(checked, MeasureApproved), checked
+    assert checked.measure.expression == decided
+    assert checked.approved.target_sql.startswith(f'SELECT {decided} AS total_premium FROM "POLICY" ')
 
 
 def test_measure_value_is_a_float_or_none():
@@ -224,11 +385,11 @@ def test_measure_value_is_a_float_or_none():
                    _PROBE.search(request["sql"]) else {"success": True, "columns": [
                        {"name": "total_premium", "type": "int64"}], "rows": rows})
         adapter = SupersetSqlAdapter(SupersetMcp(fake.url, DelegatedToken("tok")), database_id=7, schema="public")
-        approved = _check(adapter, _measure())
-        assert isinstance(approved, Approved)
-        assert measure_value(approved, adapter, 30.0) == 12.0
+        checked = _check(adapter, _measure())
+        assert isinstance(checked, MeasureApproved)
+        assert measure_value(checked.approved, adapter, 30.0) == 12.0
         rows.clear()
-        assert measure_value(approved, adapter, 30.0) is None
+        assert measure_value(checked.approved, adapter, 30.0) is None
 
 
 # The workflow that runs the Superset client on mcp 2.x. Read as text: no YAML parser is a dependency of the `dev` extra.

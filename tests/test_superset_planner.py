@@ -268,6 +268,8 @@ def _valid_plan(**changes) -> BuildPlan:
         ),
         measures=(PREMIUM, CLAIMS),
         reuse_candidates=(),
+        # As the plan check returns a plan: the test's plan is also what a checked plan equals.
+        measures_decided=True,
     )
     fields.update(changes)
     return BuildPlan(**fields)
@@ -334,6 +336,85 @@ def test_planted_saved_metric_replaces_an_equivalent_written_one():
     for chart in plan.charts[:2]:
         assert chart.measures == (SavedRef("sum_premium", K.CURRENCY),)
     assert plan.charts[2].measures == (WrittenRef(CLAIMS),)
+
+
+# A measure whose subquery the deciders qualify: as the model writes it, and as they decided it over policy's dataset.
+SUBQUERY = _measure("top_claim", "Top claim", "MAX((SELECT max(amount) FROM claim WHERE policy_id = premium))")
+SUBQUERY_DECIDED = 'MAX((SELECT MAX(claim.amount) FROM claim WHERE claim.policy_id = "policy".premium))'
+
+
+def test_a_written_measure_is_planned_as_the_deciders_decided_it():
+    """The plan carries each written measure as the deciders decided it, the text the build sends Superset: its chart
+    plots that measure, and the plan the build store keeps holds it."""
+    plan = _plan(GOAL, FakePlanner(_one_bar(SUBQUERY)), _tools())
+    assert isinstance(plan, BuildPlan), plan
+    decided = dataclasses.replace(SUBQUERY, expression=SUBQUERY_DECIDED)
+    assert plan == _one_bar(decided)
+    assert plan_from_json(plan_to_json(plan)) == plan
+
+
+def test_a_bare_date_bound_is_planned_bounding_the_whole_day():
+    """A measure that compares a timestamp column with a bare date is planned as the deciders read it, its range ending
+    before the next day: the text the build sends, which counts what mnemiq's own answers count."""
+    written = _measure("january_policies", "January policies", "COUNT(CASE WHEN created_at <= '2026-01-31' THEN 1 END)",
+                       K.COUNT)
+    plan = _plan(GOAL, FakePlanner(_one_bar(written)), _tools())
+    assert isinstance(plan, BuildPlan), plan
+    assert plan == _one_bar(dataclasses.replace(
+        written, expression="COUNT(CASE WHEN created_at < '2026-02-01' THEN 1 END)"))
+
+
+GRANT_PREMIUM = _measure("grant_premium", "Grant premium", "SUM(CASE WHEN region = 'Grant' THEN premium END)")
+
+
+def test_a_text_superset_s_mcp_would_refuse_is_refused_where_that_mcp_makes_the_chart():
+    """Superset's MCP refuses an SQL metric holding a DDL or DML word, a quoted value's too, in the chart config it
+    validates: a measure a bar chart plots is refused for the repair, saying so; plotted only by a funnel, which the
+    extension makes from its own form data, it is planned."""
+    refused = _plan(GOAL, FakePlanner(_one_bar(GRANT_PREMIUM)), _tools())
+    assert isinstance(refused, PlanRefused), refused
+    assert "the word GRANT" in _parts(refused)["measure 'grant_premium'"]
+    funnel = _valid_plan(measures=(GRANT_PREMIUM,), charts=(
+        _chart("grant_funnel", Family.FUNNEL, [WrittenRef(GRANT_PREMIUM)], dims=["region"]),))
+    plan = _plan(GOAL, FakePlanner(funnel), _tools())
+    assert isinstance(plan, BuildPlan), plan
+    assert [m.expression for m in plan.measures] == [GRANT_PREMIUM.expression]
+
+
+def test_only_a_plan_the_check_returns_holds_its_measures_as_decided():
+    """A plan holds its measures as decided only where the plan check returned it; a draft read from the model, or a
+    plan made any other way, does not, and its build decides each measure again before it sends it."""
+    assert BuildPlan(charts=(), measures=()).measures_decided is False
+    assert plan_from_draft(_shop_draft(_bar("orders_by_region", "customers.region")), _shop_seen()).measures_decided \
+        is False
+    checked = _plan(GOAL, FakePlanner(_one_bar(PREMIUM)), _tools())
+    assert isinstance(checked, BuildPlan) and checked.measures_decided is True
+    unchecked = dataclasses.replace(checked, measures_decided=False)
+    assert plan_to_json(checked)["format"] == 2 and plan_to_json(unchecked)["format"] == 1
+    assert plan_from_json(plan_to_json(checked)).measures_decided is True
+
+
+def test_a_saved_metric_is_reused_only_where_it_says_what_the_deciders_decided():
+    """A saved metric stands in for a written measure only where its text is the measure as decided: one that holds
+    the measure as written is not what was checked, and is not reused."""
+    as_written = {1: [_metric(1, "top_claim_saved", SUBQUERY.expression)]}
+    plan = _plan(GOAL, FakePlanner(_one_bar(SUBQUERY)), _tools(metrics=as_written))
+    assert isinstance(plan, BuildPlan), plan
+    assert plan.charts[0].measures == (WrittenRef(dataclasses.replace(SUBQUERY, expression=SUBQUERY_DECIDED)),)
+    as_decided = {1: [_metric(1, "top_claim_saved", SUBQUERY_DECIDED)]}
+    plan = _plan(GOAL, FakePlanner(_one_bar(SUBQUERY)), _tools(metrics=as_decided))
+    assert isinstance(plan, BuildPlan), plan
+    assert plan.charts[0].measures == (SavedRef("top_claim_saved", K.CURRENCY),) and plan.measures == ()
+
+
+def test_a_kept_measure_is_the_planned_one_when_the_deciders_decide_them_alike():
+    """The dashboard keeps a measure as it was decided; the model writing it again as it first wrote it plans the same
+    measure, not another definition under its name. A kept definition the planned one is not, decided, is refused."""
+    kept = dataclasses.replace(SUBQUERY, expression=SUBQUERY_DECIDED)
+    assert _plan(GOAL, FakePlanner(_one_bar(SUBQUERY)), _tools(), kept=(kept,)) == _one_bar(kept)
+    other = dataclasses.replace(SUBQUERY, expression="MAX((SELECT MAX(claim.amount) FROM claim))")
+    refused = _plan(GOAL, FakePlanner(_one_bar(SUBQUERY)), _tools(), kept=(other,))
+    assert isinstance(refused, PlanRefused) and "this dashboard keeps" in _parts(refused)["measure 'top_claim'"]
 
 
 def test_existing_dashboard_is_offered_not_taken():
@@ -1988,7 +2069,8 @@ def test_the_tables_are_asked_by_the_names_superset_gives_them(superset_oracle):
 
 def test_a_key_the_grants_withhold_goes_back_saying_why():
     """A key column mnemiq's own grants mask, deny or hide, or a table they filter by row, is never probed, and the
-    made dataset goes back saying so, not only that the key was not measured."""
+    made dataset goes back saying so, not only that the key was not measured. A measure over the dataset is refused
+    too: decided, it reads the filtered table through the filter, which Superset would not run."""
     grants = GrantSet(frozenset(_SHOP_COLUMNS), row_filters={"customers": "region = 'west'"})
     tools = _tools(datasets=[])
     refused = _plan(SHOP_GOAL, LLMPlanner(ScriptedModel([json.dumps(ORDERS_BY_REGION)] * 2)), tools,
@@ -1997,7 +2079,9 @@ def test_a_key_the_grants_withhold_goes_back_saying_why():
     assert _parts(refused) == {ORDERS_AND_CUSTOMERS: (
         "mnemiq could not measure whether customers.customer_id holds each value once, since the builder's grants "
         "mask, deny or hide a column of it, or filter customers by row, and joins a table only by columns that do; "
-        f"{JOIN_BY_UNIQUE}")}
+        f"{JOIN_BY_UNIQUE}"), "measure 'orders_n'": (
+        "the statement mnemiq checked reads its dataset otherwise than Superset reads it, so the measure Superset "
+        "would run is not the one mnemiq checked")}
     assert _unique_probes(tools) == []
 
 
@@ -2023,6 +2107,56 @@ def test_a_carried_certified_metric_is_decided_over_the_made_dataset():
     decided = [sql for sql in tools.statements() if " AS orders_by_region FROM " in sql]
     assert decided and all(f'COUNT(DISTINCT "order_id") AS orders_by_region FROM ({made.sql}) AS "virtual_table"'
                            in sql for sql in decided), decided
+
+
+@pytest.mark.parametrize("family, refused", [("bar", True), ("funnel", False)])
+def test_a_carried_metric_superset_s_mcp_would_refuse_is_refused_where_that_mcp_makes_the_chart(family, refused):
+    """A joined table's saved metric carried onto a join is held to what Superset's MCP keeps of an SQL metric where a
+    chart that MCP makes plots it (a bar), and not where only a chart the extension makes from its own form data does
+    (a funnel)."""
+    metrics = {1: [_metric(1, "granted", "COUNT(DISTINCT CASE WHEN channel = 'Grant' THEN order_id END)",
+                           verbose_name="Granted")]}
+    extension = {1: [{"metric_name": "granted", "currency": None, "certified_by": "finance"}]}
+    tools = _tools(datasets=[_dataset(1, "orders")], metrics=metrics, extension=extension)
+    saved = {"name": "granted_by_region", "saved_metric": "granted", "kind": "count", "table": "orders"}
+    chart = {**_bar("granted_by_region", "customers.region", measures=("granted_by_region",)), "family": family}
+    checked = _shop(LLMPlanner(ScriptedModel([json.dumps(_shop_draft(chart, measures=(saved,)))] * 2)), tools,
+                    settings=GUARDED)
+    if refused:
+        assert isinstance(checked, PlanRefused), checked
+        assert "the word GRANT" in _parts(checked)["measure 'granted_by_region'"]
+    else:
+        assert isinstance(checked, BuildPlan), checked
+        assert [m.name for m in checked.measures] == ["granted_by_region"]
+
+
+def test_a_carried_metric_is_planned_as_the_deciders_decided_it(monkeypatch):
+    """A joined table's saved metric carried onto a join is planned, and plotted, as the deciders decided it, whatever
+    they decide: here they stand for deciders that print it otherwise than `carry` does (a `+ 0` appended)."""
+    from mnemiq.superset import planner as planner_module
+    from mnemiq.superset.measures import MeasureApproved
+
+    real = planner_module.check_measure
+
+    def printed_otherwise(measure, **more):
+        checked = real(measure, **more)
+        if not isinstance(checked, MeasureApproved):
+            return checked
+        return MeasureApproved(dataclasses.replace(checked.measure, expression=f"{checked.measure.expression} + 0"),
+                               checked.approved)
+
+    monkeypatch.setattr(planner_module, "check_measure", printed_otherwise)
+    metrics = {1: [_metric(1, "order_count", "COUNT(DISTINCT order_id)", verbose_name="Orders")]}
+    extension = {1: [{"metric_name": "order_count", "currency": None, "certified_by": "finance"}]}
+    tools = _tools(datasets=[_dataset(1, "orders")], metrics=metrics, extension=extension)
+    saved = {"name": "orders_by_region", "saved_metric": "order_count", "kind": "count", "table": "orders"}
+    draft = _shop_draft(_bar("orders_by_region", "customers.region", measures=("orders_by_region",)),
+                        measures=(saved,))
+    plan = _shop(LLMPlanner(ScriptedModel([json.dumps(draft)])), tools, settings=GUARDED)
+    assert isinstance(plan, BuildPlan), plan
+    (measure,) = plan.measures
+    assert measure.expression == 'COUNT(DISTINCT "order_id") + 0'
+    assert plan.charts[0].measures == (WrittenRef(measure),)
 
 
 def test_a_deeply_nested_column_is_refused_for_the_repair_never_raised():
@@ -2186,7 +2320,8 @@ def test_a_saved_metric_has_a_handle_of_its_own_in_the_plan():
                                                                  (2, (SavedRef("count", K.COUNT),))]
     shown = draft_of(plan, recorder.contexts[0])
     assert len({m["name"] for m in shown["measures"]}) == 2, "each count keeps a handle of its own"
-    assert plan_from_draft(shown, recorder.contexts[0]) == plan
+    # A draft read back is not a checked plan: its measures are not held as decided.
+    assert plan_from_draft(shown, recorder.contexts[0]) == dataclasses.replace(plan, measures_decided=False)
 
 
 @pytest.mark.parametrize("join", [
@@ -3384,7 +3519,7 @@ def _carried_plan(*refs, join: str = JOIN, dims=("region",), filters=()) -> Buil
     """One bar on `join` plotting `refs`, the written ones among them the plan's measures."""
     return BuildPlan(charts=(_chart("carried", Family.BAR, refs, dataset_id=-1, dims=dims, filters=filters),),
                      measures=tuple(ref.measure for ref in refs if isinstance(ref, WrittenRef)), reuse_candidates=(),
-                     datasets=(PlannedDataset(key="dataset_1", placeholder=-1, join=join),))
+                     datasets=(PlannedDataset(key="dataset_1", placeholder=-1, join=join),), measures_decided=True)
 
 
 def _carried(*refs, tools: Tools | None = None, settings: Settings = GUARDED, snapshot: Snapshot = KEYED, **plan):
@@ -3452,7 +3587,7 @@ def test_the_model_carries_a_joined_tables_saved_metric_by_its_table():
     assert len(model.sent) == 1 and [m.expression for m in checked.measures] == [OPEN_PAID_SHOWN]
     context = _seen(_tools(metrics=SAVED_ON_TABLES))
     plan = plan_from_draft(CARRIED_DRAFT, context)
-    assert plan == _carried_plan(OPEN_PAID_REF, join=CLAIM_POLICY)
+    assert plan == dataclasses.replace(_carried_plan(OPEN_PAID_REF, join=CLAIM_POLICY), measures_decided=False)
     assert draft_of(plan, context) == CARRIED_DRAFT
     assert plan_from_draft(draft_of(plan, context), context) == plan
     # Plotted by its own table's columns alone, it is its table's saved metric, on its table's dataset.
