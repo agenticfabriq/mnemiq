@@ -28,7 +28,7 @@ from mnemiq.superset.adapter import JINJA_DELIMITERS, SupersetSqlAdapter
 from mnemiq.superset.client import SupersetResponseTooLarge, SupersetUnavailable
 from mnemiq.superset.payload import ResultCut, SupersetAccessRefused, SupersetQueryFailed
 from mnemiq.superset.pg_catalog import CATALOGUE_SQL, PAGE_ROWS, SCHEMA_PLACEHOLDER, PostgresCatalogue
-from tests.superset_fake import RecordingClient
+from tests.superset_fake import RecordingClient, no_rules, without_rules
 
 # Copied from Superset's `superset/config.py` at tag 7.0.0rc2: `DISALLOWED_SQL_TABLES["postgresql"]` and
 # `DISALLOWED_SQL_FUNCTIONS["postgresql"]`. `execute_sql` refuses a statement on a Postgres database that reads one of
@@ -235,7 +235,7 @@ class PgCatalog:
 
 
 def _adapter(answer, schema: str = "sales") -> SupersetSqlAdapter:
-    return SupersetSqlAdapter(RecordingClient(answer), database_id=7, schema=schema)
+    return SupersetSqlAdapter(RecordingClient(no_rules(answer)), database_id=7, schema=schema)
 
 
 def _sent_by(method: str, schema: str = "sales") -> list[str]:
@@ -426,7 +426,7 @@ def test_names_holding_quotes_backslashes_and_template_markers_continue_from_the
     source = PgCatalog(tables={name: ("a",) for name in names})
     adapter = _adapter(lambda request: _payload(COLUMNS["tables"], source(request["sql"])))
     assert adapter.introspect() == names
-    sent = [call.request["sql"] for call in adapter.client.calls]
+    sent = [call.request["sql"] for call in without_rules(adapter.client.calls)]
     assert [_page(sql)[2] for sql in sent] == [None, *((name,) for name in names)]
 
 
@@ -594,9 +594,9 @@ def test_a_refused_catalogue_query_raises_never_empty(failure, raised):
     adapter = _adapter(lambda request: next(answers))
     with pytest.raises(raised):
         adapter.user_functions()
-    assert len(adapter.client.calls) == 2
+    assert len(without_rules(adapter.client.calls)) == 2
     assert adapter.user_functions() == ["median"]
-    assert len(adapter.client.calls) == 3
+    assert len(without_rules(adapter.client.calls)) == 3
 
 
 def test_catalogue_quotes_stored_names():
@@ -684,9 +684,9 @@ def test_catalogue_reads_bypass_superset_cache():
     adapter = _adapter(source)
     for method in ADAPTER_METHODS:
         getattr(adapter, method)()
-    read = [_page(call.request["sql"])[0] for call in adapter.client.calls]
+    read = [_page(call.request["sql"])[0] for call in without_rules(adapter.client.calls)]
     assert sorted(set(read)) == sorted(METHODS) and read.count("builtin_functions") == 3
-    for call in adapter.client.calls:
+    for call in without_rules(adapter.client.calls):
         assert call.request == {"database_id": 7, "sql": call.request["sql"], "schema": "sales", "timeout": 30,
                                 "force_refresh": True}
 
@@ -699,12 +699,12 @@ def test_function_inventory_is_read_once_per_adapter():
     adapter = _adapter(source)
     assert adapter.user_functions() == ["median"]
     assert adapter.user_functions() == ["median"]
-    assert len(adapter.client.calls) == 1
+    assert len(without_rules(adapter.client.calls)) == 1
     for _ in range(2):
         inventory = inventory_from(adapter)
         assert inventory.names == frozenset({"median"})
         assert opaque_columns(adapter, inventory) == frozenset()
-    read = sorted(_page(call.request["sql"])[0] for call in adapter.client.calls)
+    read = sorted(_page(call.request["sql"])[0] for call in without_rules(adapter.client.calls))
     assert read == ["builtin_functions", "reachable_user_functions", "user_functions", "virtual_columns"]
     assert len(_adapter(source).user_functions()) == 1  # a new adapter, for the next request, reads afresh
 
@@ -717,8 +717,8 @@ def test_each_catalogue_answer_is_read_once_and_handed_out_as_a_copy(method):
     first = getattr(adapter, method)()
     first.append("changed by a caller")
     assert getattr(adapter, method)() == first[:-1]
-    assert len(adapter.client.calls) == 1
-    assert _page(adapter.client.calls[0].request["sql"])[0] == ADAPTER_METHODS[method]
+    assert len(without_rules(adapter.client.calls)) == 1
+    assert _page(without_rules(adapter.client.calls)[0].request["sql"])[0] == ADAPTER_METHODS[method]
 
 
 def _counts(request: dict) -> dict:
@@ -735,7 +735,7 @@ def test_json_columns_are_left_out_of_counts(data_type):
     counts statement for the whole table. Each is spelled as `format_type` reports it."""
     adapter = _adapter(_counts)
     stats = profile_table(adapter, TableInfo("docs", [ColumnInfo("id", "integer"), ColumnInfo("doc", data_type)]))
-    sent = [call.request["sql"] for call in adapter.client.calls]
+    sent = [call.request["sql"] for call in without_rules(adapter.client.calls)]
     assert sent == ['SELECT count(*), count(DISTINCT "id"), count("id") FROM "docs"']
     assert {s.column: s.measurement for s in stats}["doc"] == UNSUPPORTED
 
@@ -744,7 +744,7 @@ def test_a_type_postgres_can_compare_is_still_counted():
     adapter = _adapter(_counts)
     profile_table(adapter, TableInfo("docs", [ColumnInfo("id", "integer"), ColumnInfo("meta", "jsonb"),
                                               ColumnInfo("body", "text")]))
-    assert 'count(DISTINCT "meta")' in adapter.client.calls[0].request["sql"]
+    assert 'count(DISTINCT "meta")' in without_rules(adapter.client.calls)[0].request["sql"]
 
 
 class _DirectPostgres:

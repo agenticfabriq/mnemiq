@@ -43,7 +43,9 @@ from tests.superset_fake import (
     FakeSuperset,
     RecordingClient,
     dry_run_as_sent,
+    no_rules,
     no_table_rule,
+    without_rules,
     tables_read_as_mnemiq,
 )
 
@@ -167,11 +169,11 @@ class _Superset:
 
 
 def _adapter(superset: _Superset) -> SupersetSqlAdapter:
-    return SupersetSqlAdapter(RecordingClient(superset), database_id=DATABASE_ID, schema=SCHEMA)
+    return SupersetSqlAdapter(RecordingClient(no_rules(superset)), database_id=DATABASE_ID, schema=SCHEMA)
 
 
 def _tools(adapter: SupersetSqlAdapter) -> list[str]:
-    return [call.tool for call in adapter.client.calls]
+    return [call.tool for call in without_rules(adapter.client.calls)]
 
 
 # --- the probe ---------------------------------------------------------------------------------------------------
@@ -188,7 +190,7 @@ def test_database_wide_access_grants_every_snapshot_table():
     assert (grants.writable, grants.row_filters, grants.pii_mask) == (frozenset(), {}, frozenset())
     # One dry run, as the person, and no dataset listing.
     assert _tools(adapter) == ["execute_sql"]
-    request = adapter.client.calls[0].request
+    request = without_rules(adapter.client.calls)[0].request
     assert request["dry_run"] is True
     assert request["sql"] == 'SELECT 1 FROM "policy", "claim", "party" WHERE 1 = 0'
     assert (request["database_id"], request["schema"]) == (DATABASE_ID, SCHEMA)
@@ -200,7 +202,7 @@ def test_probe_quotes_stored_names():
     stored = ("Policy Lines", "party", "Party", 'say "hi"')
     adapter = _adapter(_Superset(DRY_RUN_OK))
     grants = resolve_grants(adapter, _snapshot(*stored))
-    sql = adapter.client.calls[0].request["sql"]
+    sql = without_rules(adapter.client.calls)[0].request["sql"]
     assert sql == 'SELECT 1 FROM "Policy Lines", "party", "Party", "say ""hi""" WHERE 1 = 0'
     tables = sqlglot.parse_one(sql, read="postgres").find_all(exp.Table)
     assert [(t.name, t.this.args.get("quoted")) for t in tables] == [(name, True) for name in stored]
@@ -211,7 +213,7 @@ def test_a_table_bound_twice_is_probed_once():
     snapshot = _snapshot("policy", "policy", "claim")
     adapter = _adapter(_Superset(DRY_RUN_OK))
     assert resolve_grants(adapter, snapshot).objects == {"policy", "claim"}
-    assert adapter.client.calls[0].request["sql"] == 'SELECT 1 FROM "policy", "claim" WHERE 1 = 0'
+    assert without_rules(adapter.client.calls)[0].request["sql"] == 'SELECT 1 FROM "policy", "claim" WHERE 1 = 0'
 
 
 def test_only_table_bindings_are_probed():
@@ -220,7 +222,7 @@ def test_only_table_bindings_are_probed():
                                                   source_object="feed", binding_type="stream"))
     adapter = _adapter(_Superset(DRY_RUN_OK))
     assert resolve_grants(adapter, snapshot).objects == {"policy"}
-    assert adapter.client.calls[0].request["sql"] == 'SELECT 1 FROM "policy" WHERE 1 = 0'
+    assert without_rules(adapter.client.calls)[0].request["sql"] == 'SELECT 1 FROM "policy" WHERE 1 = 0'
 
 
 def test_a_snapshot_without_tables_asks_nothing_and_grants_nothing():
@@ -332,7 +334,7 @@ def test_confirmed_candidates_are_granted_with_one_probe():
     grants = resolve_grants(adapter, _snapshot("policy", "claim", "secret"))
     assert grants.objects == {"policy", "claim"}
     assert _tools(adapter) == ["execute_sql", "list_datasets", "execute_sql"]
-    confirmation = adapter.client.calls[2].request
+    confirmation = without_rules(adapter.client.calls)[2].request
     assert confirmation["dry_run"] is True
     assert confirmation["sql"] == 'SELECT 1 FROM "policy", "claim" WHERE 1 = 0'
 
@@ -382,7 +384,7 @@ def test_list_datasets_request_is_pinned():
     names from `ListDatasetsRequest` and `DatasetFilter` (`superset/mcp_service/dataset/schemas.py`)."""
     adapter = _adapter(_Superset(_refused(), [_dataset(1, "policy")]))
     resolve_grants(adapter, _snapshot("policy"))
-    assert adapter.client.calls[1].request == {
+    assert without_rules(adapter.client.calls)[1].request == {
         "filters": [{"col": "schema", "opr": "eq", "value": SCHEMA}],
         "select_columns": ["id", "table_name", "schema", "database_id", "sql"],
         "order_column": "id",
@@ -820,10 +822,10 @@ def test_grants_through_the_real_client():
         grants = resolve_grants(adapter, _snapshot(*(f"t{i}" for i in range(1, 121)), "secret"))
     assert grants.objects == {f"t{i}" for i in range(1, 121)}
     assert {call.authorization for call in fake.calls} == {"Bearer person-token"}
-    assert [(c.tool, c.request.get("page"), c.request.get("page_size")) for c in fake.calls] == [
+    assert [(c.tool, c.request.get("page"), c.request.get("page_size")) for c in without_rules(fake.calls)] == [
         ("execute_sql", None, None), ("list_datasets", 1, 100), ("list_datasets", 1, 50), ("list_datasets", 2, 50),
         ("list_datasets", 2, 100), ("execute_sql", None, None)]
-    confirmation = fake.calls[-1].request
+    confirmation = without_rules(fake.calls)[-1].request
     assert confirmation["dry_run"] is True and _names(confirmation["sql"]) == [f"t{i}" for i in range(1, 121)]
 
 

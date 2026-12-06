@@ -759,6 +759,36 @@ def test_a_build_id_that_names_no_build_loads_nothing(store, build_id):
         store.claim_next_step(TENANT, build_id, ANA, _intent("dashboard", "dashboard"))
 
 
+MADE_PLAN = plan_to_json(BuildPlan(charts=(), measures=(), datasets=(
+    PlannedDataset(key="dataset_1", placeholder=-1, table="policy", table_name="policy"),
+    PlannedDataset(key="dataset_2", placeholder=-2, join="policy JOIN claim ON policy.id = claim.policy_id",
+                   sql='SELECT "policy"."id" AS "id" FROM "policy" JOIN "claim" ON "policy"."id" = "claim"."policy_id"',
+                   name="mnemiq_dataset_2:policy_claim"))))
+MADE_STEPS = [("dashboard", "dashboard"), ("dataset_1", "dataset"), ("dataset_2", "dataset")]
+
+
+def test_the_virtual_datasets_builds_made_for_a_dashboard_are_read_whoever_built_them(store):
+    """A later build of the dashboard tells the virtual datasets mnemiq made for it by the store's record: each
+    build's dataset step that recorded what it made, done or not, of any principal of the tenant, with its plan's SQL;
+    never a physical dataset, another dashboard's or another tenant's."""
+    first = store.create_build(TENANT, ANA, GOAL, MADE_PLAN, MADE_STEPS, dashboard_id=12)
+    for key, kind, made in (("dashboard", "dashboard", 12), ("dataset_1", "dataset", 41), ("dataset_2", "dataset", 42)):
+        first = _run_step(store, first, key, kind, made)
+    second = store.create_build(TENANT, BO, GOAL, MADE_PLAN, MADE_STEPS, dashboard_id=12)
+    for key, kind, made, status in (("dashboard", "dashboard", 12, "done"), ("dataset_1", "dataset", 51, "done"),
+                                    ("dataset_2", "dataset", 52, "uncertain")):
+        second = _run_step(store, second, key, kind, made, status)
+    elsewhere = store.create_build(TENANT, ANA, GOAL, MADE_PLAN, MADE_STEPS, dashboard_id=13)
+    _run_step(store, _run_step(store, elsewhere, "dashboard", "dashboard", 13), "dataset_1", "dataset", 61)
+    from mnemiq.superset.build_store import MadeDataset
+
+    sql = MADE_PLAN["datasets"][1]["sql"]
+    assert store.made_virtual_datasets(TENANT, 12) == [MadeDataset(first.build_id, "dataset_2", 42, sql),
+                                                       MadeDataset(second.build_id, "dataset_2", 52, sql)]
+    assert store.made_virtual_datasets(TENANT, 13) == []
+    assert store.made_virtual_datasets(OTHER_TENANT, 12) == []
+
+
 def test_measures_are_the_dashboards(store):
     """A dashboard's measures are the dashboard's, not their writer's: any principal of the tenant reads all of them,
     since Superset checks editorship on each action. Each comes back as it was put, a second put replaces it, and a

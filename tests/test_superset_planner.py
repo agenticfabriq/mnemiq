@@ -1939,9 +1939,30 @@ def test_a_made_join_between_columns_of_two_kinds_is_refused_before_any_key_fact
     assert isinstance(joined, BuildPlan), joined
 
 
+def _check_asks(tools: Tools) -> list[dict]:
+    """Each call of the extension's `table_rules` the plan check made, in the order asked: every one but those the
+    adapter makes for a statement it sends, each of which the statement's `execute_sql` follows at once and asks
+    exactly the tables the statement reads that no earlier statement of the request asked about (the adapter keeps
+    each answer for the request; the check asks for itself)."""
+    from mnemiq.superset.executed import physical_reads
+
+    calls, told, checks = tools.calls, set(), []
+    for index, (tool, request) in enumerate(calls):
+        if tool != TABLE_RULES:
+            continue
+        following = calls[index + 1] if index + 1 < len(calls) else None
+        if following is not None and following[0] == "execute_sql":
+            reads = {name for _, _, name in physical_reads(following[1]["sql"], dialect="postgres").values()}
+            if reads - told == set(request["tables"]):
+                told |= reads
+                continue
+        checks.append(request)
+    return checks
+
+
 def _rule_asks(tools: Tools) -> list[list[str]]:
-    """The tables each call of the extension's `table_rules` asked about, in the order asked."""
-    return [request["tables"] for tool, request in tools.calls if tool == TABLE_RULES]
+    """The tables each of the plan check's calls of the extension's `table_rules` asked about, in the order asked."""
+    return [request["tables"] for request in _check_asks(tools)]
 
 
 RULE_APPLIES_TO_CUSTOMERS = (
@@ -1984,8 +2005,7 @@ def test_with_no_row_rule_on_the_joined_table_the_key_is_measured(datasets):
     plan = _shop(LLMPlanner(ScriptedModel([json.dumps(ORDERS_BY_REGION)])), tools, snapshot=CUSTOMER_KEY_UNPROFILED)
     assert isinstance(plan, BuildPlan), plan
     assert _unique_probes(tools) == [("customers", ("customer_id",))]
-    assert [request for tool, request in tools.calls if tool == TABLE_RULES] == [
-        {"database_id": 7, "schema": "public", "tables": ["customers"]}]
+    assert _check_asks(tools) == [{"database_id": 7, "schema": "public", "tables": ["customers"]}]
 
 
 CUSTOMER_AND_PRODUCT_KEYS_UNPROFILED = _shop_facts({"customers.customer_id": None, "products.product_id": None})

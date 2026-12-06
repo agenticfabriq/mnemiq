@@ -19,10 +19,11 @@ where it crosses to or from Superset:
   datasets and row rules name it, a virtual dataset's tables included; sent only when Superset reads the same tables in
   it as mnemiq does (`superset_reads`);
 - `from_superset`: SQL Superset holds (a virtual dataset's), each table it reads quoted as the database reads it, the
-  only spelling mnemiq's deciders read a table by.
+  only spelling mnemiq's deciders read a table by, and each table mnemiq read through a derived table there
+  (`mnemiq.superset.fence`) read as itself, as the deciders read it.
 
-On PostgreSQL Superset shows every name as stored, and each of these is the identity: a statement comes back as it
-was given, not printed again.
+On PostgreSQL Superset shows every name as stored, and each of these but `from_superset` of a text holding such a
+derived table is the identity: a statement comes back as it was given, not printed again.
 """
 
 from __future__ import annotations
@@ -148,9 +149,15 @@ def for_superset(sql: str) -> str:
 
 
 def from_superset(sql: str) -> str:
-    """`sql`, SQL Superset holds, with each table it reads quoted as the database reads it, as mnemiq's deciders read a
-    table; the rest as written. Raises `UnreadableStatement` as `for_superset` does. On PostgreSQL, `sql`."""
-    if superset_dialect() != "oracle":
+    """`sql`, SQL Superset holds, with each table read through a derived table ending in OFFSET 0 (ROWNUM > 0 on
+    Oracle) as mnemiq writes one (`fence.unfence`) read as that table under the derived table's alias, which reads the
+    same rows and columns, and each table it reads quoted as the database reads it, as mnemiq's deciders read a table;
+    the rest as written. Raises `UnreadableStatement` as `for_superset` does. On PostgreSQL only the first."""
+    from mnemiq.superset.fence import unfence
+
+    dialect = superset_dialect()
+    sql = unfence(sql, dialect=dialect)
+    if dialect != "oracle":
         return sql
     return _rewritten(sql, _quoted, aliased=False, refusing=False)
 

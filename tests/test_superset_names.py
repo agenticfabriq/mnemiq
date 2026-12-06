@@ -50,6 +50,14 @@ from tests.superset_fake import (
     tables_read_as_mnemiq,
 )
 
+
+def made_dataset_sql(sql: str) -> str:
+    """`fence.made_dataset_sql`, imported when called: the SQL a build sends for a virtual dataset it makes."""
+    from mnemiq.superset.fence import made_dataset_sql as sent
+
+    return sent(sql)
+
+
 # SQLAlchemy 2.0.52's Oracle dialect (Superset 7.0.0rc2's) on each name: `normalize_name` and `denormalize_name`, as it
 # answered them, not as this module computes them. `test_the_mapping_is_sqlalchemys_where_it_is_installed` asks it
 # again wherever SQLAlchemy can be imported.
@@ -756,7 +764,7 @@ def test_from_superset_writes_each_table_as_the_database_reads_it(superset_oracl
 
 class _Recorder:
     """A Superset client answering every `execute_sql` with no rows, each request kept; the dry run and the
-    extension's `table_rules` an Oracle adapter asks before each statement answered as for a statement Superset runs
+    extension's `table_rules` an Oracle adapter asks for a statement's tables answered as for a statement Superset runs
     as sent, under no row rule (`as_superset_runs`)."""
 
     def __init__(self) -> None:
@@ -929,8 +937,9 @@ def test_every_boundary_uses_the_mapping(superset_oracle):
 
 def test_the_builder_sends_a_joined_datasets_sql_in_supersets_spelling(superset_oracle, monkeypatch):
     """rc2 applies the row rules of a virtual dataset's tables to every query of it, so the SQL a joined dataset is made
-    from names them as Superset does, and is confirmed first as Superset would run it (`confirm_sent`); the plan keeps
-    the SQL mnemiq decided, which the check reads the dataset with (`made_virtual_sql`)."""
+    from names them as Superset does, each read through the fence (`fence.made_dataset_sql`), and is confirmed first
+    as Superset would run it (`confirm_sent`); the plan keeps the SQL mnemiq decided, which the check reads the dataset
+    with (`made_virtual_sql`)."""
     import mnemiq.superset.builder as builder
 
     sent: list[dict] = []
@@ -945,8 +954,8 @@ def test_the_builder_sends_a_joined_datasets_sql_in_supersets_spelling(superset_
     build = SimpleNamespace(build_id=str(uuid.uuid4()), dashboard_id=3)
     for key in ("dataset_1", "dataset_2"):
         builder._run_dataset(SimpleNamespace(build=build, plan=plan, key=key, adapter=adapter, renew=lambda: None))
-    assert sent[0]["sql"] == ('SELECT "O"."ID" AS "ID" FROM orders "O" LEFT JOIN customers "C" '
-                              'ON "C"."ID" = "O"."CUSTOMER_ID"')
+    assert sent[0]["sql"] == ('SELECT "O"."ID" AS "ID" FROM (SELECT * FROM orders WHERE ROWNUM > 0) "O" LEFT JOIN '
+                              '(SELECT * FROM customers WHERE ROWNUM > 0) "C" ON "C"."ID" = "O"."CUSTOMER_ID"')
     assert confirmed == [sent[0]["sql"]]
     assert sent[1]["table_name"] == "orders" and "sql" not in sent[1]
     assert (sent[0]["schema"], sent[1]["schema"]) == ("shop", "shop")
@@ -1101,15 +1110,16 @@ def test_a_made_dataset_whose_sql_mnemiq_does_not_send_is_not_checked(fake, monk
 
 
 def test_a_made_dataset_is_checked_with_the_sql_the_build_decided(fake, monkeypatch, superset_oracle):
-    """Superset holds a joined dataset the build made in Superset's spelling, as the build sent it: that text is the
-    one the check holds Superset's to, and the SQL the build decided, in the database's spelling, is the one it reads
-    the dataset with. A dataset still holding the decided text was not made as this build sends one: not checked."""
+    """Superset holds a joined dataset the build made in Superset's spelling and fenced, as the build sent it
+    (`made_dataset_sql`): that text is the one the check holds Superset's to, and the SQL the build decided, in the
+    database's spelling, is the one it reads the dataset with. A dataset still holding the decided text was not made as
+    this build sends one: not checked."""
     from mnemiq.superset.chart_check import ChartStatus
     from tests.test_superset_chart_check import SQL_CHANGED
 
     made = 'SELECT "REGION", "CHANNEL", "PREMIUM" FROM "ORDERS"'
     stored = {"REGION": "REGION", "CHANNEL": "CHANNEL", "PREMIUM": "PREMIUM"}
-    decided, sent, check = _checked(fake, monkeypatch, _oracle_chart(stored, virtual_sql=for_superset(made)),
+    decided, sent, check = _checked(fake, monkeypatch, _oracle_chart(stored, virtual_sql=made_dataset_sql(made)),
                                     made={12: made})
     assert check.status is ChartStatus.CHECKED, check.reason
     [mine] = decided

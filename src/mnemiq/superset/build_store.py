@@ -66,7 +66,7 @@ __all__ = ["ABANDONED_AFTER_S", "BUILD_TABLE", "DEFAULT_LEASE_S", "LOCK_TIMEOUT_
            "MEASURE_TABLE", "PROPOSED", "REASONS",
            "STATEMENT_TIMEOUT_MS", "STEP_KINDS", "STORE_MISSING", "VALUE_SHAPED_KEYS",
            "BuildNotFound", "BuildStore", "BuildStoreMissing", "DashboardBusy", "DashboardMeasure", "LeaseLost",
-           "StepBusy", "StepState", "StoredBuild"]
+           "MadeDataset", "StepBusy", "StepState", "StoredBuild"]
 
 BUILD_TABLE = "mnemiq_superset_build"
 MEASURE_TABLE = "mnemiq_superset_measure"
@@ -263,6 +263,28 @@ class DashboardMeasure:
     check_status: dict[int, ChartStatus]
     updated_at: str
     saved_metric: str | None = None
+
+
+def made_virtual(build_id: str, plan: Mapping[str, Any] | None, steps: Sequence[Mapping[str, Any]] | None) \
+        -> list[MadeDataset]:
+    """The virtual datasets a build made, from its kept plan and steps: each dataset step that recorded the id of what
+    it made, whatever its status, whose planned dataset is a join with SQL, in step order."""
+    planned = {doc.get("key"): doc.get("sql") for doc in (plan or {}).get("datasets") or []
+               if isinstance(doc, dict) and doc.get("join") is not None and isinstance(doc.get("sql"), str)}
+    return [MadeDataset(build_id=build_id, key=step["key"], dataset_id=step["object_id"], sql=planned[step["key"]])
+            for step in steps or [] if step.get("kind") == "dataset" and step.get("object_id") is not None
+            and step.get("key") in planned]
+
+
+@dataclass(frozen=True)
+class MadeDataset:
+    """A virtual dataset a build made: the build, the step that made it, the dataset's id, and the SQL the build's plan
+    holds for it (`PlannedDataset.sql`, as the deciders read it)."""
+
+    build_id: str
+    key: str
+    dataset_id: int
+    sql: str
 
 
 class BuildStore:
@@ -488,6 +510,17 @@ class BuildStore:
             row = con.execute(f"SELECT 1 FROM {BUILD_TABLE} WHERE tenant_id = %s AND dashboard_id = %s AND "
                               "status = %s LIMIT 1", (tenant, dashboard_id, BUILDING)).fetchone()
         return row is not None
+
+    def made_virtual_datasets(self, tenant: str, dashboard_id: int) -> list[MadeDataset]:
+        """Each virtual dataset a build of the tenant made for the dashboard, whoever started it, oldest build first:
+        a dataset step that recorded the id of what it made, whatever its status, with the SQL its build's plan holds
+        for it. What a later build of the dashboard reads to tell the virtual datasets mnemiq made from any other."""
+        tenant = _text(tenant, "tenant")
+        dashboard_id = _id(dashboard_id, "a dashboard id")
+        with self._connection() as con:
+            rows = con.execute(f"SELECT build_id, plan, steps FROM {BUILD_TABLE} WHERE tenant_id = %s AND "
+                               "dashboard_id = %s ORDER BY created_at, build_id", (tenant, dashboard_id)).fetchall()
+        return [made for build_id, plan, steps in rows for made in made_virtual(str(build_id), plan, steps)]
 
     # --- a dashboard's measures
 

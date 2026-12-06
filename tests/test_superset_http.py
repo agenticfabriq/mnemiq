@@ -647,7 +647,8 @@ def test_expiry_mid_ask_is_a_stated_failure(server, fake, model, monkeypatch, ki
     real_call = SupersetMcp.call
 
     def recording_call(self, tool, request, **kwargs):
-        attempted.append(request)
+        if tool == "execute_sql":
+            attempted.append(request)
         return real_call(self, tool, request, **kwargs)
 
     monkeypatch.setattr(SupersetMcp, "call", recording_call)
@@ -658,7 +659,7 @@ def test_expiry_mid_ask_is_a_stated_failure(server, fake, model, monkeypatch, ki
     fake.calls.clear()
     reference = client.post("/v1/ask", json=body, headers=_bearer(_token(jti="reference")))
     assert reference.status_code == 200 and not reference.json()["failed"], reference.text
-    kinds = [_kind(call.request) for call in fake.calls]
+    kinds = [_kind(call.request) for call in fake.calls if call.tool == "execute_sql"]
     index = kinds.index(kind)
 
     for door in ("ask", "chat"):
@@ -712,7 +713,7 @@ def _reference(client, fake, with_history: bool) -> tuple[dict, list[str]]:
     fake.calls.clear()
     reference = client.post("/v1/ask", json=body, headers=_bearer(_token(jti="reference")))
     assert reference.status_code == 200 and not reference.json()["failed"], reference.text
-    return body, [_kind(call.request) for call in fake.calls]
+    return body, [_kind(call.request) for call in fake.calls if call.tool == "execute_sql"]
 
 
 # Superset's refusals of a known caller's roles and the one it does not explain, as its MCP service words them; each
@@ -737,7 +738,8 @@ def test_a_terminal_refusal_after_the_grants_is_its_own_refusal(server, fake, mo
     real_call = SupersetMcp.call
 
     def recording_call(self, tool, request, **kwargs):
-        attempted.append(request)
+        if tool == "execute_sql":
+            attempted.append(request)
         return real_call(self, tool, request, **kwargs)
 
     monkeypatch.setattr(SupersetMcp, "call", recording_call)

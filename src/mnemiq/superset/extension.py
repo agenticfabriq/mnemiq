@@ -24,6 +24,7 @@ connection `execute_sql` opens for the person, taking no statement from the call
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Callable, Sequence
 from enum import Enum
 from typing import NamedTuple
@@ -36,7 +37,7 @@ __all__ = ["CATALOGUE_KINDS", "CatalogueUnread", "DATASET_METRICS_BATCH", "EXTEN
            "ExtensionMissing", "ExtensionOutdated", "SessionAnswer", "TABLE_RULES_BATCH", "TABLES_READ_ANSWER_BYTES",
            "TOOL_PREFIX", "call_tool", "catalogue_read", "dashboard_editorship", "dataset_metrics",
            "require_build_tools", "require_extension", "require_table_rules", "require_tables_read",
-           "row_rule_applies", "session_binding", "table_rules_apply", "tables_read", "TablesRead"]
+           "row_rule_applies", "session_binding", "table_rules_apply", "tables_read", "TablesRead", "tool_not_offered"]
 
 logger = logging.getLogger(__name__)
 
@@ -44,8 +45,8 @@ TOOL_PREFIX = "extensions.agenticfabriq.mnemiq."
 
 # The base name of every tool the extension offers; the single source the client and the test fake build names from.
 EXTENSION_TOOLS = ("create_dashboard", "create_dataset", "create_chart", "patch_chart", "add_saved_metric",
-                   "delete_dataset", "set_layout", "dataset_metrics", "editors_of", "get_layout", "row_rules",
-                   "table_rules", "tables_read", "session_binding", "catalogue_read")
+                   "delete_dataset", "set_dataset_sql", "set_layout", "dataset_metrics", "editors_of", "get_layout",
+                   "row_rules", "table_rules", "tables_read", "session_binding", "catalogue_read")
 
 # The most dataset ids one `dataset_metrics` call takes: the extension refuses a request naming more
 # (`reads.MAX_DATASETS` in the extension).
@@ -110,6 +111,12 @@ def _is_not_offered(tool: str, failure: SupersetToolError) -> bool:
     return message.startswith(f"Internal error in {tool}: {_MASKED}") or "unknown tool" in message.lower()
 
 
+def tool_not_offered(base: str, failure: SupersetToolError) -> bool:
+    """Whether `failure`, of a call of the extension's tool `base` that `call_tool` raised once the extension's own
+    probe answered, reads as Superset not offering that tool: an extension older than it."""
+    return _is_not_offered(TOOL_PREFIX + base, failure)
+
+
 def require_extension(client) -> None:
     """Return when Superset offers the extension's tools, as the client's caller sees them; raise `ExtensionMissing`
     when it does not. One call, of the probe. Any other failure is raised as the client raised it."""
@@ -125,7 +132,9 @@ def require_extension(client) -> None:
 # The extension's tools a build calls, probed before it is planned (`require_build_tools`): its creates (probed by
 # `create_dataset`) and the plan check's `table_rules`, on either dialect; on Oracle also `tables_read`, which every
 # statement sent there is held to, `session_binding`, which every request asks first, and `catalogue_read`, which the
-# guards read the functions and virtual columns through for every statement a build decides.
+# guards read the functions and virtual columns through for every statement a build decides. Not `set_dataset_sql`
+# (extension 0.4.0), which a build onto a dashboard rewrites earlier builds' virtual datasets with where Superset offers
+# it, and leaves them as built where it does not (`builder._fence_made_datasets`).
 _BUILD_TOOLS = (_BUILD_PROBE, "table_rules")
 _ORACLE_BUILD_TOOLS = ("tables_read", "session_binding", "catalogue_read")
 
@@ -267,13 +276,16 @@ def _table_rules(client, database_id: int, schema: str, asked: list[str],
                  raise_unavailable: bool = False) -> list[bool | None]:
     """One call's answers for `asked`, in order, read as `table_rules_apply` reads them."""
     unknown: list[bool | None] = [None] * len(asked)
+    tool = TOOL_PREFIX + "table_rules"
     try:
-        answer = client.call(TOOL_PREFIX + "table_rules", {"database_id": database_id, "schema": schema,
-                                                           "tables": asked})
+        answer = client.call(tool, {"database_id": database_id, "schema": schema, "tables": asked})
     except (SupersetUnavailable, SupersetToolError) as failure:
         if raise_unavailable and isinstance(failure, SupersetUnavailable):
             raise
-        logger.warning("the extension's table_rules for %d tables failed: %s", len(asked), failure)
+        if isinstance(failure, SupersetToolError) and _is_not_offered(tool, failure):
+            _log_not_offered_once()
+        else:
+            logger.warning("the extension's table_rules for %d tables failed: %s", len(asked), failure)
         return unknown
     entries = answer.get("tables") if isinstance(answer, dict) and set(answer) == {"tables"} else None
     if not isinstance(entries, list) or len(entries) != len(asked):
@@ -283,6 +295,19 @@ def _table_rules(client, database_id: int, schema: str, asked: list[str],
                 or not isinstance(entry["applies"], bool):
             return unknown
     return [entry["applies"] for entry in entries]
+
+
+# Whether this process has logged that Superset does not offer the extension's `table_rules`: on PostgreSQL a request
+# without it is still answered, each table read fenced, so it is logged once, not for every statement.
+_NOT_OFFERED_LOGGED = threading.Event()
+
+
+def _log_not_offered_once() -> None:
+    if not _NOT_OFFERED_LOGGED.is_set():
+        _NOT_OFFERED_LOGGED.set()
+        logger.warning("Superset does not offer the mnemiq extension's table_rules (no extension, or one older than "
+                       "0.3.0): mnemiq cannot tell where a row rule applies, so it reads every table through a derived "
+                       "table; logged once for this process")
 
 
 # One table as `tables_read` answers it: its catalog and schema (each a name, or None), and its name.

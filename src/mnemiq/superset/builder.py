@@ -65,7 +65,8 @@ from mnemiq.superset.charts import (
     extension_chart_request,
 )
 from mnemiq.superset.client import SupersetToolError, SupersetUnavailable
-from mnemiq.superset.extension import call_tool, dashboard_editorship
+from mnemiq.superset.extension import call_tool, dashboard_editorship, tool_not_offered
+from mnemiq.superset.fence import made_dataset_sql
 from mnemiq.superset.layout import layout_chart_ids, layout_positions
 from mnemiq.superset.marker import format_marker
 from mnemiq.superset.measures import Measure, MeasureRefused, check_measure, sql_text_problem
@@ -336,8 +337,8 @@ class _Run:
 
     def made_virtual_sql(self) -> dict[int, str]:
         """Each virtual dataset this build made, by its id, with the SQL the plan decided for it, which its step sent to
-        `create_dataset` in Superset's spelling (`for_superset`): what the check needs to read one with mnemiq's own SQL
-        (`check_chart`'s `made`)."""
+        `create_dataset` in Superset's spelling and fenced (`fence.made_dataset_sql`): what the check needs to read one
+        with mnemiq's own SQL (`check_chart`'s `made`)."""
         sent = {planned.key: planned.sql for planned in self.plan.datasets if planned.virtual and planned.sql}
         return {step.object_id: sent[step.key] for step in self.build.steps
                 if step.kind == "dataset" and step.object_id is not None and step.key in sent}
@@ -588,7 +589,78 @@ def _existing_dashboard(run: _Run, dashboard_id: int) -> _Outcome:
     except ValueError as exc:
         raise _Stop("layout_unreadable", f"the layout of {what} is not one mnemiq can add charts to ({exc})") from None
     _held_to_the_dashboards_measures(run, run.plan.charts, stops="nothing of this build is made")
+    _fence_made_datasets(run, dashboard_id)
     return _Outcome(DONE, dashboard_id)
+
+
+def _fence_made_datasets(run: _Run, dashboard_id: int) -> None:
+    """Each virtual dataset an earlier build made for the dashboard, as the build store records it
+    (`BuildStore.made_virtual_datasets`), never told by its name, rewritten with every table read through a derived
+    table ending in OFFSET 0 (ROWNUM > 0 on Oracle), as a build makes one now (`fence.made_dataset_sql`), by the
+    extension's `set_dataset_sql` (extension 0.4.0): only the dataset carrying the marker of the step that made it, and
+    only while Superset still holds the SQL that step sent. The SQL Superset holds is read first: a dataset holding it
+    fenced already, or holding other SQL, is not asked about again. On Oracle the new SQL is then held to Superset's own
+    dry run, as at the dataset's make (`SupersetSqlAdapter.confirm_sent`).
+
+    Every dataset not rewritten is left as it is, and logged: what Superset holds stays as it was built, and the step
+    carries on. So is each one after it, once the extension says it does not offer `set_dataset_sql` (an extension
+    older than 0.4.0). A busy dataset alone leaves the step uncertain, for the next request to run again."""
+    for made in run.store.made_virtual_datasets(run.build.tenant_id, dashboard_id):
+        if made.build_id == run.build.build_id:
+            continue
+        try:
+            sent, fenced = for_superset(made.sql), made_dataset_sql(made.sql)
+        except (RefusedStatement, UnreadableStatement) as exc:
+            logger.warning("a virtual dataset an earlier build made (%s) was left as built: mnemiq could not read "
+                           "its SQL to fence it (%s)", made.dataset_id, exc)
+            continue
+        if fenced == sent:
+            continue
+        what = f"the dataset {made.dataset_id}"
+        held = _held_sql(run, made.dataset_id)
+        if held == fenced:
+            continue
+        if held is not None and held != sent:
+            logger.warning("%s, made by an earlier build, was left as built: Superset holds SQL other than the build "
+                           "sent", what)
+            continue
+        try:
+            run.adapter.confirm_sent(fenced, before_call=run.renew)
+        except RefusedStatement as exc:
+            logger.warning("%s, made by an earlier build, was left as built: %s", what, exc)
+            continue
+        except (QueryTimedOut, QueryCancelled) as exc:
+            raise SupersetUnavailable("Superset did not finish the dry run of a dataset's SQL",
+                                      detail=type(exc).__name__) from exc
+        except (SupersetAccessRefused, SupersetQueryFailed) as exc:
+            logger.warning("%s, made by an earlier build, was left as built: Superset refused the dry run of its "
+                           "fenced SQL (%s): %s", what, type(exc).__name__, exc)
+            continue
+        try:
+            answer = run.extension("set_dataset_sql", {
+                "dataset_id": made.dataset_id, "dashboard_id": dashboard_id, "expected_sql": sent, "sql": fenced,
+                "marker": format_marker(made.build_id, made.key, dashboard_id)})
+        except SupersetToolError as failure:
+            if not tool_not_offered("set_dataset_sql", failure):
+                raise
+            logger.warning("the virtual datasets earlier builds made for dashboard %s were left as built: Superset's "
+                           "mnemiq extension does not offer set_dataset_sql (extension 0.4.0)", dashboard_id)
+            return
+        if answer.get("ok") is True:
+            continue
+        if answer.get("busy"):
+            raise _Unsure("busy", f"Superset was busy with {what}; the next request carries on")
+        logger.warning("%s, made by an earlier build, was left as built (%s)", what,
+                       ", ".join(f"{key}={answer[key]}" if key == "refused" else key
+                                 for key in sorted(answer) if key != "editors"))
+
+
+def _held_sql(run: _Run, dataset_id: int) -> str | None:
+    """The SQL Superset holds for the dataset, as `get_dataset_info` answers it, or None where mnemiq could not read it
+    (then the extension's own check of the SQL expected decides)."""
+    run.renew()
+    facts = read_dataset_facts(run.client, dataset_id)
+    return facts.sql if not isinstance(facts, NotCheckable) and isinstance(facts.sql, str) else None
 
 
 def _layout_of(answer: Mapping) -> dict:
@@ -602,10 +674,11 @@ def _layout_of(answer: Mapping) -> dict:
 
 def _run_dataset(run: _Run) -> _Outcome:
     """The dataset the plan makes: over its table, or, for a virtual one, over its SQL, named for the build; its
-    editors set by the same create. The SQL is sent with each table named as Superset names it (`for_superset`), as
-    Superset applies the row rules of a virtual dataset's tables to every query of it, and on Oracle only once
-    Superset's own dry run of it says Superset would run it as mnemiq reads it (`SupersetSqlAdapter.confirm_sent`,
-    `executed`). SQL either does not send, or Superset refuses at its dry run, fails the step with mnemiq's reason
+    editors set by the same create. The SQL is sent with each table named as Superset names it, as Superset applies the
+    row rules of a virtual dataset's tables to every query of it, and every table read through a derived table ending
+    in OFFSET 0 (ROWNUM > 0 on Oracle), whoever reads it (`fence.made_dataset_sql`), and on Oracle only once Superset's
+    own dry run of it says Superset would run it as mnemiq reads it (`SupersetSqlAdapter.confirm_sent`, `executed`).
+    SQL either does not send, or Superset refuses at its dry run, fails the step with mnemiq's reason
     (`statement_refused`), before the create; a dry run Superset does not answer or finish leaves the step uncertain,
     as a create Superset does not answer does (`superset_silent`)."""
     build, planned, adapter = run.build, _planned(run.plan, run.key), run.adapter
@@ -614,7 +687,7 @@ def _run_dataset(run: _Run) -> _Outcome:
                "dashboard_id": dashboard_id, "marker": _marker(build, planned.key, dashboard_id)}
     if planned.virtual:
         try:
-            sql = for_superset(planned.sql)
+            sql = made_dataset_sql(planned.sql)
             adapter.confirm_sent(sql, before_call=run.renew)
         except RefusedStatement as exc:
             raise _Stop("statement_refused", f"the dataset {name!r} was not made: {exc}") from None

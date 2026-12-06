@@ -1,4 +1,4 @@
-"""The extension's MCP tools: registration only. What each tool does is its function in `writes` (the seven that change
+"""The extension's MCP tools: registration only. What each tool does is its function in `writes` (the eight that change
 Superset) or `reads` (the eight that only read).
 
 Superset registers each under `extensions.agenticfabriq.mnemiq.<name>` (`superset/core/mcp/core_mcp_injection.py`,
@@ -61,6 +61,13 @@ def add_saved_metric(request: dict[str, Any]) -> dict[str, Any]:
                   "request: {dataset_id, dashboard_id}.")
 def delete_dataset(request: dict[str, Any]) -> dict[str, Any]:
     return writes.delete_dataset(request)
+
+
+@tool(name="set_dataset_sql", class_permission_name="Dataset", method_permission_name="write",
+      description="Replace the SQL of a virtual dataset a build made, once its SQL is still the SQL expected. "
+                  "request: {dataset_id, dashboard_id, marker, expected_sql, sql}.")
+def set_dataset_sql(request: dict[str, Any]) -> dict[str, Any]:
+    return writes.set_dataset_sql(request)
 
 
 @tool(name="set_layout", class_permission_name="Dashboard", method_permission_name="write",

@@ -21,7 +21,7 @@ from mnemiq.superset.executed import check_executed, check_tables_read, executed
 from mnemiq.superset.extension import TOOL_PREFIX, ExtensionMissing, ExtensionOutdated
 from mnemiq.superset.names import RefusedStatement
 from mnemiq.superset.payload import SupersetAccessRefused, SupersetQueryFailed
-from tests.superset_fake import tables_read_as_mnemiq
+from tests.superset_fake import ruled_as_rc2, tables_read_as_mnemiq
 
 RC2 = json.loads((Path(__file__).parent / "fixtures" / "superset_rc2_executed.json").read_text())
 CASES = RC2["cases"]
@@ -369,6 +369,13 @@ class _Superset:
         raise AssertionError(f"unexpected call of {tool}")
 
 
+def fence(sql: str, *, dialect: str) -> str:
+    """`fence.fence`, imported when called: `sql` with every table it reads fenced."""
+    from mnemiq.superset.fence import fence as fenced
+
+    return fenced(sql, dialect=dialect)
+
+
 def _oracle(superset: _Superset, **kwargs) -> SupersetSqlAdapter:
     return SupersetSqlAdapter(superset, database_id=7, schema="shop", dialect="oracle", **kwargs)
 
@@ -377,18 +384,20 @@ def _tools(superset: _Superset) -> list[str]:
     return [tool if not request.get("dry_run") else "dry run" for tool, request in superset.calls]
 
 
-def test_on_oracle_tables_read_comes_first_then_the_dry_run_and_the_real_call_after_the_check(superset_oracle):
-    """`tables_read` of the statement sent first, its answer checked, then the dry run, then `table_rules` for the
-    tables it reads, then the real call, which carries the dry run's options but `dry_run`."""
+def test_on_oracle_table_rules_comes_first_then_tables_read_the_dry_run_and_the_real_call(superset_oracle):
+    """`table_rules` for the tables the statement reads first, which says where it is fenced (`fence`); then
+    `tables_read` of the statement as sent, its answer checked, then the dry run, held to the same `table_rules` answer,
+    then the real call, which carries the dry run's options but `dry_run`."""
     case = CASES["one table under its rule"]
-    superset = _Superset(executed=case["executed"], rules={"orders": True})
+    sent = fence(case["sent"], dialect="oracle")
+    superset = _Superset(executed=ruled_as_rc2, rules={"orders": True})
     table = _oracle(superset).execute_arrow(case["sent"])
     assert table.num_rows == 1
-    assert _tools(superset) == [TABLES_READ, "dry run", TABLE_RULES, "execute_sql"]
-    (_, read), (_, probe), (_, asked), (_, real) = superset.calls
+    assert _tools(superset) == [TABLE_RULES, TABLES_READ, "dry run", "execute_sql"]
+    (_, asked), (_, read), (_, probe), (_, real) = superset.calls
     assert probe == {**real, "dry_run": True} and "dry_run" not in real
-    assert real == {"database_id": 7, "sql": case["sent"], "schema": "shop", "timeout": 30}
-    assert read == {"database_id": 7, "schema": "shop", "sql": case["sent"]}
+    assert real == {"database_id": 7, "sql": sent, "schema": "shop", "timeout": 30}
+    assert read == {"database_id": 7, "schema": "shop", "sql": sent}
     assert asked == {"database_id": 7, "schema": "shop", "tables": ["orders"]}
 
 
@@ -396,10 +405,10 @@ def test_on_oracle_a_refused_statement_is_never_run(superset_oracle):
     """A bare occurrence of a ruled table: the check refuses it, as a statement for the model to repair, and the
     real call is never made."""
     case = CASES["one table under its rule"]
-    superset = _Superset(executed=CASES["one table with no rule"]["executed"], rules={"orders": True})
+    superset = _Superset(executed=lambda sql: sql, rules={"orders": True})
     with pytest.raises(SupersetQueryFailed, match="orders"):
         _oracle(superset).execute_arrow(case["sent"])
-    assert _tools(superset) == [TABLES_READ, "dry run", TABLE_RULES]
+    assert _tools(superset) == [TABLE_RULES, TABLES_READ, "dry run"]
 
 
 def test_on_oracle_supersets_own_refusal_of_the_dry_run_is_raised_as_from_a_run(superset_oracle):
@@ -409,7 +418,7 @@ def test_on_oracle_supersets_own_refusal_of_the_dry_run_is_raised_as_from_a_run(
     with pytest.raises(Exception) as raised:
         _oracle(superset).execute_arrow('SELECT s.id FROM secret "S"')
     assert type(raised.value) is SupersetAccessRefused, raised.value
-    assert _tools(superset) == [TABLES_READ, "dry run"]
+    assert _tools(superset) == [TABLE_RULES, TABLES_READ, "dry run"]
 
 
 def test_on_oracle_the_limit_and_refresh_the_real_call_carries_are_the_dry_runs(superset_oracle):
@@ -417,9 +426,9 @@ def test_on_oracle_the_limit_and_refresh_the_real_call_carries_are_the_dry_runs(
     limit and that refresh, so Superset transforms the statement it then runs the same way, and the check excepts
     the limit Superset puts in place."""
     case = CASES["Superset's limit"]
-    superset = _Superset(executed=case["executed"], rules={"orders": True})
+    superset = _Superset(executed=case["executed"], rules={"orders": False})
     _oracle(superset, refresh_every_statement=True)._execute_sql(case["sent"], None, row_limit=7)
-    _, (_, probe), _, (_, real) = superset.calls
+    _, _, (_, probe), (_, real) = superset.calls
     assert probe == {**real, "dry_run": True} and real["limit"] == 7 and real["force_refresh"] is True
 
 
@@ -427,18 +436,18 @@ def test_on_oracle_a_dry_run_asked_for_is_the_check_s_own(superset_oracle):
     """`dry_run` sends one dry run, checked, and no real call."""
     superset = _Superset()
     _oracle(superset).dry_run('SELECT o.id FROM orders "O"')
-    assert _tools(superset) == [TABLES_READ, "dry run", TABLE_RULES]
+    assert _tools(superset) == [TABLE_RULES, TABLES_READ, "dry run"]
 
 
 def test_on_oracle_the_proofs_probe_is_checked_too(superset_oracle):
     case = CASES["the proof's probe"]
-    superset = _Superset(executed=case["executed"], rules={"orders": True})
+    superset = _Superset(executed=ruled_as_rc2, rules={"orders": True})
     adapter = _oracle(superset)
     superset.run = {"success": True, "rows": [], "columns": [{"name": "region", "type": "object"},
                                                              {"name": "n", "type": "int64"}]}
     adapter.validate('SELECT o.region, COUNT(*) AS n FROM orders "O" GROUP BY o.region')
-    assert _tools(superset) == [TABLES_READ, "dry run", TABLE_RULES, "execute_sql"]
-    assert superset.calls[1][1]["sql"] == case["sent"]
+    assert _tools(superset) == [TABLE_RULES, TABLES_READ, "dry run", "execute_sql"]
+    assert superset.calls[2][1]["sql"] == fence(case["sent"], dialect="oracle")
 
 
 def test_on_oracle_tables_are_asked_by_the_schema_that_qualifies_them(superset_oracle):
@@ -458,7 +467,7 @@ def test_on_oracle_a_rule_superset_cannot_tell_of_is_one_the_table_must_be_wrapp
     superset = _Superset(answers={"tables": "not a list"})
     with pytest.raises(SupersetQueryFailed, match="could not tell whether one applies to orders"):
         _oracle(superset).execute_arrow('SELECT o.id FROM orders "O"')
-    assert _tools(superset) == [TABLES_READ, "dry run", TABLE_RULES, TABLE_RULES]
+    assert _tools(superset) == [TABLE_RULES, TABLE_RULES, TABLES_READ, "dry run"]
 
 
 @pytest.mark.parametrize(("missing", "raised"), [("all", ExtensionMissing), ("table_rules", ExtensionOutdated)])
@@ -505,18 +514,18 @@ def test_on_oracle_a_refusal_of_the_caller_at_table_rules_is_remembered(superset
 
 
 def test_on_oracle_a_table_superset_does_not_read_as_mnemiq_does_is_never_sent(superset_oracle):
-    """`tables_read` without a table mnemiq reads: nothing is sent, not even the dry run, the reason naming the table,
-    and `table_rules` is not asked."""
+    """`tables_read` without a table mnemiq reads: nothing is sent, not even the dry run, the reason naming the
+    table."""
     superset = _Superset(read={"tables": [{"catalog": None, "schema": "shop", "table": "orders"}],
                                "ruled": 'SELECT o.id FROM orders "O"'})
     with pytest.raises(SupersetQueryFailed, match="could not confirm for lines"):
         _oracle(superset).execute_arrow('SELECT o.id FROM orders "O" JOIN lines "L" ON l.order_id = o.id')
-    assert _tools(superset) == [TABLES_READ]
+    assert _tools(superset) == [TABLE_RULES, TABLES_READ]
 
 
 def test_on_oracle_a_place_superset_would_not_wrap_under_a_rule_on_every_table_is_never_sent(superset_oracle):
     """`tables_read`'s rendering with a rule on every table leaves one place a table is read unwrapped: nothing is
-    sent, not even the dry run, the reason naming the table, and `table_rules` is not asked."""
+    sent, not even the dry run, the reason naming the table."""
     case = CASES["a table read twice"]
     unwrapped = case["placeholder"].replace('JOIN (\n  SELECT\n    *\n  FROM orders\n  WHERE\n    1 = 1\n) "B"',
                                             'JOIN orders "B"')
@@ -527,7 +536,7 @@ def test_on_oracle_a_place_superset_would_not_wrap_under_a_rule_on_every_table_i
     superset = _Superset(executed=case["executed"], read=read)
     with pytest.raises(SupersetQueryFailed, match="could not confirm for orders"):
         _oracle(superset).execute_arrow(case["sent"])
-    assert _tools(superset) == [TABLES_READ]
+    assert _tools(superset) == [TABLE_RULES, TABLES_READ]
 
 
 @pytest.mark.parametrize("door", ["ask", "made dataset"])
@@ -548,7 +557,8 @@ def test_on_oracle_a_text_superset_would_read_as_a_template_never_reaches_execut
         else:
             _oracle(superset).confirm_sent(sent)
     assert "execute_sql" not in [tool for tool, _ in superset.calls], superset.calls
-    assert _tools(superset) == [TABLES_READ, TABLES_READ]  # the answer, and the probe telling it from an old extension
+    # The answer, and the probe telling it from an old extension; asked, a statement's `table_rules` comes first.
+    assert [tool for tool in _tools(superset) if tool != TABLE_RULES] == [TABLES_READ, TABLES_READ]
 
 
 def test_on_oracle_confirm_sent_asks_tables_read_before_its_dry_run(superset_oracle):
@@ -564,7 +574,7 @@ def test_on_oracle_tables_read_that_cannot_tell_is_a_refusal(superset_oracle):
     superset = _Superset(read={"unreadable": True})
     with pytest.raises(SupersetQueryFailed, match="could not tell which tables Superset reads"):
         _oracle(superset).execute_arrow('SELECT o.id FROM orders "O"')
-    assert _tools(superset) == [TABLES_READ, TABLES_READ]
+    assert _tools(superset) == [TABLE_RULES, TABLES_READ, TABLES_READ]
 
 
 @pytest.mark.parametrize("at", [TABLES_READ, TABLE_RULES])
@@ -586,13 +596,16 @@ def test_on_oracle_superset_not_answering_the_check_is_superset_unavailable(supe
     assert isinstance(ended.value, SourceUnavailableError), ended.value
 
 
-def test_on_postgres_one_call_and_the_request_as_before():
-    """PostgreSQL makes no dry run and no `table_rules` call, and sends what it always sent."""
+def test_on_postgres_no_dry_run_and_the_request_as_before():
+    """PostgreSQL makes no dry run of its own and sends what it always sent where no rule applies: one `table_rules`
+    call for the tables the request's statements read, then each statement."""
     superset = _Superset()
     adapter = SupersetSqlAdapter(superset, database_id=7, schema="public")
     adapter.execute_arrow("SELECT id FROM orders")
     adapter.dry_run("SELECT id FROM orders")
-    assert superset.calls == [("execute_sql", {"database_id": 7, "sql": "SELECT id FROM orders", "schema": "public",
+    asked = (TABLE_RULES, {"database_id": 7, "schema": "public", "tables": ["orders"]})
+    assert superset.calls == [asked,
+                              ("execute_sql", {"database_id": 7, "sql": "SELECT id FROM orders", "schema": "public",
                                                "timeout": 30}),
                               ("execute_sql", {"database_id": 7, "sql": "SELECT id FROM orders", "schema": "public",
                                                "timeout": 30, "dry_run": True})]

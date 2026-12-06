@@ -49,6 +49,7 @@ from mnemiq.superset.service import (
     service_credential_from_env,
 )
 from mnemiq.superset.settings import SUPERSET_SOURCE_JOB, SupersetConfigError
+from mnemiq.superset.extension import TOOL_PREFIX
 from tests.superset_fake import FakeSuperset
 from tests.sweep.stub_model import StubModel
 from tests.test_superset_runtime import PROFILES, DATABASE_ID, SCHEMA, SOURCE_ID, _answer_rows, superset_deployment
@@ -603,10 +604,10 @@ def test_the_ask_path_never_forces_a_refresh_on_a_data_statement(tmp_path):
         adapter.execute("SELECT COUNT(*) AS n FROM wide")
         adapter.validate("SELECT COUNT(*) AS n FROM wide")
         adapter.dry_run("SELECT COUNT(*) AS n FROM wide")
-        data = list(fake.calls)
+        data = [call for call in fake.calls if call.tool == "execute_sql"]
         adapter.introspect()
     assert len(data) == 4 and [call.request for call in data if "force_refresh" in call.request] == []
-    assert [call.request.get("force_refresh") for call in fake.calls[len(data):]] == [True]
+    assert [call.request.get("force_refresh") for call in fake.calls if call.tool == "execute_sql"][4:] == [True]
 
 
 def test_the_enrichment_deadlines(tmp_path, model, fake, key_file, monkeypatch):
@@ -625,7 +626,8 @@ def test_the_enrichment_deadlines(tmp_path, model, fake, key_file, monkeypatch):
     assert deadlines == [("get_database_info", DEFAULT_TIMEOUT_S)] and DEFAULT_TIMEOUT_S == 45
     assert adapter.client._timeout_s >= 300 + TRANSPORT_MARGIN_S
     assert adapter.execute('SELECT count(*) FROM "claim"') == [(6,)]
-    assert deadlines[1:] == [("execute_sql", 300 + TRANSPORT_MARGIN_S)]
+    # The `table_rules` a statement asks first waits the client's own deadline, as any extension call does.
+    assert deadlines[1:] == [(TOOL_PREFIX + "table_rules", None), ("execute_sql", 300 + TRANSPORT_MARGIN_S)]
     assert _statements(fake)[-1]["timeout"] == 300
 
 

@@ -537,9 +537,9 @@ def test_missing_extension_is_named(served, fake, world, store):
     assert store._builds == {} and _writes(fake) == []
     assert runtime.profiles[runtime.default_profile].planner.goals == []
     # Settled by the build's probe and then the extension's own, which tells no extension from an older one, each
-    # asked once.
+    # asked once, after the `table_rules` the grants' dry run asks first, as every statement does.
     assert [call.tool for call in fake.calls if call.tool.startswith("extensions.")] == [
-        TOOL_PREFIX + "create_dataset", TOOL_PREFIX + "dataset_metrics"]
+        TOOL_PREFIX + "table_rules", TOOL_PREFIX + "create_dataset", TOOL_PREFIX + "dataset_metrics"]
 
 
 def test_an_extension_without_table_rules_is_refused_before_a_join_is_planned(served, fake, world, store):
@@ -555,7 +555,8 @@ def test_an_extension_without_table_rules_is_refused_before_a_join_is_planned(se
     assert r.json()["detail"] == EXTENSION_OUTDATED
     assert store._builds == {} and _writes(fake) == [] and planner.goals == []
     assert [call.tool for call in fake.calls if call.tool.startswith("extensions.")] == [
-        TOOL_PREFIX + "create_dataset", TOOL_PREFIX + "table_rules", TOOL_PREFIX + "dataset_metrics"]
+        TOOL_PREFIX + "table_rules", TOOL_PREFIX + "create_dataset", TOOL_PREFIX + "table_rules",
+        TOOL_PREFIX + "dataset_metrics"]
 
 
 def test_an_outdated_extension_is_refused_before_planning(served, fake, world, store):
@@ -572,7 +573,7 @@ def test_an_outdated_extension_is_refused_before_planning(served, fake, world, s
     assert store._builds == {} and _writes(fake) == []
     assert runtime.profiles[runtime.default_profile].planner.goals == []
     assert [call.tool for call in fake.calls if call.tool.startswith("extensions.")] == [
-        TOOL_PREFIX + "create_dataset", TOOL_PREFIX + "dataset_metrics"]
+        TOOL_PREFIX + "table_rules", TOOL_PREFIX + "create_dataset", TOOL_PREFIX + "dataset_metrics"]
     assert [call.request for call in fake.calls if call.tool == TOOL_PREFIX + "create_dataset"] == [{}]
 
 
@@ -707,14 +708,16 @@ PLANNING = {"list_datasets", "list_metrics", "list_dashboards"}
 
 
 def _asked_only_who_may_build_and_whether_they_edit(fake, dashboard_id: int) -> None:
-    """What Superset was asked, in order, and nothing else: the grants' dry run (whether the builder may build), the
-    build's probes of the extension (`create_dataset` and `table_rules`, each with an empty request, which it
-    refuses), and its read of whether the builder edits the dashboard. No planning call and no create."""
-    assert [call.tool for call in fake.calls] == ["execute_sql", TOOL_PREFIX + "create_dataset",
-                                                  TOOL_PREFIX + "table_rules", TOOL_PREFIX + "editors_of"], \
-        [call.tool for call in fake.calls]
-    grants, probe, rules, editors = fake.calls
+    """What Superset was asked, in order, and nothing else: the grants' dry run (whether the builder may build), with
+    the `table_rules` every statement asks first, the build's probes of the extension (`create_dataset` and
+    `table_rules`, each with an empty request, which it refuses), and its read of whether the builder edits the
+    dashboard. No planning call and no create."""
+    assert [call.tool for call in fake.calls] == [TOOL_PREFIX + "table_rules", "execute_sql",
+                                                  TOOL_PREFIX + "create_dataset", TOOL_PREFIX + "table_rules",
+                                                  TOOL_PREFIX + "editors_of"], [call.tool for call in fake.calls]
+    asked, grants, probe, rules, editors = fake.calls
     assert grants.request.get("dry_run") is True and probe.request == rules.request == {}
+    assert asked.request["tables"]
     assert editors.request == {"dashboard_ids": [dashboard_id]}
     assert not {call.tool for call in fake.calls} & PLANNING and _writes(fake) == []
 
