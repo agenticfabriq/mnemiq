@@ -29,6 +29,7 @@ Two placements are load-bearing and both were learned the hard way:
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import time
 import logging
@@ -39,6 +40,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from mnemiq import verity_http
+from mnemiq.config import shown_url_setting
 from mnemiq.enrichment.verity_auth import access_token
 
 logger = logging.getLogger(__name__)
@@ -359,7 +361,7 @@ class VerityTraceSink(TraceSink):
         return record
 
     # -- transport -------------------------------------------------------------------------------
-    def _drop(self, cause: str, exc: BaseException) -> None:
+    def _drop(self, cause: str, said: str) -> None:
         """Count a drop against its cause AND the total, and name the cause in the log.
 
         One place, because the two increments must never disagree about what happened -- the
@@ -369,7 +371,7 @@ class VerityTraceSink(TraceSink):
         self.dropped += 1
         setattr(self, f"dropped_{cause}", getattr(self, f"dropped_{cause}") + 1)
         logger.warning("verity trace dropped (%s; %d total); answer unaffected: %s",
-                       cause, self.dropped, exc)
+                       cause, self.dropped, said)
 
     def _read_within_deadline(self, response: Any, declared: int) -> bytes | None:
         """Read `declared` bytes, or give up at the deadline. `None` means abandoned.
@@ -489,18 +491,21 @@ class VerityTraceSink(TraceSink):
         try:
             body = json.dumps({"traces": [self._build_trace(event)]}).encode()
         except Exception as exc:  # a payload we cannot build is a drop, not a raised answer
-            self._drop("unbuildable", exc)
+            self._drop("unbuildable", str(exc))   # the payload's own error: no URL is in it
             return
         token = access_token(self._settings)
         headers = {"content-type": "application/json"}
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        request = urllib.request.Request(url, data=body, headers=headers, method="POST")
         try:
+            # Built inside the handler: a URL urllib cannot call as written is refused (`verity_http.UrlRefused`),
+            # never quoted by urllib.
+            request = verity_http.build_request(url, data=body, headers=headers, method="POST")
             with verity_http.urlopen(request, timeout=10) as response:
                 self._note_voided_claims(response)
                 return
-        except (urllib.error.URLError, OSError, ValueError) as exc:
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
+            # http.client's own errors (an `InvalidURL` among them) are neither URLError nor OSError, and held too.
             # Never raises into Runtime.ask: a Verity outage cannot stop mnemiq answering. But M18
             # is the cautionary tale -- a fail-soft that silently produced nothing looked exactly
             # like "no certified records", so the drop is counted and named.
@@ -513,7 +518,9 @@ class VerityTraceSink(TraceSink):
             # until someone fixes it, so a rejection too.
             code = getattr(exc, "code", None)
             cause = "rejected" if isinstance(code, int) and 300 <= code < 500 else "unavailable"
-            self._drop(cause, exc)
+            # Its kind and status (`verity_http.failure`) and the endpoint as a message may show it, never the
+            # exception's text, which urllib writes with the URL in it.
+            self._drop(cause, f"{verity_http.failure(exc)} at {shown_url_setting(url)}")
 
 
 # mnemiq's `Stage` and Verity's `TraceEventKindV1` are two vocabularies for the same idea, and they

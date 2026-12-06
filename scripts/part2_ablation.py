@@ -23,7 +23,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from mnemiq.config import Settings
+from mnemiq.config import Settings, shown_url_setting
 from mnemiq.eval.ablation import AblationReport, load_golden, run_ablation
 
 
@@ -68,8 +68,8 @@ def main() -> int:
     base = Settings.from_env()
     print(f"cases:    {len(meaning)} meaning + {len(control)} control", flush=True)
     print(f"source:   {base.source_id}", flush=True)
-    print(f"records:  {args.records_url}", flush=True)
-    print(f"traces:   {args.traces_url or 'not emitted'}", flush=True)
+    print(f"records:  {shown_url_setting(args.records_url)}", flush=True)
+    print(f"traces:   {shown_url_setting(args.traces_url) if args.traces_url else 'not emitted'}", flush=True)
     print(flush=True)
 
     report = run_ablation(

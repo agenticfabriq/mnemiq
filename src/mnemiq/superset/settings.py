@@ -20,7 +20,7 @@ import re
 from typing import TYPE_CHECKING, NamedTuple
 from urllib.parse import urlsplit
 
-from mnemiq.config import without_credentials
+from mnemiq.config import shown_url_setting
 
 if TYPE_CHECKING:
     from mnemiq.auth.config import AuthConfig
@@ -333,5 +333,5 @@ def _scheme_and_host(url: str) -> tuple[str, str]:
         problem = "it has a query or a fragment"
     if problem:
         raise SupersetConfigError(f"MNEMIQ_SUPERSET_MCP_URL must be the http or https URL of Superset's MCP service: "
-                                  f"{problem} (got {without_credentials(url)!r})")
+                                  f"{problem} (got {shown_url_setting(url)!r})")
     return parts.scheme, parts.hostname

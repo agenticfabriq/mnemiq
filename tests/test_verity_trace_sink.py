@@ -792,3 +792,39 @@ def test_a_failed_sentence_reaches_the_audit_trace_without_the_providers_words(m
     body = _sent(monkeypatch, _Settings(), _event(answer=answer))
     assert body["resolved_intent"]["prose_failed"] is True and body["resolved_intent"]["failed"] is False
     assert "host-x" not in json.dumps(body)
+
+
+@pytest.mark.parametrize("url", [
+    "http://vt:pw-noport@localhost/api/traces/batch",   # urllib's own error would quote the password
+    "http://127.0.0.1:notaport/api/traces/batch",       # http.client raises InvalidURL, no URLError or OSError
+    "verity.example/api/traces/batch?token=pw-noport",  # no scheme: urllib's own error would quote the token
+])
+def test_a_traces_url_urllib_cannot_call_is_a_drop_never_a_raise_and_never_quoted(url, caplog):
+    # Through the real seam: what urllib and http.client raise for these is held like any other failure to send.
+    sink = VerityTraceSink(_Settings(verity_traces_url=url))
+    with caplog.at_level(logging.WARNING):
+        sink.record_answer(_event())
+    assert sink.dropped == 1 and "verity trace dropped" in caplog.text and "pw-noport" not in caplog.text
+
+
+@pytest.mark.parametrize("kind", ["url", "http.client", "http"])
+def test_a_dropped_trace_logs_its_kind_and_endpoint_never_the_token(kind, monkeypatch, caplog):
+    import http.client
+    import io
+    import urllib.error
+
+    url = "https://verity.example/api/traces/batch?token=tok-transport"
+
+    def urlopen(request, timeout=0):
+        if kind == "url":
+            raise urllib.error.URLError(f"cannot reach {url}")
+        if kind == "http.client":
+            raise http.client.InvalidURL(f"URL can't contain control characters. {url!r}")
+        raise urllib.error.HTTPError(url, 400, f"Bad Request for {url}", {}, io.BytesIO(b""))
+
+    monkeypatch.setattr(verity_http, "urlopen", urlopen)
+    sink = VerityTraceSink(_Settings(verity_traces_url=url))
+    with caplog.at_level(logging.WARNING):
+        sink.record_answer(_event())
+    assert sink.dropped == 1 and "answer unaffected: " in caplog.text and " at https://verity.example/api/traces/batch\n" in caplog.text
+    assert "tok-transport" not in caplog.text

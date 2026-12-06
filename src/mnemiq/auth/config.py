@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import ipaddress
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from urllib.parse import parse_qs, urlsplit
+
+from mnemiq.config import names_a_credential, shown_url
 
 OPENWEBUI_ISSUER = "open-webui"  # the fixed `iss` Open WebUI puts on its signed user header
 MIN_SECRET_BYTES = 32  # an HS256 token can be attacked offline, so a short secret can be guessed and any user minted
@@ -25,7 +27,7 @@ class OidcSettings:
     issuer: str
     audience: str  # /v1 and MCP
     openwebui_audience: str | None  # /openai/v1, for option A
-    jwks_url: str | None
+    jwks_url: str | None = field(repr=False)  # MNEMIQ_OIDC_JWKS_URL, which can carry a credential
     jwks_file: str | None
     tenant_claim: str
     roles_claim: str
@@ -35,7 +37,7 @@ class OidcSettings:
 
 @dataclass(frozen=True)
 class OpenWebUISettings:
-    secret: bytes
+    secret: bytes = field(repr=False)
     header: str  # lowercase
     max_lifetime_s: int
     leeway_s: float
@@ -46,14 +48,16 @@ class AuthConfig:
     tenant: str  # "*" accepts any tenant
     oidc: OidcSettings | None
     openwebui: OpenWebUISettings | None
-    binding: tuple[str, bytes] | None  # the connection key's header (lowercase) and value
+    binding: tuple[str, bytes] | None = field(repr=False)  # the connection key's header (lowercase) and value
     user_headers: tuple[str, ...]  # Open WebUI's unsigned user headers (lowercase), refused on every door
     map_path: str | None
     mcp_http: bool
     # The signed header's name (lowercase), known even with that verifier off, so /v1 can refuse it by name.
     jwt_header: str = "x-openwebui-user-jwt"
     task_header: str = "x-mnemiq-task"  # marks an Open WebUI background task on /openai/v1 (lowercase)
-    end_session_url: str | None = None  # where the workbench's Sign out ends, at the identity provider
+    # Where the workbench's Sign out ends, at the identity provider: sent to the browser as it is, and left out of the
+    # repr, as MNEMIQ_OIDC_END_SESSION_URL is.
+    end_session_url: str | None = field(default=None, repr=False)
 
     @property
     def issuers(self) -> set[str]:
@@ -135,14 +139,20 @@ def check_end_session_url(url: str) -> None:
         problem = "it has a fragment"
     elif "post_logout_redirect_uri" in parse_qs(parts.query, keep_blank_values=True):
         problem = "it carries post_logout_redirect_uri, which the workbench adds"
+    elif named := sorted({name for name in parse_qs(parts.query, keep_blank_values=True) if names_a_credential(name)}):
+        # The browser is given this URL whole (`/v1/whoami`, and the answer to a refused request), so a credential in
+        # it would reach every one. A public parameter, such as `client_id`, stays.
+        problem = (f"it carries a query parameter named like a credential ({', '.join(named)}), which every browser "
+                   "would be sent")
     elif parts.scheme == "http" and not (host in _LOOPBACK_LITERALS or host == "localhost"
                                          or host.endswith(".localhost")):
         problem = "http is allowed only for 127.0.0.1, [::1], localhost or a name under .localhost"
     else:
         problem = _end_session_authority_problem(parts.netloc, parts.scheme)
     if problem:
+        # Quoted as a message may show it: one refused for its user name holds a password too.
         raise AuthConfigError(f"MNEMIQ_OIDC_END_SESSION_URL must be the identity provider's end-session URL, "
-                              f"absolute and https: {problem} (got {url!r})")
+                              f"absolute and https: {problem} (got {shown_url(url)!r})")
 
 
 # A hostname label as a browser keeps it unchanged: lowercase letters, digits, `_`, and `-` inside.

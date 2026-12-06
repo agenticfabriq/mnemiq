@@ -22,7 +22,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from mnemiq.config import Settings
+from mnemiq.config import Settings, shown_url_setting
 from mnemiq.contract import EvaluationCase
 from mnemiq.eval.measurement import run_measurement
 
@@ -52,8 +52,8 @@ def main() -> int:
     cases = load_cases(args.questions)
     base = Settings.from_env()
     print(f"questions: {len(cases)} from {args.questions}", flush=True)
-    print(f"without:   {args.without_url}", flush=True)
-    print(f"with:      {args.with_url}", flush=True)
+    print(f"without:   {shown_url_setting(args.without_url)}", flush=True)
+    print(f"with:      {shown_url_setting(args.with_url)}", flush=True)
     print(f"repeats:   {args.repeats}", flush=True)
     run = run_measurement(
         base, cases, store_dir=args.store_dir, without_url=args.without_url, with_url=args.with_url,

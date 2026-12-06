@@ -10,6 +10,7 @@ from contextvars import ContextVar
 import httpx
 from openai import APIConnectionError, APIError, APIStatusError, OpenAI
 
+from mnemiq import http_logs
 from mnemiq.config import Settings
 
 _GPT5 = re.compile(r"(^|\.)gpt-5")
@@ -219,6 +220,8 @@ class LLMClient:
         self._client = OpenAI(
             base_url=settings.llm_base_url, api_key=settings.llm_api_key, http_client=http_client
         )
+        # httpx and openai log each request's URL, a password or key in it included: shown as `shown_url` shows it.
+        http_logs.install()
         # A change that buys 1% accuracy for 3x the tokens is a trade to make on purpose.
         self.calls = 0
         self.prompt_tokens = 0

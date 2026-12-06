@@ -68,7 +68,8 @@ export MNEMIQ_LLM_BASE_URL="$_base"
 export MNEMIQ_LLM_MODEL="$_model"
 export MNEMIQ_LLM_API_KEY="${MNEMIQ_LOCAL_API_KEY:-local}"   # vLLM ignores it; Settings requires one
 
-echo "generation -> $MNEMIQ_LLM_MODEL @ $MNEMIQ_LLM_BASE_URL"
+# The URL is not echoed: it can carry a user and password or a key, and this line lands in terminals and job logs.
+echo "generation -> $MNEMIQ_LLM_MODEL @ the base URL given (not shown)"
 echo "embeddings -> hosted (unchanged)"
 echo "enrichment -> hosted (unchanged)"
 echo "verifier   -> hosted (unchanged)"

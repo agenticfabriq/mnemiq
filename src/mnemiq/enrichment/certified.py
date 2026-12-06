@@ -1,15 +1,17 @@
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import os
+import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
 
-from mnemiq.config import CERTIFIED_RECORDS_PATH
+from mnemiq.config import CERTIFIED_RECORDS_PATH, shown_url_setting, verity_url_problem
 from mnemiq.contract import PII_LEVELS, CertifiedRecord, CodedValue, Job, Snapshot
 from mnemiq.contract.semantic import CertifiedRef, Relationship
 from mnemiq import verity_http
@@ -52,10 +54,8 @@ _STANDALONE = {
 # with no name is worse than a name, and better than the silence this replaced.
 _UNIDENTIFIED = "<unidentified record>"
 
-# How much of a refusal body to read at all, and how much of it to log. The first bound is
-# the one that matters: the second only shortens a string already in memory.
+# How much of a refusal body to read at all, for its refusal code (`_refusal_detail`).
 _REFUSAL_BODY_BYTES = 4096
-_REFUSAL_LOG_CHARS = 500
 
 _MAX_PAGES = 10000  # a guard against a misbehaving server; real corpora are far smaller
 _CACHE_VERSION = 1
@@ -120,9 +120,9 @@ def require_certified(certified, settings) -> None:
     if getattr(settings, "verity_records_url", None) and not certified.available:
         raise RuntimeError(
             "certified records were configured but could not be read, so this run would be "
-            "grounded on nothing while looking healthy. The per-event log above carries the cause "
-            "verbatim (a 401 and an outage are different problems). Set no verity_records_url to "
-            "run local-only on purpose."
+            "grounded on nothing while looking healthy. The per-event log above names the cause by "
+            "its kind and status (a 401 and an outage are different problems). Set no "
+            "verity_records_url to run local-only on purpose."
         )
 
 
@@ -144,11 +144,19 @@ def fetch_certified_records(settings) -> CertifiedSet:
       forever would ground on meaning Verity has withdrawn. Verity's own comment
       (`routes.rs:6452`) calls the periodic full pull the safety net; this is mnemiq performing it.
     """
-    url = getattr(settings, "verity_records_url", None)
-    if not url:
+    written = getattr(settings, "verity_records_url", None)
+    if not written:
         # Unconfigured is a supported deployment, not an outage: a local run grounds on whatever
         # the local digest produced and never asked Verity for anything.
         return CertifiedSet([], available=True)
+    # Asked for, and named, as urllib reads it: whitespace at the ends stripped, so a page's parameters follow the URL
+    # itself. The sidecar keeps the setting as written, as it always has.
+    url = written.strip()
+    if problem := verity_url_problem(url):
+        # Refused at startup (`Settings.assert_verity_urls`) and by every Verity call (`verity_http`); refused here too,
+        # before the sidecar is read or written, for a caller that skipped the startup check.
+        logger.warning("verity_records_url %r %s; enriching local-only", shown_url_setting(url), problem)
+        return CertifiedSet([], available=False)
 
     complaint = _url_complaint(url)
     if complaint:
@@ -160,10 +168,15 @@ def fetch_certified_records(settings) -> CertifiedSet:
         # not entitled to overrule the operator. No such legitimacy exists for the `#` cause --
         # urllib cuts the URL client-side before anything is sent, so no deployment makes that
         # shape work -- and this comment must not be read as covering it.
-        logger.warning("verity_records_url %r %s", url, complaint)
+        logger.warning("verity_records_url %r %s", shown_url_setting(url), complaint)
 
     cache_path = _watermark_path(settings)
-    cached, watermark, synced_at = _read_cache(cache_path, url)
+    # Whatever an earlier engine wrote under a URL holding a credential goes from the sidecar first, whatever this URL is
+    # and whatever the pull then meets: a clean feed that fails and serves its cached records leaves none behind.
+    _forget_credentials(cache_path)
+    if not _cacheable(written):
+        cache_path = None   # pulled whole every run, nothing read or written for it
+    cached, watermark, synced_at = _read_cache(cache_path, written)
 
     full = _needs_full_sync(cached, watermark, synced_at, settings)
     since = None if full else watermark
@@ -193,7 +206,7 @@ def fetch_certified_records(settings) -> CertifiedSet:
                 "so the cursor is not advancing -- either verity repeated one, or a `#` in "
                 "verity_records_url is dropping the one we send. Stopping here rather than "
                 "asking up to %d more times",
-                sent, _MAX_PAGES - len(asked),
+                shown_url_setting(sent), _MAX_PAGES - len(asked),
             )
             break
         asked.add(sent)
@@ -222,7 +235,7 @@ def fetch_certified_records(settings) -> CertifiedSet:
     records = pulled if full else _merge(cached, pulled)
     if cache_path:
         _write_cache(
-            cache_path, url, records,
+            cache_path, written, records,
             watermark=latest_watermark or watermark,
             # Only a FULL pull renews the window. If a delta renewed it the window would never
             # expire, the full re-sync would never run, and the withdrawal gap would be permanent
@@ -393,6 +406,41 @@ def _watermark_path(settings) -> str | None:
     return None
 
 
+def _cacheable(url: str) -> bool:
+    """Whether the sidecar keeps `url`'s records: only when the URL carries no credential (`shown_url_setting`, which
+    reads it as the URL setting it is, leaves it as it is), keyed by the URL as written, as every sidecar before this
+    one was, so such a deployment reads its sidecar as it did and pulls a delta. A URL with a credential in it is
+    pulled whole every run, and nothing is read or written
+    for it. No credential-free form of it would do as its key: `names_a_credential` reads a query parameter by its name
+    alone, so two feeds differing only in a parameter merely named like one (`design`, `scope_key`), or in tokens that
+    scope what each returns, would share an entry, the second asking for a delta since the first's watermark."""
+    return shown_url_setting(url) == url
+
+
+def _store(path: str, data: dict) -> None:
+    tmp = f"{path}.tmp"
+    with open(tmp, "w") as handle:
+        json.dump(data, handle)
+    os.replace(tmp, path)      # atomic: a crash mid-write must not leave a half-set
+
+
+def _forget_credentials(path: str | None) -> None:
+    """Drop from the sidecar each source an earlier engine keyed by a URL holding a credential (`_cacheable`), so the
+    file holds none; nothing else in it changes."""
+    if not path or not os.path.exists(path):
+        return
+    try:
+        with open(path) as handle:
+            data = json.load(handle)
+        sources = data.get("sources") if isinstance(data.get("sources"), dict) else data   # or a legacy sidecar
+        if all(_cacheable(key) for key in sources):
+            return
+        kept = {key: value for key, value in sources.items() if _cacheable(key)}
+        _store(path, {**data, "sources": kept} if sources is not data else kept)
+    except Exception as exc:  # never fatal: the pull goes on whole
+        logger.warning("verity record cache could not be cleared of a credential: %s", exc)
+
+
 def _read_cache(path: str | None, url: str) -> tuple[list[dict], str | None, str | None]:
     """The cached records, watermark and last-full-sync time for this URL.
 
@@ -438,15 +486,14 @@ def _write_cache(path: str, url: str, records: list[dict], *,
         if not isinstance(data.get("sources"), dict):
             data = {"version": _CACHE_VERSION, "sources": {}}
         data["version"] = _CACHE_VERSION
+        # Only a URL with no credential in it is written here (`_cacheable`), and the file was cleared of any other
+        # when it was opened (`_forget_credentials`).
         data["sources"][url] = {
             "watermark": watermark,
             "synced_at": synced_at or _now_iso(),
             "records": records,
         }
-        tmp = f"{path}.tmp"
-        with open(tmp, "w") as handle:
-            json.dump(data, handle)
-        os.replace(tmp, path)      # atomic: a crash mid-write must not leave a half-set
+        _store(path, data)
     except Exception as exc:  # unwritable -> next sync is a full pull, never fatal
         logger.warning("verity record cache unwritable; next sync is a full pull: %s", exc)
 
@@ -476,55 +523,54 @@ def _get_records(settings, url: str) -> dict | None:
     for force_refresh in (False, True):
         token = access_token(settings, force_refresh=force_refresh)
         headers = {"Authorization": f"Bearer {token}"} if token else {}
-        request = urllib.request.Request(url, headers=headers)
         try:
+            # Built inside the handler: a URL urllib cannot call as written is refused (`verity_http.UrlRefused`),
+            # never quoted by urllib.
+            request = verity_http.build_request(url, headers=headers)
             with verity_http.urlopen(request, timeout=30) as response:
                 return json.loads(response.read())
         except urllib.error.HTTPError as exc:
             if exc.code == 401 and token is not None and not force_refresh:
                 logger.info("verity rejected the token (401); refreshing once")
                 continue
-            # The BODY, not just the status. `require_certified` tells the operator the log
-            # "carries the cause verbatim", and for a 400 it did not: `HTTPError.__str__` is
-            # "HTTP Error 400: Bad Request" while the sentence naming the bad parameter -- which
-            # is how a deployment learns its `verity_records_url` points at the endpoint that
-            # takes no `since` (M82) -- sits in a body nothing read.
-            logger.warning("verity records unreachable; enriching local-only: %s%s",
-                           exc, _refusal_detail(exc))
+            # Named by its status, the endpoint as a message may show it and Verity's refusal code where the body
+            # carries one (`_refusal_detail`): never by the exception's text, nor by the body's.
+            logger.warning("verity records unreachable at %s (%s); enriching local-only%s",
+                           shown_url_setting(url), verity_http.failure(exc), _refusal_detail(exc))
             return None
-        except (urllib.error.URLError, OSError, ValueError) as exc:
-            logger.warning("verity records unreachable; enriching local-only: %s", exc)
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
+            logger.warning("verity records unreachable at %s (%s); enriching local-only",
+                           shown_url_setting(url), verity_http.failure(exc))
             return None
     return None
 
 
-def _refusal_detail(exc: "urllib.error.HTTPError") -> str:
-    """Verity's own words for the refusal, or nothing at all.
+# The refusal code Verity puts in its refusal envelope (`{"status": "refused", "code": ..., "message": ...}`), from a
+# vocabulary of snake_case words (`unauthorized`, `invalid_page_limit`). Only such a code from a refusal's body reaches
+# the log: never the body's text, which a server writes as it likes and which can echo the request's bearer token, a
+# short token from its query, or a signed URL of the server's own, none of which a rule about the request URL could
+# take out.
+_REFUSAL_CODE = re.compile(r"[a-z]+(?:_[a-z]+)*")
+_REFUSAL_CODE_CHARS = 64
 
-    Read defensively and BOUNDED: this is a remote server's response reaching a log line, the body
-    may already have been consumed, and an HTML error page from a proxy in front of Verity is not
-    a diagnosis worth pasting whole.
+
+def _refusal_detail(exc: "urllib.error.HTTPError") -> str:
+    """The refusal code in Verity's refusal body (its `code`, in the form Verity writes one), or nothing at all; never
+    the body's text.
+
+    Read defensively and BOUNDED: this is a remote server's response, the body may already have been consumed, and
+    an HTML error page from a proxy in front of Verity is no diagnosis.
     """
     try:
-        # Bounded at the READ, not only at the log line: a proxy answering a large error
-        # page to the records URL would otherwise be pulled into memory in full and then
-        # thrown away, under a docstring promising it was not.
-        body = exc.read(_REFUSAL_BODY_BYTES).decode("utf-8", "replace").strip()
+        # Bounded at the READ: a proxy answering a large error page to the records URL would otherwise be pulled into
+        # memory in full and then thrown away.
+        parsed = json.loads(exc.read(_REFUSAL_BODY_BYTES).decode("utf-8", "replace"))
     except Exception:
         return ""
-    if not body:
-        return ""
-    try:
-        parsed = json.loads(body)
-        if isinstance(parsed, dict):
-            for key in ("detail", "message", "error"):
-                value = parsed.get(key)
-                if isinstance(value, str) and value:
-                    body = value
-                    break
-    except ValueError:
-        pass
-    return f" -- verity said: {body[:_REFUSAL_LOG_CHARS]}"
+    code = parsed.get("code") if isinstance(parsed, dict) else None
+    if isinstance(code, str) and len(code) <= _REFUSAL_CODE_CHARS and _REFUSAL_CODE.fullmatch(code):
+        return f" -- verity's refusal code: {code}"
+    return ""
 
 
 def certified_concept_schemes(records: list[CertifiedRecord]) -> list[ConceptScheme]:

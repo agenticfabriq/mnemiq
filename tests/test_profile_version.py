@@ -166,7 +166,7 @@ def test_a_setting_with_no_credential_is_logged_as_it_is(monkeypatch, url):
     settings = _settings(llm_base_url=url, llm_model="vendor-model@2024-06-20",
                          verify_base_url="https://Judge.Example.net:8443/v1")
     view, version = resolved_view(settings, "duckdb"), profile_version(settings, "duckdb")
-    monkeypatch.setattr("mnemiq.profiles._no_credentials", lambda value: value)
+    monkeypatch.setattr("mnemiq.profiles._no_credentials", lambda name, value: value)
     assert view == resolved_view(settings, "duckdb") and version == profile_version(settings, "duckdb")
 
 

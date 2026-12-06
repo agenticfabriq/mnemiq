@@ -50,6 +50,7 @@ from dataclasses import dataclass, replace
 
 import httpx
 
+from mnemiq import http_logs
 from mnemiq.authz.grants import GrantSet, classified_levels
 from mnemiq.generate.generator import GENERATOR_MAX_TOKENS
 from mnemiq.generate.prompts import system_prompt, user_prompt, writer_style
@@ -326,6 +327,7 @@ def count_on_server(base_url: str, model: str, system: str, user: str,
     root = root[:-3] if root.endswith("/v1") else root
     messages = [{"role": "system", "content": system}, {"role": "user", "content": user}]
     client = http or httpx.Client(follow_redirects=False, timeout=_PHASE_TIMEOUT_S)
+    http_logs.install()   # httpx logs each request's URL, a password or key in it included: shown as `shown_url` shows it
     started = time.monotonic()
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
 
