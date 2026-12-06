@@ -29,7 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from mnemiq.config import Settings
+from mnemiq.config import Settings, shown_url_setting
 from mnemiq.contract import EvaluationCase, IdentityContext
 from mnemiq.contract.semantic import Snapshot
 from mnemiq.enrichment.certified import CertifiedSet, apply_certified_set, fetch_certified_records
@@ -221,7 +221,7 @@ def run_measurement(base: Settings, cases: Sequence[EvaluationCase], *, store_di
         if not certified.available:
             # A feed that fails soft reads as empty: measured, the other arm's whole corpus would
             # count as the difference.
-            raise MeasurementRefused(f"{name}: its records feed could not be read ({url})")
+            raise MeasurementRefused(f"{name}: its records feed could not be read ({shown_url_setting(url)})")
         snapshot, _protected = apply_certified_set(plain.model_copy(deep=True), certified)
         snapshot.version = content_version(snapshot)
         con = init_store(settings.store_path, local_only=settings.local_only)
@@ -239,7 +239,7 @@ def run_measurement(base: Settings, cases: Sequence[EvaluationCase], *, store_di
     answered = answer_in_turns(runtimes, cases, repeats, identity=identity, run_case=run_case)
     results = {
         name: {
-            "records_url": settings.verity_records_url,
+            "records_url": shown_url_setting(settings.verity_records_url),  # a record: no user, password or key in it
             "certified_refs": sorted([list(ref) for ref in _refs(snapshot)]),
             "cases": answered[name],
         }

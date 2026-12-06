@@ -52,7 +52,9 @@ from openai import APIError
 
 from mnemiq.agent.loop import AgentAnswer
 from mnemiq import redact
-from mnemiq.config import _KEYWORD_PASSWORD, Settings, _split_userinfo, names_a_credential, without_credentials
+from mnemiq.config import (
+    _KEYWORD_PASSWORD, Settings, _split_userinfo, names_a_credential, shown_url, shown_url_setting,
+)
 from mnemiq.contract import DeferralReason, EvaluationCase, IdentityContext
 from mnemiq.eval.ablation import names_table
 from mnemiq.eval.harness import CaseResult, Outcome, run_case
@@ -754,8 +756,8 @@ def room(cfg: SweepConfig, model: str, mode: str) -> int:
 
 
 def _endpoints(cfg: SweepConfig, model: str) -> str:
-    """Where the arms of `model` call a model, each URL without its credentials: its writer, its judge when the config
-    names one, and each deployment's embedder."""
+    """Where the arms of `model` call a model, each URL as a message may show it (`shown_url_setting`): its writer, its
+    judge when the config names one, and each deployment's embedder."""
     entry = cfg.models[model]
     judge = cfg.judge if cfg.judge is not None else entry
     called = [("the writer", entry.llm_base_url), ("the judge", judge.verify_base_url)]
@@ -763,7 +765,7 @@ def _endpoints(cfg: SweepConfig, model: str) -> str:
     by_url: dict[str, list[str]] = {}
     for role, url in called:
         if url:
-            roles = by_url.setdefault(without_credentials(url), [])
+            roles = by_url.setdefault(shown_url_setting(url), [])
             if role not in roles:
                 roles.append(role)
     return "; ".join(f"{' and '.join(roles)} at {url}" for url, roles in by_url.items())
@@ -777,8 +779,8 @@ _WEB = ("http", "https")
 
 def _credentials_in(locator: str) -> list[str]:
     """The secret parts of a DSN or URL, read as `without_credentials` reads them: the password before its host's `@`
-    (the user too, for a web URL, whose user is part of its credential), each query value named like a credential, and
-    a keyword DSN's password. Each as written and decoded."""
+    (the user too, for a web URL, whose user is part of its credential), each query or fragment value named like a
+    credential, and a keyword DSN's password. Each as written and decoded."""
     found: list[str] = []
     prefix, userinfo, rest = _split_userinfo(locator)
     if userinfo:
@@ -788,9 +790,10 @@ def _credentials_in(locator: str) -> list[str]:
         found += [password, unquote(password)]
         if prefix[:-3].lower() in _WEB:
             found += [user, unquote(user)]
-    for pair in filter(None, rest.partition("#")[0].partition("?")[2].split("&")):
-        name, _, value = pair.partition("=")
-        if names_a_credential(unquote_plus(name)):
+    before_fragment, _, fragment = rest.partition("#")
+    for pair in filter(None, before_fragment.partition("?")[2].split("&") + fragment.split("&")):
+        name, equals, value = pair.partition("=")
+        if equals and names_a_credential(unquote_plus(name)):
             found += [value, unquote_plus(value)]
     for field in _KEYWORD_PASSWORD.finditer(locator):
         value = field.group(0).split("=", 1)[1].strip()
@@ -802,8 +805,9 @@ def _known_secrets(cfg: SweepConfig) -> list[tuple[str, str]]:
     """Each secret the sweep's settings and environment hold, longest first, with what a message shows in its place.
 
     A key, password or secret field of each deployment's settings, and the value of each key variable the config names,
-    show as `***`. A DSN or URL field, and each source's target, shows without its credentials, and its password (its
-    user too, for a web URL) as `***`. Read once, at the start of a run, so a failure never reads an env file again.
+    show as `***`. A DSN or URL field, and each source's target, shows as a message may show it (`shown_url`), and its
+    password (its user too, for a web URL) as `***`. Read once, at the start of a run, so a failure never reads an env
+    file again.
     """
     found: dict[str, str] = {}
 
@@ -814,7 +818,7 @@ def _known_secrets(cfg: SweepConfig) -> list[tuple[str, str]]:
     def locate(value: object) -> None:
         if not isinstance(value, str) or not value:
             return
-        if (shown := without_credentials(value)) != value:
+        if (shown := shown_url(value)) != value:
             found.setdefault(value, shown)
         for part in _credentials_in(value):
             hide(part)

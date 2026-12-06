@@ -32,7 +32,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError, create_model
 from mnemiq.agent import synthesize
 from mnemiq.agent.loop import STRATEGIES
 from mnemiq.agent.modes import MODES, modes_for
-from mnemiq.config import ModeSettings, Settings, userinfo_unplaced, without_credentials
+from mnemiq.config import ModeSettings, Settings, shown_url, shown_url_setting
 from mnemiq.execute import select
 from mnemiq.execute.select import ClusterView
 from mnemiq.generate import correct, prompts
@@ -553,13 +553,17 @@ def _prompt_texts(settings: Settings, dialect: str) -> dict[str, str]:
     return texts
 
 
-def _no_credentials(value):
-    """A setting as it may be logged. A URL goes through the engine's one rule for that (`without_credentials`): no user
-    or password, and no query parameter named like a credential. A URL whose `@` no reading can place is not logged at
-    all. Anything else, a model name with an `@` in it included, is logged as it is."""
-    if not isinstance(value, str) or "://" not in value:
+def _no_credentials(name: str, value):
+    """Setting `name`'s value as it may be logged. A URL goes through the engine's one rule for that: no user or
+    password, and no query or fragment parameter named like a credential; a URL whose `@` no reading can place is not
+    logged at all. Chosen by the setting as well as the value: a URL setting (`_url`) is read as one however it is
+    written (`shown_url_setting`: trimmed, a schemeless `host/v1?token=...` included, never as a keyword DSN). Anything
+    else is logged as it is, a model name with an `@` in it included, unless it reads as a URL (`shown_url`)."""
+    if not isinstance(value, str):
         return value
-    return "(unreadable url)" if userinfo_unplaced(value) else without_credentials(value)
+    if name.endswith("_url"):
+        return shown_url_setting(value)
+    return shown_url(value) if "://" in value else value
 
 
 # Mode fields added after profile versions were first recorded, each with the value that runs as the engine ran before
@@ -583,7 +587,7 @@ def resolved_view(settings: Settings, dialect: str) -> dict:
             mode["verify"] = "off" if settings.verify_override == "0" else "full"
     return {
         "dialect": dialect,
-        "settings": {name: _no_credentials(getattr(settings, name)) for name in sorted(PROFILE_SETTINGS)
+        "settings": {name: _no_credentials(name, getattr(settings, name)) for name in sorted(PROFILE_SETTINGS)
                      if not (name in _LATER_PROFILE_FIELDS and getattr(settings, name) == _LATER_PROFILE_FIELDS[name])},
         "modes": modes,
         # Out of a profile's reach, and they still decide what an answer is.

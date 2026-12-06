@@ -108,6 +108,16 @@ def test_whoami_returns_the_configured_end_session_url():
     assert r.json()["end_session_url"] == END
 
 
+def test_an_end_session_url_with_a_credential_is_refused_so_no_answer_carries_it():
+    # Every browser is given this URL whole, by /v1/whoami and in a refused request's answer: one carrying a credential
+    # in its query never gets that far. The public client_id beside it is no reason.
+    from mnemiq.auth.config import AuthConfigError
+
+    with pytest.raises(AuthConfigError) as refused:
+        _doors(oidc_end_session_url=END + "&client_secret=cs-end-marker")
+    assert "client_secret" in str(refused.value) and "cs-end-marker" not in str(refused.value)
+
+
 def test_whoami_returns_no_end_session_url_when_unset():
     assert _client(_RT(), _doors()).get("/v1/whoami", headers=_auth()).json()["end_session_url"] is None
     assert _client(_RT()).get("/v1/whoami").json()["end_session_url"] is None

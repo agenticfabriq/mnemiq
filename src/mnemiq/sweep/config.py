@@ -29,7 +29,7 @@ from pydantic import (
 
 from mnemiq.agent.modes import MODES
 from mnemiq.config import (
-    _SECRET_HINTS, ModeSettings, Settings, SourceSpec, userinfo_unplaced, without_credentials,
+    _SECRET_HINTS, ModeSettings, Settings, SourceSpec, shown_url, userinfo_unplaced, without_credentials,
 )
 from mnemiq.contract import EvaluationCase
 from mnemiq.profiles import (
@@ -813,12 +813,12 @@ def _holds_a_url(name: str) -> bool:
 
 
 def scrub_credentials(text: str, settings: Settings) -> str:
-    """`text` with each DSN or URL of `settings` that carries a credential in its `without_credentials` form, as written
-    and as a Python repr writes it, for a message that may name a setting by its value."""
+    """`text` with each DSN or URL of `settings` that carries a credential as a message may show it (`shown_url`), as
+    written and as a Python repr writes it, for a message that may name a setting by its value."""
     carried = {value for name in Settings.model_fields if _holds_a_url(name)
-               and isinstance(value := getattr(settings, name), str) and without_credentials(value) != value}
+               and isinstance(value := getattr(settings, name), str) and shown_url(value) != value}
     for value in sorted(carried, key=len, reverse=True):
-        clean = without_credentials(value)
+        clean = shown_url(value)
         text = text.replace(value, clean).replace(repr(value)[1:-1], clean)
     return text
 

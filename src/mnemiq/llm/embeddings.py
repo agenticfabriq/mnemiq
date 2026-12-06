@@ -8,6 +8,7 @@ from typing import Protocol
 import httpx
 from openai import OpenAI
 
+from mnemiq import http_logs
 from mnemiq.config import Settings
 
 EMBED_DIM = 1536
@@ -56,6 +57,7 @@ class LLMEmbedder:
         # default client -- is what closes the gap.
         http_client = httpx.Client(follow_redirects=False) if settings.local_only else None
         self._client = OpenAI(base_url=base_url, api_key=api_key, http_client=http_client)
+        http_logs.install()   # httpx and openai log each request's URL: shown as `shown_url` shows it
         self._dim: int | None = None
 
     @property

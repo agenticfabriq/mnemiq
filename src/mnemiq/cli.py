@@ -1134,7 +1134,9 @@ def main(argv: list[str] | None = None) -> int:
     # every schema card off the network. Caught and printed rather than left to surface as a raw
     # traceback: the point of the check is to hand a security reviewer a clean refusal, not a
     # stack trace they have to read past to find the same message.
+    # A Verity endpoint holding a user or password is refused here too: no request to it could succeed.
     try:
+        settings.assert_verity_urls()
         settings.assert_local_only(also=_COMMAND_EXTENSIONS.get(args.command, ()))
     except RuntimeError as exc:
         print(str(exc), file=sys.stderr)

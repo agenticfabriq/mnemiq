@@ -211,20 +211,22 @@ def test_the_open_endpoint_is_not_second_guessed(tmp_path, monkeypatch, caplog):
 # the URL regardless of page size.
 
 
-@pytest.mark.parametrize("body,expected,absent", [
-    # The SENTENCE, not the envelope it arrived in: asserting only that the sentence is present
-    # cannot tell an unwrapped detail from the raw JSON, since the raw JSON contains it too.
-    ('{"detail":"limit must be between 1 and 200"}', "limit must be between 1 and 200", '{"detail"'),
-    ("plain text refusal", "plain text refusal", None),
-    # A proxy in front of Verity answers HTML, and a whole error page is not a diagnosis.
-    ("<html>" + "x" * 4000 + "</html>", "x" * 400, "x" * 600),
+@pytest.mark.parametrize("body, expected", [
+    # Verity's refusal code reaches the operator; the body's own words never do: a server writes them as it likes,
+    # and they can echo the request's credentials or a signed URL of the server's own.
+    ('{"status":"refused","code":"invalid_page_limit","message":"limit must be between 1 and 200"}',
+     "verity's refusal code: invalid_page_limit"),
+    ('{"status":"refused","code":"unauthorized","message":"limit must be shown"}', "verity's refusal code: unauthorized"),
+    ('{"code":"Bearer limit-must-be-hidden"}', None),   # a code is not in the form Verity writes one
+    ('{"code":"' + "a" * 65 + '"}', None),               # nor longer than any code
+    ('{"code":["invalid_page_limit"]}', None),
+    ('{"detail":"limit must be between 1 and 200"}', None),
+    ("plain text refusal", None),
+    ("<html>" + "x" * 4000 + "</html>", None),
 ])
-def test_the_refusal_verity_gave_reaches_the_operator(tmp_path, monkeypatch, caplog,
-                                                     body, expected, absent):
-    """`require_certified` tells the operator *'the per-event log above carries the cause
-    verbatim'*. For a 401 it does. For a 400 it did not: `HTTPError.__str__` is
-    'HTTP Error 400: Bad Request' and the sentence Verity wrote -- which names the misconfigured
-    parameter -- is in the response BODY, which was read by nothing and dropped."""
+def test_a_refusal_is_logged_by_its_status_and_code_never_its_body(tmp_path, monkeypatch, caplog, body, expected):
+    """The status and the endpoint reach the operator, and Verity's refusal code where its body carries one; the
+    body's text does not, whatever it says."""
     import urllib.error
 
     from mnemiq.enrichment import certified as mod
@@ -237,9 +239,13 @@ def test_the_refusal_verity_gave_reaches_the_operator(tmp_path, monkeypatch, cap
     with caplog.at_level("WARNING"):
         got = mod.fetch_certified_records(_settings(tmp_path))
     assert got.available is False
-    assert expected in caplog.text
-    if absent is not None:
-        assert absent not in caplog.text
+    assert "(HTTP 400)" in caplog.text
+    assert "limit must be" not in caplog.text and "plain text" not in caplog.text and "xxxx" not in caplog.text
+    assert "Bearer" not in caplog.text
+    if expected is not None:
+        assert expected in caplog.text
+    else:
+        assert "refusal code" not in caplog.text and "aaaa" not in caplog.text
 
 
 def test_a_huge_error_page_is_not_read_into_memory_to_be_thrown_away():
@@ -265,7 +271,7 @@ def test_a_huge_error_page_is_not_read_into_memory_to_be_thrown_away():
     assert stream.tell() <= _REFUSAL_BODY_BYTES, (
         f"read {stream.tell()} bytes; the cap this module declares is {_REFUSAL_BODY_BYTES}"
     )
-    assert "verity said" in detail, "and it still says what it managed to read"
+    assert detail == "", "and an HTML page carries no error code"
 
 
 @pytest.mark.parametrize("url,expected", [

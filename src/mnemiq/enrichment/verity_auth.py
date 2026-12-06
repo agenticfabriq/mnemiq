@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import http.client
 import json
 import logging
 import time
@@ -8,6 +9,7 @@ import urllib.parse
 import urllib.request
 
 from mnemiq import verity_http
+from mnemiq.config import shown_url_setting
 
 logger = logging.getLogger(__name__)
 
@@ -60,15 +62,19 @@ def access_token(settings, *, force_refresh: bool = False) -> str | None:
         "client_id": client_id,
         "client_secret": client_secret,
     }).encode()
-    request = urllib.request.Request(
-        token_url, data=body,
-        headers={"Content-Type": "application/x-www-form-urlencoded"}, method="POST")
     try:
+        # Built inside the handler: a URL urllib cannot call as written is refused here (`verity_http.UrlRefused`),
+        # never by urllib, whose error would quote it.
+        request = verity_http.build_request(
+            token_url, data=body,
+            headers={"Content-Type": "application/x-www-form-urlencoded"}, method="POST")
         with verity_http.urlopen(request, timeout=30) as response:
             payload = json.loads(response.read())
-    except (urllib.error.URLError, OSError, ValueError) as exc:
-        # `exc` carries the URL and status only -- the secret must never reach a log line.
-        logger.warning("verity token acquisition failed; enriching local-only: %s", exc)
+    except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
+        # Named by its kind and status (`verity_http.failure`) and the endpoint as a message may show it, never by the
+        # exception's text, which urllib writes with the URL in it. The secret rides in the body and is never logged.
+        logger.warning("verity token acquisition failed at %s (%s); enriching local-only", shown_url_setting(token_url),
+                       verity_http.failure(exc))
         _TOKEN_CACHE.pop(cache_key, None)
         return None
 

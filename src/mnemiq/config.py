@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass
-from urllib.parse import unquote_plus, urlsplit
+from dataclasses import dataclass, field
+from urllib.parse import unquote, unquote_plus, urlsplit
 
 from typing import Annotated, Literal
 
@@ -108,7 +108,7 @@ def userinfo_unplaced(value: str) -> bool:
     return "://" in value and "@" in value and not _reads_as_host(value) and _split_userinfo(value)[1] is None
 
 
-def without_credentials(value: str) -> str:
+def without_credentials(value: str, *, keyword_dsn: bool = True) -> str:
     """A URL or DSN as a message, a log or a fingerprint may show it.
 
     No user or password before the host's `@` (a database URL keeps its user, which names who reads and is no secret),
@@ -116,11 +116,14 @@ def without_credentials(value: str) -> str:
     Everything else stays as written. So a URL whose netloc reads as a host and port comes back unchanged unless it
     holds a credential, an `@` in its path, query or fragment included. A URL whose netloc does not read loses
     everything up to the last `@` before whitespace, `?` or `#`, its credentials with it, even when no parser accepts
-    it.
+    it. With `keyword_dsn` False (`shown_url_setting`), the value is read as a URL whatever it holds: a `password=` in
+    it is still taken out, and the rest is then read as a URL is, never kept whole as a keyword DSN.
     """
     if "://" not in value and _KEYWORD_PASSWORD.search(value):
-        return " ".join(_KEYWORD_PASSWORD.sub(" ", value).split())
-    if "://" not in value and any(c.isspace() for c in value):
+        value = " ".join(_KEYWORD_PASSWORD.sub(" ", value).split())
+        if keyword_dsn:
+            return value
+    if keyword_dsn and "://" not in value and any(c.isspace() for c in value):
         return value  # a keyword DSN with no password in it
     prefix, userinfo, rest = _split_userinfo(value)
     kept_user = ""
@@ -137,7 +140,33 @@ def without_credentials(value: str) -> str:
         kept = [pair for pair in pairs if not names_a_credential(unquote_plus(pair.split("=", 1)[0]))]
         if len(kept) < len(pairs):
             before_fragment = path + ("?" + "&".join(kept) if kept else "")
+    if hash_:
+        # A fragment written as parameters (`#access_token=...&state=...`) is read as a query is; one that is not, such
+        # as `#section`, holds no parameter and stays.
+        pairs = fragment.split("&")
+        kept = [pair for pair in pairs
+                if "=" not in pair or not names_a_credential(unquote_plus(pair.split("=", 1)[0]))]
+        if len(kept) < len(pairs):
+            hash_, fragment = ("#", "&".join(kept)) if kept else ("", "")
     return f"{prefix}{kept_user}{before_fragment}{hash_}{fragment}"
+
+
+def shown_url(value: str) -> str:
+    """A URL or DSN as a message, a log or a record may show it: `without_credentials`, or `(unreadable url)` for a URL
+    holding an `@` that neither reading places (`userinfo_unplaced`, a password holding a raw `?` or `#`), since which
+    part of it is the password cannot be told."""
+    return "(unreadable url)" if userinfo_unplaced(value) else without_credentials(value)
+
+
+def shown_url_setting(value: str) -> str:
+    """A URL setting's value as a message or a record may show it: `shown_url` of the value with the whitespace at its
+    ends trimmed, so a leading space reads no scheme as ` https` (one that is not the web's), and read as a URL always,
+    never as a keyword DSN (`host=... password=...`), which only a DSN setting holds. The value as written where that
+    takes nothing out, so a setting with nothing to hide shows, and hashes, as it always did; the code that connects
+    reads the setting itself."""
+    trimmed = value.strip()
+    shown = "(unreadable url)" if userinfo_unplaced(trimmed) else without_credentials(trimmed, keyword_dsn=False)
+    return value if shown == trimmed else shown
 
 
 _HOST_IN_USERINFO = ("the only host it gives is read from inside its user and password, which are not percent-encoded, "
@@ -168,12 +197,49 @@ _LOCAL_ONLY_CHECKED_URL_FIELDS = (
     "superset_mcp_url",
 )
 
+# The Verity endpoints, which mnemiq calls through urllib (`mnemiq.verity_http`). `verity_url_problem` says which of
+# them urllib cannot call as written; `Settings.assert_verity_urls` refuses those at startup.
+VERITY_URL_FIELDS = ("verity_records_url", "verity_token_url", "verity_traces_url")
+
+
+def verity_url_problem(url: str) -> str | None:
+    """Why urllib cannot send a request to `url` as written, or None, decided from what urllib itself sends: the URL
+    with the whitespace at its ends stripped and its fragment cut off at the last `#`, as `urllib.request.Request`
+    cuts it (neither leaves this machine); its port read from its authority (up to the first `/`, `?` or `#`) decoded,
+    as urllib decodes the host it connects to (`:8%30` is port 80); and an `@` in that authority a user, which urllib
+    never sends but reads as part of the host, so no request succeeds.
+    Each refusal is one whose own error would quote the URL: whitespace or a control character in what is sent, or a
+    character outside ASCII (http.client refuses the request line, quoting it, the query included); no http or https
+    scheme (urllib's error quotes the whole URL); a port that is not a number or an unreadable host (http.client's
+    error quotes what it read as the port, which can be part of a password); or a user or password. Whether a URL is
+    SHOWN with its user is a separate, more cautious reading (`shown_url_setting`)."""
+    written = url.strip()
+    head, cut, _fragment = written.rpartition("#")
+    sent = head if cut else written
+    if any(ch.isspace() or not ch.isprintable() for ch in sent):
+        return "holds whitespace or a control character in what is sent, which urllib cannot send"
+    if not sent.isascii():
+        return ("holds a character outside ASCII, which urllib cannot send: write a host in its xn-- form, and "
+                "percent-encode the rest")
+    try:
+        parts = urlsplit(sent)
+        _ = urlsplit(f"//{unquote(parts.netloc)}").port  # raises for a port that is not a number
+    except ValueError:  # urlsplit's own errors quote none of the URL
+        return "is not a URL that can be read: its host or its port does not parse"
+    if parts.scheme.lower() not in _WEB_SCHEMES:
+        return "is not an http or https URL"
+    if "@" in parts.netloc:
+        return "carries a user or password, which urllib never sends: it reads them as part of the host"
+    return None
+
 
 @dataclass(frozen=True)
 class SourceSpec:
     id: str
     kind: str  # one of adapters.resolve.KINDS: "postgres" | "sqlite" | "duckdb" | "oracle"
-    target: str  # dsn (postgres), file path (sqlite/duckdb), Easy Connect or TNS alias (oracle)
+    # dsn (postgres), file path (sqlite/duckdb), Easy Connect or TNS alias (oracle). Left out of the repr: a DSN carries
+    # its password.
+    target: str = field(repr=False)
     catalog: str  # DuckDB attach alias AND the object_id prefix in a federated store
     schema: str  # source schema: "public" (postgres) / "main" (sqlite)
     # The tables enrichment may see, exact names or shell patterns, without regard to case (M110);
@@ -274,7 +340,15 @@ class ModeSettings(BaseModel):
 class Settings(BaseSettings):
     """All engine configuration, one source of truth. `env_prefix="MNEMIQ_"` maps each field to its
     env var (llm_base_url -> MNEMIQ_LLM_BASE_URL), so every historical name is preserved. No env_file:
-    Settings() reads os.environ only (scripts `source .env`), which also keeps tests isolated."""
+    Settings() reads os.environ only (scripts `source .env`), which also keeps tests isolated.
+
+    A setting that can hold a credential is declared `repr=False`, so the settings' repr and str, and those of anything
+    holding them, never show it: each setting named like a credential, as `names_a_credential` reads a name (a key,
+    token, password or secret), each DSN, and each setting ending in `_url`, since a URL can carry a user and password
+    or a key in its query. Its value is unchanged, so the code that connects reads it as set, and so is `model_dump`,
+    which a sweep's fingerprint reads (`mnemiq.sweep.config`) with its own rule for these.
+    tests/test_settings_print_no_credentials.py holds every field to this, a new one included, and names the two that
+    are named like a credential and hold none."""
 
     model_config = SettingsConfigDict(
         env_prefix="MNEMIQ_", extra="ignore", populate_by_name=True)
@@ -293,15 +367,15 @@ class Settings(BaseSettings):
                      "checks and what it deliberately does not)",
     )
     # --- connection ---
-    llm_base_url: str | None = Field(default=None, description="chat/generation OpenAI-compat base URL")
-    llm_api_key: str | None = Field(default=None, description="chat/generation API key")
+    llm_base_url: str | None = Field(default=None, repr=False, description="chat/generation OpenAI-compat base URL")
+    llm_api_key: str | None = Field(default=None, repr=False, description="chat/generation API key")
     llm_model: str | None = Field(default=None, description="chat/generation model id")
-    pg_dsn: str | None = Field(default=None, description="source Postgres DSN")
+    pg_dsn: str | None = Field(default=None, repr=False, description="source Postgres DSN")
     pg_pool_max: int | None = Field(default=None, ge=1, description="calls running at once on each Postgres source attached through DuckDB, and the connections its pool keeps open; unset, 90 // (1 + DuckDB's threads counted up to 8), at most 12 (12 at 6 threads or fewer, 11 at 7, 10 at 8 or more); a call waits to be let in no longer than its own time limit (one without, the statement time limit), then is answered as the source not answering; a call let in takes a free pooled connection or opens one of its own, one beyond pg_pool_max closed when the call ends; the server holds at most pg_pool_max x (2 + k) - 1 connections to the source, k the most scans of large tables (2,000 pages or more) in one statement reading the source more than once; a call needing a new connection when the server has none left is answered as the source not answering")
     oracle_user: str | None = Field(default=None, description="source Oracle user (Easy Connect carries no credentials)")
-    oracle_password: str | None = Field(default=None, description="source Oracle password")
+    oracle_password: str | None = Field(default=None, repr=False, description="source Oracle password")
     oracle_config_dir: str | None = Field(default=None, description="directory holding tnsnames.ora and, for a TLS target, the wallet; on-prem TNS aliases and Autonomous mTLS both use it")
-    oracle_wallet_password: str | None = Field(default=None, description="password for the wallet's ewallet.pem (thin mode cannot use cwallet.sso)")
+    oracle_wallet_password: str | None = Field(default=None, repr=False, description="password for the wallet's ewallet.pem (thin mode cannot use cwallet.sso)")
     oracle_pool_max: int = Field(default=4, description="max pooled Oracle connections; concurrency above this queues for one, bounded by oracle_acquire_timeout_s")
     oracle_acquire_timeout_s: float = Field(default=10.0, description="how long a request waits for a pooled Oracle connection before failing; a bounded wait, because the alternative is every worker blocking on one stalled statement")
     oracle_probe_timeout_s: float = Field(default=30.0, description="call timeout for Oracle statements the engine issues about ITSELF -- validation parses and boot advisories -- which have no legitimate reason to run long; 0 disables. Data queries are NOT bounded by this")
@@ -309,12 +383,12 @@ class Settings(BaseSettings):
     ack_advisories: str | None = Field(default=None, description="boot advisories to log at INFO instead of WARNING, comma-separated as <advisory>:<verdict> (e.g. read-only-basis:unverifiable, window:too-small, window:trims); a CHANGED verdict still warns")
     acme_data_dir: str | None = Field(default=None, description="ACME golden dataset dir (tests)")
     embed_model: str | None = Field(default=None, description="embedding model id")
-    embed_base_url: str | None = Field(default=None, description="embedding endpoint (defaults to chat)")
-    embed_api_key: str | None = Field(default=None, description="embedding API key (defaults to chat)")
+    embed_base_url: str | None = Field(default=None, repr=False, description="embedding endpoint (defaults to chat)")
+    embed_api_key: str | None = Field(default=None, repr=False, description="embedding API key (defaults to chat)")
     # --- store / sources / identity defaults ---
     authz_path: str | None = Field(default=None, description="local authz grants JSON path")
     sources_path: str | None = Field(default=None, description="multi-source manifest JSON path")
-    control_dsn: str | None = Field(default=None, description="control Postgres DSN (L2 cache + version pointer)")
+    control_dsn: str | None = Field(default=None, repr=False, description="control Postgres DSN (L2 cache + version pointer)")
     source_id: str | None = Field(default=None, description="single-source id")
     store_path: str | None = Field(default=None, description="DuckDB semantic store path")
     default_mode: str | None = Field(default=None, validation_alias="MNEMIQ_MODE",
@@ -379,19 +453,19 @@ class Settings(BaseSettings):
     dictionary_path: str | None = Field(default=None, description="operator code data-dictionary JSON path (grounds code meanings)")
     metrics_path: str | None = Field(default=None, description="operator metrics JSON path (metrics, dimensions and relationships this deployment defines; read at enrich, never certified)")
     ontology_records_path: str | None = Field(default=None, description="ontology records JSON path (binds code schemes, grounds bare codes)")
-    verity_records_url: str | None = Field(default=None, description=f"Verity GET {CERTIFIED_RECORDS_PATH} endpoint (governed certified records). NOT the sibling without `/open`, and DO NOT change the page size to make that one fit: it accepts no `since`, so ANY page size it tolerates -- 0 included -- makes every pull a full dump merged as though it were a delta, silently, while this pull's default 500 makes it refuse outright. Loud is the better failure. Verity's published OpenAPI is where that endpoint's missing `since` and its own limit ceiling are declared")
+    verity_records_url: str | None = Field(default=None, repr=False, description=f"Verity GET {CERTIFIED_RECORDS_PATH} endpoint (governed certified records). NOT the sibling without `/open`, and DO NOT change the page size to make that one fit: it accepts no `since`, so ANY page size it tolerates -- 0 included -- makes every pull a full dump merged as though it were a delta, silently, while this pull's default 500 makes it refuse outright. Loud is the better failure. Verity's published OpenAPI is where that endpoint's missing `since` and its own limit ceiling are declared")
     verity_watermark_path: str | None = Field(default=None, description="path to the Verity /open incremental-sync watermark sidecar JSON (defaults beside the store)")
     verity_page_size: int = Field(default=500, ge=0, description="Verity /open page size sent as ?limit= (0 = unbounded full dump: no ?limit is sent at all). NOT a way to make the sibling endpoint work -- it accepts no `since` at any page size, so lowering this to its ceiling or to 0 turns a loud 400 into a pull that has silently stopped being incremental")
     verity_full_resync_after_secs: int = Field(default=86400, ge=0, description="how stale the locally merged certified set may get before it is re-pulled in full; a withdrawal is invisible to an incremental delta, so this window is the only thing that removes one locally (0 = always full)")
-    verity_traces_url: str | None = Field(default=None, description="Verity POST /api/traces/batch endpoint; unset = emit nothing (the engine is unchanged)")
+    verity_traces_url: str | None = Field(default=None, repr=False, description="Verity POST /api/traces/batch endpoint; unset = emit nothing (the engine is unchanged)")
     # The disclosure tiers. Default-closed, and enforced in the EMITTER rather than by Verity
     # discarding on receipt: filtering at the receiver means the bytes already crossed the wire.
     verity_trace_send_text: bool = Field(default=False, description="opt-in: send question text, executed SQL, the answer prose and the deferral MESSAGE (all carry literals from the question and values from the database)")
     verity_trace_send_identity_detail: bool = Field(default=False, description="opt-in: send email, roles, groups and attributes; none is needed for audit and `attributes` is an open dict a deployment fills")
     verity_trace_send_rows: bool = Field(default=False, description="deepest opt-in: send result rows -- the customer's data itself, not a description of it")
-    verity_token_url: str | None = Field(default=None, description="Keycloak POST .../realms/<realm>/protocol/openid-connect/token endpoint (OAuth2 client-credentials grant)")
+    verity_token_url: str | None = Field(default=None, repr=False, description="Keycloak POST .../realms/<realm>/protocol/openid-connect/token endpoint (OAuth2 client-credentials grant)")
     verity_client_id: str | None = Field(default=None, description="Verity service client id (created in the workbench API Credentials page)")
-    verity_client_secret: str | None = Field(default=None, description="Verity service client secret; presented only to the token endpoint, never to the records endpoint")
+    verity_client_secret: str | None = Field(default=None, repr=False, description="Verity service client secret; presented only to the token endpoint, never to the records endpoint")
     llm_seed: int | None = Field(default=None, description="sampling seed forwarded to the provider on every call; honoured by vLLM, IGNORED by the hosted endpoint (accepted, no system_fingerprint, output still varies) -- so it buys reproducibility on the local path only. Deep mode adds each candidate's index, so its 4th and 5th candidates, which repeat a strategy's prompt, do not repeat its sample")
     llm_prompt_cut_check: bool = Field(default=True, description="refuse an answer when the server cut the prompt to fit its context window without an error, as Ollama does (M119): a suspicious prompt-token count (far too few for the characters sent, or on a window size) that does not grow when the prompt is re-sent with padding; 0 only for a server or proxy whose prompt_tokens leaves out tokens it reused from a cache")
     llm_window_check: bool = Field(default=True, description="at boot, warn when the largest generation prompt this store can produce, plus the generator's reply budget, is longer than the server's context window (M119), for each role the access policy declares and from only what that role is shown: counted by the server where it can (vLLM's /tokenize), else bounded by its bytes against MNEMIQ_LLM_CONTEXT_WINDOW; a warning only, never a refusal")
@@ -408,26 +482,26 @@ class Settings(BaseSettings):
     # --- verified identity: each request's identity from its own token, once an issuer is configured ---
     oidc_issuer: str | None = Field(default=None, description="the identity provider whose tokens the HTTP API and MCP over HTTP verify, matched exactly against `iss`; unset serves the settings identity above")
     oidc_audience: str | None = Field(default=None, description="the `aud` a token must carry on /v1 and MCP; under MNEMIQ_MCP_TRANSPORT=http it is the MCP door's own URL, https://<host>/mcp")
-    oidc_jwks_url: str | None = Field(default=None, description="where the provider's signing keys are fetched; unset means <issuer>/protocol/openid-connect/certs")
+    oidc_jwks_url: str | None = Field(default=None, repr=False, description="where the provider's signing keys are fetched; unset means <issuer>/protocol/openid-connect/certs")
     oidc_jwks_file: str | None = Field(default=None, description="a JWKS file read instead of fetching the keys, for a deployment that may not reach the provider")
     oidc_tenant_claim: str = Field(default="tenant", description="the token claim holding the caller's tenant")
     oidc_roles_claim: str = Field(default="realm_access.roles", description="the dotted path of the token's roles claim; a token without it takes its roles from the identity map")
     oidc_groups_claim: str | None = Field(default=None, description="opt-in: pass this claim's groups through as the identity's groups, for a provider whose groups only administrators control; unset, a token's groups grant nothing except through the identity map")
     oidc_leeway_s: float = Field(default=30.0, ge=0, description="clock leeway, in seconds, on a token's exp, nbf and iat")
-    oidc_end_session_url: str | None = Field(default=None, description="the identity provider's end-session URL as the browser reaches it, with the sign-in proxy client's `client_id` where the provider needs it: the workbench's Sign out ends there, through the proxy's `rd`, so it ends the provider's session even when the proxy cannot. https, or http only for 127.0.0.1, [::1], localhost or a name under .localhost; its host a lowercase hostname whose last label starts with a letter, or one of those two addresses; a port only when not the scheme's default; printable ASCII")
+    oidc_end_session_url: str | None = Field(default=None, repr=False, description="the identity provider's end-session URL as the browser reaches it, with the sign-in proxy client's `client_id` where the provider needs it: the workbench's Sign out ends there, through the proxy's `rd`, so it ends the provider's session even when the proxy cannot. https, or http only for 127.0.0.1, [::1], localhost or a name under .localhost; its host a lowercase hostname whose last label starts with a letter, or one of those two addresses; a port only when not the scheme's default; printable ASCII")
     openwebui_audience: str | None = Field(default=None, description="the `aud` an identity provider's token must carry on Open WebUI's endpoint, distinct from MNEMIQ_OIDC_AUDIENCE; unset, that endpoint accepts no Bearer token")
-    openwebui_jwt_secret: str | None = Field(default=None, description="turns on Open WebUI's signed user header: the HS256 secret it shares with Open WebUI, at least 32 bytes")
+    openwebui_jwt_secret: str | None = Field(default=None, repr=False, description="turns on Open WebUI's signed user header: the HS256 secret it shares with Open WebUI, at least 32 bytes")
     openwebui_jwt_header: str = Field(default="X-OpenWebUI-User-Jwt", description="the header carrying Open WebUI's signed user token")
     openwebui_jwt_max_lifetime_s: int = Field(default=300, ge=1, description="the longest lifetime, exp minus iat, accepted on Open WebUI's signed user token")
     openwebui_user_headers: str = Field(default="X-OpenWebUI-User-Id,X-OpenWebUI-User-Email,X-OpenWebUI-User-Name,X-OpenWebUI-User-Role", description="Open WebUI's unsigned user headers, comma-separated; a request carrying any of them is refused once an issuer is configured")
     openwebui_connection_key_header: str | None = Field(default=None, description="the custom header on mnemiq's Open WebUI connection that carries the connection key")
-    openwebui_connection_key: str | None = Field(default=None, description="the connection key, at least 32 bytes, which tells mnemiq a request came through its own Open WebUI connection; required with the signed user header")
+    openwebui_connection_key: str | None = Field(default=None, repr=False, description="the connection key, at least 32 bytes, which tells mnemiq a request came through its own Open WebUI connection; required with the signed user header")
     openwebui_task_header: str = Field(default="X-Mnemiq-Task", description="the custom header on mnemiq's Open WebUI connection that carries `{{TASK}}`: every /openai/v1 request must carry it, empty for a chat turn, and a request whose value is not empty is a background task, answered with an empty completion and never asked")
     identity_map_path: str | None = Field(default=None, description="a JSON file mapping each issuer's subjects, groups and verified emails to roles, for tokens that carry no roles claim")
     mcp_transport: Literal["stdio", "http"] = Field(default="stdio", description="stdio runs the MCP server for one local caller; http serves it at /mcp on the HTTP API, each request judged by its own token")
     # --- Superset mode: every query runs through Superset as the person asking ---
     # Startup rules for these live in `mnemiq.superset.settings.check_superset_settings`.
-    superset_mcp_url: str | None = Field(default=None, description="turns on Superset mode: the http or https URL of Superset's MCP service, through which mnemiq answers each question as the signed-in Superset user, holding no database credential of its own; unset reads the source directly")
+    superset_mcp_url: str | None = Field(default=None, repr=False, description="turns on Superset mode: the http or https URL of Superset's MCP service, through which mnemiq answers each question as the signed-in Superset user, holding no database credential of its own; unset reads the source directly")
     superset_database_id: int | None = Field(default=None, ge=1, description="Superset mode: the id of the Superset database mnemiq answers from, as Superset numbers it; required with MNEMIQ_SUPERSET_MCP_URL")
     superset_schema: str = Field(default="public", description="Superset mode: the schema mnemiq reads in that database, its name as Superset shows it, case included: on PostgreSQL the name as stored, on Oracle a name stored in upper case shown in lower case (SHOP as shop); a plain identifier of letters, digits and _, not starting with a digit")
     superset_currency: str = Field(default="USD", pattern=r"^[A-Z]{3}$", description="Superset mode: the ISO 4217 code (USD, EUR) a currency measure is shown in, never a symbol, since Superset's renderer drops a symbol that is not a code")
@@ -442,12 +516,12 @@ class Settings(BaseSettings):
     verify_grounding: bool = Field(default=False, description="question-literal grounding layer (opt-in)")
     verify_judge: bool = Field(default=False, description="LLM judge layer (eval path)")
     verify_fail_closed: bool = Field(default=True, description="an unreachable judge stops the answer (recorded as a failure, not a deferral) instead of returning it unchecked; 0 restores the fail-open behaviour")
-    verify_base_url: str | None = Field(default=None, description="judge endpoint (defaults to chat)")
+    verify_base_url: str | None = Field(default=None, repr=False, description="judge endpoint (defaults to chat)")
     verify_model: str | None = Field(default=None, description="judge model (defaults to chat)")
-    verify_api_key: str | None = Field(default=None, description="judge API key (defaults to chat)")
-    metric_base_url: str | None = Field(default=None, description="metric step endpoint (defaults to chat)")
+    verify_api_key: str | None = Field(default=None, repr=False, description="judge API key (defaults to chat)")
+    metric_base_url: str | None = Field(default=None, repr=False, description="metric step endpoint (defaults to chat)")
     metric_model: str | None = Field(default=None, description="metric step model (defaults to chat)")
-    metric_api_key: str | None = Field(default=None, description="metric step API key (defaults to chat)")
+    metric_api_key: str | None = Field(default=None, repr=False, description="metric step API key (defaults to chat)")
 
     @model_validator(mode="after")
     def _fill_defaults(self) -> "Settings":
@@ -507,8 +581,9 @@ class Settings(BaseSettings):
             url = getattr(self, name, None)
             if not url:
                 continue
-            # Named without its credentials: this message reaches stderr and any log the operator keeps.
-            shown = without_credentials(url)
+            # Named as a message may show it (`shown_url_setting`): this message reaches stderr and any log the operator
+            # keeps.
+            shown = shown_url_setting(url)
             try:
                 host = urlparse(url).hostname
             except ValueError as exc:
@@ -517,7 +592,9 @@ class Settings(BaseSettings):
                 # `host is None` case below, and one an earlier version of this method let
                 # propagate uncaught, discarding every offender already collected for a field
                 # visited before this one in loop order.
-                offenders.append(f"{name}={shown!r} (not a parseable URL: {_without_userinfo(str(exc), url)})")
+                # The parse error can quote the netloc, which holds part of a password no reading places.
+                detail = "" if userinfo_unplaced(url) else f": {_without_userinfo(str(exc), url)}"
+                offenders.append(f"{name}={shown!r} (not a parseable URL{detail})")
                 continue
             if host is None:
                 offenders.append(f"{name}={shown!r} (no host could be parsed)")
@@ -527,10 +604,11 @@ class Settings(BaseSettings):
                 continue
             # Where the netloc does not read as a host and port (`_reads_as_host`), a parser can read a password holding
             # a raw `/` as the host and a path, so the host it gives can be part of the credential; a host found inside
-            # the user and password is then not named. Where the netloc reads, its host is named. The decision is the
-            # same either way.
+            # the user and password is then not named, nor is any host where no reading places the `@`
+            # (`userinfo_unplaced`), since the host a parser gives is then read from before it. Where the netloc reads,
+            # its host is named. The decision is the same either way.
             userinfo = None if _reads_as_host(url) else _split_userinfo(url)[1]
-            if userinfo is not None and host in userinfo.lower():
+            if userinfo_unplaced(url) or (userinfo is not None and host in userinfo.lower()):
                 host_named = None
             else:
                 host_named = host
@@ -642,6 +720,19 @@ class Settings(BaseSettings):
             f"{', '.join(sorted(loaded))} -- pg_dsn/control_dsn are not checked here",
             file=sys.stderr,
         )
+
+    def assert_verity_urls(self) -> None:
+        """Refuse to run when a Verity endpoint is one urllib cannot call as written (`verity_url_problem`): not http or
+        https, or holding a user or password. No request to it could succeed, and the service client's credentials have
+        settings of their own. Each is named as a message may show it (`shown_url`)."""
+        offenders = [f"{name}={shown_url_setting(url)!r} {problem}" for name in VERITY_URL_FIELDS
+                     if (url := getattr(self, name)) and (problem := verity_url_problem(url))]
+        if offenders:
+            raise RuntimeError(
+                "These Verity endpoints cannot be called as written (mnemiq calls Verity through urllib):\n  "
+                + "\n  ".join(offenders)
+                + "\n\nFix: give each as an http or https URL with no user or password. The token endpoint is given "
+                  "the service client's id and secret from MNEMIQ_VERITY_CLIENT_ID and MNEMIQ_VERITY_CLIENT_SECRET.")
 
     def embed_endpoint(self) -> tuple[str | None, str | None]:
         """The endpoint embeddings use. Defaults to the chat endpoint; set MNEMIQ_EMBED_BASE_URL/KEY to

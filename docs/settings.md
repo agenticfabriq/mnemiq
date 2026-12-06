@@ -43,6 +43,28 @@ writer_temperature = 0.0          # Repeatable sampling
 card_style = "bare"               # Schema form, in instant mode only
 ```
 
+**A setting that can hold a credential never prints.** Each key, token, password and secret, each DSN, and each setting
+ending in `_url` is left out when the settings are printed (their `repr` and `str`), and when anything holding them is:
+a URL can carry a user and password, or a key in its query or fragment. Where mnemiq's own words name one of these URLs,
+in a refusal, a warning, a log line or a record, they name it without its user, password or any query or fragment
+parameter named like a credential, and as `(unreadable url)` where a raw `?` or `#` in its password leaves no way to
+tell where the password ends; the log lines httpx, httpcore and openai write for the model clients are read by their
+shape: each URL in them named the same way, a header's value withheld unless the header is one of the diagnostic ones
+mnemiq lists by its exact name and the value is in that header's own form (a rate limit a count or a duration), an
+exception by its type and status, with no traceback (their DEBUG lines no longer carry one), and a line of theirs mnemiq
+does not know replaced by a fixed one; and a failed Verity call is logged by its kind, its status, its endpoint and, for
+a refusal whose body carries one, Verity's refusal code (`invalid_page_limit`), never by the error's own text or the
+body's words, a refused redirect by its destination. One of these URLs is named whole: `oidc_end_session_url`, the
+identity provider's public sign-out page, which the browser is given (by `/v1/whoami`, and in the answer to a request
+the API refuses) so that Sign out can end there; one carrying a user name or password, or a query parameter named like a
+credential, is refused at startup. A Verity endpoint (`verity_records_url`, `verity_token_url`, `verity_traces_url`)
+that is not an http or https URL, holds a user or password, or holds whitespace or a control character in what urllib
+sends, a character outside ASCII there (a host goes in its `xn--` form) or a port that is not a number is refused at
+startup as well (read as urllib reads it: whitespace at the ends stripped, the fragment, from the last `#`, never sent,
+and the port read percent-decoded, as urllib decodes it, so `:8%30` is port 80), since no request to it could be sent as
+written: mnemiq calls Verity through urllib, which sends no user or password, and the service client's id and secret are
+settings of their own. The code that connects reads each value as it is set.
+
 ## Techniques
 
 Each technique below names the settings that choose it. The tables after this section give every setting's default.
@@ -448,7 +470,7 @@ Keys are never written in a profiles file; a profile names the variable that hol
 | Setting | Default | What it does |
 |---|---|---|
 | `verity_records_url` | unset | The endpoint for certified records, ending `/api/semantic/records/open`. |
-| `verity_watermark_path` | unset | Where the incremental pull keeps its watermark; unset puts it beside the store. |
+| `verity_watermark_path` | unset | Where the incremental pull keeps its watermark and the records it has; unset puts it beside the store. A records URL with a query parameter named like a credential (`token`, `key`, `sig` and the like, by name alone, so `design` and `scope_key` too) is pulled in full every time and keeps nothing here, so the file never holds a credential; with no last-known set to fall back on, `mnemiq enrich` then fails while Verity cannot be reached, where a cached URL falls back on the records it last pulled. |
 | `verity_page_size` | `500` | Records asked for per page; 0 pulls everything in one request. |
 | `verity_full_resync_after_secs` | `86400` | Seconds before the certified records are pulled again in full, which is the only way a withdrawn record leaves. |
 | `verity_traces_url` | unset | Where answer traces are sent; unset sends none. |

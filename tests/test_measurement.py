@@ -11,6 +11,7 @@ Enrichment, the index build, the records fetch and the model are stubbed here; t
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -121,9 +122,11 @@ class Harness:
             return CaseResult(case_id=case.id, outcome=Outcome.CORRECT, sql="select 1", ms=1500.0)
         return CaseResult(case_id=case.id, outcome=Outcome.DEFERRED_CORRECTLY, ms=500.0)
 
-    def run(self, tmp_path: Path, repeats: int = 3, base: Settings | None = None, authz_path: str = "authz.json"):
+    def run(self, tmp_path: Path, repeats: int = 3, base: Settings | None = None, authz_path: str = "authz.json",
+            without_url: str = WITHOUT, with_url: str = WITH):
         return run_measurement(
-            base or Settings(), CASES, store_dir=tmp_path, without_url=WITHOUT, with_url=WITH, authz_path=authz_path,
+            base or Settings(), CASES, store_dir=tmp_path, without_url=without_url, with_url=with_url,
+            authz_path=authz_path,
             repeats=repeats, source_id="acme", questions_sha256="abc",
             enrich=self.enrich, build=self.build, fetch=self.fetch, runtime_factory=self.runtime,
             run_case=self.run_case,
@@ -199,6 +202,35 @@ def test_an_unreadable_feed_is_refused(tmp_path):
                       unreadable=frozenset({WITHOUT}))
     with pytest.raises(MeasurementRefused, match="could not be read"):
         harness.run(tmp_path)
+
+
+def test_a_feed_url_is_recorded_and_refused_without_its_credentials(tmp_path):
+    # Each arm still reads its feed at the URL as given; the record, and a refusal naming a feed, show it without its
+    # user, password or key.
+    without = "http://reader:pw-feed@verity.test/api/semantic/records/open"
+    with_ = "http://verity.test/api/proposals/measurements/m1/records?token=token-feed"
+    harness = Harness({without: [], with_: [_relationship("sha256:new")]})
+    run = harness.run(tmp_path / "read", without_url=without, with_url=with_).to_json()
+    assert run["arms"]["without"]["records_url"] == WITHOUT
+    assert run["arms"]["with"]["records_url"] == WITH
+    assert "pw-feed" not in json.dumps(run) and "token-feed" not in json.dumps(run)
+    assert {s.verity_records_url for s in harness.seen} >= {without, with_}
+    unreadable = Harness({without: [], with_: [_relationship("sha256:new")]}, unreadable=frozenset({without}))
+    with pytest.raises(MeasurementRefused, match="could not be read") as refused:
+        unreadable.run(tmp_path / "refused", without_url=without, with_url=with_)
+    assert WITHOUT in str(refused.value) and "pw-feed" not in str(refused.value)
+
+
+def test_a_padded_feed_url_is_recorded_and_refused_as_the_url_setting_it_is(tmp_path):
+    # A stray space before the scheme: read as a DSN, ` http` is no web scheme, and the user before its `@` was kept.
+    without = " http://tok-user-feed@verity.test/api/semantic/records/open "
+    harness = Harness({without: [], WITH: [_relationship("sha256:new")]})
+    run = harness.run(tmp_path / "read", without_url=without, with_url=WITH).to_json()
+    assert run["arms"]["without"]["records_url"] == WITHOUT and "tok-user-feed" not in json.dumps(run)
+    unreadable = Harness({without: [], WITH: [_relationship("sha256:new")]}, unreadable=frozenset({without}))
+    with pytest.raises(MeasurementRefused, match="could not be read") as refused:
+        unreadable.run(tmp_path / "refused", without_url=without, with_url=WITH)
+    assert WITHOUT in str(refused.value) and "tok-user-feed" not in str(refused.value)
 
 
 def test_each_arm_uses_its_own_store_and_no_deployment_state(tmp_path):
