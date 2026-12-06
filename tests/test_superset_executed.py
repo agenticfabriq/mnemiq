@@ -418,7 +418,9 @@ def test_on_oracle_supersets_own_refusal_of_the_dry_run_is_raised_as_from_a_run(
     with pytest.raises(Exception) as raised:
         _oracle(superset).execute_arrow('SELECT s.id FROM secret "S"')
     assert type(raised.value) is SupersetAccessRefused, raised.value
-    assert _tools(superset) == [TABLE_RULES, TABLES_READ, "dry run"]
+    # The failure asks `table_rules` afresh for the table the request was told no rule applies to, before its text is
+    # chosen (`_ruled_now`).
+    assert _tools(superset) == [TABLE_RULES, TABLES_READ, "dry run", TABLE_RULES]
 
 
 def test_on_oracle_the_limit_and_refresh_the_real_call_carries_are_the_dry_runs(superset_oracle):

@@ -161,23 +161,31 @@ requests these scopes too. Open WebUI's own endpoint is not served in Superset m
 - **A table a row rule may apply to is read through a derived table ending in `OFFSET 0`** (`ROWNUM > 0` on Oracle):
   `(SELECT * FROM <table> OFFSET 0) AS <alias>`, and on Oracle `(SELECT * FROM <table> WHERE ROWNUM > 0) <alias>`,
   under the table's own alias, or its name where it has none. It reads every row of the table, and the columns
-  `SELECT *` gives. So on Oracle a statement or a made dataset naming a column the table keeps `INVISIBLE` fails at its
-  dry run (ORA-00904) once that table is read through the derived table.
+  `SELECT *` gives. So on Oracle a statement or a made dataset naming a column the table keeps `INVISIBLE` fails with
+  ORA-00904 once that table is read through the derived table, when Oracle runs it. Superset's dry run does not send a
+  statement to the database, so it does not catch that: a statement fails at its proof, and a build runs a dataset's
+  SQL under a filter that keeps no row before it makes the dataset (the step fails) or rewrites an earlier one (below;
+  it is left as built).
   - **In each statement mnemiq sends,** each table on which a row rule applies to the person, or on which mnemiq cannot
     tell whether one does, is read so, and any other table as it is. Before it sends a statement, mnemiq asks the
     extension's `table_rules`, as the person, about the tables the statement reads that no earlier statement of the
     request read, and answers the request's later statements from what it was told, on either engine: a rule added
     during a request puts its table in a derived table from the next request on. On PostgreSQL an extension that
-    does not answer it (none installed, or one older than 0.3.0) leaves mnemiq unable to tell, and every table is read
-    through the derived table. A table read in a way mnemiq cannot put in a derived table (with `ONLY`, a sample, a
+    does not answer it (none installed, one older than 0.3.0, or a caller whose roles or scopes do not permit it,
+    which needs `superset:dataset:read`) leaves mnemiq unable to tell, and every table is read through the derived
+    table. A table read in a way mnemiq cannot put in a derived table (with `ONLY`, a sample, a
     column list on its alias, or in parentheses), or a column named by its table's schema too, is not sent where a
     rule may apply: the model is asked to write it plainly.
   - **In each virtual dataset a build makes,** every table is read so, whoever reads the dataset later. A build onto a
     dashboard rewrites the SQL of the virtual datasets earlier builds made for it the same way, with the extension's
     `set_dataset_sql` (extension 0.4.0): only datasets the build store records as made by a build of that dashboard,
     carrying that build's marker, whose SQL is still what that build sent, and which the builder edits. One already
-    read so is left alone. One Superset will not rewrite, all of them with extension 0.3.0, and those of dashboards no
-    build edits again stay as they were built; the server logs it, and the build carries on.
+    read so is left alone. On Oracle the new SQL is first run as the builder under a filter that keeps no row, and one
+    Oracle cannot resolve is not written. One Superset will not rewrite, all of them with extension 0.3.0, and those of
+    dashboards no build edits again stay as they were built; the server logs it, and the build carries on. A build
+    step whose create finds its dataset already made by an earlier send of the same step (its answer lost) reads the
+    dataset's SQL back: the same SQL unfenced, as a build sent it before, is rewritten the same way; SQL other than
+    either fails the step.
   - **What it costs.** A condition of the statement on such a table no longer narrows how the table is read, so a read
     that found a few rows through an index now reads the whole table. Measured on 1,000,000 rows, on PostgreSQL 16 and
     Oracle 23ai, a lookup of one row by its key went from under a millisecond to 20 to 170 milliseconds, a subquery
@@ -189,7 +197,8 @@ requests these scopes too. Open WebUI's own endpoint is not served in Superset m
   read a table through such a derived table with an error, the model is given the error's class (Oracle's `ORA-`
   code; PostgreSQL's message has none, so nothing of it) and none of its text, as under an access policy of mnemiq's
   own. The whole text goes to the server's log. A statement that read no such table repairs with the database's whole
-  message, as before.
+  message, as before, once mnemiq has asked `table_rules` again for the tables it read: a rule added since the
+  request first asked (or an answer mnemiq cannot read) gives that error its class only too.
 - **`RLS_IN_SQLLAB`.** At its default, off, SQL Lab's own screen applies no row rules. A builder holds the sql_lab
   role, so in SQL Lab they read the rows the rules keep out of their answers through mnemiq. Superset's MCP service
   applies row rules to every statement whatever the flag says. Turning it on is the deployment's call; Superset's own
@@ -218,7 +227,9 @@ Superset user of its own: the service user. On Oracle it needs none ([Enriching 
 
 1. **Create the service user** in Superset, with the roles above.
 2. **Create an API key for it**, with API keys on. A key made with scopes is held to them as a token is, so it needs
-   `superset:sqllab:write` and `superset:database:read`; a key with none is held to the user's roles alone.
+   `superset:sqllab:write`, `superset:database:read` and `superset:dataset:read` (the extension's `table_rules`, which
+   every statement asks first; without it mnemiq cannot tell where a row rule applies, and reads every table through
+   a derived table); a key with none is held to the user's roles alone.
 3. **Write the key, alone, to a file only its owner can read,** and name the file in
    `MNEMIQ_SUPERSET_SERVICE_KEY_FILE`:
 

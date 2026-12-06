@@ -30,7 +30,13 @@ from enum import Enum
 from typing import NamedTuple
 
 from mnemiq.superset.binding import ConnectionNotBound
-from mnemiq.superset.client import SupersetDenied, SupersetRefusal, SupersetToolError, SupersetUnavailable
+from mnemiq.superset.client import (
+    SupersetDenied,
+    SupersetPermissionDenied,
+    SupersetRefusal,
+    SupersetToolError,
+    SupersetUnavailable,
+)
 from mnemiq.superset.settings import superset_dialect
 
 __all__ = ["CATALOGUE_KINDS", "CatalogueUnread", "DATASET_METRICS_BATCH", "EXTENSION_TOOLS", "PRESENCE_PROBE",
@@ -263,7 +269,8 @@ def table_rules_apply(client, *, database_id: int, schema: str, tables: Sequence
     refusal, an entry left out, repeated, out of order, for another table or saying more) or the call fails, which is
     logged: an extension older than the tool fails it. With `raise_unavailable`, a call Superset did not answer
     (`SupersetUnavailable`) is raised instead, as the client raises it: Superset not answering is not an answer mnemiq
-    cannot read. A refusal of the caller is raised, as the client raises it."""
+    cannot read. A refusal of the caller's roles or scopes for the tool itself (`SupersetPermissionDenied`) reads
+    as cannot tell; any other refusal of the caller is raised, as the client raises it."""
     names = list(dict.fromkeys(tables))
     found: dict[str, bool | None] = {}
     for start in range(0, len(names), TABLE_RULES_BATCH):
@@ -279,11 +286,22 @@ def _table_rules(client, database_id: int, schema: str, asked: list[str],
     tool = TOOL_PREFIX + "table_rules"
     try:
         answer = client.call(tool, {"database_id": database_id, "schema": schema, "tables": asked})
+    except SupersetPermissionDenied:
+        # The caller's roles, or a scoped key's or token's scopes, lack the tool's own permission (Dataset read): mnemiq
+        # cannot tell. On PostgreSQL every table is then fenced and the request goes on; on Oracle the request's probe
+        # of the tool (`require_table_rules`) is refused the same way, and the request ends there.
+        _log_once("permission", "Superset's roles or scopes for this caller do not permit the mnemiq extension's "
+                                "table_rules (it needs superset:dataset:read): mnemiq cannot tell where a row rule "
+                                "applies, so it reads every table through a derived table; logged once for this "
+                                "process")
+        return unknown
     except (SupersetUnavailable, SupersetToolError) as failure:
         if raise_unavailable and isinstance(failure, SupersetUnavailable):
             raise
         if isinstance(failure, SupersetToolError) and _is_not_offered(tool, failure):
-            _log_not_offered_once()
+            _log_once("not_offered", "Superset does not offer the mnemiq extension's table_rules (no extension, or "
+                                     "one older than 0.3.0): mnemiq cannot tell where a row rule applies, so it "
+                                     "reads every table through a derived table; logged once for this process")
         else:
             logger.warning("the extension's table_rules for %d tables failed: %s", len(asked), failure)
         return unknown
@@ -297,17 +315,19 @@ def _table_rules(client, database_id: int, schema: str, asked: list[str],
     return [entry["applies"] for entry in entries]
 
 
-# Whether this process has logged that Superset does not offer the extension's `table_rules`: on PostgreSQL a request
-# without it is still answered, each table read fenced, so it is logged once, not for every statement.
-_NOT_OFFERED_LOGGED = threading.Event()
+# What this process has logged once of `table_rules` not answering for a caller: Superset not offering it, or the
+# caller's roles or scopes not permitting it. A request without it is still answered on PostgreSQL, each table read
+# fenced, so it is logged once, not for every statement.
+_LOGGED_ONCE: set[str] = set()
+_LOGGED_ONCE_LOCK = threading.Lock()
 
 
-def _log_not_offered_once() -> None:
-    if not _NOT_OFFERED_LOGGED.is_set():
-        _NOT_OFFERED_LOGGED.set()
-        logger.warning("Superset does not offer the mnemiq extension's table_rules (no extension, or one older than "
-                       "0.3.0): mnemiq cannot tell where a row rule applies, so it reads every table through a derived "
-                       "table; logged once for this process")
+def _log_once(kind: str, message: str) -> None:
+    with _LOGGED_ONCE_LOCK:
+        if kind in _LOGGED_ONCE:
+            return
+        _LOGGED_ONCE.add(kind)
+    logger.warning(message)
 
 
 # One table as `tables_read` answers it: its catalog and schema (each a name, or None), and its name.

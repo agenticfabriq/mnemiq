@@ -1164,7 +1164,9 @@ class World:
         sql = request["sql"]
         if request.get("dry_run"):
             return dry_run_as_sent(request)
-        if request.get("force_refresh") or sql.rstrip().endswith("AS mnemiq_probe WHERE 1 = 0"):
+        # mnemiq's probes that keep no row (the proof's, and on Oracle `confirm_resolves`), answered as any database
+        # answers them.
+        if request.get("force_refresh") or sql.rstrip().endswith("mnemiq_probe WHERE 1 = 0"):
             return EMPTY
         described, rows = self._as(user, sql)
         names = [d[0] for d in described]

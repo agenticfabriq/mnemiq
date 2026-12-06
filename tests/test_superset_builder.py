@@ -1018,17 +1018,22 @@ def test_a_datasets_dry_run_superset_does_not_finish_leaves_the_step_uncertain(f
 
 
 def test_a_datasets_sql_is_made_only_once_superset_would_run_it_as_sent(fake, world, store, superset_oracle):
-    """The dry run and the row rules of the tables it reads come before the create, which carries the text dry-run."""
+    """The dry run and the row rules of the tables it reads come before the create, which carries the text dry-run;
+    between them the same text is run keeping no row (`confirm_resolves`), as Superset's dry run never sends it to
+    the database."""
     plan = dataclasses.replace(ONE_VIRTUAL, datasets=(dataclasses.replace(JOINED, sql=ORACLE_MADE),))
     build = _start(store, plan).build_id
     _run_to(store, build, _adapter(fake), "dataset_1")
     fake.calls.clear()
     made = _next(store, build, _adapter(fake))
     assert _step(made, "dataset_1").status == "done", made
-    assert _tools(fake)[:4] == ["tables_read", "execute_sql", "table_rules", "create_dataset"], _tools(fake)
-    [dry_run] = world.calls("execute_sql")
+    assert _tools(fake)[:7] == ["tables_read", "execute_sql", "table_rules", "tables_read", "execute_sql",
+                                "execute_sql", "create_dataset"], _tools(fake)
+    dry_run, probe_dry_run, probe = world.calls("execute_sql")
     [create] = world.calls("create_dataset")
     assert dry_run.request["dry_run"] is True and dry_run.request["sql"] == create.request["sql"] == ORACLE_SENT
+    assert probe_dry_run.request["dry_run"] is True and "dry_run" not in probe.request
+    assert probe.request["sql"] == f"SELECT 1 FROM ({ORACLE_SENT}) mnemiq_probe WHERE 1 = 0"
 
 
 def test_a_build_onto_a_dashboard_fences_the_virtual_datasets_earlier_builds_made(fake, world, store):
@@ -1105,6 +1110,28 @@ def test_a_dataset_rewritten_once_is_not_asked_about_again(fake, world, store, c
     assert world.datasets[made]["sql"] == made_dataset_sql(JOINED.sql)
     assert len(world.calls("set_dataset_sql")) == 1
     assert "left as built" not in caplog.text
+
+
+def test_a_dataset_step_that_finds_its_dataset_made_unfenced_by_its_marker_rewrites_it(fake, world, store):
+    """The dataset step's create was sent before, by a build before the fence, and Superset committed it but its
+    answer was lost: sent again, the create finds that dataset by the step's marker. The step reads its SQL back,
+    finds the SQL a build sent before, unfenced, and rewrites it for the step's own marker before it is done."""
+    build = _start(store, ONE_VIRTUAL).build_id
+    state = _run_to(store, build, _adapter(fake), "dataset_1")
+    stored = store.load_build(TENANT, build, PRINCIPAL)
+    dashboard = stored.dashboard_id
+    planted = max(world.datasets, default=0) + 100
+    world.datasets[planted] = world._dataset_row(
+        planted, "mnemiq_dataset_1:policy_claim_earlier", JOINED.sql,
+        f"Made by mnemiq for dashboard {dashboard}.\n{format_marker(build, 'dataset_1', dashboard)}", "builder",
+        world.superset_now())
+    world.datasets[planted]["editors"] = list(world.dashboards[dashboard]["editors"])
+    assert state.status == "building"
+    final = _run(store, build, _adapter(fake))[-1]
+    assert final.status == "done", final
+    assert _step(final, "dataset_1").object_id == planted
+    assert world.datasets[planted]["sql"] == made_dataset_sql(JOINED.sql)
+    assert [call.request["dataset_id"] for call in world.calls("set_dataset_sql")] == [planted]
 
 
 def test_a_datasets_sql_is_not_dry_run_on_postgres(fake, world, store):

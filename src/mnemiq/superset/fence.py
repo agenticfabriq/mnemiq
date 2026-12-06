@@ -5,9 +5,14 @@
 - Oracle: `(SELECT * FROM <table> WHERE ROWNUM > 0) <alias>`
 
 The derived table reads every row of its table (`OFFSET 0` and `ROWNUM > 0` keep every one), and the columns
-`SELECT *` gives. So on Oracle a statement or a made dataset naming a column the table keeps INVISIBLE fails at its dry
-run (ORA-00904) once that table is read through the fence. Its alias is the table's own, or, for a table with none,
-the table's name as written, so each name the statement qualifies by it names the same columns.
+`SELECT *` gives. So on Oracle a statement or a made dataset naming a column the table keeps INVISIBLE fails with
+ORA-00904 once that table is read through the fence, when Oracle runs it: Superset's dry run of a statement does not
+send it to the database, so it passes there. A build runs a dataset's fenced SQL under a filter that keeps no row
+(`SupersetSqlAdapter.confirm_resolves`) before it makes the dataset, whose step then fails, or rewrites an earlier
+one, which is then left as built.
+
+The fence's alias is the table's own, or, for a table with none, the table's name as written, so each name the
+statement qualifies by it names the same columns.
 
 `fence` puts the fence around the table reads a caller chooses, in the text as written: only each such table's
 reference changes, nothing else is printed again. `unfence` takes it away again, for the deciders, which read each

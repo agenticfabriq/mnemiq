@@ -18,7 +18,7 @@ import sqlglot
 
 from mnemiq.execute.runner import ExecutionError, run
 from mnemiq.superset.adapter import SupersetSqlAdapter
-from mnemiq.superset.client import SupersetToolError, SupersetUnavailable
+from mnemiq.superset.client import SupersetRefusedCaller, SupersetToolError, SupersetUnavailable
 from mnemiq.superset.extension import TOOL_PREFIX
 from mnemiq.superset.marker import format_marker
 from mnemiq.superset.names import RefusedStatement, from_superset
@@ -345,6 +345,54 @@ def test_on_oracle_a_request_asks_once_and_probes_the_tool_once(superset_oracle)
     assert dry == ["SELECT o.id FROM (SELECT * FROM orders WHERE ROWNUM > 0) o"] * 2 and _sent(adapter) == []
 
 
+def test_a_caller_whose_roles_or_scopes_do_not_permit_table_rules_is_fenced_not_stopped(monkeypatch, caplog):
+    """A scoped key without superset:dataset:read (the service key enrichment reads with), refused `table_rules` for
+    its permission: mnemiq cannot tell, so every read is fenced, the statement is sent, and that is logged once."""
+    import mnemiq.superset.extension as extension
+    from mnemiq.superset.client import SupersetPermissionDenied
+
+    monkeypatch.setattr(extension, "_LOGGED_ONCE", set())
+    denied = SupersetPermissionDenied("Superset's roles for this user do not permit table_rules", detail="denied")
+    for _ in range(2):
+        adapter = _adapter(Superset(rules=denied))
+        adapter.execute_arrow(JOINED)
+        assert _sent(adapter) == [JOINED_FENCED] and adapter.terminal_refusal is None
+    assert caplog.text.count("superset:dataset:read") == 1
+
+
+def test_on_oracle_a_caller_not_permitted_table_rules_still_ends_the_request(superset_oracle):
+    """On Oracle every statement is held to `table_rules`: a caller it is refused to cannot tell, and the request's
+    probe of the tool (`require_table_rules`) is refused the same way, so the request ends there and nothing is sent,
+    as decision (c) has it fail closed."""
+    from mnemiq.superset.client import SupersetPermissionDenied
+
+    denied = SupersetPermissionDenied("Superset's roles for this user do not permit table_rules", detail="denied")
+    adapter = _adapter(Superset(rules=denied), dialect="oracle")
+    adapter.mark_bound((7, "svc", "SALES"))
+    with pytest.raises(SupersetPermissionDenied):
+        adapter.execute_arrow("SELECT o.id FROM orders o")
+    assert [call.tool for call in adapter.client.calls if call.tool == "execute_sql"] == []
+    assert isinstance(adapter.terminal_refusal, SupersetPermissionDenied)
+
+
+def test_any_other_refusal_of_table_rules_still_ends_the_request():
+    from mnemiq.superset.client import SupersetRefusedCaller
+
+    adapter = _adapter(Superset(rules=SupersetRefusedCaller("no such user", detail="x")))
+    with pytest.raises(SupersetRefusedCaller):
+        adapter.execute_arrow(JOINED)
+    assert _sent(adapter) == []
+
+
+def test_the_service_key_is_documented_with_the_scope_table_rules_needs():
+    from pathlib import Path
+
+    docs = (Path(__file__).resolve().parents[1] / "docs" / "superset.md").read_text()
+    step = docs[docs.index("2. **Create an API key for it**"):docs.index("3. **Write the key")]
+    assert all(scope in step for scope in ("superset:sqllab:write", "superset:database:read",
+                                           "superset:dataset:read")), step
+
+
 def test_the_table_rules_method_asks_again_for_a_table_mnemiq_could_not_tell_of():
     """The method a build's plan check asks keeps its own reading: None is asked again, an answer is not."""
     answers = [{"tables": []}, {"tables": [{"table": "orders", "applies": False}]}]
@@ -360,11 +408,10 @@ def test_the_table_rules_method_asks_again_for_a_table_mnemiq_could_not_tell_of(
 
 def test_without_the_tool_on_postgresql_the_log_says_so_once(monkeypatch, caplog):
     """A Superset whose extension does not offer `table_rules` is logged once for the process, not per statement."""
-    import threading
 
     import mnemiq.superset.extension as extension
 
-    monkeypatch.setattr(extension, "_NOT_OFFERED_LOGGED", threading.Event())
+    monkeypatch.setattr(extension, "_LOGGED_ONCE", set())
     masked = SupersetToolError("masked", detail=f"Error: Internal error in {TABLE_RULES}: An unexpected error "
                                                 "occurred. Error ID: 1.")
     for statement in (JOINED, "SELECT p.id FROM payments p", "SELECT s.id FROM shops s"):
@@ -439,6 +486,59 @@ def test_a_statement_that_reads_a_ruled_table_through_its_own_fence_gets_the_cla
     assert "abc" not in str(caught.value) and "not shown" in str(caught.value)
 
 
+def test_a_failed_statement_on_a_table_told_no_rule_asks_again_before_its_text_is_chosen():
+    """The request was told no rule applies to orders and items, and a rule on orders took effect since: the statement
+    is still sent as the request's answers say (no fence), but its error reaches the model as its class only, once
+    `table_rules` asked afresh says a rule now applies."""
+    superset = Superset({"orders": False, "items": False})
+    adapter = _adapter(superset)
+    adapter.execute_arrow(JOINED)
+    superset.applies, superset.answer = {"orders": True, "items": False}, _failed(SAID_PG)
+    with pytest.raises(ExecutionError) as caught:
+        run(adapter, JOINED)
+    assert caught.value.source_detail == "The source's message is not shown."
+    assert _sent(adapter) == [JOINED, JOINED]
+    assert [request["tables"] for request in _asked(adapter)] == [["orders", "items"], ["orders", "items"]]
+
+
+def test_a_rule_a_failure_finds_is_kept_for_the_requests_later_statements():
+    """The fresh answer a failed statement got replaces what the request was told: its next statement reads orders
+    through the fence, and asks nothing again."""
+    superset = Superset({"orders": False, "items": False})
+    adapter = _adapter(superset)
+    adapter.execute_arrow(JOINED)
+    superset.applies, superset.answer = {"orders": True, "items": False}, _failed(SAID_PG)
+    with pytest.raises(SupersetQueryFailed):
+        adapter.execute_arrow(JOINED)
+    superset.answer = ROWS
+    adapter.execute_arrow(JOINED)
+    assert _sent(adapter) == [JOINED, JOINED, JOINED_ORDERS_FENCED]
+    assert len(_asked(adapter)) == 2
+
+
+def test_a_failed_statement_no_rule_applies_to_still_keeps_the_databases_words():
+    superset = Superset({"orders": False})
+    adapter = _adapter(superset)
+    adapter.execute_arrow(JOINED)
+    superset.answer = _failed(SAID_PG)
+    with pytest.raises(ExecutionError) as caught:
+        run(adapter, JOINED)
+    assert caught.value.source_detail == SAID_PG
+    assert len(_asked(adapter)) == 2  # asked afresh, and still no rule
+
+
+@pytest.mark.parametrize("fresh", [{"tables": []}, SupersetUnavailable("no answer"),
+                                   SupersetRefusedCaller("no user", detail="x")])
+def test_a_failed_statement_whose_fresh_answer_cannot_be_had_gets_the_class_only(fresh):
+    superset = Superset({"orders": False})
+    adapter = _adapter(superset)
+    adapter.execute_arrow(JOINED)
+    superset.rules, superset.answer = fresh, _failed(SAID_PG)
+    with pytest.raises(ExecutionError) as caught:
+        run(adapter, JOINED)
+    assert caught.value.source_detail == "The source's message is not shown."
+
+
 def test_a_statement_no_rule_applies_to_keeps_the_databases_words():
     adapter = _adapter(Superset({}, answer=_failed(SAID_PG)))
     with pytest.raises(ExecutionError) as caught:
@@ -488,13 +588,100 @@ def test_the_builder_makes_a_virtual_dataset_fenced(monkeypatch):
 
     sent: list[dict] = []
     monkeypatch.setattr(builder, "_created", lambda run, tool, request, **more: sent.append(request) or 21)
-    adapter = SimpleNamespace(database_id=7, schema="public", confirm_sent=lambda sql, **more: None)
+    resolved: list[str] = []
+    adapter = SimpleNamespace(database_id=7, schema="public", confirm_sent=lambda sql, **more: None,
+                              confirm_resolves=lambda sql, **more: resolved.append(sql))
     joined = PlannedDataset(key="dataset_1", placeholder=-1, join='"claim" AS "c" LEFT JOIN "policy" ON 1 = 1',
                             sql=PLANNED, name="mnemiq_dataset_1:claim_policy")
     build = SimpleNamespace(build_id=str(uuid.uuid4()), dashboard_id=3)
+    client = SimpleNamespace(call=lambda tool, request: {"id": 21, "is_virtual": True, "sql": sent[0]["sql"]})
     builder._run_dataset(SimpleNamespace(build=build, plan=BuildPlan(charts=(), measures=(), datasets=(joined,)),
-                                         key="dataset_1", adapter=adapter, renew=lambda: None))
-    assert sent[0]["sql"] == PLANNED_FENCED
+                                         key="dataset_1", adapter=adapter, renew=lambda: None, client=client))
+    assert sent[0]["sql"] == PLANNED_FENCED and resolved == [PLANNED_FENCED]
+
+
+def _dataset_step(monkeypatch, held, answers: list):
+    """The dataset step of PLANNED's virtual dataset, its create answering 21 (made, or found by its marker), Superset
+    then holding `held` for it (an answer of `get_dataset_info` in place of SQL), each `set_dataset_sql` answered in turn
+    from `answers` (an exception raised)."""
+    import mnemiq.superset.builder as builder
+
+    calls: list[dict] = []
+    monkeypatch.setattr(builder, "_created", lambda run, tool, request, **more: calls.append(request) or 21)
+
+    def extension(base, request):
+        calls.append({"tool": base, **request})
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    def call(tool, request):
+        return held if isinstance(held, dict) else {"id": 21, "is_virtual": True, "sql": held}
+
+    joined = PlannedDataset(key="dataset_1", placeholder=-1, join='"claim" AS "c" LEFT JOIN "policy" ON 1 = 1',
+                            sql=PLANNED, name="mnemiq_dataset_1:claim_policy")
+    adapter = SimpleNamespace(database_id=7, schema="public", confirm_sent=lambda sql, **more: None,
+                              confirm_resolves=lambda sql, **more: None)
+    run = SimpleNamespace(build=SimpleNamespace(build_id=EARLIER, dashboard_id=3),
+                          plan=BuildPlan(charts=(), measures=(), datasets=(joined,)), key="dataset_1",
+                          adapter=adapter, renew=lambda: None, client=SimpleNamespace(call=call), extension=extension)
+    return builder, run, calls
+
+
+def test_a_dataset_step_whose_dataset_holds_the_fenced_sql_is_done(monkeypatch):
+    builder, run, calls = _dataset_step(monkeypatch, PLANNED_FENCED, [])
+    assert builder._run_dataset(run).object_id == 21
+    assert [call.get("tool") for call in calls] == [None]  # the create alone
+
+
+def test_a_dataset_step_that_finds_its_dataset_unfenced_rewrites_it(monkeypatch):
+    """A create sent again after its first answer was lost, by a build before the fence: Superset holds the SQL that
+    build sent, which is rewritten as the dashboard step rewrites one, for this step's own marker."""
+    builder, run, calls = _dataset_step(monkeypatch, PLANNED, [{"ok": True}])
+    assert builder._run_dataset(run).object_id == 21
+    [_, rewrite] = calls
+    assert rewrite == {"tool": "set_dataset_sql", "dataset_id": 21, "dashboard_id": 3, "expected_sql": PLANNED,
+                       "sql": PLANNED_FENCED, "marker": format_marker(EARLIER, "dataset_1", 3)}
+
+
+@pytest.mark.parametrize("answer", [{"changed": True}, SupersetToolError(
+    "masked", detail=f"Error: Internal error in {TOOL_PREFIX}set_dataset_sql: An unexpected error occurred.")])
+def test_a_dataset_step_whose_unfenced_dataset_cannot_be_rewritten_is_done_and_logged(monkeypatch, caplog, answer):
+    builder, run, _ = _dataset_step(monkeypatch, PLANNED, [answer])
+    assert builder._run_dataset(run).object_id == 21
+    assert "found by this step's marker, was left as built" in caplog.text
+
+
+def test_on_oracle_a_dataset_oracle_cannot_resolve_is_not_made(monkeypatch, caplog):
+    """The made dataset's fenced SQL, run keeping no row after Superset's dry run, fails (ORA-00904, a column kept
+    INVISIBLE): the step fails as a statement refused, and nothing is created."""
+    builder, run, calls = _dataset_step(monkeypatch, PLANNED_FENCED, [])
+    resolved: list[str] = []
+
+    def resolves(sql, **more):
+        resolved.append(sql)
+        raise SupersetQueryFailed("Error class: ORA-00904. The rest of the source's message is not shown.")
+
+    run.adapter.confirm_resolves = resolves
+    with pytest.raises(builder._Stop) as stopped:
+        builder._run_dataset(run)
+    assert stopped.value.reason == "statement_refused" and calls == [] and resolved == [PLANNED_FENCED]
+
+
+def test_a_dataset_step_whose_dataset_holds_other_sql_stops(monkeypatch):
+    builder, run, calls = _dataset_step(monkeypatch, PLANNED + " WHERE 1 = 1", [])
+    with pytest.raises(builder._Stop) as stopped:
+        builder._run_dataset(run)
+    assert stopped.value.reason == "not_made" and not isinstance(stopped.value, builder._Unsure)
+    assert len(calls) == 1
+
+
+def test_a_dataset_step_whose_dataset_cannot_be_read_is_left_for_the_next_request(monkeypatch):
+    builder, run, _ = _dataset_step(monkeypatch, {"error": "no", "error_type": "x"}, [])
+    with pytest.raises(builder._Unsure) as unsure:
+        builder._run_dataset(run)
+    assert unsure.value.reason == "unreadable"
 
 
 # ---------------------------------------------------------------- earlier builds' virtual datasets, when touched
@@ -531,8 +718,10 @@ def _touching(made: list, answers: list, *, build_id: str | None = None, held: d
     store = SimpleNamespace(made_virtual_datasets=lambda tenant, dashboard_id: [
         dataset for dataset in made if (tenant, dashboard_id) == ("acme", 12)])
     run = SimpleNamespace(store=store, build=SimpleNamespace(tenant_id="acme", build_id=build_id or str(uuid.uuid4())),
-                          renew=lambda: None, extension=extension, client=SimpleNamespace(call=call), read=[], dry=[])
-    run.adapter = SimpleNamespace(confirm_sent=lambda sql, **more: run.dry.append(sql))
+                          renew=lambda: None, extension=extension, client=SimpleNamespace(call=call), read=[], dry=[],
+                          resolved=[])
+    run.adapter = SimpleNamespace(confirm_sent=lambda sql, **more: run.dry.append(sql),
+                                  confirm_resolves=lambda sql, **more: run.resolved.append(sql))
     return builder, run, calls
 
 
@@ -608,6 +797,42 @@ def test_any_other_failure_of_set_dataset_sql_is_raised():
     builder, run, _ = _touching([made(EARLIER, "dataset_1", 41, PLANNED)], [failure])
     with pytest.raises(SupersetToolError):
         builder._fence_made_datasets(run, 12)
+
+
+def test_on_oracle_a_rewrite_is_run_under_a_filter_keeping_no_row_before_it_is_written():
+    """The fenced SQL is held to Superset's dry run and then run as the builder keeping no row, in that order, before
+    `set_dataset_sql`; SQL Oracle cannot resolve (ORA-00904, a column kept INVISIBLE) is not written: the dataset is
+    left as built, logged, and the next one is rewritten."""
+    builder, run, calls = _touching([made(EARLIER, "dataset_1", 41, PLANNED), made(EARLIER, "dataset_2", 42, PLANNED)],
+                                    [{"ok": True}])
+    failing = iter([SupersetQueryFailed("Error class: ORA-00904. The rest of the source's message is not shown.")])
+
+    def resolves(sql, **more):
+        run.resolved.append(sql)
+        if (failure := next(failing, None)) is not None:
+            raise failure
+
+    run.adapter.confirm_resolves = resolves
+    builder._fence_made_datasets(run, 12)
+    assert run.dry == run.resolved == [PLANNED_FENCED, PLANNED_FENCED]
+    assert [request["dataset_id"] for _, request in calls] == [42]
+
+
+def test_confirm_resolves_runs_the_sql_on_oracle_keeping_no_row(superset_oracle):
+    superset = Superset({"orders": True}, answer=_failed("oracle error: ORA-00904: \"O\".\"NOTE\": invalid identifier"))
+    adapter = _adapter(superset, dialect="oracle")
+    adapter.mark_bound((7, "svc", "SALES"))
+    fenced = 'SELECT "O"."NOTE" FROM (SELECT * FROM orders WHERE ROWNUM > 0) "O"'
+    with pytest.raises(SupersetQueryFailed) as caught:
+        adapter.confirm_resolves(fenced)
+    assert _sent(adapter) == [f"SELECT 1 FROM ({fenced}) mnemiq_probe WHERE 1 = 0"]
+    assert str(caught.value) == "Error class: ORA-00904. The rest of the source's message is not shown."
+
+
+def test_confirm_resolves_asks_nothing_on_postgresql():
+    adapter = _adapter(Superset({"orders": True}))
+    adapter.confirm_resolves(PLANNED_FENCED)
+    assert adapter.client.calls == []
 
 
 def test_a_busy_dataset_leaves_the_step_for_the_next_request():

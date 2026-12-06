@@ -945,18 +945,22 @@ def test_the_builder_sends_a_joined_datasets_sql_in_supersets_spelling(superset_
     sent: list[dict] = []
     confirmed: list[str] = []
     monkeypatch.setattr(builder, "_created", lambda run, tool, request, **more: sent.append(request) or 21)
-    adapter = SimpleNamespace(database_id=7, schema="shop", confirm_sent=lambda sql, **more: confirmed.append(sql))
+    adapter = SimpleNamespace(database_id=7, schema="shop", confirm_sent=lambda sql, **more: confirmed.append(sql),
+                              confirm_resolves=lambda sql, **more: confirmed.append(sql))
     decided = 'SELECT "O"."ID" AS "ID" FROM "ORDERS" "O" LEFT JOIN "CUSTOMERS" "C" ON "C"."ID" = "O"."CUSTOMER_ID"'
     joined = PlannedDataset(key="dataset_1", placeholder=-1, join='"ORDERS" "O" LEFT JOIN "CUSTOMERS" "C" ON 1 = 1',
                             sql=decided, name="mnemiq_dataset_1:ORDERS_CUSTOMERS")
     table = PlannedDataset(key="dataset_2", placeholder=-2, table="ORDERS", table_name="ORDERS")
     plan = BuildPlan(charts=(), measures=(), datasets=(joined, table))
     build = SimpleNamespace(build_id=str(uuid.uuid4()), dashboard_id=3)
+    # Superset holds what the create sent (`_held_as_made` reads a virtual dataset back).
+    client = SimpleNamespace(call=lambda tool, request: {"id": 21, "is_virtual": True, "sql": sent[0]["sql"]})
     for key in ("dataset_1", "dataset_2"):
-        builder._run_dataset(SimpleNamespace(build=build, plan=plan, key=key, adapter=adapter, renew=lambda: None))
+        builder._run_dataset(SimpleNamespace(build=build, plan=plan, key=key, adapter=adapter, renew=lambda: None,
+                                             client=client))
     assert sent[0]["sql"] == ('SELECT "O"."ID" AS "ID" FROM (SELECT * FROM orders WHERE ROWNUM > 0) "O" LEFT JOIN '
                               '(SELECT * FROM customers WHERE ROWNUM > 0) "C" ON "C"."ID" = "O"."CUSTOMER_ID"')
-    assert confirmed == [sent[0]["sql"]]
+    assert confirmed == [sent[0]["sql"]] * 2  # Superset's dry run, then Oracle's run keeping no row
     assert sent[1]["table_name"] == "orders" and "sql" not in sent[1]
     assert (sent[0]["schema"], sent[1]["schema"]) == ("shop", "shop")
 
