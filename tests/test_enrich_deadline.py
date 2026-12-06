@@ -237,6 +237,36 @@ def test_enrich_bounds_a_postgres_source_on_the_server(monkeypatch, tmp_path):
     assert seen.get("statement_timeout_s") is None
 
 
+@pytest.mark.parametrize(("limit", "expected"), [(120, 120), (0, None)])
+def test_enrich_add_asks_the_source_its_tables_within_the_run_s_limit(monkeypatch, tmp_path, limit, expected):
+    # Before an --add run, an adapter of its own asks the source which tables it still reports: built with the run's
+    # statement limit, as the run's and the union's adapters are, so its connect and its read are bounded too.
+    from types import SimpleNamespace
+
+    from mnemiq.cli import _kept_for_add
+    from mnemiq.config import Settings, SourceSpec
+
+    seen = {}
+    kept = SimpleNamespace(source_bindings=[SimpleNamespace(object_id="claim")])
+
+    class _Reporting:
+        def introspect(self):
+            return ["claim"]
+
+    def adapter_for(spec, settings=None, **kwargs):
+        seen.update(kwargs)
+        return _Reporting()
+
+    monkeypatch.setattr("mnemiq.adapters.resolve.adapter_for", adapter_for)
+    monkeypatch.setattr("mnemiq.store.bootstrap.init_store", lambda *a, **k: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr("mnemiq.store.snapshot_store.current_version", lambda con, source_id: "v1")
+    monkeypatch.setattr("mnemiq.store.snapshot_store.load_snapshot", lambda con, version: kept)
+    spec = SourceSpec(id="src", kind="postgres", target="postgresql://h/db", catalog="src", schema="public")
+    settings = Settings(store_path=str(tmp_path / "s.duckdb"), enrich_statement_timeout_s=limit)
+    assert _kept_for_add(settings, spec) == (kept, None)
+    assert seen.get("statement_timeout_s") == expected
+
+
 def test_a_bounded_arrow_read_is_capped_by_the_limit_and_named(tmp_path):
     # The examples phase reads through `execute_arrow` with its own 30 s (Codex's second review of #276): the enrich
     # limit caps it, and a cut there is named like any other.

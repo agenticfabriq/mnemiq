@@ -452,7 +452,10 @@ def _kept_for_add(settings: Settings, spec):
         return None, (f"source {spec.id!r}: --add needs an earlier snapshot to add to, and the store has none for "
                       "it: run `mnemiq enrich` without --add first")
     # The union's adapter would stop on a kept table the source no longer reports (`TablesNotFound`), after the run.
-    reported = {t.casefold() for t in adapter_for(dataclasses.replace(spec, tables=()), settings).introspect()}
+    # Read within the run's statement limit, as the run's and the union's adapters read: it bounds the connect too.
+    every_table = adapter_for(dataclasses.replace(spec, tables=()), settings,
+                              statement_timeout_s=settings.enrich_statement_timeout_s or None)
+    reported = {t.casefold() for t in every_table.introspect()}
     gone = sorted(b.object_id for b in kept.source_bindings if b.object_id.casefold() not in reported)
     if gone:
         return None, (f"source {spec.id!r}: --add keeps every table the earlier snapshot holds, and the source no "

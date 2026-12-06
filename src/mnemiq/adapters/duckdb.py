@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 import threading
@@ -11,7 +12,8 @@ from contextlib import contextmanager, nullcontext
 import duckdb
 import pyarrow as pa
 
-from mnemiq.adapters.base import NoConnectionInTime, QueryCancelled, QueryTimedOut
+from mnemiq.adapters.base import (NoConnectionInTime, QueryCancelled, QueryTimedOut, SourceNotReached,
+                                  SourceStoppedAnswering)
 from mnemiq.adapters.pg_keys import DECLARED_KEYS
 from mnemiq.duckdb_extensions import connect_duckdb, load_extension, lock_configuration, statement_cursor
 from mnemiq.redact import connection_strings_withheld
@@ -149,14 +151,14 @@ def bounded_dsn(dsn: str, statement_timeout_s: float | None) -> str:
         return dsn
     from psycopg.conninfo import make_conninfo
 
-    if _SERVICEFILE.search(dsn):
+    parsed = _as_libpq_reads(dsn)
+    if parsed is None or "servicefile" in parsed:
         # libpq 18's keyword, which psycopg's parser rejects outright: this DSN cannot be rebuilt
         # here at all, so it is left as configured rather than refused at startup.
         logger.warning("the Postgres DSN names a service file (`servicefile=`), which this engine "
                        "cannot rewrite, so no server-side statement timeout is added. Put "
                        "`-c statement_timeout=...` in the service's options instead.")
         return dsn
-    parsed = parse_dsn(dsn)
     service = parsed.get("service") or os.environ.get("PGSERVICE")
     if service and "options" not in parsed:
         logger.warning(
@@ -175,6 +177,52 @@ def bounded_dsn(dsn: str, statement_timeout_s: float | None) -> str:
 _SERVICEFILE = re.compile(r"(?:^|[\s?&])servicefile\s*=", re.IGNORECASE)  # keyword or URI form
 
 
+def _as_libpq_reads(dsn: str) -> dict | None:
+    """`dsn`'s settings as libpq's parser reads them (`parse_dsn`), so a word inside a quoted value -- an
+    `application_name` holding `servicefile=` -- is never taken for a setting. None for a DSN naming a `servicefile`,
+    which psycopg's parser refuses outright, so this engine can neither read nor rewrite it; any other DSN the parser
+    refuses raises `UnparseableDSN`."""
+    try:
+        return parse_dsn(dsn)
+    except UnparseableDSN:
+        if _SERVICEFILE.search(dsn):
+            return None
+        raise
+
+
+def connect_bounded(dsn: str, statement_timeout_s: float | None) -> str:
+    """`dsn` with libpq's `connect_timeout` no longer than the statement time limit, for every connection the scanner
+    opens from it. A call that opens a connection of its own (`bound_pool`) does so in its setup, which DuckDB's
+    interrupt does not end: without it, a server that accepted the connection and never answered held the call, and
+    its slot (`Admission`), for as long as the operating system kept the connection open. The limit is the statement
+    limit's whole seconds; libpq waits at least 2 s whatever is set, and applies it to each address it tries. A shorter
+    `connect_timeout` of the operator's, in the DSN or PGCONNECT_TIMEOUT, is kept. A source named by a connection
+    service (`service=`, or PGSERVICE) takes its connect bound from the service, as `bounded_dsn` leaves it its
+    options: a keyword here would override the service's own `connect_timeout` -- measured, libpq read a service's 2
+    as 30 -- so its DSN is left as it is unless it sets one itself; so is a `servicefile=` DSN, which this engine
+    cannot rewrite. Each is read as libpq reads the DSN (`_as_libpq_reads`): an explicitly empty `connect_timeout`
+    sets no bound there, and PGCONNECT_TIMEOUT is read only where the DSN has none, so ours stands in for both."""
+    if not statement_timeout_s:
+        return dsn
+    from psycopg.conninfo import make_conninfo
+
+    parsed = _as_libpq_reads(dsn)
+    if parsed is None or "servicefile" in parsed:
+        return dsn
+    if (parsed.get("service") or os.environ.get("PGSERVICE")) and "connect_timeout" not in parsed:
+        return dsn
+    bound = max(1, math.floor(statement_timeout_s))
+    # By the key's presence, as libpq reads it: an explicitly empty value sets no bound, and PGCONNECT_TIMEOUT is read
+    # only where the DSN has no `connect_timeout` at all.
+    own = parsed["connect_timeout"] if "connect_timeout" in parsed else os.environ.get("PGCONNECT_TIMEOUT")
+    try:
+        if own and 0 < int(own) <= bound:
+            return dsn
+    except ValueError:  # not a number libpq reads: ours stands in its place
+        pass
+    return make_conninfo(dsn, connect_timeout=str(bound))
+
+
 def parse_dsn(dsn: str) -> dict:
     """`dsn`'s settings as libpq's parser reads them, or `UnparseableDSN`. The parser's own error quotes the piece of
     the DSN it stopped at (`missing "=" after "<piece>"`), which can be part of a password, so it is not kept: the
@@ -188,64 +236,82 @@ def parse_dsn(dsn: str) -> dict:
     raise UnparseableDSN("the Postgres DSN could not be parsed: libpq's parser refuses it; check its syntax")
 
 
-# The most pooled connections to an attached Postgres source, unless a deployment sets its own (`pg_pool_max`): the
-# scanner's own default.
-PG_POOL_MAX = 12
+# The server connections the default `pg_pool_max` is sized for, on each attached Postgres source: PostgreSQL's default
+# `max_connections` of 100 leaves 97 to a role that is not a superuser, and this keeps some of those for other clients.
+PG_CONNECTION_BUDGET = 90
 
-# How long a call with no time limit of its own waits for a pooled connection when the adapter has no statement limit
-# either: the scanner's own default wait.
-_POOL_WAIT_S = 30.0
+# The most calls at once a deployment that sets no `pg_pool_max` gets, however few threads DuckDB runs.
+PG_POOL_MAX_CEILING = 12
 
-# What the scanner raises when a statement found no free connection within the pool's wait.
-_POOL_TIMEOUT = "Connection pool timeout"
+# The most of DuckDB's threads that default counts: a machine with more gets the default of one with this many.
+PG_POOL_THREADS_COUNTED = 8
+
+# How long a call with no time limit of its own waits to be let in when the adapter has no statement limit either.
+_ADMISSION_WAIT_S = 30.0
 
 
-def bound_pool(con, pool_max: int, statement_timeout_s: float | None) -> None:
-    """Hold an attached Postgres source's pool to `pool_max` connections, for every database attached after this.
+def default_pg_pool_max(threads: int) -> int:
+    """`pg_pool_max` where a deployment sets none: the most calls at once with calls x (1 + t) within
+    `PG_CONNECTION_BUDGET`, t being `threads` counted up to `PG_POOL_THREADS_COUNTED`, at most `PG_POOL_MAX_CEILING`
+    and never fewer than 1 -- 12 at DuckDB's 6 threads or fewer, 11 at 7, 10 at 8 and at any number more.
 
-    Each call is one transaction on a cursor of its own (`statement_cursor`), and the transaction takes one connection
-    from the attachment's pool. In the scanner's default mode (`pg_pool_acquire_mode = 'force'`) a call that finds the
-    pool full connects anyway, so the server saw one connection per call running at once -- measured, 16 threads 16
-    connections -- and a server allowing fewer refused the rest ("too many clients"). In `wait` mode a call waits for
-    a pooled connection: measured, 16 threads over a pool of 2 peaked at 2 and 40 over 12 at 12, every answer as alone.
-    It bounds the pooled connections calls wait on, not every connection: a statement that scans several large tables
-    opens a further connection for each such scan (measured, a pool of 1 and a statement scanning 2, 3, 4 and 6 large
-    tables: 3, 4, 5 and 7 connections). And a statement scanning one large table takes up to DuckDB's thread count of
-    pooled connections while the pool has them free (measured on 8 threads: 2, 4, 8 and 8 at pools of 2, 4, 8 and 16).
+    The server holds at most `pg_pool_max` x (2 + k) - 1 connections to the source (`bound_pool`), k being the most
+    scans of large tables in one statement reading the source more than once. That stays within calls x (1 + t), and
+    so within the budget, for every statement with fewer than t scans of large tables -- 7 at most. A machine with
+    more than `PG_POOL_THREADS_COUNTED` threads gets the default of one with that many, so there a statement with
+    that many scans of large tables or more can take more than the budget, and a deployment running such statements
+    sets its own `pg_pool_max`."""
+    return max(1, min(PG_POOL_MAX_CEILING, PG_CONNECTION_BUDGET // (1 + min(threads, PG_POOL_THREADS_COUNTED))))
 
-    `Admission` bounds how long a call waits to be let in, by its own time limit. A call let in finds a pooled
-    connection free while no such scan holds pooled connections; otherwise it waits in this pool, in its setup, which
-    DuckDB's interrupt does not end. That wait is bounded by `pg_pool_wait_timeout_millis`, set here to the statement
-    time limit: measured, a pool of 4 taken by such a scan and a limit of 3 s, a run given 1 s ended at 3.01 s and a
-    value probe given 1.5 s at 2.86 s, each answered as the source not answering. Both settings are the database's, so
+
+def pg_pool_max_for(con, pool_max: int | None) -> int:
+    """`pool_max`, or where a deployment set none, `default_pg_pool_max` for the threads `con`'s database runs."""
+    if pool_max is not None:
+        return pool_max
+    (threads,) = con.execute("SELECT current_setting('threads')").fetchone()
+    return default_pg_pool_max(int(threads))
+
+
+def bound_pool(con, pool_max: int) -> None:
+    """Size an attached Postgres source's pool at `pool_max` connections, and let a call that finds none of them free
+    open one of its own, for every database attached after this. `pool_max` is also how many calls `Admission` lets in
+    at once.
+
+    Each call is one transaction on a cursor of its own (`statement_cursor`), and the transaction takes a connection
+    from the attachment's pool or, finding none free, opens one (`pg_pool_acquire_mode = 'force'`). A connection opened
+    while the pool already holds `pool_max` is closed when the call holding it ends, so the pool keeps at most
+    `pool_max` open between calls. So a call let in waits for no other call's connection -- measured, a statement
+    scanning a large table held every pooled connection while runs given 1 s each answered in 0.2 s at most, where a
+    call that waited for a pooled connection was answered as the source not answering at the statement limit.
+
+    The calls let in bound the server's connections. A scan of a large table -- one whose pages, by the server's
+    statistics, make more than one whole task of `pg_pages_per_task` (1,000), so 2,000 or more -- runs its further
+    tasks on connections the pool opens while it holds fewer than `pool_max`, and a statement reading the source more
+    than once opens one more connection for each scan of a large table in it. So with `pool_max` calls at once the
+    server holds at most `pool_max` x (2 + k) - 1 connections to the source, k being the most scans of large tables in
+    one such statement (0 where no statement reads the source more than once). Both settings are the database's, so
     this runs before the ATTACH and before `lock_configuration` refuses a later `SET`."""
     if not isinstance(pool_max, int) or isinstance(pool_max, bool) or pool_max < 1:
         raise ValueError(f"pg_pool_max must be a whole number of connections, at least 1, not {pool_max!r}")
-    con.execute("SET pg_pool_acquire_mode = 'wait'")
+    con.execute("SET pg_pool_acquire_mode = 'force'")
     con.execute(f"SET pg_pool_max_connections = {pool_max}")
-    if statement_timeout_s:
-        con.execute(f"SET pg_pool_wait_timeout_millis = {max(1, int(statement_timeout_s * 1000))}")
 
 
 class Admission:
-    """At most `slots` calls at once on an adapter's attached Postgres sources, one per pooled connection. A call waits
-    to be let in no longer than its own time limit -- the run of a statement, a value probe -- and a call without one
-    (a catalogue read, a proof, a write) no longer than `wait_s`, the statement time limit; one still waiting then
-    raises `NoConnectionInTime` and is answered as the source not answering. The wait comes before the call's cursor
-    and its interrupt, so no interrupt is left waiting on a statement that has not started.
-
-    A call let in finds a pooled connection free while no statement scanning a large table holds pooled connections.
-    Such a scan takes up to DuckDB's thread count of them while the pool has them free (measured, one scan of a
-    2,000,000-row table: 2, 4, 8 and 8 server connections at pools of 2, 4, 8 and 16 on 8 threads), so a call let in
-    meanwhile can wait in the scanner's pool, in its setup, up to the statement time limit, and is then answered as the
-    source not answering (`bound_pool`)."""
+    """At most `slots` calls at once on an adapter's attached Postgres sources, the size of each one's pool
+    (`bound_pool`). A call waits to be let in no longer than its own time limit -- the run of a statement, a value
+    probe -- and a call without one (a catalogue read, a proof, a write) no longer than `wait_s`, the statement time
+    limit; one still waiting then raises `NoConnectionInTime` and is answered as the source not answering. The wait
+    comes before the call's cursor and its interrupt, so no interrupt is left waiting on a statement that has not
+    started. A call let in waits for no other call's connection: it takes one the pool holds free or opens its own."""
 
     # Each call on a pooled source is one transaction (`statement_cursor`), to hold one pooled connection throughout.
     pooled = True
 
     def __init__(self, slots: int, wait_s: float | None) -> None:
+        self.slots = slots
         self._slots = threading.BoundedSemaphore(slots)
-        self._wait_s = wait_s or _POOL_WAIT_S
+        self._wait_s = wait_s or _ADMISSION_WAIT_S
 
     @contextmanager
     def admitted(self, timeout_s: float | None) -> Iterator[None]:
@@ -272,8 +338,8 @@ UNBOUNDED = _Unbounded()
 
 
 def attach_postgres(con, target: str, catalog: str, clause: str,
-                    statement_timeout_s: float | None, pool_max: int = PG_POOL_MAX) -> None:
-    """ATTACH a Postgres source, its connections held to `pool_max` at once (`bound_pool`), and bounded server-side at
+                    statement_timeout_s: float | None, pool_max: int) -> None:
+    """ATTACH a Postgres source, its pool sized at `pool_max` (`bound_pool`), and bounded server-side at
     `statement_timeout_s` unless the source already bounds it tighter (M152).
 
     Startup options override a role's `ALTER ROLE ... SET statement_timeout` -- measured: a role
@@ -285,12 +351,15 @@ def attach_postgres(con, target: str, catalog: str, clause: str,
     Through `source_faults`, with both strings it attaches by: a connect that fails here, or a statement DuckDB cannot
     parse (whose excerpt is a window of the ATTACH, connection string and all), raises with the string withheld.
     """
-    known = [target]  # and the bounded string, once made: each is what an ATTACH below can quote
+    known = [target]  # and each bounded string, once made: each is what an ATTACH below can quote
     with source_faults(con, known, statement_excerpts=True, clear_frames=True):
-        if statement_timeout_s and not _SERVICEFILE.search(target):
-            parse_dsn(target)  # first: an unparseable DSN fails before any connection
-        bound_pool(con, pool_max, statement_timeout_s)
-        con.execute(f"ATTACH {attach_literal(target)} AS {catalog} {clause}")
+        if statement_timeout_s:
+            _as_libpq_reads(target)  # first: an unparseable DSN fails before any connection
+        attached = connect_bounded(target, statement_timeout_s)  # every connection's connect bounded, from the first
+        if attached != target:
+            known.append(attached)
+        bound_pool(con, pool_max)
+        con.execute(f"ATTACH {attach_literal(attached)} AS {catalog} {clause}")
         if not statement_timeout_s:
             return
         probe = "SELECT setting FROM pg_settings WHERE name = 'statement_timeout'"
@@ -301,8 +370,8 @@ def attach_postgres(con, target: str, catalog: str, clause: str,
                 return  # the source's own limit is tighter; ours would only raise it
         except Exception:  # noqa: BLE001 -- unreadable: the DSN alone decides
             pass
-        bounded = bounded_dsn(target, statement_timeout_s)
-        if bounded == target:
+        bounded = bounded_dsn(attached, statement_timeout_s)
+        if bounded == attached:
             return
         known.append(bounded)
         con.execute(f"DETACH {catalog}")
@@ -335,6 +404,10 @@ def _cancelled_by_request(exc: Exception) -> bool:
     otherwise, and that cancel keeps the outage reading."""
     return "canceling statement due to user request" in str(exc)
 
+
+# The scanner's words for a connection it could not open (`PostgresUtils::PGConnect`): the server refused it, its
+# connections used up among other causes, or the connect timed out.
+_CONNECT_REFUSED = "Unable to connect to Postgres"
 
 # The share of a call's own time limit that, spent waiting for a connection, makes the call's cut-off the source not
 # answering rather than a statement too slow to finish.
@@ -378,18 +451,28 @@ def _interrupt(cursor) -> None:
 def admitted_cursor(con, setup: Sequence[str], admission, timeout_s: float | None = None
                     ) -> Iterator[duckdb.DuckDBPyConnection]:
     """A call's cursor of `con` (`statement_cursor`, `setup` run on it first) once `admission` lets the call in, within
-    `timeout_s` or, without one, the statement limit; a transaction of its own where a pooled source is attached. The
-    scanner's pool timeout, met anywhere in the call, is raised as `NoConnectionInTime`, as a call not let in is. Every
+    `timeout_s` or, without one, the statement limit; a transaction of its own where a pooled source is attached. Every
     error the call raises, its setup's and its caller's statements' included, leaves through `source_faults`, with no
-    connection string in it."""
-    try:
-        with (source_faults(con), admission.admitted(timeout_s),
-              statement_cursor(con, setup, transaction=admission.pooled) as cursor):
-            yield cursor
-    except duckdb.Error as exc:
-        if _pool_timed_out(exc):
-            raise NoConnectionInTime(f"no connection to the source came free in time: {exc}") from exc
-        raise
+    connection string in it.
+
+    The setup -- a `USE` of the source's catalog: a single source's on every call, a federation's of each catalog a
+    write reads as it is sent (`FederatedAdapter.execute_write`) -- is where a call on an attached Postgres source takes
+    its connection, before any statement of its caller is sent. A setup that cannot reach the source (a connect refused,
+    the server's connections used up among other causes) raises `SourceNotReached`, so a write is answered as not
+    sent and may be sent again, never as refused by the source."""
+    with (source_faults(con), admission.admitted(timeout_s),
+          statement_cursor(con, transaction=admission.pooled) as cursor):
+        try:
+            for statement in setup:
+                cursor.execute(statement)
+        except duckdb.Error as exc:
+            if unavailable_fault(exc):
+                # The source's own words name it and say why. Made in the raise, held by no local a traceback keeps:
+                # `source_faults` withholds the connection string from the error and its cause, not from a string.
+                raise SourceNotReached(f"the call could not reach the source, so none of its statements was sent: "
+                                       f"{exc}") from exc
+            raise
+        yield cursor
 
 
 def _bounded(con, setup: Sequence[str], sql: str, timeout_s: float | None, fetch, admission):
@@ -399,7 +482,7 @@ def _bounded(con, setup: Sequence[str], sql: str, timeout_s: float | None, fetch
     answered as no connection in time, and so is one cut off at its limit after waiting at least half of it
     (`_WAITED_MOST`): its statement had too little time to show anything about its cost. A fault anywhere in the call,
     the setup's included, is read as one: the source's statement timeout as the interrupt it is, a cancel as the
-    cancel, the pool's timeout as no connection in time."""
+    cancel."""
     started = time.monotonic()
     try:
         with admitted_cursor(con, setup, admission, timeout_s) as cursor:
@@ -413,6 +496,15 @@ def _bounded(con, setup: Sequence[str], sql: str, timeout_s: float | None, fetch
                 timer.start()
             try:
                 return fetch(cursor.execute(sql))
+            except duckdb.IOException as exc:
+                # A connection a statement's scan asked for, refused: the statement failed whole and the call's
+                # transaction is rolled back, so nothing it wrote in it is applied (measured, a write failing
+                # part-way left no row in SQLite or PostgreSQL). The statement had been sent, though: what it set off
+                # outside its transaction may have happened.
+                if _CONNECT_REFUSED not in str(exc):
+                    raise
+                raise SourceStoppedAnswering(f"the source stopped answering while the call's statement ran, so the "
+                                             f"statement did not complete: {exc}") from exc
             except duckdb.InterruptException as exc:
                 # Only the call's own timer interrupts its cursor.
                 if timeout_s is not None and waited >= _WAITED_MOST * timeout_s:
@@ -433,11 +525,6 @@ def _bounded(con, setup: Sequence[str], sql: str, timeout_s: float | None, fetch
         raise
 
 
-def _pool_timed_out(exc: BaseException) -> bool:
-    """The scanner's pool timeout, which it raises as DuckDB's base error, recognised by its words alone."""
-    return type(exc) is duckdb.Error and str(exc).startswith(_POOL_TIMEOUT)
-
-
 def unavailable_fault(exc: BaseException) -> bool:
     """Whether a DuckDB error says the source could not be asked, rather than that it answered
     no: the proof seam's `source_unavailable` (Codex's review of #159). DuckDB types a closed or
@@ -447,11 +534,11 @@ def unavailable_fault(exc: BaseException) -> bool:
     the repair loop handles. An I/O fault at the proof is the attached source's own (a moved file,
     a lock): a statement reading a file by name, `read_parquet` or a path, is refused as an
     unknown table before any proof (measured). Python's own connection and timeout errors count
-    as well, so a wrapper raising them is read the same way. So does an attached Postgres source's
-    pool timeout (`bound_pool`) and a call not let in in time (`NoConnectionInTime`, a
-    `ConnectionError`): no connection came free, which says nothing about the statement."""
-    return (isinstance(exc, (duckdb.OperationalError, duckdb.InterruptException, ConnectionError, TimeoutError))
-            or _pool_timed_out(exc))
+    as well, so a wrapper raising them is read the same way. So does a call not let in in time
+    (`NoConnectionInTime`, a `ConnectionError`), which says nothing about the statement. A connect
+    the server refuses -- its connections used up among other causes -- is DuckDB's `IOException`,
+    an `OperationalError`."""
+    return isinstance(exc, (duckdb.OperationalError, duckdb.InterruptException, ConnectionError, TimeoutError))
 
 
 class DuckDBAdapter:
@@ -469,7 +556,7 @@ class DuckDBAdapter:
     # (`statement_cursor`). Empty for an adapter given a connection rather than building one, since
     # nothing was run on that connection either.
     _connection_state: tuple[str, ...] = ()
-    # Who may run at once (`Admission`): an attached Postgres source's pooled connections; any number otherwise.
+    # Who may run at once (`Admission`): `pg_pool_max` calls on an attached Postgres source; any number otherwise.
     _admission = UNBOUNDED
 
     def __init__(
@@ -484,7 +571,7 @@ class DuckDBAdapter:
         read_only: bool = True,
         local_only: bool = False,
         statement_timeout_s: float | None = None,
-        pg_pool_max: int = PG_POOL_MAX,
+        pg_pool_max: int | None = None,
     ) -> None:
         if attach_type.upper() == "DUCKDB" and table_schema.casefold() == KEYS_SCHEMA:
             # Refused before the file is opened: every reader of the source's tables reads the configured schema, so
@@ -504,8 +591,9 @@ class DuckDBAdapter:
         # READ_ONLY unless a write is explicitly enabled -- the backstop under the write path.
         clause = f"(TYPE {attach_type}, READ_ONLY)" if read_only else f"(TYPE {attach_type})"
         if self._attach_type == "POSTGRES":
-            attach_postgres(self._con, attach_target, catalog, clause, statement_timeout_s, pg_pool_max)
-            self._admission = Admission(pg_pool_max, statement_timeout_s)
+            slots = pg_pool_max_for(self._con, pg_pool_max)
+            attach_postgres(self._con, attach_target, catalog, clause, statement_timeout_s, slots)
+            self._admission = Admission(slots, statement_timeout_s)
         else:
             self._con.execute(f"ATTACH {attach_literal(attach_target)} AS {catalog} {clause}")
         self._connection_state = (f"USE {catalog}.{table_schema}",)
@@ -526,7 +614,7 @@ class DuckDBAdapter:
     def postgres(cls, dsn: str, schema: str = "src", read_only: bool = True, *,
                  local_only: bool = False,
                  statement_timeout_s: float | None = None,
-                 pg_pool_max: int = PG_POOL_MAX) -> "DuckDBAdapter":
+                 pg_pool_max: int | None = None) -> "DuckDBAdapter":
         return cls(attach_target=dsn, attach_type="POSTGRES", extension="postgres",
                    catalog=schema, table_schema="public", fk_via_postgres=True, read_only=read_only,
                    local_only=local_only, statement_timeout_s=statement_timeout_s, pg_pool_max=pg_pool_max)

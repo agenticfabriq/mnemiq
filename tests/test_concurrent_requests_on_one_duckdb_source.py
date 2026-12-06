@@ -6,11 +6,13 @@ one adapter over one DuckDB connection: a DuckDB file, a PostgreSQL or SQLite so
 several sources attached at once (`FederatedAdapter`). Each call the adapter makes -- a statement, its EXPLAIN proof, a
 catalogue or column listing, a value probe -- opens a cursor of that connection, set up as the connection is (its
 `USE`), and closes it after the call: calls run side by side, a statement in flight holds up no other call, and a
-timeout interrupts its own statement. On an attached PostgreSQL source each call is one transaction, so it takes one
-pooled connection, and at most `pg_pool_max` calls run on the source at once: a call waits to be let in no longer than
-its own time limit, and while a statement scanning a large table holds pooled connections a call let in can wait for
-one up to the statement time limit. A call on a DuckDB file, SQLite or a federation of them opens no transaction; in a
-federation with a PostgreSQL source every call waits its turn, calls to its other sources too.
+timeout interrupts its own statement. On an attached PostgreSQL source each call is one transaction on one server
+connection, and at most `pg_pool_max` calls run on the source at once: a call waits to be let in no longer than its own
+time limit, and a call let in waits for no other call's connection -- it takes one the pool holds free or opens one of
+its own, a statement scanning a large table holding every pooled connection or not. The server then holds at most
+`pg_pool_max` x (2 + k) - 1 connections to the source, k being the most scans of large tables in one statement reading
+the source more than once. A call on a DuckDB file, SQLite or a federation of them opens no transaction; in a federation
+with a PostgreSQL source every call waits its turn, calls to its other sources too.
 """
 
 from __future__ import annotations
@@ -20,7 +22,8 @@ import sqlite3
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import duckdb
@@ -345,11 +348,17 @@ class _AdmittedSource:
 
         self.con = duckdb.connect()
         self.admission = Admission(1, wait_s=10)
+        self.setup: tuple[str, ...] = ()
+
+    def with_setup(self, *statements: str) -> _AdmittedSource:
+        """The source with `statements` run first on every call's cursor, as an adapter's `USE` is."""
+        self.setup = statements
+        return self
 
     def execute_arrow(self, sql, timeout_s=None):
         from mnemiq.adapters.duckdb import execute_bounded
 
-        return execute_bounded(self.con, sql, timeout_s, admission=self.admission)
+        return execute_bounded(self.con, sql, timeout_s, setup=self.setup, admission=self.admission)
 
     def source_unavailable(self, exc):
         from mnemiq.adapters.duckdb import unavailable_fault
@@ -397,6 +406,133 @@ def test_a_call_cut_off_after_a_short_wait_is_still_a_query_too_slow_to_finish()
     assert not isinstance(waiting.raised, SourceUnavailableError), waiting.raised
     assert "timed out" in waiting.raised.repair_text
 
+def test_a_federated_write_takes_each_of_its_catalogs_before_it_is_sent(tmp_path):
+    """A write through a federation's write door runs, before the write, a `USE` of each catalog it is given, and of no
+    other: the setup where a call takes each of its connections; then a reset of the search path, which returns the
+    call to the catalog, schema and empty search path it started with. The write binds as it does without them, every
+    name in it carrying its catalog and schema, and a context function -- read, written, or in a predicate choosing
+    the rows -- reads what it reads without the door."""
+    specs = [SourceSpec(id=name, kind="sqlite", target=_sqlite_file(tmp_path / f"{name}.sqlite"), catalog=name,
+                        schema="main") for name in ("a", "b")]
+    adapter = FederatedAdapter(specs, read_only=False)
+    write = "UPDATE a.main.claim SET label = 'written' WHERE id IN (SELECT id FROM b.main.claim WHERE part = 'part2')"
+    adapter._con = statements = _Statements(adapter._con)
+    adapter.execute_write(write, ("a", "b"))
+    uses = [s for s in statements.sent if s.startswith(("USE", "RESET"))]
+    assert uses == ['USE "a"."main"', 'USE "b"."main"', "RESET search_path"], uses
+    assert statements.sent.index("RESET search_path") < statements.sent.index(write), statements.sent
+    written = adapter.execute("SELECT id FROM a.main.claim WHERE label = 'written' ORDER BY id")
+    assert written == [(row[0],) for row in _rows(2)], "the write changed the rows it names, as without a USE"
+    context = ("SELECT current_database(), current_schema(), CAST(current_schemas(false) AS VARCHAR), "
+               "current_setting('search_path')")
+    assert adapter.execute_write(context, ("a", "b")) == adapter.execute(context) == [("memory", "main", "[]", "")]
+    for door in (True, False):
+        chosen = ("UPDATE b.main.claim SET label = 'chosen' WHERE len(current_schemas(false)) = 0 AND id = "
+                  f"{2 if door else 3}")
+        adapter.execute_write(chosen, ("b",)) if door else adapter.execute(chosen)
+    assert adapter.execute("SELECT id FROM b.main.claim WHERE label = 'chosen' ORDER BY id") == [(2,), (3,)]
+
+
+def test_a_federated_write_door_takes_the_catalogs_as_the_registry_spells_them(tmp_path):
+    """The door takes each catalog by the name the federation attached it by, never another that folds to it -- `ss` is
+    not `ß` -- and refuses a catalog it does not attach before anything is sent."""
+    specs = [SourceSpec(id=name, kind="sqlite", target=_sqlite_file(tmp_path / f"{name}.sqlite"), catalog=catalog,
+                        schema="main") for name, catalog in (("double-s", "ss"), ("sharp-s", "ß"))]
+    adapter = FederatedAdapter(specs, read_only=False)
+    adapter._con = statements = _Statements(adapter._con)
+    adapter.execute_write('UPDATE "ss".main.claim SET label = \'ss\' WHERE id = 1', ("ss",))
+    assert [s for s in statements.sent if s.startswith("USE")] == ['USE "ss"."main"'], statements.sent
+    sent = len(statements.sent)
+    with pytest.raises(LookupError, match="does not attach: SS"):
+        adapter.execute_write('UPDATE "ss".main.claim SET label = \'SS\' WHERE id = 2', ("SS",))
+    assert statements.sent[sent:] == [], "nothing is sent for a catalog the federation does not attach"
+    assert adapter.execute('SELECT id FROM "ss".main.claim WHERE label IN (\'ss\', \'SS\') ORDER BY id') == [(1,)]
+
+
+def test_a_federated_write_through_the_runtime_stores_what_the_plain_path_stores(tmp_path):
+    """An approved federated write storing its context through `Runtime.write`, which sends it through the write door,
+    stores what the same statement stores run without the door."""
+    from mnemiq.authz.grants import GrantSet
+    from mnemiq.contract import IdentityContext
+
+    federation = _claims_federation(tmp_path)
+    runtime = _runtime_writing(federation, GrantSet(frozenset({"b.note"}), writable=frozenset({"b.note"})))
+    asked = "INSERT INTO b.note SELECT 1, CAST(current_schemas(false) AS VARCHAR) || current_schema()"
+    result = runtime.write(asked, IdentityContext(tenant_id="t", principal_id="writer", roles=["writer"]))
+    assert result.approved, result.refusal
+    federation.execute(result.target_sql.replace("SELECT 1,", "SELECT 2,"))
+    assert federation.execute("SELECT id, label FROM b.main.note ORDER BY id") == [(1, "[]main"), (2, "[]main")]
+
+
+def _claims_federation(tmp_path: Path) -> FederatedAdapter:
+    """Two SQLite files, `a` and `b`, each holding every part's claims, and `b` an empty `note` table too."""
+    files = {name: _sqlite_file(tmp_path / f"{name}.sqlite") for name in ("a", "b")}
+    with sqlite3.connect(files["b"]) as con:
+        con.execute("CREATE TABLE note (id INTEGER, label TEXT)")
+    specs = [SourceSpec(id=name, kind="sqlite", target=path, catalog=name, schema="main") for name, path in files.items()]
+    return FederatedAdapter(specs, read_only=False)
+
+
+def _runtime_writing(adapter, grants, catalogs=("a", "b")):
+    """A runtime writing through `adapter` under `grants`, its snapshot every `claim` column of `catalogs` and
+    `b.note`'s."""
+    from mnemiq.contract import Column, Snapshot
+    from mnemiq.runtime import Runtime
+
+    class _Grants:
+        def grants_for(self, _identity):
+            return grants
+
+    snapshot = Snapshot(version="v1", source_id="federated", created_at="t", columns=[
+        Column(id=f"{catalog}.claim.{column}", object_id=f"{catalog}.claim", name=column)
+        for catalog in catalogs for column in ("id", "part", "label")] + [
+        Column(id=f"b.note.{column}", object_id="b.note", name=column) for column in ("id", "label")])
+    return Runtime(con=None, snapshot=snapshot, adapter=adapter, agent=None, embedder=None, authz=_Grants(),
+                   settings=_WritesEnabled())
+
+
+class _RecordingDoor:
+    """A federation whose write door records the catalogs each write is given."""
+
+    def __init__(self, federation) -> None:
+        self._federation, self.given = federation, []
+        self.dialect, self.registry, self.catalogs = federation.dialect, federation.registry, federation.catalogs
+
+    def __getattr__(self, attribute):
+        return getattr(self._federation, attribute)
+
+    def execute_write(self, sql, catalogs, timeout_s=None):
+        self.given.append(tuple(catalogs))
+        return self._federation.execute_write(sql, catalogs, timeout_s)
+
+
+def test_a_federated_write_through_the_runtime_takes_every_catalog_it_reads(tmp_path):
+    """`Runtime.write` sends a federated write through the federation's write door, naming every catalog the write
+    reads as it is sent as well as the one it writes -- a catalog it reads only through a row filter among them -- so
+    each catalog's connection is taken before the write is sent. Each write is applied once."""
+    from mnemiq.authz.grants import GrantSet
+    from mnemiq.contract import IdentityContext
+
+    who = IdentityContext(tenant_id="t", principal_id="writer", roles=["writer"])
+    federation = _claims_federation(tmp_path)
+    door = _RecordingDoor(federation)
+    reading = _runtime_writing(door, GrantSet(frozenset({"a.claim", "b.claim"}), writable=frozenset({"b.claim"})))
+    result = reading.write("UPDATE b.claim SET label = (SELECT max(label) FROM a.claim) WHERE id = 1", who)
+    assert result.approved, result.refusal
+    highest = max(row[2] for part in range(PARTS) for row in _rows(part))
+    assert federation.execute("SELECT label FROM b.main.claim WHERE id = 1") == [(highest,)]
+
+    # The write names only `b`; the row filter on the table it reads, `b.claim`, reads `a`.
+    filtered = _runtime_writing(door, GrantSet(frozenset({"b.claim", "b.note"}), writable=frozenset({"b.note"}),
+                                               row_filters={"b.claim": "id IN (SELECT c.id FROM a.claim c "
+                                                                       "WHERE c.part = 'part1')"}))
+    result = filtered.write("INSERT INTO b.note SELECT id, label FROM b.claim", who)
+    assert result.approved, result.refusal
+    assert door.given == [("a", "b"), ("a", "b")], door.given
+    added = federation.execute("SELECT id, label FROM b.main.note ORDER BY id")
+    assert added == [(row[0], row[2]) for row in _rows(1)], "the filter, read from `a`, kept the rows it keeps"
+
+
 @pytest.mark.parametrize("kind", ["duckdb", "sqlite", "federated"])
 def test_a_call_on_a_source_with_no_pooled_connections_opens_no_transaction(tmp_path, kind):
     """Only a source attached with a pool of connections (PostgreSQL) needs each call to be a transaction, to hold one
@@ -435,6 +571,70 @@ def test_a_call_waits_to_be_let_in_no_longer_than_its_own_time_limit():
     holder.join(10)
     with admission.admitted(0.2):
         pass
+
+
+def test_a_setup_that_cannot_reach_the_source_sends_none_of_the_calls_statements(tmp_path):
+    """A call whose setup cannot reach the source -- here a read of a file that is not there, an I/O fault as a refused
+    connect is -- raises `SourceNotReached`, read as the source not answering, and its statement is never run. A setup
+    failing for a reason of its own is raised as it is."""
+    from mnemiq.adapters.base import NoConnectionInTime, SourceNotReached
+    from mnemiq.adapters.duckdb import admitted_cursor, unavailable_fault
+    from mnemiq.execute.runner import SourceUnavailableError, run
+
+    source = _AdmittedSource()
+    source.con.execute("CREATE TABLE written (x INTEGER)")
+    unreachable = f"SELECT * FROM read_csv('{tmp_path / 'not-there.csv'}')"
+    with pytest.raises(SourceNotReached) as caught:
+        with admitted_cursor(source.con, (unreachable,), source.admission) as cursor:
+            cursor.execute("INSERT INTO written VALUES (1)")
+    assert isinstance(caught.value, NoConnectionInTime) and unavailable_fault(caught.value)
+    assert isinstance(caught.value.__cause__, duckdb.IOException)
+    assert "not-there.csv" in str(caught.value), "the source's own words, which say what was not reached, are kept"
+    with pytest.raises(SourceUnavailableError):
+        run(source.with_setup(unreachable), "INSERT INTO written VALUES (2)", timeout_s=5)
+    assert source.con.execute("SELECT count(*) FROM written").fetchall() == [(0,)], "no statement was sent"
+    with pytest.raises(duckdb.CatalogException):
+        with admitted_cursor(source.con, ("USE nowhere.main",), source.admission):
+            pass
+
+
+def test_the_default_pg_pool_max_keeps_calls_times_one_plus_threads_within_90():
+    """With no `pg_pool_max` set, a Postgres source runs the most calls at once whose calls x (1 + DuckDB's threads,
+    counted up to 8) stays within 90 of PostgreSQL's default 100 connections, at most 12: 12 at 6 threads or fewer,
+    11 at 7, and 10 at 8 or any number more."""
+    from mnemiq.adapters.duckdb import (PG_CONNECTION_BUDGET, PG_POOL_MAX_CEILING, PG_POOL_THREADS_COUNTED,
+                                        default_pg_pool_max)
+
+    assert (PG_CONNECTION_BUDGET, PG_POOL_MAX_CEILING, PG_POOL_THREADS_COUNTED) == (90, 12, 8)
+    assert [default_pg_pool_max(t) for t in (1, 4, 6, 7, 8, 16, 64, 512)] == [12, 12, 12, 11, 10, 10, 10, 10]
+    for threads in range(1, 513):
+        slots, counted = default_pg_pool_max(threads), min(threads, 8)
+        assert 1 <= slots <= 12, (threads, slots)
+        assert slots * (1 + counted) <= 90, (threads, slots)
+        assert slots == 12 or (slots + 1) * (1 + counted) > 90, (threads, slots)  # the most that fit, not fewer
+        assert threads < 8 or slots == 10, (threads, slots)
+
+
+def test_pg_pool_max_unset_or_blank_is_the_default_and_set_is_the_deployments(monkeypatch):
+    """Unset, and blank as a sourced copy of `.env.example` leaves it, the setting is None: the adapter sizes it from
+    DuckDB's threads. A number is the deployment's own; fewer than one is refused."""
+    import pydantic
+
+    from mnemiq.config import Settings
+
+    example = (Path(__file__).resolve().parents[1] / ".env.example").read_text().splitlines()
+    (line,) = [ln for ln in example if ln.startswith("MNEMIQ_PG_POOL_MAX=")]
+    copied = line.split("  #")[0].split("=", 1)[1]
+    assert copied == ""
+    monkeypatch.delenv("MNEMIQ_PG_POOL_MAX", raising=False)
+    assert Settings().pg_pool_max is None
+    monkeypatch.setenv("MNEMIQ_PG_POOL_MAX", copied)
+    assert Settings().pg_pool_max is None
+    monkeypatch.setenv("MNEMIQ_PG_POOL_MAX", "3")
+    assert Settings().pg_pool_max == 3
+    monkeypatch.setenv("MNEMIQ_PG_POOL_MAX", "0")
+    with pytest.raises(pydantic.ValidationError):
+        Settings()
 
 
 def test_eight_identities_asking_at_once_are_answered_as_each_is_alone(tmp_path, monkeypatch):
@@ -542,39 +742,33 @@ def test_a_write_from_many_threads_at_once_is_applied_once_or_refused(tmp_path):
 
 
 
-@pytest.mark.parametrize("where", ["setup", "statement"])
-def test_the_pools_own_timeout_is_no_connection_in_time_wherever_the_call_meets_it(where):
-    """A connection that reached the scanner's pool outside any call holds it: a call waiting there meets the pool's
-    own timeout, in its setup or its statement, and it is raised as `NoConnectionInTime`, as a call not let in is."""
-    from mnemiq.adapters.base import NoConnectionInTime
-    from mnemiq.adapters.duckdb import execute_rows_bounded
+@needs_fifo
+def test_a_call_with_no_time_left_once_its_setup_is_done_is_answered_as_the_source_not_answering(tmp_path):
+    """A run given 0.3 s whose setup -- here held on a pipe -- outlasts its whole limit never runs its statement with no
+    time left, to be read as a query too slow to finish: it is answered as the source not answering."""
+    from mnemiq.execute.runner import SourceUnavailableError, run
 
-    class _PoolTimedOut:
-        def cursor(self):  # each call runs on a cursor of the connection: this one stands in for both
-            return self
+    source = _AdmittedSource()
+    with Held(tmp_path, lambda held: run(source.with_setup(held), LONG, timeout_s=0.3)) as setup:
+        time.sleep(0.6)
+    assert isinstance(setup.call.raised, SourceUnavailableError), setup.call.raised
 
-        def close(self):
-            pass
-
-        def interrupt(self):
-            pass
-
-        def execute(self, sql):
-            if sql in ("BEGIN", "ROLLBACK") or (where == "statement" and sql.startswith("USE")):
-                return self
-            raise duckdb.Error("Connection pool timeout: all 1 connections in use, waited 1000ms")
-
-    with pytest.raises(NoConnectionInTime):
-        execute_rows_bounded(_PoolTimedOut(), "SELECT 1", timeout_s=5, setup=("USE src.public",))
-
-def test_a_write_that_finds_no_connection_in_time_is_not_sent_and_says_the_source_did_not_answer():
-    """The run of an approved write that finds no connection free in time: the caller is told the source did not
-    answer and the write was not sent, never that the source rejected it, and nothing tries it again."""
-    from mnemiq.adapters.base import NoConnectionInTime
+@pytest.mark.parametrize("fault", ["no slot in time", "setup refused", "scan refused"])
+def test_a_write_that_finds_no_connection_is_answered_by_whether_it_was_sent(fault):
+    """The run of an approved write that finds no connection: never told the source rejected it, and run once. Before
+    it was sent -- no slot in time, or its setup refused -- the caller is told it was not sent and may be sent again.
+    After -- a connection its statement's scan needed, refused -- that its transaction was rolled back, so it was not
+    applied, and to check before sending it again, with no promise that it may be."""
+    from mnemiq.adapters.base import NoConnectionInTime, SourceNotReached, SourceStoppedAnswering
     from mnemiq.authz.grants import GrantSet
     from mnemiq.contract import Column, IdentityContext, Snapshot
-    from mnemiq.runtime import WRITE_NOT_SENT, Runtime
+    from mnemiq.runtime import WRITE_NOT_APPLIED, WRITE_NOT_SENT, Runtime
 
+    raised, answer = {
+        "no slot in time": (NoConnectionInTime("no connection to the source came free within 30s"), WRITE_NOT_SENT),
+        "setup refused": (SourceNotReached("the call could not reach the source"), WRITE_NOT_SENT),
+        "scan refused": (SourceStoppedAnswering("the source stopped answering"), WRITE_NOT_APPLIED),
+    }[fault]
     snapshot = Snapshot(version="v1", source_id="tally", created_at="t", columns=[
         Column(id="tally.id", object_id="tally", name="id"), Column(id="tally.n", object_id="tally", name="n")])
 
@@ -592,15 +786,58 @@ def test_a_write_that_finds_no_connection_in_time_is_not_sent_and_says_the_sourc
             if sql.startswith("EXPLAIN"):
                 return []
             self.runs += 1
-            raise NoConnectionInTime("no connection to the source came free within 30s")
+            raise raised
 
     adapter = _NoConnection()
     runtime = Runtime(con=None, snapshot=snapshot, adapter=adapter, agent=None, embedder=None, authz=_Writer(),
                       settings=_WritesEnabled())
     result = runtime.write("UPDATE tally SET n = n + 1 WHERE id = 1",
                            IdentityContext(tenant_id="t", principal_id="writer", roles=["writer"]))
-    assert (result.approved, result.refusal, adapter.runs) == (False, WRITE_NOT_SENT, 1)
-    assert "did not answer" in WRITE_NOT_SENT and "rejected" not in WRITE_NOT_SENT
+    assert (result.approved, result.refusal, adapter.runs) == (False, answer, 1)
+    assert "rejected" not in answer
+    assert "was not sent" in WRITE_NOT_SENT and "may be sent again" in WRITE_NOT_SENT
+    assert "rolled back" in WRITE_NOT_APPLIED and "check before sending it again" in WRITE_NOT_APPLIED
+    assert "may be sent again" not in WRITE_NOT_APPLIED
+
+
+def test_a_connect_refused_is_read_by_where_the_call_met_it():
+    """A connect the scanner reports refused in a call's setup is `SourceNotReached`, nothing sent; in its statement,
+    `SourceStoppedAnswering`, the statement sent and failed whole; both read as the source not answering. Any other
+    I/O fault of the statement is raised as it is."""
+    from mnemiq.adapters.base import NoConnectionInTime, SourceNotReached, SourceStoppedAnswering
+    from mnemiq.adapters.duckdb import execute_rows_bounded, unavailable_fault
+
+    refused = 'IO Error: Unable to connect to Postgres at "<connection string withheld: host=h port=5432 dbname=d>"'
+
+    class _Refusing:
+        def __init__(self, at: str, message: str = refused) -> None:
+            self.at, self.message = at, message
+
+        def cursor(self):  # each call runs on a cursor of the connection: this one stands in for both
+            return self
+
+        def close(self):
+            pass
+
+        def interrupt(self):
+            pass
+
+        def execute(self, sql, *args):
+            if (self.at == "setup" and sql.startswith("USE")) or (self.at == "statement" and sql == "SELECT 1"):
+                raise duckdb.IOException(self.message)
+            return self
+
+    with pytest.raises(SourceNotReached) as setup:
+        execute_rows_bounded(_Refusing("setup"), "SELECT 1", timeout_s=5, setup=("USE src.public",))
+    with pytest.raises(SourceStoppedAnswering) as statement:
+        execute_rows_bounded(_Refusing("statement"), "SELECT 1", timeout_s=5, setup=("USE src.public",))
+    assert not isinstance(statement.value, NoConnectionInTime), "a statement that was sent is not one not let in"
+    assert unavailable_fault(setup.value) and unavailable_fault(statement.value)
+    assert "Unable to connect to Postgres" in str(statement.value), "the source's own words are kept"
+    with pytest.raises(duckdb.IOException, match="permission denied"):
+        execute_rows_bounded(_Refusing("statement", "IO Error: permission denied for table t"), "SELECT 1",
+                             timeout_s=5, setup=("USE src.public",))
+
 
 # A PostgreSQL source attached through DuckDB, on a database made for this module on the server
 # MNEMIQ_TEST_PG_KEYS_DSN names (tests/pg_server.py): skipped without one, failed where the switch says they must run.
@@ -633,6 +870,61 @@ def postgres_claims(postgres_server) -> str:
     finally:
         with psycopg.connect(postgres_server, autocommit=True) as admin:
             admin.execute(pgsql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(pgsql.Identifier(name)))
+
+
+BIG_ROWS = 1_000_000
+
+
+@pytest.fixture(scope="module")
+def postgres_big(postgres_claims) -> str:
+    """The module's database with a large table as well: `big`, a million rows over about 4,400 pages -- 2,000 or more
+    makes a table large -- which DuckDB scans in tasks of `pg_pages_per_task` (1,000) pages, each further task on a
+    connection of the source's pool."""
+    import psycopg
+
+    with psycopg.connect(postgres_claims, autocommit=True) as con:
+        con.execute(f"CREATE TABLE big AS SELECT g AS id, g % 97 AS k FROM generate_series(1, {BIG_ROWS}) g")
+        con.execute("ANALYZE big")  # the page count the scanner splits its tasks by
+    return postgres_claims
+
+
+def _big_count(k: int) -> int:
+    """How many rows of `big` have `k`."""
+    return len(range(k or 97, BIG_ROWS + 1, 97))
+
+
+def _named(dsn: str) -> tuple[str, str]:
+    """`dsn` under an application name of its own, and that name: the server's count of one adapter's connections."""
+    from psycopg.conninfo import make_conninfo
+
+    name = f"mnemiq-test-{uuid.uuid4().hex[:10]}"
+    return make_conninfo(dsn, application_name=name), name
+
+
+def _connections_of(server: str, name: str) -> Callable[[], dict[str, int]]:
+    """The server's connections under application name `name`, by state, asked over a connection of the test's own."""
+    import psycopg
+
+    admin = psycopg.connect(server, autocommit=True)
+    return lambda: dict(admin.execute(
+        "SELECT coalesce(state, 'starting'), count(*) FROM pg_stat_activity WHERE application_name = %s "
+        "AND backend_type = 'client backend' GROUP BY 1", [name]).fetchall())
+
+
+def _settles(connections: Callable[[], dict[str, int]], until: Callable[[dict[str, int]], bool],
+             within_s: float = 10) -> dict[str, int]:
+    """The connections once `until` holds of them, within `within_s`: a backend leaves the server's list a moment after
+    its client closes it."""
+    deadline = time.monotonic() + within_s
+    seen = connections()
+    while not until(seen) and time.monotonic() < deadline:
+        time.sleep(0.02)
+        seen = connections()
+    return seen
+
+
+def _in_use(seen: dict[str, int]) -> int:
+    return sum(n for state, n in seen.items() if state != "idle")
 
 
 def test_each_call_on_an_attached_postgres_binds_names_as_the_adapters_connection_does(postgres_claims):
@@ -672,7 +964,7 @@ def test_every_call_on_an_attached_postgres_answers_while_the_adapters_own_conne
     _answers_while_its_connection_is_busy(adapter, "postgres", tmp_path)
 
 
-def _pooled(dsn: str, pool_max: int):
+def _pooled(dsn: str, pool_max: int | None, statement_timeout_s: float = 30, read_only: bool = True):
     """A PostgreSQL source on `dsn` as the serving runtime builds it, under a deployment setting `pg_pool_max`."""
     from mnemiq.adapters.resolve import adapter_for
     from mnemiq.config import Settings
@@ -680,7 +972,7 @@ def _pooled(dsn: str, pool_max: int):
     settings = Settings(llm_base_url=None, llm_api_key=None, llm_model=None, acme_data_dir=None,
                         pg_pool_max=pool_max)
     spec = SourceSpec(id="claims", kind="postgres", target=dsn, catalog="src", schema="public")
-    return adapter_for(spec, settings, statement_timeout_s=30)
+    return adapter_for(spec, settings, read_only=read_only, statement_timeout_s=statement_timeout_s)
 
 
 
@@ -741,31 +1033,31 @@ def test_more_calls_at_once_than_the_postgres_pool_holds_all_answer_within_it(po
     assert 1 <= peak[0] <= 2, f"the server held {peak[0]} connections to the source"
 
 
-def test_a_call_still_waiting_for_a_connection_at_the_statement_limit_is_answered_as_the_source_not_answering(
-        postgres_claims):
+def test_a_call_let_in_while_the_pools_one_connection_is_held_outside_any_call_opens_its_own_and_answers(
+        postgres_server, postgres_claims):
     """A pool of one, its connection held outside any call by a transaction left open on a cursor of the adapter's
-    connection: a call waiting for it in the pool ends at the statement limit, read as the source not answering, and
-    the pool serves the next call once the connection is free."""
-    from mnemiq.adapters.resolve import adapter_for
-    from mnemiq.config import Settings
-    from mnemiq.execute.runner import SourceUnavailableError, run
+    connection: a run given 1 s, where the statement limit is 3 s, opens a connection of its own and answers within
+    its limit, and that connection is closed when the run ends, leaving the pool's one."""
+    from mnemiq.execute.runner import run
 
-    settings = Settings(llm_base_url=None, llm_api_key=None, llm_model=None, acme_data_dir=None, pg_pool_max=1)
-    spec = SourceSpec(id="claims", kind="postgres", target=postgres_claims, catalog="src", schema="public")
-    adapter = adapter_for(spec, settings, statement_timeout_s=1)
+    dsn, name = _named(postgres_claims)
+    adapter = _pooled(dsn, 1, statement_timeout_s=3)
+    connections = _connections_of(postgres_server, name)
     holder = adapter._con.cursor()
     holder.execute("BEGIN")
     assert holder.execute("SELECT count(*) FROM src.public.claim").fetchall() == [(PARTS * ROWS_EACH,)]
     try:
+        assert _settles(connections, lambda seen: sum(seen.values()) == 1) == {"idle in transaction": 1}
         started = time.monotonic()
-        waiting = Call(lambda: run(adapter, _reads(2), timeout_s=30))
-        assert waiting.join(20), "a call waited past the statement limit for a connection"
+        answer = run(adapter, _reads(2), timeout_s=1.0)
         took = time.monotonic() - started
+        after = _settles(connections, lambda seen: sum(seen.values()) == 1)
     finally:
         holder.execute("COMMIT")
         holder.close()
-    assert isinstance(waiting.raised, SourceUnavailableError), waiting.raised
-    assert took < 10, took
+    assert _arrow_rows(answer.table) == _rows(2)
+    assert took < 1.0, f"a run given 1 s answered after {took:.2f}s"
+    assert after == {"idle in transaction": 1}, f"the run's own connection was left open: {after}"
     assert adapter.execute(_reads(2), timeout_s=30) == _rows(2), "the pool serves the next call"
 
 
@@ -821,25 +1113,6 @@ def test_a_call_spends_one_time_limit_on_its_wait_and_its_run(postgres_server, p
 
 
 
-def test_a_call_with_no_time_left_once_it_has_a_connection_is_answered_as_the_source_not_answering(postgres_claims):
-    """A pooled connection held outside any call for 1.5 s: a run given 1 s waits for it in the scanner's pool, in its
-    setup, past its whole limit, and is answered as the source not answering -- never run with no time left and read
-    as a query too slow to finish."""
-    from mnemiq.execute.runner import SourceUnavailableError, run
-
-    adapter = _pooled_one(postgres_claims, 3)
-    holder = adapter._con.cursor()
-    holder.execute("BEGIN")
-    assert holder.execute("SELECT count(*) FROM src.public.claim").fetchall() == [(PARTS * ROWS_EACH,)]
-    release = threading.Timer(1.5, lambda: (holder.execute("COMMIT"), holder.close()))
-    release.start()
-    try:
-        with pytest.raises(SourceUnavailableError):
-            run(adapter, _reads(2), timeout_s=1.0)
-    finally:
-        release.join(10)
-
-
 def test_a_postgres_call_cut_off_after_waiting_most_of_its_limit_is_answered_as_the_source_not_answering(
         postgres_server, postgres_claims):
     from mnemiq.execute.runner import SourceUnavailableError, run
@@ -852,23 +1125,23 @@ def test_a_postgres_call_cut_off_after_waiting_most_of_its_limit_is_answered_as_
     assert isinstance(waiting.raised, SourceUnavailableError), waiting.raised
 
 @pytest.mark.parametrize("read", ["view_definitions", "list_columns", "introspect", "user_functions"])
-def test_a_catalogue_read_that_meets_the_pools_timeout_is_no_connection_in_time(postgres_claims, read):
-    """A pooled connection held outside any call: a catalogue read let in waits for it in the scanner's pool up to the
-    statement limit, and the pool's timeout is raised as `NoConnectionInTime`, read as the source not answering, for
-    the view read as for the others."""
-    from mnemiq.adapters.base import NoConnectionInTime
-
+def test_a_catalogue_read_let_in_while_the_pools_one_connection_is_held_outside_any_call_answers(postgres_claims, read):
+    """A pool of one, its connection held outside any call: a catalogue read let in opens a connection of its own and
+    answers as it does alone, within the statement limit of 1.5 s, the view read as the others."""
     adapter = _pooled_one(postgres_claims, 1.5)
+    alone = sorted(getattr(adapter, read)())
     holder = adapter._con.cursor()
     holder.execute("BEGIN")
     assert holder.execute("SELECT count(*) FROM src.public.claim").fetchall() == [(PARTS * ROWS_EACH,)]
     try:
-        with pytest.raises(NoConnectionInTime) as caught:
-            getattr(adapter, read)()
+        started = time.monotonic()
+        answered = sorted(getattr(adapter, read)())
+        took = time.monotonic() - started
     finally:
         holder.execute("COMMIT")
         holder.close()
-    assert adapter.source_unavailable(caught.value)
+    assert answered == alone
+    assert took < 1.5, f"a catalogue read answered after {took:.2f}s"
 
 
 def test_a_call_waits_for_a_postgres_connection_no_longer_than_its_own_time_limit(postgres_server, postgres_claims):
@@ -1021,6 +1294,454 @@ def test_a_write_on_an_attached_postgres_from_many_threads_at_once_is_applied_on
     applied, refusals, value = _writes_at_once(adapter)
     assert applied >= 1 and value == applied
     assert refusals <= {"the source rejected the write"}, refusals
+
+
+def _pool_of(adapter, catalog: str) -> tuple[str, int]:
+    """How the scanner's pool of attached catalog `catalog` acquires a connection, and its size."""
+    cursor = adapter._con.cursor()
+    try:
+        return cursor.execute("SELECT acquire_mode, max_connections FROM "
+                              f"postgres_configure_pool(catalog_name = '{catalog}')").fetchone()
+    finally:
+        cursor.close()
+
+
+def _federation(tmp_path: Path, dsn: str, **kwargs) -> FederatedAdapter:
+    specs = [SourceSpec(id="pg", kind="postgres", target=dsn, catalog="pg", schema="public"),
+             SourceSpec(id="lite", kind="sqlite", target=_sqlite_file(tmp_path / f"lite-{uuid.uuid4().hex[:6]}.sqlite"),
+                        catalog="lite", schema="main")]
+    return FederatedAdapter(specs, statement_timeout_s=30, **kwargs)
+
+
+def test_every_attached_postgres_catalog_opens_a_connection_rather_than_wait_for_one(tmp_path, postgres_claims):
+    """Each Postgres catalog an adapter attaches, alone or in a federation, takes a connection from a pool the size of
+    the calls let in at once, or opens one: no call waits in the scanner's pool, so its wait can time out none."""
+    for adapter, catalog in ((_pooled(postgres_claims, 3), "src"), (_federation(tmp_path, postgres_claims,
+                                                                                pg_pool_max=3), "pg")):
+        assert _pool_of(adapter, catalog) == ("force", 3)
+        assert adapter._admission.slots == 3
+
+
+@pytest.mark.parametrize(("threads", "slots"), [(4, 12), (8, 10), (16, 10), (64, 10)])
+def test_a_deployment_setting_no_pg_pool_max_gets_one_sized_by_duckdbs_threads(monkeypatch, tmp_path, postgres_claims,
+                                                                               threads, slots):
+    """Built as the serving runtime builds it with no `pg_pool_max`, a Postgres source, alone or in a federation, lets
+    in 90 // (1 + DuckDB's threads counted up to 8) calls at once, at most 12, its pool that size: by the threads its
+    DuckDB runs."""
+    import mnemiq.adapters.duckdb as duckdb_adapter
+    import mnemiq.adapters.federated as federated_adapter
+
+    connect = duckdb_adapter.connect_duckdb
+
+    def connect_with_threads(*args, **kwargs):
+        con = connect(*args, **kwargs)
+        con.execute(f"SET threads = {threads}")
+        return con
+
+    monkeypatch.setattr(duckdb_adapter, "connect_duckdb", connect_with_threads)
+    monkeypatch.setattr(federated_adapter, "connect_duckdb", connect_with_threads)
+    for adapter, catalog in ((_pooled(postgres_claims, None), "src"), (_federation(tmp_path, postgres_claims), "pg")):
+        assert _pool_of(adapter, catalog) == ("force", slots)
+        assert adapter._admission.slots == slots
+
+
+def test_a_call_let_in_while_a_large_scan_holds_every_pooled_connection_answers_within_its_own_limit(
+        postgres_server, postgres_big):
+    """A statement scanning a large table, let in and left streaming, holds both connections of a pool of two. A run
+    given 1 s, a value probe given 1.5 s and a catalogue read, each let in meanwhile, open a connection of their own
+    and answer as alone within their own limits, where the statement limit is 3 s; each connection they opened is
+    closed when they end, and the scan's are the pool's once it ends."""
+    from mnemiq.adapters.duckdb import admitted_cursor
+    from mnemiq.execute.runner import run
+    from mnemiq.sql.values_check import source_holds
+
+    dsn, name = _named(postgres_big)
+    adapter = _pooled(dsn, 2, statement_timeout_s=3)
+    if int(adapter._con.execute("SELECT current_setting('threads')").fetchone()[0]) < 2:
+        adapter._con.execute("SET threads = 2")  # one thread runs every task of a scan on the call's own connection
+    connections = _connections_of(postgres_server, name)
+    columns = adapter.list_columns()
+    holds = source_holds(adapter, "postgres", {}, timeout_s=1.5)
+    took = {}
+    with admitted_cursor(adapter._con, adapter._connection_state, adapter._admission) as scan:
+        scan.execute("SELECT id FROM big")
+        assert scan.fetchone() is not None
+        held = _settles(connections, lambda seen: _in_use(seen) == 2)
+        assert _in_use(held) == 2, f"the scan holds both pooled connections: {held}"
+        for call, answers in (("run", lambda: _arrow_rows(run(adapter, _reads(3), timeout_s=1.0).table) == _rows(3)),
+                              ("probe", lambda: holds("claim", "part", "part3") is True),
+                              ("list_columns", lambda: adapter.list_columns() == columns)):
+            started = time.monotonic()
+            assert answers(), call
+            took[call] = time.monotonic() - started
+            after = _settles(connections, lambda seen: sum(seen.values()) == 2)
+            assert sum(after.values()) == 2, f"the {call}'s own connection was left open: {after}"
+    assert took["run"] < 1.0 and took["probe"] < 1.5 and took["list_columns"] < 3.0, took
+    after = _settles(connections, lambda seen: _in_use(seen) == 0)
+    assert after == {"idle": 2}, f"the pool keeps its two once the scan ends: {after}"
+
+
+def test_large_scans_at_once_keep_the_server_within_the_bound_and_leave_no_connection_behind(postgres_server,
+                                                                                             postgres_big):
+    """Eight threads at once over a pool of two, each in turn running a statement scanning the large table, one scanning
+    it twice and a short read: each answers as alone, and the server is never seen holding more than pg_pool_max x
+    (2 + k) - 1 = 7 connections to the source, k = 2 being the most scans of a large table in one statement. Seen: the
+    server's own count, sampled every 2 ms, so the peak asserted is a lower bound of the true one. Then statements cut
+    off by their own limit mid-scan: afterwards the server holds only idle connections, no more than the pool's two,
+    the next call answers, and once the adapter is closed none is left."""
+    from mnemiq.adapters.base import NoConnectionInTime, QueryTimedOut
+
+    dsn, name = _named(postgres_big)
+    pool = 2
+    adapter = _pooled(dsn, pool)
+    connections = _connections_of(postgres_server, name)
+    statements = [(f"SELECT count(*) FROM big WHERE k = {k}", [(_big_count(k),)]) for k in range(4)]
+    statements += [(f"SELECT (SELECT count(*) FROM big WHERE k = {k}), (SELECT count(*) FROM big WHERE k = {k + 1})",
+                    [(_big_count(k), _big_count(k + 1))]) for k in range(4)]
+    statements += [(_reads(part), _rows(part)) for part in range(4)]
+    peak, done = [0], threading.Event()
+
+    def watch() -> None:
+        while not done.is_set():
+            peak[0] = max(peak[0], sum(connections().values()))
+            time.sleep(0.002)
+
+    def call(i: int, k: int) -> bool:
+        sql, expected = statements[(i + 3 * k) % len(statements)]
+        return adapter.execute(sql, timeout_s=60) == expected
+
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
+    try:
+        outcome = hammer(PARTS, 6, call)
+    finally:
+        done.set()
+        watcher.join(10)
+    assert outcome == (0, 0, PARTS * 6)
+    assert pool <= peak[0] <= pool * (2 + 2) - 1, f"the server held {peak[0]} connections to the source"
+    after_load = _settles(connections, lambda seen: _in_use(seen) == 0)
+    assert _in_use(after_load) == 0 and sum(after_load.values()) <= pool, after_load
+
+    slow = "SELECT count(*) FROM big x, range(1000) t WHERE (x.k * t.range + x.id) % 1000003 = 7"
+    cut = [Call(lambda: adapter.execute(slow, timeout_s=0.5)) for _ in range(4)]
+    assert all(c.join(60) for c in cut)
+    assert all(isinstance(c.raised, (QueryTimedOut, NoConnectionInTime)) for c in cut), [c.raised for c in cut]
+    assert any(isinstance(c.raised, QueryTimedOut) for c in cut), "a scan was cut off by its own limit"
+    after_cuts = _settles(connections, lambda seen: _in_use(seen) == 0)
+    assert _in_use(after_cuts) == 0 and sum(after_cuts.values()) <= pool, after_cuts
+    assert adapter.execute(_reads(5), timeout_s=30) == _rows(5), "the next call answers"
+    adapter._con.close()
+    assert _settles(connections, lambda seen: not seen) == {}, "every connection closes with the adapter"
+
+
+def test_each_call_keeps_one_server_connection_and_transaction_while_others_open_their_own(postgres_server,
+                                                                                           postgres_big):
+    """A pool of two, both its connections held outside any call, and calls through the adapter's own door from eight
+    threads at once, each opening a connection of its own: each reads its server connection and transaction start,
+    scans the large table and reads them again, and both are the same at the end of the call as at its start."""
+    from mnemiq.adapters.duckdb import admitted_cursor
+
+    adapter = _pooled(postgres_big, 2, statement_timeout_s=5)
+    holders = [adapter._con.cursor() for _ in range(2)]
+    for holder in holders:
+        holder.execute("BEGIN")
+        assert holder.execute("SELECT count(*) FROM src.public.claim").fetchall() == [(PARTS * ROWS_EACH,)]
+    whose = "SELECT * FROM postgres_query('src', 'SELECT pg_backend_pid() AS pid, now() AS started')"
+    backends, lock = set(), threading.Lock()
+
+    def call(i: int, k: int) -> bool:
+        with admitted_cursor(adapter._con, adapter._connection_state, adapter._admission) as cursor:
+            before = cursor.execute(whose).fetchall()
+            scanned = cursor.execute(f"SELECT count(*) FROM big WHERE k = {i}").fetchall()
+            after = cursor.execute(whose).fetchall()
+        with lock:
+            backends.add(before[0][0])
+        return before == after and scanned == [(_big_count(i),)]
+
+    try:
+        outcome = hammer(PARTS, 4, call)
+    finally:
+        for holder in holders:
+            holder.execute("COMMIT")
+            holder.close()
+    assert outcome == (0, 0, PARTS * 4)
+    assert len(backends) > 2, f"the calls ran on {len(backends)} connections, never one of their own"
+
+
+@contextmanager
+def _limited_role(server: str, database: str, grants: str) -> Iterator[tuple[str, str]]:
+    """A role the server lets hold two connections, granted `grants` on the module's database `database`: its DSN
+    there, under an application name of its own, and that name. Its password is made here and never shown."""
+    import secrets
+
+    import psycopg
+    from psycopg import sql as pgsql
+    from psycopg.conninfo import make_conninfo
+
+    role, password = f"mnemiq_limited_{uuid.uuid4().hex[:8]}", secrets.token_hex(16)
+    with psycopg.connect(server, autocommit=True) as admin:
+        admin.execute(pgsql.SQL("CREATE ROLE {} LOGIN PASSWORD {} CONNECTION LIMIT 2").format(
+            pgsql.Identifier(role), pgsql.Literal(password)))
+    try:
+        with psycopg.connect(database, autocommit=True) as owner:
+            owner.execute(pgsql.SQL(grants).format(pgsql.Identifier(role)))
+        yield _named(make_conninfo(database, user=role, password=password))
+    finally:
+        with psycopg.connect(database, autocommit=True) as owner:
+            owner.execute(pgsql.SQL("DROP OWNED BY {}").format(pgsql.Identifier(role)))
+        with psycopg.connect(server, autocommit=True) as admin:
+            admin.execute(pgsql.SQL("DROP ROLE IF EXISTS {}").format(pgsql.Identifier(role)))
+
+
+def _password_of(dsn: str) -> str:
+    from psycopg.conninfo import conninfo_to_dict
+
+    return conninfo_to_dict(dsn)["password"]
+
+
+def test_a_call_the_server_has_no_connection_left_for_is_answered_as_the_source_not_answering(postgres_server,
+                                                                                              postgres_big):
+    """A role the server lets hold two connections, over a pool of two: one held by a call let in, one by another
+    client. A run let in then opens a connection of its own, which the server refuses: it is answered at once as the
+    source not answering, carrying no connection string. With only the other client's connection held, a statement
+    scanning the large table takes the pool's free one and asks for one more for its next task, which the server
+    refuses too, and it is answered the same way. Once the server has room, the pool serves the next call."""
+    import psycopg
+
+    from mnemiq.adapters.duckdb import admitted_cursor
+    from mnemiq.execute.runner import SourceUnavailableError, run
+
+    with _limited_role(postgres_server, postgres_big, "GRANT SELECT ON claim, big TO {}") as (dsn, name):
+        password = _password_of(dsn)
+        adapter = _pooled(dsn, 2)
+        connections = _connections_of(postgres_server, name)
+        assert sum(_settles(connections, lambda seen: sum(seen.values()) == 1).values()) == 1
+        with admitted_cursor(adapter._con, adapter._connection_state, adapter._admission) as holding:
+            assert holding.execute("SELECT count(*) FROM claim").fetchall() == [(PARTS * ROWS_EACH,)]
+            with psycopg.connect(dsn, autocommit=True):
+                started = time.monotonic()
+                with pytest.raises(SourceUnavailableError) as refused:
+                    run(adapter, _reads(2), timeout_s=10)
+                took = time.monotonic() - started
+        assert took < 5, took
+        chain, exc = [], refused.value
+        while exc is not None:
+            chain.append(exc)
+            exc = exc.__cause__ or exc.__context__
+        assert not [e for e in chain if password in str(e) or password in repr(e)], "a connection string got out"
+        assert _settles(connections, lambda seen: seen == {"idle": 1}) == {"idle": 1}
+
+        threads = int(adapter._con.execute("SELECT current_setting('threads')").fetchone()[0])
+        with psycopg.connect(dsn, autocommit=True):
+            try:
+                scanned, detail = run(adapter, "SELECT count(*) FROM big", timeout_s=30), ""
+            except SourceUnavailableError as refused_scan:
+                scanned, detail = None, refused_scan.source_detail
+        if threads >= 2:
+            assert scanned is None, "a scan given no connection for its next task answered"
+            # A read: the operator's account says the statement did not complete, nothing of a write.
+            assert "did not complete" in detail and "applied" not in detail, detail
+        else:  # one thread runs every task on the call's own connection, and asks for none more
+            assert _arrow_rows(scanned.table) == [(BIG_ROWS,)]
+        assert _arrow_rows(run(adapter, _reads(2), timeout_s=10).table) == _rows(2), "the pool serves the next call"
+        adapter._con.close()
+        _settles(connections, lambda seen: not seen)
+
+
+def test_a_write_the_server_has_no_connection_left_for_is_not_sent_and_says_so(postgres_server, postgres_big, caplog):
+    """A write whose check passes while the server has room, and which then runs once the role's two connections are
+    held, one by a call let in and one by another: the connection it opens is refused before the write is sent, so
+    the caller is told the source did not answer and the write was not sent, never that the source rejected it, and
+    nothing logged carries the connection string. The row is as it was, and the write is sent once there is room."""
+    import logging
+
+    import psycopg
+
+    from mnemiq.adapters.duckdb import admitted_cursor
+    from mnemiq.authz.grants import GrantSet
+    from mnemiq.contract import IdentityContext
+    from mnemiq.enrichment.pipeline import enrich_structural
+    from mnemiq.runtime import WRITE_NOT_SENT, Runtime
+
+    with psycopg.connect(postgres_big, autocommit=True) as con:
+        con.execute("DELETE FROM tally")
+        con.execute("INSERT INTO tally VALUES (1, 0)")
+    caplog.set_level(logging.DEBUG)
+    with _limited_role(postgres_server, postgres_big, "GRANT SELECT, UPDATE ON tally, claim TO {}") as (dsn, name):
+        writer = _pooled(dsn, 2, read_only=False)
+
+        class _FullWhenTheWriteRuns:
+            """The adapter, the write itself run while the role's two connections are held."""
+
+            dialect, registry = writer.dialect, getattr(writer, "registry", None)
+
+            def __getattr__(self, attribute):
+                return getattr(writer, attribute)
+
+            def execute(self, sql, timeout_s=None):
+                if not sql.lstrip().upper().startswith("UPDATE"):
+                    return writer.execute(sql, timeout_s)
+                with admitted_cursor(writer._con, writer._connection_state, writer._admission) as holding:
+                    holding.execute("SELECT count(*) FROM claim").fetchall()
+                    with psycopg.connect(dsn, autocommit=True):
+                        return writer.execute(sql, timeout_s)
+
+        class _Writer:
+            def grants_for(self, _identity):
+                return GrantSet(frozenset({"tally"}), writable=frozenset({"tally"}))
+
+        snapshot = enrich_structural(writer, "tally", harvest_values=False)
+        who = IdentityContext(tenant_id="t", principal_id="writer", roles=["writer"])
+        full = Runtime(con=None, snapshot=snapshot, adapter=_FullWhenTheWriteRuns(), agent=None, embedder=None,
+                       authz=_Writer(), settings=_WritesEnabled())
+        result = full.write("UPDATE tally SET n = n + 1 WHERE id = 1", who)
+        assert (result.approved, result.refusal) == (False, WRITE_NOT_SENT), result.refusal
+        assert "could be opened" in result.refusal and "was not sent" in result.refusal
+        assert writer.execute("SELECT n FROM tally WHERE id = 1") == [(0,)], "the write was not sent"
+        assert not [r for r in caplog.records if _password_of(dsn) in r.getMessage()], "a connection string got out"
+        room = Runtime(con=None, snapshot=snapshot, adapter=writer, agent=None, embedder=None, authz=_Writer(),
+                       settings=_WritesEnabled())
+        assert room.write("UPDATE tally SET n = n + 1 WHERE id = 1", who).approved, "sent once there is room"
+        assert writer.execute("SELECT n FROM tally WHERE id = 1") == [(1,)]
+        writer._con.close()
+
+
+def test_a_federated_write_the_server_has_no_connection_left_for_is_not_sent_and_says_so(tmp_path, postgres_server,
+                                                                                         postgres_big):
+    """A federation of the PostgreSQL source, as a role the server lets hold two connections, and a SQLite file. A
+    write whose check passes while the server has room, and which then runs once the role's two connections are held,
+    one by a call let in and one by another client: its setup takes the source's connection before the write is sent,
+    the server refuses it, and the caller is told the source did not answer and the write was not sent, never that
+    the source rejected it. So is a write into the SQLite file that reads the PostgreSQL source only through a row
+    filter on the table it reads. A read at the limit is answered as the source not answering; with room, each write
+    is sent once."""
+    import psycopg
+
+    from mnemiq.adapters.duckdb import admitted_cursor
+    from mnemiq.authz.grants import GrantSet
+    from mnemiq.contract import Column, IdentityContext, Snapshot
+    from mnemiq.execute.runner import SourceUnavailableError, run
+    from mnemiq.runtime import WRITE_NOT_SENT, Runtime
+
+    with psycopg.connect(postgres_big, autocommit=True) as con:
+        con.execute("DELETE FROM tally")
+        con.execute("INSERT INTO tally VALUES (1, 0)")
+    with _limited_role(postgres_server, postgres_big, "GRANT SELECT, UPDATE ON tally, claim TO {}") as (dsn, name):
+        lite = _sqlite_file(tmp_path / "lite.sqlite")
+        with sqlite3.connect(lite) as con:
+            con.execute("CREATE TABLE note (id INTEGER, label TEXT)")
+        specs = [SourceSpec(id="pg", kind="postgres", target=dsn, catalog="pg", schema="public"),
+                 SourceSpec(id="lite", kind="sqlite", target=lite, catalog="lite", schema="main")]
+        federation = FederatedAdapter(specs, read_only=False, statement_timeout_s=30, pg_pool_max=2)
+
+        def at_the_limit(action):
+            with admitted_cursor(federation._con, (), federation._admission) as holding:
+                holding.execute("SELECT count(*) FROM pg.public.claim").fetchall()
+                with psycopg.connect(dsn, autocommit=True):
+                    return action()
+
+        class _FullWhenTheWriteRuns:
+            """The federation, the write itself run while the role's two connections are held."""
+
+            dialect, registry, catalogs = federation.dialect, federation.registry, federation.catalogs
+
+            def __getattr__(self, attribute):
+                return getattr(federation, attribute)
+
+            def execute(self, sql, timeout_s=None):
+                if sql.lstrip().upper().startswith("EXPLAIN"):
+                    return federation.execute(sql, timeout_s)
+                return at_the_limit(lambda: federation.execute(sql, timeout_s))
+
+            def execute_write(self, sql, tables, timeout_s=None):
+                return at_the_limit(lambda: federation.execute_write(sql, tables, timeout_s))
+
+        class _Writer:
+            def grants_for(self, _identity):
+                return GrantSet(frozenset({"pg.tally"}), writable=frozenset({"pg.tally"}))
+
+        class _FilteredReader:
+            """Writes notes from claims it may read only where the PostgreSQL source's claims say so."""
+
+            def grants_for(self, _identity):
+                return GrantSet(frozenset({"lite.claim", "lite.note"}), writable=frozenset({"lite.note"}),
+                                row_filters={"lite.claim": "id IN (SELECT c.id FROM pg.claim c WHERE c.part = 'part1')"})
+
+        columns = {"pg.tally": ("id", "n"), "pg.claim": ("id", "part", "label"), "lite.claim": ("id", "part", "label"),
+                   "lite.note": ("id", "label")}
+        snapshot = Snapshot(version="v1", source_id="federated", created_at="t", columns=[
+            Column(id=f"{table}.{column}", object_id=table, name=column) for table, names in columns.items()
+            for column in names])
+        who = IdentityContext(tenant_id="t", principal_id="writer", roles=["writer"])
+        full = Runtime(con=None, snapshot=snapshot, adapter=_FullWhenTheWriteRuns(), agent=None, embedder=None,
+                       authz=_Writer(), settings=_WritesEnabled())
+        result = full.write("UPDATE pg.tally SET n = n + 1 WHERE id = 1", who)
+        assert (result.approved, result.refusal) == (False, WRITE_NOT_SENT), result.refusal
+        assert federation.execute("SELECT n FROM pg.public.tally WHERE id = 1") == [(0,)], "the write was not sent"
+        notes = "INSERT INTO lite.note SELECT id, label FROM lite.claim"
+        filtered = Runtime(con=None, snapshot=snapshot, adapter=_FullWhenTheWriteRuns(), agent=None, embedder=None,
+                           authz=_FilteredReader(), settings=_WritesEnabled()).write(notes, who)
+        assert (filtered.approved, filtered.refusal) == (False, WRITE_NOT_SENT), filtered.refusal
+        assert "was not sent" in filtered.refusal
+        assert federation.execute("SELECT count(*) FROM lite.main.note") == [(0,)], "the write was not sent"
+        with pytest.raises(SourceUnavailableError):
+            at_the_limit(lambda: run(federation, "SELECT count(*) FROM pg.public.claim", timeout_s=10))
+        room = Runtime(con=None, snapshot=snapshot, adapter=federation, agent=None, embedder=None, authz=_Writer(),
+                       settings=_WritesEnabled())
+        assert room.write("UPDATE pg.tally SET n = n + 1 WHERE id = 1", who).approved, "sent once there is room"
+        assert federation.execute("SELECT n FROM pg.public.tally WHERE id = 1") == [(1,)], "and sent once"
+        assert Runtime(con=None, snapshot=snapshot, adapter=federation, agent=None, embedder=None,
+                       authz=_FilteredReader(), settings=_WritesEnabled()).write(notes, who).approved
+        added = federation.execute("SELECT id, label FROM lite.main.note ORDER BY id")
+        assert added == [(row[0], row[2]) for row in _rows(1)], "sent once, through the filter read on PostgreSQL"
+        federation._con.close()
+
+
+def test_a_federated_write_whose_scan_is_refused_a_connection_is_not_applied_and_says_so(tmp_path, postgres_server,
+                                                                                         postgres_big):
+    """A federation of the PostgreSQL source, as a role the server lets hold two connections, and a SQLite file. A write
+    summing the large table into the SQLite file, while another client holds the role's second connection: its setup
+    takes the pool's one, and its statement's scan asks for one more for a further task, which the server refuses. The
+    statement fails whole and its transaction is rolled back, so the caller is told the source stopped answering while
+    the write ran and it was not applied -- to check before sending it again, since it had been sent -- never that the
+    source rejected it, and no row is in the file. With room, it is applied once."""
+    import psycopg
+
+    from mnemiq.authz.grants import GrantSet
+    from mnemiq.contract import Column, IdentityContext, Snapshot
+    from mnemiq.runtime import WRITE_NOT_APPLIED, Runtime
+
+    lite = _sqlite_file(tmp_path / "lite.sqlite")
+    with sqlite3.connect(lite) as con:
+        con.execute("CREATE TABLE agg (k INTEGER, n INTEGER)")
+    with _limited_role(postgres_server, postgres_big, "GRANT SELECT ON big TO {}") as (dsn, name):
+        specs = [SourceSpec(id="pg", kind="postgres", target=dsn, catalog="pg", schema="public"),
+                 SourceSpec(id="lite", kind="sqlite", target=lite, catalog="lite", schema="main")]
+        federation = FederatedAdapter(specs, read_only=False, statement_timeout_s=30, pg_pool_max=2)
+        if int(federation._con.execute("SELECT current_setting('threads')").fetchone()[0]) < 2:
+            federation._con.execute("SET threads = 2")  # one thread runs every task of a scan on the call's connection
+        connections = _connections_of(postgres_server, name)
+        assert sum(_settles(connections, lambda seen: sum(seen.values()) == 1).values()) == 1
+
+        class _Summing:
+            def grants_for(self, _identity):
+                return GrantSet(frozenset({"pg.big", "lite.agg"}), writable=frozenset({"lite.agg"}))
+
+        snapshot = Snapshot(version="v1", source_id="federated", created_at="t", columns=[
+            Column(id=f"{table}.{column}", object_id=table, name=column)
+            for table, columns in {"pg.big": ("id", "k"), "lite.agg": ("k", "n")}.items() for column in columns])
+        runtime = Runtime(con=None, snapshot=snapshot, adapter=federation, agent=None, embedder=None,
+                          authz=_Summing(), settings=_WritesEnabled())
+        who = IdentityContext(tenant_id="t", principal_id="writer", roles=["writer"])
+        summing = "INSERT INTO lite.agg SELECT k, count(*) FROM pg.big GROUP BY k"
+        with psycopg.connect(dsn, autocommit=True):
+            result = runtime.write(summing, who)
+        assert (result.approved, result.refusal) == (False, WRITE_NOT_APPLIED), result.refusal
+        assert "check before sending it again" in result.refusal and "may be sent again" not in result.refusal
+        assert federation.execute("SELECT count(*) FROM lite.main.agg") == [(0,)], "the write was not applied"
+        assert runtime.write(summing, who).approved, "applied once there is room"
+        assert federation.execute("SELECT count(*), sum(n) FROM lite.main.agg") == [(97, BIG_ROWS)]
+        federation._con.close()
 
 
 def test_the_ci_job_with_a_postgresql_server_runs_this_module():

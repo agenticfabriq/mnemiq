@@ -123,6 +123,10 @@ class _RecordingCon:
         return self
 
     def fetchone(self):  # the probe: the source's own statement_timeout from pg_settings
+        if "current_setting('threads')" in self.sql[-1]:  # DuckDB's threads, which size a pool left unset
+            return (8,)
+        if "current_database()" in self.sql[-1]:  # where a federation's calls are bound, as DuckDB starts one
+            return ("memory", "main")
         if self.limit is None:
             raise RuntimeError("permission denied for pg_settings")
         return (self.limit,)

@@ -353,7 +353,7 @@ title, answered empty without asking the engine. The question is the last user m
 | Setting | Default | What it does |
 |---|---|---|
 | `pg_dsn` | unset | A Postgres source's connection string. |
-| `pg_pool_max` | `12` | The most pooled connections to each Postgres source attached through DuckDB, and the most calls running on it at once. A call waits to be let in no longer than its own time limit -- a statement's run, a value probe's -- and a call without one (a catalogue read, a proof, a write) no longer than the statement time limit. A call let in finds a pooled connection free while no statement scanning a large table holds pooled connections; such a scan takes up to DuckDB's thread count of them, and a call let in meanwhile can wait for one up to the statement time limit. A call still waiting is answered as the source not answering, and a write is not sent. A call cut off at its own limit after waiting at least half of it is answered as the source not answering too, not told its query was too slow. In a federation with a Postgres source every call waits its turn this way, calls to its other sources too. It bounds the pooled connections calls wait on, not every connection: a statement that scans several large tables opens a further connection for each of those scans. |
+| `pg_pool_max` | unset | The most calls running at once on each Postgres source attached through DuckDB, and the most connections its pool keeps open between calls. Unset: 90 ÷ (1 + DuckDB's threads, counted up to 8), rounded down and at most 12 -- 12 at 6 threads or fewer, 11 at 7, 10 at 8 or more. A call waits to be let in no longer than its own time limit -- a statement's run, a value probe's -- and a call without one (a catalogue read, a proof, a write) no longer than the statement time limit. A call still waiting is answered as the source not answering, and a write is not sent. A call cut off at its own limit after waiting at least half of it is answered as the source not answering too, not told its query was too slow. In a federation with a Postgres source every call waits its turn this way, calls to its other sources too. A call let in waits for no other call's connection; how many connections that makes is below the table. |
 | `oracle_user` | unset | An Oracle source's user. |
 | `oracle_password` | unset | An Oracle source's password. |
 | `oracle_config_dir` | unset | The directory holding `tnsnames.ora` and, for a TLS target, the wallet. See [oracle-deployment.md](oracle-deployment.md). |
@@ -369,6 +369,33 @@ title, answered empty without asking the engine. The question is the last user m
 | `superset_schema` | `"public"` | In Superset mode, the schema mnemiq reads in that database, its name as Superset shows it, case included: on PostgreSQL the name as stored (`Sales` and `sales` are two schemas), on Oracle a name stored in upper case shown in lower case (`SHOP` as `shop`): letters, digits and `_`, not starting with a digit. |
 | `superset_currency` | `"USD"` | In Superset mode, the ISO 4217 code (`USD`, `EUR`) a currency measure is shown in: three capital letters, never a symbol, since Superset's renderer drops a symbol that is not a code. |
 | `MNEMIQ_SUPERSET_SERVICE_KEY_FILE` | unset | Not a server setting: `mnemiq enrich` and `mnemiq refresh` read it in Superset mode, and nothing else does. The file holding the API key of the Superset user enrichment reads the source as: a regular file that grants its group and others nothing (for example `chmod 600`; `0400` passes too), at most 64 KiB, holding one key. See [superset.md](superset.md#the-service-key). |
+
+**Connections to a Postgres source attached through DuckDB.** A call let in takes a connection the source's pool holds
+free, or opens one of its own; one beyond `pg_pool_max` is closed when the call holding it ends. A scan of a large
+table, one of 2,000 pages or more (about 16 MB) by the server's statistics, also runs on connections the pool opens
+while it holds fewer than `pg_pool_max`, and a statement that reads the source more than once opens one more connection
+for each scan of a large table in it. So each attachment of the source holds at most
+
+    pg_pool_max × (2 + k) − 1
+
+connections to it, k being the most scans of large tables in one statement that reads the source more than once (0
+otherwise); a statement reading one large table twice counts two. The default keeps `pg_pool_max` × (1 + t) within 90, t
+being DuckDB's threads counted up to 8, so for every statement with fewer than t scans of large tables (7 at most) the
+bound stays within 90: PostgreSQL's default `max_connections` of 100 leaves 97 to a role that is not a superuser.
+DuckDB's threads are the machine's logical CPUs, or its container's CPU limit. A machine with more than 8 threads gets
+10, as one with 8 does, so there a statement with 8 or more scans of large tables can take more than 90 connections: set
+`pg_pool_max` lower where such statements run. The bound is for one attachment of one source: a running server or MCP
+process holds one, while an enrichment run can hold more than one at once, and sources that share a server, in one
+federation or across processes, add up their connections there; set `pg_pool_max` lower where they do, or where the
+server allows fewer connections. Each new connection waits for the server to accept it no longer than the statement time
+limit (libpq's `connect_timeout`, which waits at least 2 s, for each address it tries; a shorter one of your own is
+kept). A source named by a connection service takes it from the service: put `connect_timeout` there. A call that needs
+a new connection when the server has none left, a statement already running among them, is answered as the source not
+answering. A write that finds no connection before it is sent is not sent, and the caller is told the source did not
+answer and may send it again. A write is one transaction, rolled back whole if it fails before it commits, so one whose
+scan finds no connection while it runs is not applied; but it had been sent, so the caller is told to check before
+sending it again: what it set off outside its transaction, a trigger's call out or a sequence's advance, may have
+happened.
 
 **A source that cannot be connected to** is named in errors by where it is, never by its connection string:
 `<connection string withheld: host=… port=… dbname=…>` for a PostgreSQL DSN libpq's parser reads. A connection string

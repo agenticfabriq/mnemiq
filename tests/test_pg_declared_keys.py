@@ -404,8 +404,9 @@ def test_a_read_from_a_database_that_is_gone_logs_its_type_and_returns_nothing(c
     (record,) = [r for r in caplog.records if r.name == "mnemiq.adapters.duckdb"]
     assert record.levelno == logging.WARNING
     message = record.getMessage()
-    # DuckDB raises an IOException whose text quotes the whole DSN it could not connect with.
-    assert "(IOException)" in message, message
+    # The read's setup could not reach the database: `SourceNotReached`, raised from DuckDB's IOException, whose text
+    # quotes the whole DSN it could not connect with.
+    assert "(SourceNotReached)" in message, message
     parts = conninfo_to_dict(dsn)
     for secret_ish in (name, parts.get("host"), parts.get("port"), dsn):
         assert not secret_ish or str(secret_ish) not in message, message
