@@ -13,11 +13,16 @@ from __future__ import annotations
 import io
 import json
 import logging
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
 from mnemiq.config import _LOCAL_ONLY_CHECKED_URL_FIELDS, Settings, SourceSpec, names_a_credential
+
+def _names_host(text: str, host: str) -> bool:
+    """Whether `text` names a URL whose host is `host`: each word read as a URL, its quotes and brackets taken off."""
+    return any(urlsplit(word.strip("'\"()[],")).hostname == host for word in text.split())
+
 
 # Every setting that can hold a credential: its kind, a value carrying one, and the part of it that must never show.
 # One URL holds its password with a raw `?`, so no reading of it can tell where the password ends.
@@ -222,7 +227,7 @@ def test_the_certified_pull_logs_its_url_without_its_credentials(tmp_path, monke
     said = [record.getMessage() for record in caplog.records]
     assert [m for m in said
             if m.startswith("verity_records_url 'https://verity.example.com/api/semantic/records?tenant=acme'")]
-    assert [m for m in said if "cursor is not advancing" in m and "verity.example.com" in m]
+    assert [m for m in said if "cursor is not advancing" in m and _names_host(m, "verity.example.com")]
     assert not [m for m in said if "token-records-url" in m]
     assert sent and all(page.startswith(url) for page in sent)   # the pull itself asks with the URL as set
 
@@ -527,7 +532,7 @@ def test_the_measurement_scripts_print_their_feeds_without_credentials(script, a
     with pytest.raises(SystemExit, match="stopped before the run"):
         module.main()
     printed = capsys.readouterr().out
-    assert "verity.example.com" in printed
+    assert _names_host(printed, "verity.example.com")
     assert not [m for m in ("pw-records-url", "token-records", "tok-with-url", "tok-traces-url", "sig-traces-url")
                 if m in printed]
 
