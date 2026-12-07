@@ -9,9 +9,12 @@ from mnemiq.enrichment.pipeline import content_version
 from tests.metrics.conftest import METRICS, snapshot
 
 
-def test_a_snapshot_without_metrics_keeps_its_version():
-    # Pinned before metrics joined the version: every store without a metric keeps its version, and nothing reloads.
-    assert content_version(snapshot(metrics=[], certified=())) == "28190a43d6ed"
+def test_an_empty_metric_set_never_takes_a_legacy_version():
+    # "28190a43d6ed" is what the earlier engine gave this snapshot with or without its metrics. A replica holding such a
+    # row with metrics would load it back for an empty set published under the same key, withdrawn metrics included.
+    empty = content_version(snapshot(metrics=[], certified=()))
+    assert empty != "28190a43d6ed"
+    assert empty != content_version(snapshot(metrics=METRICS[:1]))
 
 
 def test_a_new_metric_moves_the_version():
@@ -56,3 +59,12 @@ def test_a_dimension_a_metric_reads_moves_the_version():
 def test_the_order_metrics_arrive_in_does_not_move_the_version():
     # A full pull keeps the response's order and an incremental one sorts: the same metrics are the same version.
     assert content_version(snapshot(metrics=METRICS)) == content_version(snapshot(metrics=list(reversed(METRICS))))
+
+
+def test_an_example_naming_a_table_another_way_moves_the_version():
+    # The tables examples read join the names whose harvested values may be withheld (`snapshot_objects`), matched by
+    # spelling there and case-insensitively where values are shown: a new spelling changes what may be shown.
+    from mnemiq.contract.semantic import Example
+
+    example = Example(question="q", sql="SELECT 1", tables=["INSPECTION"], object_id="inspection")
+    assert content_version(snapshot()) != content_version(snapshot(examples=[example]))

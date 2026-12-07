@@ -93,7 +93,7 @@ def _snapshot(**orders_id):
 
 
 # content_version of `_snapshot()` on main 5f0ca71a, before `estimate` and `declared_unique` existed.
-VERSION_BEFORE_ESTIMATES = "4bdc976a4faf"
+VERSION_BEFORE_ESTIMATES = "d673fc377edc"  # moved once when every snapshot's metrics and withholdable names joined its version
 
 
 def test_a_snapshot_without_estimates_keeps_its_version():

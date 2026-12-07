@@ -220,7 +220,7 @@ def test_estimated_columns_are_never_harvested_without_values(shop):
 # natively, and a fan-out query under the same predicate follows it; with those two undone the statements are
 # de846434b63c2801, 11, the digest pinned before.
 TODAYS_STATEMENTS = ("590ecea8ec3bd4ae", 12)
-TODAYS_VERSION = "bae721c4ab36"
+TODAYS_VERSION = "d9271545c7b4"  # moved once when every snapshot's metrics and withholdable names joined its version
 
 
 def test_absent_setting_sends_todays_queries(shop):

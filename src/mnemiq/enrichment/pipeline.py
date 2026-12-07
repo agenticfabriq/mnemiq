@@ -134,24 +134,28 @@ def content_version(snapshot: Snapshot) -> str:
         body["superset_oracle"] = superset_oracle
     if snapshot.ontology_version:
         body["ontology_version"] = snapshot.ontology_version
-    # The metrics, when there are any: the metric step answers from them, and a replica swaps only when the version
-    # moves, so a changed formula or filter, a new metric, or a certified metric whose `upstream_access_rules` has
-    # turned true (which the step must stop offering) would otherwise never reach it. Included only when present, as
-    # views and the ontology version are, so a snapshot with no metric keeps the version it had. The certified refs
-    # stay out: they are provenance (`test_certified_provenance_refs`). What does go in is which metrics are certified,
-    # never their record versions: the offer withholds a certified metric no marker clears and offers an imported one,
-    # so promoting a metric changes what the step may use. So do the definitions of the dimensions a metric reads,
-    # since the offer resolves their expressions from the snapshot. Each in id order: a full certified pull keeps the
-    # response's order and an incremental one sorts, and the same metrics are the same version.
-    if snapshot.metrics:
-        from mnemiq.semantic.measures import certified_metric_ids
+    # The metrics, always, an empty set included: the metric step answers from them, and a replica swaps only when the
+    # version moves, so a changed formula or filter, a new metric, or a certified metric whose `upstream_access_rules`
+    # has turned true (which the step must stop offering) would otherwise never reach it. Always, unlike views and the
+    # ontology version: an empty set hashed as the earlier engine hashed every snapshot would reuse a legacy key, and a
+    # replica holding a legacy row with metrics under it would load those back. That moves every snapshot's version once.
+    # With each metric goes whether it is certified, never its record version: the offer withholds a certified metric no
+    # marker clears and offers an imported one; the certified refs themselves stay out, as provenance
+    # (`test_certified_provenance_refs`). So do the definitions of the dimensions a metric reads, since the offer
+    # resolves their expressions from the snapshot. Each in id order: a full certified pull keeps the response's order
+    # and an incremental one sorts, and the same metrics are the same version.
+    from mnemiq.semantic.measures import certified_metric_ids
+    from mnemiq.superset.harvested import snapshot_objects
 
-        certified = certified_metric_ids(snapshot)
-        body["metrics"] = [m.model_dump(by_alias=True) | {"certified": m.id in certified}
-                           for m in sorted(snapshot.metrics, key=lambda m: m.id)]
-        read = {d for m in snapshot.metrics for d in m.compatible_dimensions}
-        body["metric_dimensions"] = [d.model_dump(by_alias=True)
-                                     for d in sorted(snapshot.dimensions, key=lambda d: d.id) if d.id in read]
+    certified = certified_metric_ids(snapshot)
+    body["metrics"] = [m.model_dump(by_alias=True) | {"certified": m.id in certified}
+                       for m in sorted(snapshot.metrics, key=lambda m: m.id)]
+    read = {d for m in snapshot.metrics for d in m.compatible_dimensions}
+    body["metric_dimensions"] = [d.model_dump(by_alias=True)
+                                 for d in sorted(snapshot.dimensions, key=lambda d: d.id) if d.id in read]
+    # The names whose harvested values may be withheld (`snapshot_objects`), spelled exactly: they include the tables
+    # examples read and table facts name, which nothing above covers, and a new spelling changes what may be shown.
+    body["objects"] = sorted(snapshot_objects(snapshot))
     payload = json.dumps(body, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(payload.encode()).hexdigest()[:12]
 

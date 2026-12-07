@@ -143,8 +143,8 @@ def test_postgresqls_job_is_written_as_it_was(shop_file):
     assert _job(snapshot, SUPERSET_SOURCE_JOB).detail == (
         '{"database_id": 7, "schema": "public", "backend": "postgresql", "values": "not harvested"}')
     assert _job(snapshot) is None
-    assert content_version(_snapshot([_source_job()])) == "4f2edab9f727"
-    assert content_version(_snapshot([])) == "22f26166da5b"
+    assert content_version(_snapshot([_source_job()])) == "b3431222ef6b"  # moved once when every snapshot's metrics and withholdable names joined its version
+    assert content_version(_snapshot([])) == "3edeae3693b2"  # moved once when every snapshot's metrics and withholdable names joined its version
 
 
 def test_the_job_is_part_of_the_snapshots_version():
