@@ -1308,12 +1308,13 @@ def test_the_hand_off_finder_finds_every_way_a_snapshot_is_handed_on(source, fou
 
 
 # Where `runtime.py` reads the snapshot it serves, and how often. Each request's door takes one reference and hands it
-# to its grants, its value index and its scoping: the one its reload resolved (`_reloaded` returns what
-# `reload_if_stale` resolved, which reads `self.snapshot` only with no control database, where nothing swaps), and in
-# direct mode `_grants_for` and `write`, which do not reload. The rest is bookkeeping read by no person: the source id
+# to its grants, its value index and its scoping: the one its reload returns (`_reloaded`), and in direct mode
+# `_grants_for` and `write`, which do not reload. `reload_if_stale` reads `self.snapshot` three times, each a
+# request's one reference at most: returned with no control database, where nothing swaps; compared, to check that the
+# installed pair is still the runtime's; and taken as the pair when it is not, returned while nothing has changed. The rest is bookkeeping read by no person: the source id
 # answers are recorded under, the certified versions a trace names, and the binding check's own record when it is asked
 # with no snapshot of a request (`bound`).
-SNAPSHOT_READS = {"reload_if_stale": 1, "_grants_for": 1, "write": 1, "bound": 1, "_source_id": 3, "_record": 2}
+SNAPSHOT_READS = {"reload_if_stale": 3, "_grants_for": 1, "write": 1, "bound": 1, "_source_id": 3, "_record": 2}
 
 
 def test_the_runtime_reads_its_served_snapshot_only_where_known():

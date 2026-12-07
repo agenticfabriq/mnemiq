@@ -290,3 +290,27 @@ def test_a_request_answers_from_the_snapshot_it_resolved_when_another_installs_a
     rt.ask(QUESTION, WHO, mode="instant")
     assert rt.snapshot is full  # the late install landed
     assert agent.seen[-1] == ([], [])
+
+
+def test_requests_share_the_snapshot_installed_while_nothing_changes(replica):
+    """While the published version and what is withheld stay the same, every request gets the snapshot installed for
+    them, checked when it was installed: never a copy each, and never a row replaced under the version unseen."""
+    rt, _agent, _snap = replica
+    first = rt._reloaded()
+    assert rt._reloaded() is first
+
+
+def test_metrics_served_again_under_the_same_version_are_measured_against_the_window(replica, monkeypatch):
+    """A replica that booted before anything was published measured its prompt without metrics. When the version it
+    holds is published, the metrics return with no new version, and the prompt is measured again."""
+    import mnemiq.runtime as runtime_module
+
+    rt, _agent, snap = replica
+    measured = []
+    monkeypatch.setattr(runtime_module, "_warn_prompt_window", lambda *a, **k: measured.append(a[2]))
+    _pointer(monkeypatch, None)
+    rt.reload_if_stale()
+    assert rt.snapshot.metrics == []
+    _pointer(monkeypatch, snap.version)
+    rt.reload_if_stale()
+    assert [m.id for m in measured[-1].metrics] == ["withdrawn_claims"]
