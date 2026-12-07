@@ -125,15 +125,16 @@ def content_version(snapshot: Snapshot) -> str:
     # from, for the same reason: a server in Superset mode serves the snapshot only where it names
     # that server's own database and schema, so two snapshots alike but for it are not the same
     # snapshot. Only when set, so a snapshot read any other way keeps its version.
-    # With its status: Superset mode serves a snapshot whose job is done and refuses one whose job failed.
-    superset_source = next(([j.detail, j.status] for j in snapshot.jobs if j.id == SUPERSET_SOURCE_JOB), None)
-    if superset_source is not None:
+    # Every such job, in order, each with its status: Superset mode checks every one (`superset_source_refusal`), and
+    # serves a snapshot whose jobs are done and refuses one where a job failed or two disagree.
+    superset_source = [[j.detail, j.status] for j in snapshot.jobs if j.id == SUPERSET_SOURCE_JOB]
+    if superset_source:
         body["superset_source"] = superset_source
     # The `superset:oracle` job's DETAIL, the Oracle service and schema a snapshot enriched for Superset mode was read
     # from, with its values and profile words, for the same reason; and the store keys a snapshot by its version, so a
     # run for Superset mode would otherwise be stored as the run without it that it repeats. Only when set.
-    superset_oracle = next(([j.detail, j.status] for j in snapshot.jobs if j.id == SUPERSET_ORACLE_JOB), None)
-    if superset_oracle is not None:
+    superset_oracle = [[j.detail, j.status] for j in snapshot.jobs if j.id == SUPERSET_ORACLE_JOB]
+    if superset_oracle:
         body["superset_oracle"] = superset_oracle
     if snapshot.ontology_version:
         body["ontology_version"] = snapshot.ontology_version

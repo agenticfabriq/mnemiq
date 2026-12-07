@@ -94,7 +94,6 @@ the question takes the writer path exactly as it would without the step, and the
 A refusal no rewrite fixes, such as a table the identity may not read, is the answer itself.
 
 Some questions never reach the step. A follow-up, which reads its earlier turns, goes to the writer, which is given
-them. Nor does any question on a replica whose shared version pointer names a snapshot it does not hold yet
-(`replica_behind`): the one it serves meanwhile may still hold a metric the published one withdrew. A certified metric is offered only where Verity's record says it carries no access rules this engine cannot
+them. A certified metric is offered only where Verity's record says it carries no access rules this engine cannot
 enforce (`upstream_access_rules` false); a record from before that marker is not offered. Harvested values are offered
 only where the identity may be shown them: never under a row filter on their table, nor where they are withheld.
