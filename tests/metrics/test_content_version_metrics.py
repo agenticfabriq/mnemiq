@@ -156,3 +156,32 @@ def test_only_the_named_bookkeeping_is_left_out():
 
     assert VERSION_BOOKKEEPING == {"version", "created_at", "jobs", "certified_refs"}
     assert VERSION_BOOKKEEPING < set(Snapshot.model_fields)
+
+
+def test_every_view_discovery_and_partition_job_is_in_the_version():
+    # Their readers judge every such job (`inventory_for`, `partitions_profiled`), so a second one can change what they
+    # decide: a view refused, the fan-out guard on.
+    from mnemiq.contract.semantic import Job
+    from mnemiq.sql.fanout_check import partitions_profiled
+    from mnemiq.sql.views import inventory_for
+
+    def jobs(job_id, *statuses):
+        return snapshot(jobs=[Job(id=job_id, source_id="plant", kind=job_id, status=s) for s in statuses])
+
+    found, then_failed = jobs("discover:views", "done"), jobs("discover:views", "done", "failed")
+    assert inventory_for(found).available != inventory_for(then_failed).available
+    assert content_version(found) != content_version(then_failed)
+    failed, then_done = jobs("profile:partitions", "failed"), jobs("profile:partitions", "failed", "done")
+    assert partitions_profiled(failed) != partitions_profiled(then_done)
+    assert content_version(failed) != content_version(then_done)
+
+
+def test_the_order_measures_arrive_in_changes_neither_the_card_nor_the_version():
+    # The version hashes a dict by its keys, so the card lists measures by name: one version, one prompt.
+    from mnemiq.contract.semantic import TableFacts
+    from mnemiq.semantic.cards import render_facts_block
+
+    forward = TableFacts(object_id="lot", canonical_measures={"total": "SUM(qty)", "mean": "AVG(qty)"})
+    backward = TableFacts(object_id="lot", canonical_measures={"mean": "AVG(qty)", "total": "SUM(qty)"})
+    assert render_facts_block(forward) == render_facts_block(backward)
+    assert content_version(snapshot(table_facts=[forward])) == content_version(snapshot(table_facts=[backward]))

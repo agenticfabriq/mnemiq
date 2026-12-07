@@ -87,17 +87,16 @@ def content_version(snapshot: Snapshot) -> str:
     }
     if certified := sorted({(ref.object_type, ref.object_id) for ref in snapshot.certified_refs}):
         body["certified"] = [list(pair) for pair in certified]
-    # The job statuses read when answering. `discover:views` decides whether a granted view is governed or refused
-    # (`inventory_for`), and `profile:partitions` whether the fan-out guard runs under its auto setting (`guard_on`):
-    # a source that re-enriches to identical content with the other status would otherwise keep the version and never
-    # be swapped in. Every `superset:source` and `superset:oracle` job, in order, with its detail (the database and
-    # schema it was read from) and status: Superset mode serves a snapshot only where every one names this server's
-    # own and is done (`superset_source_refusal`).
+    # The jobs read when answering, every one of each kind, in order, as their readers judge every one. `discover:views`
+    # decides whether a granted view is governed or refused (`inventory_for`), and `profile:partitions` whether the
+    # fan-out guard runs under its auto setting (`partitions_profiled`), each by source: a source that re-enriches to
+    # identical content with another status would otherwise keep the version and never be swapped in. Every
+    # `superset:source` and `superset:oracle` job with its detail (the database and schema it was read from): Superset
+    # mode serves a snapshot only where every one names this server's own and is done (`superset_source_refusal`).
     read: dict = {}
-    if (discovery := next((j.status for j in snapshot.jobs if j.id == "discover:views"), None)) is not None:
-        read["views_discovery"] = discovery
-    if (partitions := next((j.status for j in snapshot.jobs if j.id == PARTITIONS_JOB), None)) is not None:
-        read["partitions_profiling"] = partitions
+    for name, job_id in (("views_discovery", "discover:views"), ("partitions_profiling", PARTITIONS_JOB)):
+        if jobs := [[j.source_id, j.status] for j in snapshot.jobs if j.id == job_id]:
+            read[name] = jobs
     for name, job_id in (("superset_source", SUPERSET_SOURCE_JOB), ("superset_oracle", SUPERSET_ORACLE_JOB)):
         if jobs := [[j.detail, j.status] for j in snapshot.jobs if j.id == job_id]:
             read[name] = jobs
