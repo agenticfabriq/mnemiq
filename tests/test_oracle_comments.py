@@ -13,7 +13,7 @@ import sqlite3
 from mnemiq.adapters.oracle import OracleAdapter
 from mnemiq.adapters.sqlite import SQLiteAdapter
 from mnemiq.contract import Column, SourceBinding
-from mnemiq.enrichment.pipeline import _column_content, content_version, enrich_structural
+from mnemiq.enrichment.pipeline import content_version, enrich_structural
 
 _TABLE_COMMENTS = {"ORDERS": "One row per customer order."}
 _COLUMN_COMMENTS = {("ORDERS", "STATUS"): "O open, S shipped", ("ORDERS", "ID"): "Order number"}
@@ -107,9 +107,8 @@ def test_a_failed_comment_read_costs_nothing_but_the_comments(tmp_path):
 
 
 def test_no_comment_keeps_the_content_version():
-    # A snapshot taken before comments existed hashes as it did: an absent comment is not in the hashed body.
+    # An absent comment is a field at its default, which the version leaves out: it hashes as a column without one.
     column = Column(id="t.c", object_id="t", name="c", data_type="text")
-    assert "comment" not in _column_content(column)
     binding = SourceBinding(id="sb:t", source_id="s", object_id="t", source_object="t", binding_type="table")
     from mnemiq.contract import Snapshot
     plain = Snapshot(version="v", source_id="s", created_at="now", columns=[column], source_bindings=[binding])

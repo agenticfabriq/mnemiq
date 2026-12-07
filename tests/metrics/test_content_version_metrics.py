@@ -56,9 +56,15 @@ def test_a_dimension_a_metric_reads_moves_the_version():
     assert content_version(snapshot()) != content_version(snapshot(dimensions=regraded))
 
 
-def test_the_order_metrics_arrive_in_does_not_move_the_version():
-    # A full pull keeps the response's order and an incremental one sorts: the same metrics are the same version.
-    assert content_version(snapshot(metrics=METRICS)) == content_version(snapshot(metrics=list(reversed(METRICS))))
+def test_the_order_metrics_arrive_in_moves_the_version():
+    # The step's prompt and the writer's list them in the order `select_metrics` keeps, the snapshot's: reversed, the
+    # model is shown another prompt, so the version moves with the order.
+    from mnemiq.generate.prompts import meaning_sections
+    from tests.metrics.conftest import packet
+
+    forward, backward = snapshot(metrics=METRICS), snapshot(metrics=list(reversed(METRICS)))
+    assert meaning_sections(packet(forward)) != meaning_sections(packet(backward))
+    assert content_version(forward) != content_version(backward)
 
 
 def test_an_example_naming_a_table_another_way_moves_the_version():
@@ -84,3 +90,69 @@ def test_the_order_relationships_arrive_in_moves_the_version():
     first, reversed_ = [*others, upper, lower], [*others, lower, upper]
     assert join_path("inspection", "station", first) != join_path("inspection", "station", reversed_)
     assert content_version(snapshot(relationships=first)) != content_version(snapshot(relationships=reversed_))
+
+
+
+# The version covers the whole snapshot but its bookkeeping (`VERSION_BOOKKEEPING`). Each case below is an input a
+# review found outside the earlier list of what it covered.
+
+
+def test_tightening_what_a_table_fact_depends_on_moves_the_version():
+    # A fact line reaches only an identity that may see every column it reads (`reads`).
+    from mnemiq.contract.semantic import TableFacts
+
+    def facts(reads):
+        return snapshot(table_facts=[TableFacts(object_id="inspection", grain="one row per inspection",
+                                                reads={"grain": reads})])
+
+    assert content_version(facts(["inspection.grade_code"])) != content_version(facts(["inspection.inspector"]))
+
+
+def test_an_examples_tables_move_the_version():
+    # A starter is withheld from whoever may not read every table its example reads.
+    from mnemiq.contract.semantic import Example
+
+    def starter(tables):
+        return snapshot(examples=[Example(question="How many lots?", sql="SELECT 1", tables=tables,
+                                          object_id="lot")])
+
+    assert content_version(starter(["lot"])) != content_version(starter(["lot", "station"]))
+
+
+def test_withdrawing_a_dimension_no_metric_reads_moves_the_version():
+    from tests.metrics.conftest import DIMENSIONS
+
+    unread = [d for d in DIMENSIONS if all(d.id not in m.compatible_dimensions for m in METRICS)]
+    assert unread, "the fixture holds a dimension no metric reads"
+    kept = [d for d in DIMENSIONS if d.id != unread[0].id]
+    assert content_version(snapshot()) != content_version(snapshot(dimensions=kept))
+
+
+def test_certifying_a_dimension_moves_the_version_and_recertifying_it_does_not():
+    from mnemiq.contract.semantic import CertifiedRef
+
+    base = snapshot()
+    refs = [*base.certified_refs, CertifiedRef(object_type="dimension", object_id="station", version_hash="c" * 64)]
+    certified = base.model_copy(update={"certified_refs": refs})
+    assert content_version(base) != content_version(certified)
+    again = [*base.certified_refs, CertifiedRef(object_type="dimension", object_id="station", version_hash="d" * 64)]
+    assert content_version(certified) == content_version(base.model_copy(update={"certified_refs": again}))
+
+
+def test_bookkeeping_moves_no_version():
+    from mnemiq.contract.semantic import Job
+
+    base = snapshot()
+    later = base.model_copy(update={"created_at": "2027-01-01T00:00:00Z", "version": "anything",
+                                    "jobs": [Job(id="profile:lot", source_id="plant", kind="profile:table",
+                                                 status="done", attempts=3)]})
+    assert content_version(base) == content_version(later)
+
+
+def test_only_the_named_bookkeeping_is_left_out():
+    # Everything else a snapshot holds is hashed. Leaving another field out is a decision this test makes you state.
+    from mnemiq.contract import Snapshot
+    from mnemiq.enrichment.pipeline import VERSION_BOOKKEEPING
+
+    assert VERSION_BOOKKEEPING == {"version", "created_at", "jobs", "certified_refs"}
+    assert VERSION_BOOKKEEPING < set(Snapshot.model_fields)

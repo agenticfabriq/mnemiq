@@ -29,25 +29,8 @@ from mnemiq.superset.settings import (
 logger = logging.getLogger(__name__)
 
 
-# Column fields hashed only when set, so a snapshot written before they existed keeps its version.
-_HASHED_WHEN_SET = ("estimate", "declared_unique", "comment", "certified_fields")
 # A comment the database holds is cut to this, after the prompt screen (`sanitize`): it rides on cards and prompts.
 COMMENT_LIMIT = 300
-
-
-def _column_content(column: Column) -> dict:
-    dumped = column.model_dump(by_alias=True)
-    for field in _HASHED_WHEN_SET:
-        if dumped[field] is None:
-            del dumped[field]
-    return dumped
-
-
-def _binding_content(binding: SourceBinding) -> dict:
-    dumped = binding.model_dump(by_alias=True)
-    if dumped.get("comment") is None:
-        dumped.pop("comment", None)  # a snapshot taken before comments existed keeps its version
-    return dumped
 
 
 def _with_comments(adapter, columns: list[Column], bindings: list[SourceBinding]):
@@ -74,93 +57,52 @@ def _with_comments(adapter, columns: list[Column], bindings: list[SourceBinding]
     return columns, bindings
 
 
+# What a snapshot's version covers, numbered, and hashed with it, so no version an earlier scheme computed is computed
+# again. 1: a list of what it covered, which left out metrics, examples, table facts and most dimensions. 2: everything
+# a snapshot holds but `VERSION_BOOKKEEPING`. Raise it whenever what the version covers changes.
+VERSION_SCHEME = 2
+
+# What a snapshot's version leaves out: how and when it was built, never what it asserts. `version` is the key itself.
+# `created_at` and `jobs` are the run's records; the job statuses read when answering are folded back in. The
+# `certified_refs` name the record versions that supplied the meaning, which is provenance (M24): re-certifying the
+# same payload keeps the version. Which objects are certified decides what is offered and how it is labelled, so that
+# is folded back in.
+VERSION_BOOKKEEPING = frozenset({"version", "created_at", "jobs", "certified_refs"})
+
+
 def content_version(snapshot: Snapshot) -> str:
-    """Hash what the snapshot asserts, not when it was built.
+    """Hash what the snapshot asserts, not when or how it was built: every field but `VERSION_BOOKKEEPING`.
 
-    Covers the observed codes -- and, after semantic enrichment, the descriptions and code
-    meanings -- so a shifted vocabulary invalidates downstream caches. Excludes created_at
-    and jobs: those are run bookkeeping, not content -- except the two job STATUSES that decide
-    behaviour at ask time, `discover:views` and `profile:partitions`, folded in below.
-
-    The ontology vocabulary lives outside the columns (a column carries only its scheme id/label
-    via `code_scheme`, never the concepts), so `ontology_version` -- the merged local+certified
-    OntologyRecords version -- is folded in too, when present. That closes the gap where a changed
-    governed scheme (an edited concept label, an added code) that does not rebind any column would
-    otherwise reuse a stale enrichment. Included only when set, so non-ontology snapshots keep the
-    exact same version they had before this field existed.
+    A running replica swaps snapshots only when the version moves (`reload_if_stale`), and the result cache is keyed by
+    it, so whatever a request reads is in it: the columns and their meaning, the metrics and dimensions, definitions,
+    table facts and the columns each line reads, the examples and the tables each reads. Lists are hashed in the order
+    they arrive, which readers keep: `select_metrics` and the prompts list metrics in it, and `join_path` keeps the first
+    of two declarations it treats as one join. A field at its default is left out, so a field added later moves no
+    snapshot's version until one sets it. Every version moved once when the version began covering all of this.
     """
     body: dict = {
-        "source_id": snapshot.source_id,
-        "columns": [_column_content(c) for c in snapshot.columns],
-        # In the order they arrive, which is content: a reader such as `join_path` keeps the first of two declarations
-        # it treats as one join, so the order can decide what the SQL names. A full certified pull and an incremental
-        # one may then key the same relationships twice, which costs a cache miss, never an answer.
-        "relationships": [r.model_dump(by_alias=True) for r in snapshot.relationships],
-        "source_bindings": [_binding_content(b) for b in snapshot.source_bindings],
+        "scheme": VERSION_SCHEME,
+        "snapshot": snapshot.model_dump(mode="json", by_alias=True, exclude_defaults=True,
+                                        exclude=set(VERSION_BOOKKEEPING)),
     }
-    # Included only when present, so every snapshot taken before views were discovered keeps
-    # the exact version it had -- the same rule `ontology_version` follows.
-    if snapshot.views:
-        body["views"] = [v.model_dump(by_alias=True) for v in snapshot.views]
-    # The `discover:views` STATUS, though `jobs` as a whole is excluded above. It stopped being
-    # bookkeeping when `inventory_for` began reading it: it now decides whether a granted view is
-    # governed or refused, and a governance input that does not move the version does not reach a
-    # running replica. Measured, a source with no views: `done` and `failed` hash IDENTICALLY, so
-    # `reload_if_stale` never swaps between them. Both directions bite -- a replica keeps
-    # `available=True` after discovery starts failing, and worse, one holding `failed` keeps
-    # refusing every view query after the operator repairs the source, because the repaired
-    # snapshot hashes the same. Only this one status, and only when set, so a snapshot that
-    # predates the job keeps the exact version it had.
-    discovery = next((j.status for j in snapshot.jobs if j.id == "discover:views"), None)
-    if discovery is not None:
-        body["views_discovery"] = discovery
-    # The `profile:partitions` STATUS, for the same reason: under the fan-out guard's auto setting
-    # it decides whether the guard runs (`guard_on`). A source with no two-valued column
-    # re-enriches to IDENTICAL columns, so without this the re-enriched snapshot hashed like the
-    # one it replaces -- `reload_if_stale` never swapped it in, auto stayed off, and answers cached
-    # unguarded kept being served. Only when set, so a snapshot predating the job keeps its version.
-    partitions = next((j.status for j in snapshot.jobs if j.id == PARTITIONS_JOB), None)
-    if partitions is not None:
-        body["partitions_profiling"] = partitions
-    # The `superset:source` job's DETAIL, the Superset database and schema the snapshot was read
-    # from, for the same reason: a server in Superset mode serves the snapshot only where it names
-    # that server's own database and schema, so two snapshots alike but for it are not the same
-    # snapshot. Only when set, so a snapshot read any other way keeps its version.
-    # Every such job, in order, each with its status: Superset mode checks every one (`superset_source_refusal`), and
-    # serves a snapshot whose jobs are done and refuses one where a job failed or two disagree.
-    superset_source = [[j.detail, j.status] for j in snapshot.jobs if j.id == SUPERSET_SOURCE_JOB]
-    if superset_source:
-        body["superset_source"] = superset_source
-    # The `superset:oracle` job's DETAIL, the Oracle service and schema a snapshot enriched for Superset mode was read
-    # from, with its values and profile words, for the same reason; and the store keys a snapshot by its version, so a
-    # run for Superset mode would otherwise be stored as the run without it that it repeats. Only when set.
-    superset_oracle = [[j.detail, j.status] for j in snapshot.jobs if j.id == SUPERSET_ORACLE_JOB]
-    if superset_oracle:
-        body["superset_oracle"] = superset_oracle
-    if snapshot.ontology_version:
-        body["ontology_version"] = snapshot.ontology_version
-    # The metrics, always, an empty set included: the metric step answers from them, and a replica swaps only when the
-    # version moves, so a changed formula or filter, a new metric, or a certified metric whose `upstream_access_rules`
-    # has turned true (which the step must stop offering) would otherwise never reach it. Always, unlike views and the
-    # ontology version: an empty set hashed as the earlier engine hashed every snapshot would reuse a legacy key, and a
-    # replica holding a legacy row with metrics under it would load those back. That moves every snapshot's version once.
-    # With each metric goes whether it is certified, never its record version: the offer withholds a certified metric no
-    # marker clears and offers an imported one; the certified refs themselves stay out, as provenance
-    # (`test_certified_provenance_refs`). So do the definitions of the dimensions a metric reads, since the offer
-    # resolves their expressions from the snapshot. Each in id order: a full certified pull keeps the response's order
-    # and an incremental one sorts, and the same metrics are the same version.
-    from mnemiq.semantic.measures import certified_metric_ids
-    from mnemiq.superset.harvested import snapshot_objects
-
-    certified = certified_metric_ids(snapshot)
-    body["metrics"] = [m.model_dump(by_alias=True) | {"certified": m.id in certified}
-                       for m in sorted(snapshot.metrics, key=lambda m: m.id)]
-    read = {d for m in snapshot.metrics for d in m.compatible_dimensions}
-    body["metric_dimensions"] = [d.model_dump(by_alias=True)
-                                 for d in sorted(snapshot.dimensions, key=lambda d: d.id) if d.id in read]
-    # The names whose harvested values may be withheld (`snapshot_objects`), spelled exactly: they include the tables
-    # examples read and table facts name, which nothing above covers, and a new spelling changes what may be shown.
-    body["objects"] = sorted(snapshot_objects(snapshot))
+    if certified := sorted({(ref.object_type, ref.object_id) for ref in snapshot.certified_refs}):
+        body["certified"] = [list(pair) for pair in certified]
+    # The job statuses read when answering. `discover:views` decides whether a granted view is governed or refused
+    # (`inventory_for`), and `profile:partitions` whether the fan-out guard runs under its auto setting (`guard_on`):
+    # a source that re-enriches to identical content with the other status would otherwise keep the version and never
+    # be swapped in. Every `superset:source` and `superset:oracle` job, in order, with its detail (the database and
+    # schema it was read from) and status: Superset mode serves a snapshot only where every one names this server's
+    # own and is done (`superset_source_refusal`).
+    read: dict = {}
+    if (discovery := next((j.status for j in snapshot.jobs if j.id == "discover:views"), None)) is not None:
+        read["views_discovery"] = discovery
+    if (partitions := next((j.status for j in snapshot.jobs if j.id == PARTITIONS_JOB), None)) is not None:
+        read["partitions_profiling"] = partitions
+    for name, job_id in (("superset_source", SUPERSET_SOURCE_JOB), ("superset_oracle", SUPERSET_ORACLE_JOB)):
+        if jobs := [[j.detail, j.status] for j in snapshot.jobs if j.id == job_id]:
+            read[name] = jobs
+    if read:
+        body["jobs_read"] = read
     payload = json.dumps(body, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(payload.encode()).hexdigest()[:12]
 
