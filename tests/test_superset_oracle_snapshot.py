@@ -143,8 +143,8 @@ def test_postgresqls_job_is_written_as_it_was(shop_file):
     assert _job(snapshot, SUPERSET_SOURCE_JOB).detail == (
         '{"database_id": 7, "schema": "public", "backend": "postgresql", "values": "not harvested"}')
     assert _job(snapshot) is None
-    assert content_version(_snapshot([_source_job()])) == "4f2edab9f727"
-    assert content_version(_snapshot([])) == "22f26166da5b"
+    assert content_version(_snapshot([_source_job()])) == "6b33c5519120"  # moved once when the version began covering the whole snapshot but its bookkeeping
+    assert content_version(_snapshot([])) == "51bda30ac2d7"  # moved once when the version began covering the whole snapshot but its bookkeeping
 
 
 def test_the_job_is_part_of_the_snapshots_version():
@@ -156,6 +156,23 @@ def test_the_job_is_part_of_the_snapshots_version():
                 ({}, {"service": "otherpdb"}, {"schema": "SHOP2"}, {"values": "not harvested"},
                  {"profile": "statistics"})}
     assert len(versions) == 5 and bare not in versions
+
+
+def test_a_failed_job_is_not_the_snapshot_its_done_job_is():
+    """Superset mode serves a snapshot whose job is done and refuses one whose job failed, and a replica decides only
+    when the version moves: the job's status moves it, as its detail does."""
+    for job in (_oracle_job(), _source_job()):
+        done = _snapshot([job])
+        failed = _snapshot([job.model_copy(update={"status": "failed"})])
+        assert content_version(done) != content_version(failed), job.id
+
+
+def test_every_job_of_a_kind_is_in_the_version():
+    """Superset mode checks every job of a kind (`superset_source_refusal`) and refuses a snapshot two of them disagree
+    in: one that also holds a job naming another schema is not the snapshot its first job alone describes."""
+    alone = _snapshot([_oracle_job()])
+    with_another = _snapshot([_oracle_job(), _oracle_job(schema="SHOP2")])
+    assert content_version(alone) != content_version(with_another)
 
 
 def test_the_session_is_read_with_one_statement():

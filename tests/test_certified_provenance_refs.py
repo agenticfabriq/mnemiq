@@ -83,10 +83,13 @@ def test_refs_do_not_change_the_content_version():
     other_version = apply_certified(_snapshot(), [_definition("loss_ratio", "sha256:bbb")])
 
     assert content_version(grounded) == content_version(other_version)
-    assert content_version(grounded) == content_version(bare), (
-        "a standalone definition is not part of content_version's body today; if that changes, "
-        "change it deliberately rather than as a side effect of adding provenance"
-    )
+    # The definition itself is content, which the writer's prompt shows: the version has covered every field but its
+    # bookkeeping since it stopped listing what it covered (`VERSION_BOOKKEEPING`), so this is the definition moving
+    # it, not its provenance.
+    assert content_version(grounded) != content_version(bare)
+    assert content_version(grounded) == content_version(
+        bare.model_copy(update={"definitions": grounded.definitions, "certified_refs": [
+            r.model_copy(update={"version_hash": "sha256:ccc"}) for r in grounded.certified_refs]}))
 
 
 def test_the_refs_survive_a_round_trip():

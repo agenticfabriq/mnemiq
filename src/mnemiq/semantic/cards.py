@@ -33,7 +33,8 @@ def render_facts_block(tf) -> str:
         lines.append("GOTCHAS:")
         lines.extend(f"- {g}" for g in tf.gotchas)
     if tf.canonical_measures:
-        measures = "; ".join(f"{n} = {e}" for n, e in tf.canonical_measures.items())
+        # By name, as the snapshot's version reads them: two orders of the same measures are one version, so one prompt.
+        measures = "; ".join(f"{n} = {e}" for n, e in sorted(tf.canonical_measures.items()))
         lines.append(f"MEASURES: {measures}")
     if tf.default_time_column:
         lines.append(f"DEFAULT TIME COLUMN: {tf.default_time_column}")
