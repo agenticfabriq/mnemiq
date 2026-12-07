@@ -855,15 +855,35 @@ def test_confirm_resolves_runs_the_sql_on_oracle_keeping_no_row(superset_oracle)
     assert str(caught.value) == "Error class: ORA-00904. The rest of the source's message is not shown."
 
 
-@pytest.mark.parametrize("said", ["oracle error: DPY-4011: the database or network closed the connection",
-                                  "oracle error: ORA-12516: TNS:listener could not find available handler",
-                                  "oracle error: ORA-03113: end-of-file on communication channel"])
+@pytest.mark.parametrize("said", [
+    # rc2's own text for a closed connection, as Superset sent it live: the driver's exception type before the code.
+    "oracle error: (oracledb.exceptions.DatabaseError) DPY-4011: the database or network closed the connection",
+    "oracle error: (oracledb.exceptions.DatabaseError) ORA-12516: TNS:listener could not find available handler with "
+    "matching protocol stack",
+    "oracle error: DPY-4011: the database or network closed the connection",
+    "oracle error: ORA-12516: TNS:listener could not find available handler",
+    "oracle error: ORA-03113: end-of-file on communication channel"])
 def test_confirm_resolves_reads_a_connection_error_as_oracle_not_answering(superset_oracle, said):
     """A check that did not reach Oracle is not an answer about the SQL: Superset (and its source) not answering, for
     the caller to ask again, never a refusal of the SQL."""
     adapter = _adapter(Superset({"orders": True}, answer=_failed(said)), dialect="oracle")
     adapter.mark_bound((7, "svc", "SALES"))
     with pytest.raises(SupersetUnavailable):
+        adapter.confirm_resolves('SELECT "O"."ID" FROM (SELECT * FROM orders WHERE ROWNUM > 0) "O"')
+
+
+@pytest.mark.parametrize("said", [
+    'oracle error: (oracledb.exceptions.DatabaseError) ORA-00904: "O"."NOTE": invalid identifier',
+    "oracle error: (oracledb.exceptions.DatabaseError) ORA-00942: table or view does not exist",
+    "oracle error: (oracledb.exceptions.DatabaseError) ORA-00604: error occurred at recursive SQL level 1\n"
+    "ORA-00942: table or view does not exist",
+    "oracle error: ORA-00904: invalid identifier",
+    # Another prefix is not the driver's: its code is not read.
+    "oracle error: (sqlalchemy.exc.DatabaseError) DPY-4011: the database or network closed the connection"])
+def test_confirm_resolves_reads_any_other_error_as_a_refusal_of_the_sql(superset_oracle, said):
+    adapter = _adapter(Superset({"orders": True}, answer=_failed(said)), dialect="oracle")
+    adapter.mark_bound((7, "svc", "SALES"))
+    with pytest.raises(SupersetQueryFailed):
         adapter.confirm_resolves('SELECT "O"."ID" FROM (SELECT * FROM orders WHERE ROWNUM > 0) "O"')
 
 

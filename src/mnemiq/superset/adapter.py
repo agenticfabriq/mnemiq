@@ -127,8 +127,10 @@ _TWO_OF_ONE_NAME = re.compile(r"^(?:\w+ error: ORA-00918:|Error class: ORA-00918
 # How Superset begins the text of a statement the database refused: the engine's name, then ` error: ` and the
 # database's own message (`execute_sql`'s `error`).
 _ENGINE_SAYS = re.compile(r"^\w+ error: ")
-# An Oracle error's class, where Superset's text (once `_ENGINE_SAYS` is taken off) begins with it.
-_ORACLE_CODE_FIRST = re.compile(r"(?:ORA|DPY)-\d{4,5}\b")
+# An Oracle error's class, where Superset's text (once `_ENGINE_SAYS` is taken off) begins with it, or with the
+# driver's exception type and then it, as rc2 writes a connection's failure: `(oracledb.exceptions.DatabaseError)
+# DPY-4011: ...`. That prefix and no other.
+_ORACLE_CODE_FIRST = re.compile(r"(?:\(oracledb\.exceptions\.[A-Za-z]+\) )?((?:ORA|DPY)-\d{4,5})\b")
 # What the model is given of a statement's error where a read was fenced and the error has no class mnemiq reads.
 _NOT_SHOWN = "The source's message is not shown."
 
@@ -402,10 +404,10 @@ class SupersetSqlAdapter:
         payload = self._call(request, timeout)
         if payload.get("success") is not True and payload.get("error"):
             said = _ORACLE_CODE_FIRST.match(_ENGINE_SAYS.sub("", str(payload["error"]), count=1))
-            if said is not None and code_unavailable(said.group(0)):
+            if said is not None and code_unavailable(said.group(1)):
                 logger.warning("Oracle was not reached for a check of a dataset's SQL: %s", payload["error"])
                 raise SupersetUnavailable("Oracle was not reached for a check of a dataset's SQL",
-                                          detail=said.group(0))
+                                          detail=said.group(1))
         read_execute_response(self._class_only(payload, withheld=True, sent=probe))
 
     def source_unavailable(self, exc: BaseException) -> bool:
