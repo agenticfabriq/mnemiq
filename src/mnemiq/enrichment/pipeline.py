@@ -92,9 +92,10 @@ def content_version(snapshot: Snapshot) -> str:
     body: dict = {
         "source_id": snapshot.source_id,
         "columns": [_column_content(c) for c in snapshot.columns],
-        # In a fixed order: a full certified pull keeps the response's order and an incremental one sorts.
-        "relationships": sorted((r.model_dump(by_alias=True) for r in snapshot.relationships),
-                                key=lambda r: json.dumps(r, sort_keys=True, default=str)),
+        # In the order they arrive, which is content: a reader such as `join_path` keeps the first of two declarations
+        # it treats as one join, so the order can decide what the SQL names. A full certified pull and an incremental
+        # one may then key the same relationships twice, which costs a cache miss, never an answer.
+        "relationships": [r.model_dump(by_alias=True) for r in snapshot.relationships],
         "source_bindings": [_binding_content(b) for b in snapshot.source_bindings],
     }
     # Included only when present, so every snapshot taken before views were discovered keeps

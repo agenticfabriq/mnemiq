@@ -70,7 +70,17 @@ def test_an_example_naming_a_table_another_way_moves_the_version():
     assert content_version(snapshot()) != content_version(snapshot(examples=[example]))
 
 
-def test_the_order_relationships_arrive_in_does_not_move_the_version():
+def test_the_order_relationships_arrive_in_moves_the_version():
+    # A join reads them in order: of two declarations it treats as one join, the first is the one whose columns the
+    # SQL names, so the order can change the SQL, and the version must move with it.
+    from mnemiq.contract.semantic import Relationship
+    from mnemiq.metrics.joins import join_path
     from tests.metrics.conftest import RELATIONSHIPS
 
-    assert content_version(snapshot()) == content_version(snapshot(relationships=list(reversed(RELATIONSHIPS))))
+    upper, lower = (Relationship(id=f"inspection_station_{tag}", from_="inspection", to="station",
+                                 cardinality="many_to_one", join_keys=[{"left": key, "right": "station_id"}])
+                    for tag, key in (("upper", "STATION_ID"), ("lower", "station_id")))
+    others = [r for r in RELATIONSHIPS if r.to != "station"]
+    first, reversed_ = [*others, upper, lower], [*others, lower, upper]
+    assert join_path("inspection", "station", first) != join_path("inspection", "station", reversed_)
+    assert content_version(snapshot(relationships=first)) != content_version(snapshot(relationships=reversed_))
