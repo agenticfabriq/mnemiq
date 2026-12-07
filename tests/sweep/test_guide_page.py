@@ -358,8 +358,17 @@ def test_a_sweep_and_a_screen_file_show_side_by_side(tmp_path, monkeypatch):
     assert block.count("<table>") == 2
 
 
-def test_with_no_screen_file_the_page_is_as_before(page):
+def test_with_no_screen_file_the_page_is_as_before(tmp_path, monkeypatch):
+    # A starters folder of the test's own with no screen file in it: the shipped one now holds a screen.
+    from tests.starter_fixtures import starter_folder
+
+    folder = starter_folder(tmp_path, monkeypatch, {})
+    page = render_guide(guide.guide_data(folder=folder))
     assert "by the screen evidence for" not in page and "<li>screen " not in page
+
+
+def test_the_shipped_screen_evidence_reaches_the_page(page):
+    assert "by the screen evidence for <code>qwen2.5-coder-32b-instruct-awq</code>" in page
 
 
 
