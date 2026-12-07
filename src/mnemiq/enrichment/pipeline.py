@@ -134,6 +134,13 @@ def content_version(snapshot: Snapshot) -> str:
         body["superset_oracle"] = superset_oracle
     if snapshot.ontology_version:
         body["ontology_version"] = snapshot.ontology_version
+    # The metrics, when there are any: the metric step answers from them, and a replica swaps only when the version
+    # moves, so a changed formula or filter, a new metric, or a certified metric whose `upstream_access_rules` has
+    # turned true (which the step must stop offering) would otherwise never reach it. Included only when present, as
+    # views and the ontology version are, so a snapshot with no metric keeps the version it had. The certified refs
+    # stay out: they are provenance (`test_certified_provenance_refs`).
+    if snapshot.metrics:
+        body["metrics"] = [m.model_dump(by_alias=True) for m in snapshot.metrics]
     payload = json.dumps(body, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(payload.encode()).hexdigest()[:12]
 
