@@ -12,9 +12,9 @@ from contextlib import contextmanager, nullcontext
 import duckdb
 import pyarrow as pa
 
-from mnemiq.adapters.base import (NoConnectionInTime, QueryCancelled, QueryTimedOut, SourceNotReached,
-                                  SourceStoppedAnswering)
-from mnemiq.adapters.pg_keys import DECLARED_KEYS
+from mnemiq.adapters.base import (STRICTNESS, NoConnectionInTime, QueryCancelled, QueryTimedOut, SourceNotReached,
+                                  SourceStoppedAnswering, TableKind, TargetFacts)
+from mnemiq.adapters.pg_keys import DECLARED_KEYS, schema_literal
 from mnemiq.duckdb_extensions import connect_duckdb, load_extension, lock_configuration, statement_cursor
 from mnemiq.redact import connection_strings_withheld
 
@@ -56,6 +56,72 @@ _PG_VIEW_QUERY = (
     "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
     "WHERE c.relkind = 'v' AND n.nspname = 'public' ORDER BY c.relname"
 )
+
+
+# The relation kinds DuckDB's scanner lists, and so binds a name to: a table, view, materialized view, foreign table or
+# partitioned table.
+_PG_SCANNED_KINDS = "('r', 'v', 'm', 'f', 'p')"
+
+
+def _target_facts_statement(schema: str, tables: Sequence[str]) -> str:
+    """The statement reading, for each of `tables` in `schema`, every relation DuckDB's scanner could bind that name
+    to: the name asked, the relation's kind (`relkind`), whether any table inherits from it (a partition is listed in
+    `pg_inherits` too), whether an INSTEAD OF INSERT trigger is on it (`tgtype` bits 64, INSTEAD, and 4, INSERT; a
+    view's trigger cannot be disabled, measured on PostgreSQL 16), and whether an INSERT rule or an UPDATE rule is on it
+    (`ev_type` 3 or 2).
+    Schema and table are matched without regard to case, as DuckDB binds a name (an exact match first, else one
+    differing in case, measured), so every relation it could write is among the rows."""
+    asked = ", ".join(schema_literal(table) for table in tables)
+    # Each column named: `postgres_query` refuses a result holding two of one name, as two bare EXISTS are (measured).
+    return ("SELECT asked.name AS name, c.relkind::text AS relkind, "
+            "EXISTS (SELECT 1 FROM pg_catalog.pg_inherits AS i WHERE i.inhparent = c.oid) AS inherited, "
+            "EXISTS (SELECT 1 FROM pg_catalog.pg_trigger AS t WHERE t.tgrelid = c.oid "
+            "AND (t.tgtype::int & 68) = 68) AS insert_trigger, "
+            "EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite AS r WHERE r.ev_class = c.oid AND r.ev_type = '3') "
+            "AS insert_rule, "
+            "EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite AS r WHERE r.ev_class = c.oid AND r.ev_type = '2') "
+            "AS update_rule "
+            f"FROM unnest(ARRAY[{asked}]::text[]) AS asked(name) "
+            "JOIN pg_catalog.pg_class AS c ON lower(c.relname) = lower(asked.name) "
+            "JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace "
+            f"WHERE lower(n.nspname) = lower({schema_literal(schema)}) AND c.relkind IN {_PG_SCANNED_KINDS}")
+
+
+def _kind_of(relkind: str, inherited: bool, insert_trigger: bool) -> TableKind:
+    """The kind a relation of `relkind` is, `inherited` saying whether any table inherits from it and `insert_trigger`
+    whether an INSTEAD OF INSERT trigger takes rows for it."""
+    if relkind == "p":
+        return TableKind.PARTITIONED
+    if relkind == "v" and insert_trigger:
+        return TableKind.TRIGGER_VIEW
+    if relkind in ("v", "m"):
+        return TableKind.VIEW
+    if relkind == "f":
+        return TableKind.FOREIGN
+    return TableKind.INHERITANCE_PARENT if inherited else TableKind.ORDINARY
+
+
+def postgres_target_facts(cursor, catalog: str, schema: str, tables: Sequence[str]) -> dict[str, TargetFacts]:
+    """What each of `tables` in `schema` of the attached PostgreSQL `catalog` is, for a write through DuckDB's scanner
+    (`mnemiq.sql.write_targets`). Read on `cursor` through `postgres_query`, as declared keys are, since DuckDB's
+    catalogue lists every relation as a plain table. Where a name matches several relations, the latest of their kinds
+    in `STRICTNESS` stands, the one a write is refused on most, a rule on any of them counts, and the answer says so
+    (`several`). A table no relation matches is absent, so its caller cannot tell what it is. A name `schema_literal`
+    cannot write raises."""
+    names = list(dict.fromkeys(tables))
+    if not names:
+        return {}
+    statement = _target_facts_statement(schema, names)
+    found: dict[str, TargetFacts] = {}
+    for name, relkind, inherited, insert_trigger, insert_rule, update_rule in cursor.execute(
+            f"SELECT * FROM {_postgres_query(catalog, statement)}").fetchall():
+        facts = TargetFacts(kind=_kind_of(relkind, inherited, insert_trigger), insert_rule=bool(insert_rule),
+                            update_rule=bool(update_rule))
+        seen = found.get(name)
+        found[name] = facts if seen is None else TargetFacts(
+            kind=max(facts.kind, seen.kind, key=STRICTNESS.index), insert_rule=seen.insert_rule or facts.insert_rule,
+            update_rule=seen.update_rule or facts.update_rule, several=True)
+    return found
 
 
 def duckdb_user_functions(con) -> list[str]:
@@ -947,6 +1013,18 @@ class DuckDBAdapter:
                 raise
             raise RuntimeError(f"could not read view definitions from DuckDB: {exc}") from exc
         return [(r[0], r[1], "duckdb") for r in rows]
+
+    def target_facts(self, tables: Sequence[str]) -> dict[str, TargetFacts]:
+        """What each of `tables`, named as this source's snapshot names them, is for a write through this adapter
+        (`mnemiq.sql.write_targets`), read from the source when asked. A PostgreSQL source is read in its configured
+        schema (`postgres_target_facts`); a table it does not report is absent. Only PostgreSQL is read: a SQLite
+        source or a DuckDB file answers each table as an ordinary one with no rule, as every write to one was decided
+        before this was asked. Raises where the source cannot be read."""
+        names = list(dict.fromkeys(tables))
+        if self._attach_type != "POSTGRES":
+            return {name: TargetFacts(kind=TableKind.ORDINARY) for name in names}
+        with self._cursor() as cur:
+            return postgres_target_facts(cur, self._catalog, self._table_schema, names)
 
     def execute(self, sql: str, timeout_s: float | None = None) -> list[tuple]:
         return execute_rows_bounded(self._con, sql, timeout_s, self._connection_state, self._admission)

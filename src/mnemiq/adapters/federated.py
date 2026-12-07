@@ -4,6 +4,7 @@ from collections.abc import Iterable
 
 import pyarrow as pa
 
+from mnemiq.adapters.base import TableKind, TargetFacts
 from mnemiq.adapters.duckdb import (
     UNBOUNDED,
     Admission,
@@ -17,6 +18,7 @@ from mnemiq.adapters.duckdb import (
     execute_bounded,
     execute_rows_bounded,
     pg_pool_max_for,
+    postgres_target_facts,
     unavailable_fault,
 )
 from mnemiq.config import SourceSpec
@@ -57,6 +59,8 @@ class FederatedAdapter:
     ) -> None:
         self.registry: dict[str, str] = {s.catalog: s.schema for s in specs}
         self.catalogs = frozenset(self.registry)
+        # The catalogs attached through DuckDB's PostgreSQL scanner (`target_facts`).
+        self._postgres = frozenset(s.catalog for s in specs if s.kind == "postgres")
         # Validate the WHOLE manifest before connecting to any of it. Checked inside the attach
         # loop, an unfederatable source in position three would be reported only after two live
         # connections had already been made -- a half-built adapter that then raises. A bare
@@ -137,6 +141,29 @@ class FederatedAdapter:
 
     def execute(self, sql: str, timeout_s: float | None = None) -> list[tuple]:
         return execute_rows_bounded(self._con, sql, timeout_s, admission=self._admission)
+
+    def target_facts(self, tables: Iterable[str]) -> dict[str, TargetFacts]:
+        """What each of `tables`, keyed `catalog.table` as this federation's snapshot keys them, is for a write through
+        it (`mnemiq.sql.write_targets`), read from the source when asked: a PostgreSQL catalog's table in the schema the
+        registry names (`postgres_target_facts`); a SQLite catalog's as `DuckDBAdapter.target_facts` answers one. A key
+        naming no catalog this federation attaches, or a table its source does not report, is absent. Raises where a
+        source cannot be read."""
+        answers: dict[str, TargetFacts] = {}
+        asked: dict[str, dict[str, str]] = {}  # catalog -> table -> key
+        for key in dict.fromkeys(tables):
+            catalog, dot, table = key.partition(".")
+            if not dot or catalog not in self.registry:
+                continue
+            if catalog in self._postgres:
+                asked.setdefault(catalog, {})[table] = key
+            else:
+                answers[key] = TargetFacts(kind=TableKind.ORDINARY)
+        if asked:
+            with admitted_cursor(self._con, (), self._admission) as cur:
+                for catalog, keys in sorted(asked.items()):
+                    found = postgres_target_facts(cur, catalog, self.registry[catalog], list(keys))
+                    answers.update({keys[table]: kind for table, kind in found.items()})
+        return answers
 
     def execute_write(self, sql: str, catalogs: Iterable[str], timeout_s: float | None = None) -> list[tuple]:
         """A write, `sql`, reading and writing `catalogs` as it is sent (`ApprovedWrite.catalogs`, spelled as this

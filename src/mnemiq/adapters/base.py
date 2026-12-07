@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
+from enum import StrEnum
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     import pyarrow as pa
 
 
@@ -45,6 +49,39 @@ class SourceStoppedAnswering(ConnectionError):
     back: nothing it wrote in the transaction is applied. Unlike `SourceNotReached` the statement had been sent, so
     anything it set off outside the transaction -- a trigger's call out, a sequence's advance -- may have happened. A
     `ConnectionError`, read as the source not answering, never as a fault of the statement."""
+
+
+class TableKind(StrEnum):
+    """An adapter's own word for what a table is, for a write through DuckDB's PostgreSQL scanner, which changes a row
+    by its place in the one table that stores it (`TargetFacts.kind`, read by `mnemiq.sql.write_targets`)."""
+
+    ORDINARY = "ordinary table"  # stores its rows itself, and no table inherits from it
+    PARTITIONED = "partitioned"  # declaratively partitioned, a partition that is itself partitioned included
+    INHERITANCE_PARENT = "inheritance parent"  # a table other tables inherit from
+    FOREIGN = "foreign table"  # its rows held by another server
+    TRIGGER_VIEW = "view with an insert trigger"  # a view an INSTEAD OF INSERT trigger takes rows for
+    VIEW = "view"  # any other view, or a materialized view
+
+
+# The kinds in the order of what a write to them is refused: each is refused every write the kinds before it are
+# (`mnemiq.sql.write_targets.REFUSED`, held to this order by a test). Where a name could be any of several relations,
+# the latest of their kinds stands.
+STRICTNESS = (TableKind.ORDINARY, TableKind.PARTITIONED, TableKind.INHERITANCE_PARENT, TableKind.FOREIGN,
+              TableKind.TRIGGER_VIEW, TableKind.VIEW)
+
+
+@dataclass(frozen=True)
+class TargetFacts:
+    """An adapter's own word for a table a write through DuckDB's PostgreSQL scanner names (`target_facts`): its `kind`;
+    whether it has an INSERT rule (`insert_rule`), which the COPY the scanner adds rows by does not apply, or an UPDATE
+    rule (`update_rule`), which PostgreSQL refuses an upsert on; and whether the name matched more than one
+    relation, differing only in letter case (`several`), the kind then the strictest of theirs and a rule any of
+    theirs."""
+
+    kind: TableKind
+    insert_rule: bool = False
+    update_rule: bool = False
+    several: bool = False
 
 
 class SourceAdapter(Protocol):
@@ -99,6 +136,13 @@ class SourceAdapter(Protocol):
     # DuckDB needs none: a generated column whose expression
     # holds a subquery is refused at bind time, so a macro reachable there cannot read a table.
     def virtual_columns(self) -> list[tuple[str, str, str]]: ...
+
+    # What each of the tables named is for a write this adapter sends through DuckDB's PostgreSQL
+    # scanner (`TargetFacts`); a table the source does not report is absent. Read through `getattr`
+    # by `mnemiq.sql.write_targets`, and only an adapter writing through that scanner has it: one
+    # that omits it is asked nothing, since its writes reach the source as written. A failure
+    # RAISES, and the write is refused.
+    def target_facts(self, tables: Sequence[str]) -> dict[str, TargetFacts]: ...
 
     # Whether `user_functions()` also answers for a VIEW BODY on this source. Read through
     # `getattr(adapter, ..., False)`, so an adapter that says nothing is taken not to cover them
