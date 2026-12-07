@@ -138,9 +138,20 @@ def content_version(snapshot: Snapshot) -> str:
     # moves, so a changed formula or filter, a new metric, or a certified metric whose `upstream_access_rules` has
     # turned true (which the step must stop offering) would otherwise never reach it. Included only when present, as
     # views and the ontology version are, so a snapshot with no metric keeps the version it had. The certified refs
-    # stay out: they are provenance (`test_certified_provenance_refs`).
+    # stay out: they are provenance (`test_certified_provenance_refs`). What does go in is which metrics are certified,
+    # never their record versions: the offer withholds a certified metric no marker clears and offers an imported one,
+    # so promoting a metric changes what the step may use. So do the definitions of the dimensions a metric reads,
+    # since the offer resolves their expressions from the snapshot. Each in id order: a full certified pull keeps the
+    # response's order and an incremental one sorts, and the same metrics are the same version.
     if snapshot.metrics:
-        body["metrics"] = [m.model_dump(by_alias=True) for m in snapshot.metrics]
+        from mnemiq.semantic.measures import certified_metric_ids
+
+        certified = certified_metric_ids(snapshot)
+        body["metrics"] = [m.model_dump(by_alias=True) | {"certified": m.id in certified}
+                           for m in sorted(snapshot.metrics, key=lambda m: m.id)]
+        read = {d for m in snapshot.metrics for d in m.compatible_dimensions}
+        body["metric_dimensions"] = [d.model_dump(by_alias=True)
+                                     for d in sorted(snapshot.dimensions, key=lambda d: d.id) if d.id in read]
     payload = json.dumps(body, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(payload.encode()).hexdigest()[:12]
 

@@ -30,3 +30,29 @@ def test_a_metrics_filter_moves_the_version():
     before = METRICS[0]
     after = before.model_copy(update={"filter": "station_id IS NOT NULL AND grade_code <> 'G9'"})
     assert content_version(snapshot(metrics=[before])) != content_version(snapshot(metrics=[after]))
+
+
+def test_promoting_an_imported_metric_to_certified_moves_the_version():
+    # The offer withholds a certified metric that no marker clears and offers an imported one: which a metric is
+    # decides whether the step may use it. Re-certifying the same payload (another record version) does not move it.
+    from mnemiq.contract.semantic import CertifiedRef
+
+    count = METRICS[2]
+    imported = snapshot(metrics=[count], certified=())
+    certified = snapshot(metrics=[count], certified=("inspection_count",))
+    assert content_version(imported) != content_version(certified)
+    recertified = certified.model_copy(update={"certified_refs": [
+        CertifiedRef(object_type="metric", object_id="inspection_count", version_hash="b" * 64)]})
+    assert content_version(recertified) == content_version(certified)
+
+
+def test_a_dimension_a_metric_reads_moves_the_version():
+    from tests.metrics.conftest import DIMENSIONS
+
+    regraded = [d.model_copy(update={"expr": "station_id"}) if d.id == "grade" else d for d in DIMENSIONS]
+    assert content_version(snapshot()) != content_version(snapshot(dimensions=regraded))
+
+
+def test_the_order_metrics_arrive_in_does_not_move_the_version():
+    # A full pull keeps the response's order and an incremental one sorts: the same metrics are the same version.
+    assert content_version(snapshot(metrics=METRICS)) == content_version(snapshot(metrics=list(reversed(METRICS))))
