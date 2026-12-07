@@ -244,6 +244,22 @@ def test_a_swap_to_a_snapshot_enriched_elsewhere_is_refused(runtime, fake, model
     assert fake.calls == [] and model.calls == 0
 
 
+def test_a_snapshot_installed_for_its_metrics_alone_is_held_to_the_same_rule(runtime, monkeypatch):
+    """A replacement under the same version that only changes whether metrics are withheld is installed, so Superset
+    mode checks it as it checks any snapshot it is about to serve."""
+    from mnemiq.runtime import ResolvedVersions
+
+    serving = runtime.snapshot
+    runtime.settings = runtime.settings.model_copy(update={"control_dsn": "postgresql://control"})
+    versions = ResolvedVersions(runtime.loaded_versions)
+    versions.withheld = {SOURCE_ID: "why"}
+    replacement = _snapshot([], version=serving.version)
+    monkeypatch.setattr(runtime_module, "load_current_snapshot", lambda settings, con: (replacement, versions))
+    with pytest.raises(SupersetSnapshotRefused):
+        runtime.reload_if_stale()
+    assert runtime.snapshot is serving
+
+
 def test_a_swap_to_a_snapshot_enriched_through_superset_is_served(runtime, monkeypatch):
     runtime.settings = runtime.settings.model_copy(update={"control_dsn": "postgresql://control"})
     newer = _snapshot([_source_job()], version="v2")

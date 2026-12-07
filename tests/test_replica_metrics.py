@@ -60,7 +60,7 @@ def test_resolve_reads_the_pointer_once_and_says_whether_this_replica_holds_it(t
     held = _keyed(snapshot())
     store = _store(tmp_path, held)
     reads = []
-    for published, expected in ((held.version, (held.version, None)), (NOT_HELD, (held.version, NOT_HELD)),
+    for published, expected in ((held.version, (held.version, held.version)), (NOT_HELD, (held.version, NOT_HELD)),
                                 (None, (held.version, None))):
         monkeypatch.setattr(control, "current_pointer", lambda dsn, sid, p=published: reads.append(sid) or p)
         assert control.resolve(store, "postgresql://pointer-unused", "plant") == expected
@@ -111,6 +111,16 @@ def test_a_snapshot_keyed_before_metrics_joined_the_version_serves_no_metrics_un
     # With no control database nothing swaps under a running server and its own store is the only one: kept.
     served, _ = load_current_snapshot(_settings(tmp_path, control_dsn=None), store)
     assert [m.id for m in served.metrics] == [m.id for m in earlier.metrics]
+
+
+def test_a_source_with_nothing_published_serves_no_metrics(tmp_path, monkeypatch):
+    # Two replicas over their own stores would otherwise each offer their own formulas before the first publication.
+    held = _keyed(snapshot())
+    store = _store(tmp_path, held)
+    _pointer(monkeypatch, None)
+    served, _ = load_current_snapshot(_settings(tmp_path), store)
+    assert served.metrics == []
+    assert served.columns == held.columns
 
 
 def test_each_federated_source_is_judged_on_its_own_before_the_merge(tmp_path, monkeypatch):
@@ -247,3 +257,36 @@ def test_the_log_says_why_metrics_are_withheld_once_per_change(replica, monkeypa
     said = [r.getMessage() for r in caplog.records if "withheld" in r.getMessage()]
     assert len(said) == 1
     assert "'claims'" in said[0] and NOT_HELD in said[0]
+
+
+
+def test_a_replacement_without_metrics_under_the_same_version_is_swapped_in(replica, monkeypatch):
+    """A row replaced under its version by one with no metrics (keyed before metrics joined the version, so stamped 1)
+    is served like any other replacement: the metrics it no longer holds are not kept live."""
+    rt, agent, snap = replica
+    rt.ask(QUESTION, WHO, mode="instant")
+    assert agent.seen[-1] == (["withdrawn_claims"], ["withdrawn_claims"])
+    save_snapshot(rt.con, snap.model_copy(update={"metrics": []}))
+    rt.ask(QUESTION, WHO, mode="instant")
+    assert agent.seen[-1] == ([], [])
+    assert rt.snapshot.metrics == []
+
+
+def test_a_request_answers_from_the_snapshot_it_resolved_when_another_installs_after_it(replica, monkeypatch):
+    """Behind when it resolves, it keeps the snapshot without metrics even when another request, which resolved before
+    the publication, installs the full one between this request's install and its read."""
+    import mnemiq.runtime as runtime_module
+
+    rt, agent, snap = replica
+    full = rt.snapshot
+    say = runtime_module._say_withheld
+
+    def another_request_installs_late(now, before):
+        say(now, before)
+        rt.snapshot = full
+
+    monkeypatch.setattr(runtime_module, "_say_withheld", another_request_installs_late)
+    _pointer(monkeypatch, NOT_HELD)
+    rt.ask(QUESTION, WHO, mode="instant")
+    assert rt.snapshot is full  # the late install landed
+    assert agent.seen[-1] == ([], [])

@@ -223,19 +223,25 @@ class Runtime:
                      prompt_tokens=sum(client.prompt_tokens for client in loaded.clients),
                      completion_tokens=sum(client.completion_tokens for client in loaded.clients))
 
-    def reload_if_stale(self) -> None:
+    def reload_if_stale(self) -> Snapshot | None:
         """Hot-swap the in-memory snapshot when the shared version pointer has advanced to a
-        version this replica already has locally. No-op without a control DSN.
+        version this replica already has locally, or when whether its metrics are withheld changes. No-op without a
+        control DSN.
 
-        In Superset mode a newer snapshot Superset mode will not serve raises `SupersetSnapshotRefused`, on every
+        Returns the snapshot this call resolved, which `_reloaded` hands the request: the reload is not serialised, so
+        another request may install the one it resolved between this call's install and a read of `self.snapshot`.
+
+        In Superset mode a snapshot Superset mode will not serve raises `SupersetSnapshotRefused`, on every
         request until a snapshot it will serve is published: `ask`, `schema` and `scope` all call this there first."""
         if not self.settings or not self.settings.control_dsn:
-            return
+            return self.snapshot
         snapshot, versions = load_current_snapshot(self.settings, self.con)
         moved = versions != self.loaded_versions
         before = _withheld(self.loaded_versions)
         if moved or _withheld(versions) != before:
-            if moved and self._superset_mode and (refusal := _superset_swap_refusal(snapshot, self.settings)) is not None:
+            # Every install is checked, one for its metrics alone included: a row replaced under its version can differ
+            # in what the check reads.
+            if self._superset_mode and (refusal := _superset_swap_refusal(snapshot, self.settings)) is not None:
                 # Held to the rule boot holds the first snapshot to, and to the dialect boot set from it. The snapshot
                 # already serving is kept in memory but answers nothing: this request is refused, on every door,
                 # rather than answered from a snapshot that may hold sample values, or from the one it was published
@@ -247,9 +253,9 @@ class Runtime:
             self.loaded_versions = versions
             _say_withheld(_withheld(versions), before)
             if not moved:
-                # The same snapshot, its metrics withheld or served again: the advisories below read nothing that
+                # The same version, its metrics withheld or served again: the advisories below read nothing that
                 # changed, and the prompt-window check already measured the larger of the two at its swap.
-                return
+                return snapshot
             # Re-run every advisory whose SUBJECT is the snapshot, because the snapshot is
             # exactly what just changed. A replica that booted healthy and swapped to one whose
             # view discovery failed would report lineage 'unknown' on every answer reading a
@@ -299,6 +305,7 @@ class Runtime:
                                     self.authz, _acknowledged(self.settings), profile)
             if not self._superset_mode:  # Superset mode holds no access policy to advise on
                 _warn_policy_advisories(self.authz, snapshot)
+        return snapshot
 
     def _card_style(self, mode: str, picked: LoadedProfile | None = None) -> str:
         """The schema form this mode's prompt carries."""
@@ -358,9 +365,9 @@ class Runtime:
         """The snapshot a request reads, read once, after the reload: an answer's or the schema's grants, value index
         and scoping are all handed this one reference (asks, `scope` and `schema`). The reload is not serialised and
         resolving the grants waits on Superset, so a snapshot swapped in by another request meanwhile is never read by
-        such a request: its grants were decided for this snapshot alone."""
-        self.reload_if_stale()
-        return self.snapshot
+        such a request: its grants were decided for this snapshot alone. The one this request's reload resolved, never
+        `self.snapshot` read after it, which another request may have replaced."""
+        return self.reload_if_stale()
 
     def _served(self, grants: GrantSet, snapshot: Snapshot | None, *, shown: bool = False) -> Snapshot | None:
         """`snapshot`, the request's (`_reloaded`), as a request under `grants` reads it, every reader of it handed
@@ -1470,29 +1477,33 @@ def _withheld(versions) -> dict[str, str]:
     return getattr(versions, "withheld", {})
 
 
-def _metrics_withheld(settings: Settings, snapshot: Snapshot, served: str, unheld: str | None) -> str | None:
+def _metrics_withheld(settings: Settings, snapshot: Snapshot, served: str, published: str | None) -> str | None:
     """Why a replica serves `snapshot` without its metrics, or None to serve them.
 
     Only under a shared pointer: a running replica swaps snapshots only when the version moves, so it serves metrics
-    only from the published snapshot (`unheld` is the one published and not here yet), and only from one whose version
-    covers them (`version_scheme`; a snapshot keyed earlier may hold metrics the published row of that key does not).
-    Without a control database nothing swaps under a running server and its own store is the only one."""
-    if not settings.control_dsn or not snapshot.metrics:
+    only from the snapshot `published` names, once published and held, and only from one whose version covers them
+    (`version_scheme`; a snapshot keyed earlier may hold metrics the published row of that key does not). Decided
+    whether or not `snapshot` holds any: a row replaced under its version by one without them is swapped in like any
+    other, never left serving the metrics it dropped. Without a control database nothing swaps under a running server
+    and its own store is the only one."""
+    if not settings.control_dsn:
         return None
-    if unheld is not None:
-        return f"the published snapshot {unheld} has not reached this replica's store, which serves {served}"
+    if published is None:
+        return "no snapshot is published for it yet; `mnemiq build` publishes one"
+    if published != served:
+        return f"the published snapshot {published} has not reached this replica's store, which serves {served}"
     if snapshot.version_scheme < VERSION_SCHEME:
         return (f"its snapshot {served} was keyed before metrics joined the version; `mnemiq enrich`, then "
                 "`mnemiq build`, publishes one keyed anew")
     return None
 
 
-def _vouched(settings: Settings, source_id: str, snapshot: Snapshot, served: str, unheld: str | None,
+def _vouched(settings: Settings, source_id: str, snapshot: Snapshot, served: str, published: str | None,
              versions: ResolvedVersions) -> Snapshot:
     """`snapshot`, as this replica may serve it: without its metrics when `_metrics_withheld` says why, noted in
     `versions.withheld`. A request reads its snapshot once, so the step, the writer's prompt and the verifier read
     the same."""
-    if (why := _metrics_withheld(settings, snapshot, served, unheld)) is None:
+    if (why := _metrics_withheld(settings, snapshot, served, published)) is None:
         return snapshot
     versions.withheld[source_id] = why
     return snapshot.model_copy(update={"metrics": []})
@@ -1517,14 +1528,14 @@ def _current_snapshot(settings: Settings, con) -> tuple[Snapshot, dict[str, str]
 
         pairs = []
         for spec in specs:
-            v, unheld = resolve(con, settings.control_dsn, spec.id)
+            v, published = resolve(con, settings.control_dsn, spec.id)
             if v is None:
                 raise SnapshotMissing(
                     f"no snapshot for source {spec.id!r} -- run `mnemiq enrich` then "
                     "`mnemiq build` first"
                 )
             versions[spec.id] = v
-            pairs.append((spec, _vouched(settings, spec.id, load_snapshot(con, v), v, unheld, versions)))
+            pairs.append((spec, _vouched(settings, spec.id, load_snapshot(con, v), v, published, versions)))
         return merge_snapshots(pairs), versions
     # specs[0].id, not settings.source_id. Every multi-source branch above already keys on
     # spec.id; the single-source ones keyed on settings.source_id, which defaults to "acme" and is
@@ -1533,14 +1544,14 @@ def _current_snapshot(settings: Settings, con) -> tuple[Snapshot, dict[str, str]
     # looked for under "acme" and never found -- "run `mnemiq enrich` first", forever, after a
     # successful enrich. Without a manifest the two are the same value, so this is a no-op there.
     sid = specs[0].id
-    v, unheld = resolve(con, settings.control_dsn, sid)
+    v, published = resolve(con, settings.control_dsn, sid)
     if v is None:
         raise SnapshotMissing(
             f"no snapshot for source {sid!r} in {settings.store_path!r} -- "
             "run `mnemiq enrich` then `mnemiq build` first"
         )
     versions[sid] = v
-    return _vouched(settings, sid, load_snapshot(con, v), v, unheld, versions), versions
+    return _vouched(settings, sid, load_snapshot(con, v), v, published, versions), versions
 
 
 def source_adapter(settings: Settings, *, read_only: bool):
