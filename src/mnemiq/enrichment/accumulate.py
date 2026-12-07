@@ -39,7 +39,8 @@ logger = logging.getLogger(__name__)
 #                  `superset:oracle` job, kept only where both runs carry it for one Oracle service and schema
 #   run            the run's, since it applied the current records, certified set and ontology
 #   relationships  re-derived over the union by the caller (`union_relationships`); here, a consistent interim
-#   version        recomputed by the caller (`content_version`)
+#   version        recomputed by the caller (`content_version`); `version_scheme` is stamped as the row is
+#                  saved (`save_snapshot`)
 MERGE_FIELDS: dict[str, str] = {
     "version": "version",
     "source_id": "run",
@@ -59,6 +60,7 @@ MERGE_FIELDS: dict[str, str] = {
     "table_facts": "per_table",
     "examples": "examples",
     "certified_refs": "run",
+    "version_scheme": "version",
 }
 _PER_TABLE = tuple(field for field, rule in MERGE_FIELDS.items() if rule in ("per_table", "union"))
 VIEWS_JOB = "discover:views"

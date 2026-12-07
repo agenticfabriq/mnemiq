@@ -52,5 +52,5 @@ def test_a_snapshot_with_no_refs_certifies_nothing():
     assert certified_metric_ids(_snapshot(metrics=[_metric("a")])) == frozenset()
 
 
-def test_the_schema_is_1_9_0():
-    assert FORMAT_VERSION == "1.9.0"
+def test_the_schema_is_at_least_1_9_0():
+    assert tuple(int(part) for part in FORMAT_VERSION.split(".")) >= (1, 9, 0)

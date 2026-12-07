@@ -83,6 +83,12 @@ def test_a_row_keyed_by_its_content_carries_the_version_scheme(tmp_path):
     assert type(keyed).model_validate(doc).version_scheme == 1
 
 
+def test_the_scheme_stamp_is_an_additive_change_to_the_contract():
+    from mnemiq.contract.schema import FORMAT_VERSION
+
+    assert FORMAT_VERSION == "1.10.0"
+
+
 def test_a_replica_behind_its_pointer_serves_its_snapshot_without_metrics(tmp_path, monkeypatch):
     held = _keyed(snapshot())
     store = _store(tmp_path, held)
