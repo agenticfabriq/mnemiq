@@ -1036,6 +1036,28 @@ def test_a_datasets_sql_is_made_only_once_superset_would_run_it_as_sent(fake, wo
     assert probe.request["sql"] == f"SELECT 1 FROM ({ORACLE_SENT}) mnemiq_probe WHERE 1 = 0"
 
 
+@pytest.mark.parametrize(("said", "status", "reason"), [
+    ("oracle error: DPY-4011: the database or network closed the connection", "uncertain", "superset_silent"),
+    ("oracle error: ORA-12516: TNS:listener could not find available handler", "uncertain", "superset_silent"),
+    ('oracle error: ORA-00904: "O"."NOTE": invalid identifier', "failed", "statement_refused"),
+])
+def test_on_oracle_a_made_datasets_zero_row_check_that_fails(fake, world, store, superset_oracle, said, status,
+                                                             reason):
+    """The made dataset's SQL, run keeping no row, answered with an error: one that says Oracle was not reached leaves
+    the step for the next request (Superset not answering); one about the SQL itself fails it as a statement refused.
+    Nothing is created either way."""
+    plan = dataclasses.replace(ONE_VIRTUAL, datasets=(dataclasses.replace(JOINED, sql=ORACLE_MADE),))
+    build = _start(store, plan).build_id
+    _run_to(store, build, _adapter(fake), "dataset_1")
+    world.hooks["execute_sql"] = Hook(instead=lambda request, _w: (
+        {"success": False, "rows": None, "columns": None, "error": said, "error_type": "GENERIC_DB_ENGINE_ERROR"}
+        if request["sql"].endswith("mnemiq_probe WHERE 1 = 0") and not request.get("dry_run") else None))
+    made = _next(store, build, _adapter(fake))
+    step = _step(made, "dataset_1")
+    assert (step.status, step.reason) == (status, reason), step
+    assert world.calls("create_dataset") == []
+
+
 def test_a_build_onto_a_dashboard_fences_the_virtual_datasets_earlier_builds_made(fake, world, store):
     """A virtual dataset an earlier build made for the dashboard, still holding the SQL that build sent, unfenced, as
     builds sent it before the fence: the next build onto the dashboard rewrites it at its dashboard step, every table

@@ -646,7 +646,8 @@ def _rewrite(run: _Run, dataset_id: int, dashboard_id: int | None, *, sent: str,
     True when Superset holds `fenced` after it; False when the dataset was left as built, which is logged with the
     reason (mnemiq would not send `fenced`, Superset refused it, or the extension's answer: not the dataset's editor,
     changed, gone, refused); `_NOT_OFFERED` for an extension without the tool. A busy dataset leaves the step
-    uncertain; a dry run or a check Superset does not finish is Superset not answering."""
+    uncertain; a dry run or a check Superset does not finish, or one that did not reach Oracle (a connection closed
+    or refused), is Superset not answering, and leaves it uncertain too."""
     for confirm in (run.adapter.confirm_sent, run.adapter.confirm_resolves):
         try:
             confirm(fenced, before_call=run.renew)
@@ -702,8 +703,9 @@ def _run_dataset(run: _Run) -> _Outcome:
     own dry run of it says Superset would run it as mnemiq reads it (`SupersetSqlAdapter.confirm_sent`, `executed`),
     and Oracle resolves it run as the builder keeping no row (`confirm_resolves`), which the dry run never asks of the
     database. SQL either does not send, or Superset or Oracle refuses there, fails the step with mnemiq's reason
-    (`statement_refused`), before the create; a dry run Superset does not answer or finish leaves the step uncertain,
-    as a create Superset does not answer does (`superset_silent`). A virtual dataset the create answers is read back
+    (`statement_refused`), before the create; a dry run Superset does not answer or finish, or a check that did not
+    reach Oracle (a connection closed or refused), leaves the step uncertain, as a create Superset does not answer
+    does (`superset_silent`). A virtual dataset the create answers is read back
     (`_held_as_made`), as the create may have found it by the step's marker, made by an earlier send."""
     build, planned, adapter = run.build, _planned(run.plan, run.key), run.adapter
     name, dashboard_id = _dataset_name(build, planned), build.dashboard_id

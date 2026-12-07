@@ -60,6 +60,7 @@ import sqlglot
 from sqlglot import exp
 
 from mnemiq.adapters.base import QueryCancelled, QueryTimedOut
+from mnemiq.adapters.oracle import code_unavailable
 from mnemiq.enrichment.profiling import _UNAGGREGATABLE
 from mnemiq.sql.marks import parse_one
 from mnemiq.superset.client import (
@@ -126,6 +127,8 @@ _TWO_OF_ONE_NAME = re.compile(r"^(?:\w+ error: ORA-00918:|Error class: ORA-00918
 # How Superset begins the text of a statement the database refused: the engine's name, then ` error: ` and the
 # database's own message (`execute_sql`'s `error`).
 _ENGINE_SAYS = re.compile(r"^\w+ error: ")
+# An Oracle error's class, where Superset's text (once `_ENGINE_SAYS` is taken off) begins with it.
+_ORACLE_CODE_FIRST = re.compile(r"(?:ORA|DPY)-\d{4,5}\b")
 # What the model is given of a statement's error where a read was fenced and the error has no class mnemiq reads.
 _NOT_SHOWN = "The source's message is not shown."
 
@@ -380,8 +383,10 @@ class SupersetSqlAdapter:
         so a column Oracle does not show through it (one the table keeps INVISIBLE, read through `SELECT *`) passes
         there. Here it is run as the caller under a filter that keeps no row, `SELECT 1 FROM (<sent>) mnemiq_probe
         WHERE 1 = 0`, checked as every statement the adapter sends is first. Raises `RefusedStatement` where mnemiq
-        would not send it, and what a run's failure raises (the error's class only). `before_call` runs once before
-        the first call. On PostgreSQL nothing is asked."""
+        would not send it, and what a run's failure raises (the error's class only); an error whose class says Oracle
+        was not reached (a connection closed or refused, `oracle.code_unavailable`: DPY-4011, ORA-12516 and their
+        kind) raises `SupersetUnavailable`, the source not answering, for the caller to ask again later.
+        `before_call` runs once before the first call. On PostgreSQL nothing is asked."""
         if self.dialect != "oracle":
             return
         probe = f"SELECT 1 FROM ({sent}) mnemiq_probe WHERE 1 = 0"
@@ -394,7 +399,14 @@ class SupersetSqlAdapter:
         timeout = _superset_timeout(self._timeout_s)
         request = {"database_id": self._database_id, "sql": probe, "schema": self._schema, "timeout": timeout}
         self._as_superset_runs(probe, request, timeout, withheld=True)
-        read_execute_response(self._class_only(self._call(request, timeout), withheld=True, sent=probe))
+        payload = self._call(request, timeout)
+        if payload.get("success") is not True and payload.get("error"):
+            said = _ORACLE_CODE_FIRST.match(_ENGINE_SAYS.sub("", str(payload["error"]), count=1))
+            if said is not None and code_unavailable(said.group(0)):
+                logger.warning("Oracle was not reached for a check of a dataset's SQL: %s", payload["error"])
+                raise SupersetUnavailable("Oracle was not reached for a check of a dataset's SQL",
+                                          detail=said.group(0))
+        read_execute_response(self._class_only(payload, withheld=True, sent=probe))
 
     def source_unavailable(self, exc: BaseException) -> bool:
         """The proof seam's question: did the source not answer, rather than answer no.

@@ -165,7 +165,8 @@ requests these scopes too. Open WebUI's own endpoint is not served in Superset m
   ORA-00904 once that table is read through the derived table, when Oracle runs it. Superset's dry run does not send a
   statement to the database, so it does not catch that: a statement fails at its proof, and a build runs a dataset's
   SQL under a filter that keeps no row before it makes the dataset (the step fails) or rewrites an earlier one (below;
-  it is left as built).
+  it is left as built). A check that does not reach Oracle (a connection closed or refused, such as DPY-4011 or
+  ORA-12516) leaves the step for the next request instead, with nothing made or written.
   - **In each statement mnemiq sends,** each table on which a row rule applies to the person, or on which mnemiq cannot
     tell whether one does, is read so, and any other table as it is. Before it sends a statement, mnemiq asks the
     extension's `table_rules`, as the person, about the tables the statement reads that no earlier statement of the

@@ -669,6 +669,20 @@ def test_on_oracle_a_dataset_oracle_cannot_resolve_is_not_made(monkeypatch, capl
     assert stopped.value.reason == "statement_refused" and calls == [] and resolved == [PLANNED_FENCED]
 
 
+def test_on_oracle_a_dataset_check_that_did_not_reach_oracle_leaves_the_step_for_the_next_request(monkeypatch):
+    """The zero-row check met a closed connection (DPY-4011): nothing is created, and the step is left for the next
+    request (Superset not answering), never failed as SQL Superset refused."""
+    builder, run, calls = _dataset_step(monkeypatch, PLANNED_FENCED, [])
+
+    def unreached(sql, **more):
+        raise SupersetUnavailable("Oracle was not reached for a check of a dataset's SQL", detail="DPY-4011")
+
+    run.adapter.confirm_resolves = unreached
+    with pytest.raises(SupersetUnavailable):
+        builder._run_dataset(run)
+    assert calls == []
+
+
 def test_a_dataset_step_whose_dataset_holds_other_sql_stops(monkeypatch):
     builder, run, calls = _dataset_step(monkeypatch, PLANNED + " WHERE 1 = 1", [])
     with pytest.raises(builder._Stop) as stopped:
@@ -818,6 +832,18 @@ def test_on_oracle_a_rewrite_is_run_under_a_filter_keeping_no_row_before_it_is_w
     assert [request["dataset_id"] for _, request in calls] == [42]
 
 
+def test_on_oracle_a_rewrite_whose_check_did_not_reach_oracle_leaves_the_step_for_the_next_request():
+    builder, run, calls = _touching([made(EARLIER, "dataset_1", 41, PLANNED)], [{"ok": True}])
+
+    def unreached(sql, **more):
+        raise SupersetUnavailable("Oracle was not reached for a check of a dataset's SQL", detail="ORA-12516")
+
+    run.adapter.confirm_resolves = unreached
+    with pytest.raises(SupersetUnavailable):
+        builder._fence_made_datasets(run, 12)
+    assert calls == []
+
+
 def test_confirm_resolves_runs_the_sql_on_oracle_keeping_no_row(superset_oracle):
     superset = Superset({"orders": True}, answer=_failed("oracle error: ORA-00904: \"O\".\"NOTE\": invalid identifier"))
     adapter = _adapter(superset, dialect="oracle")
@@ -827,6 +853,18 @@ def test_confirm_resolves_runs_the_sql_on_oracle_keeping_no_row(superset_oracle)
         adapter.confirm_resolves(fenced)
     assert _sent(adapter) == [f"SELECT 1 FROM ({fenced}) mnemiq_probe WHERE 1 = 0"]
     assert str(caught.value) == "Error class: ORA-00904. The rest of the source's message is not shown."
+
+
+@pytest.mark.parametrize("said", ["oracle error: DPY-4011: the database or network closed the connection",
+                                  "oracle error: ORA-12516: TNS:listener could not find available handler",
+                                  "oracle error: ORA-03113: end-of-file on communication channel"])
+def test_confirm_resolves_reads_a_connection_error_as_oracle_not_answering(superset_oracle, said):
+    """A check that did not reach Oracle is not an answer about the SQL: Superset (and its source) not answering, for
+    the caller to ask again, never a refusal of the SQL."""
+    adapter = _adapter(Superset({"orders": True}, answer=_failed(said)), dialect="oracle")
+    adapter.mark_bound((7, "svc", "SALES"))
+    with pytest.raises(SupersetUnavailable):
+        adapter.confirm_resolves('SELECT "O"."ID" FROM (SELECT * FROM orders WHERE ROWNUM > 0) "O"')
 
 
 def test_confirm_resolves_asks_nothing_on_postgresql():
