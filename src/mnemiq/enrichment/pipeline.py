@@ -92,7 +92,9 @@ def content_version(snapshot: Snapshot) -> str:
     body: dict = {
         "source_id": snapshot.source_id,
         "columns": [_column_content(c) for c in snapshot.columns],
-        "relationships": [r.model_dump(by_alias=True) for r in snapshot.relationships],
+        # In a fixed order: a full certified pull keeps the response's order and an incremental one sorts.
+        "relationships": sorted((r.model_dump(by_alias=True) for r in snapshot.relationships),
+                                key=lambda r: json.dumps(r, sort_keys=True, default=str)),
         "source_bindings": [_binding_content(b) for b in snapshot.source_bindings],
     }
     # Included only when present, so every snapshot taken before views were discovered keeps
@@ -123,13 +125,14 @@ def content_version(snapshot: Snapshot) -> str:
     # from, for the same reason: a server in Superset mode serves the snapshot only where it names
     # that server's own database and schema, so two snapshots alike but for it are not the same
     # snapshot. Only when set, so a snapshot read any other way keeps its version.
-    superset_source = next((j.detail for j in snapshot.jobs if j.id == SUPERSET_SOURCE_JOB), None)
+    # With its status: Superset mode serves a snapshot whose job is done and refuses one whose job failed.
+    superset_source = next(([j.detail, j.status] for j in snapshot.jobs if j.id == SUPERSET_SOURCE_JOB), None)
     if superset_source is not None:
         body["superset_source"] = superset_source
     # The `superset:oracle` job's DETAIL, the Oracle service and schema a snapshot enriched for Superset mode was read
     # from, with its values and profile words, for the same reason; and the store keys a snapshot by its version, so a
     # run for Superset mode would otherwise be stored as the run without it that it repeats. Only when set.
-    superset_oracle = next((j.detail for j in snapshot.jobs if j.id == SUPERSET_ORACLE_JOB), None)
+    superset_oracle = next(([j.detail, j.status] for j in snapshot.jobs if j.id == SUPERSET_ORACLE_JOB), None)
     if superset_oracle is not None:
         body["superset_oracle"] = superset_oracle
     if snapshot.ontology_version:

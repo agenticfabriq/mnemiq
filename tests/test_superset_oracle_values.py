@@ -1061,11 +1061,11 @@ def test_a_snapshot_written_without_the_marker_keeps_its_version():
     """The marker is hashed only where set: a snapshot no record marked keeps the version it had."""
     from mnemiq.enrichment.pipeline import content_version
 
-    assert content_version(_harvested_snapshot()) == "c94f0a89910f"  # moved once when every snapshot's metrics and withholdable names joined its version
+    assert content_version(_harvested_snapshot()) == "9303631192ec"  # moved once when every snapshot's metrics and withholdable names joined its version
     marked = _harvested_snapshot().model_copy(update={"columns": [
         c.model_copy(update={"certified_fields": ["description"]}) if c.id == f"{ORDERS}.STATUS" else c
         for c in _harvested_snapshot().columns]})
-    assert content_version(marked) != "c94f0a89910f"
+    assert content_version(marked) != "9303631192ec"
 
 
 def test_a_ruled_columns_description_no_record_stated_reaches_no_card_or_prompt(tmp_path, served, answered):

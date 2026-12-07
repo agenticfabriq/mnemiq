@@ -261,3 +261,30 @@ def test_the_card_index_can_be_built_again_on_a_store_cursor(served):
                        "WITH (metric = 'cosine')")
     assert store.execute("SELECT count(*) FROM duckdb_indexes() WHERE index_name = 'semantic_object_hnsw'").fetchall() \
         == [(1,)]
+
+
+def test_a_replica_behind_its_pointer_tells_the_agent(served, tmp_path, monkeypatch):
+    """The shared pointer names a snapshot this replica does not hold yet: it serves its own, and every answer it gives
+    meanwhile is told so (`snapshot_behind`), which stands the metric step down. Once the row is held, it is not."""
+    import mnemiq.store.control as control
+    from mnemiq.config import Settings
+
+    _adapter, snapshot, _store, _embedder = served
+    settings = Settings(llm_base_url=None, llm_api_key=None, llm_model=None, acme_data_dir=None,
+                        pg_dsn="postgresql://unused", source_id=snapshot.source_id,
+                        store_path=str(tmp_path / "store.duckdb"), control_dsn="postgresql://pointer-unused")
+    runtime = _runtime(served, _OnePart(), settings)
+    told: list = []
+    inner = runtime.agent.answer
+
+    def answer(*args, **kwargs):
+        told.append(kwargs.get("snapshot_behind"))
+        return inner(*args, **kwargs)
+
+    runtime.agent.answer = answer
+    monkeypatch.setattr(control, "current_pointer", lambda dsn, source_id: "published-not-held-here")
+    runtime.ask(QUESTION, _who(1))
+    assert runtime.snapshot_behind is True and told == [True]
+    monkeypatch.setattr(control, "current_pointer", lambda dsn, source_id: snapshot.version)
+    runtime.ask(QUESTION, _who(1))
+    assert runtime.snapshot_behind is False and not told[-1]

@@ -261,3 +261,14 @@ def test_a_follow_up_takes_the_writer_path_unasked(plant):
     asked.history = [SimpleNamespace(question="how many inspections?", sql=WRITER_SQL, columns=["n"], rows=[[8]])]
     answer = agent.answer(asked, snap, EVERYONE, IDENTITY)
     assert answer.metric_fallback == "follow_up" and step.questions == []
+
+
+def test_a_replica_behind_its_published_snapshot_takes_the_writer_path_unasked(plant):
+    # The shared pointer names a snapshot this replica does not hold yet, so it serves its own: one that may still hold
+    # a metric the published one withdrew or marked upstream. The step stands down until the row arrives.
+    agent, step, _ = _agent(plant, [_reply(BY_STATION)])
+    snap = snapshot()
+    asked = packet(snap, question="how many inspections by station?")
+    asked.cards = [RetrievedCard(object_id="inspection", card="TABLE inspection", score=1.0)]
+    answer = agent.answer(asked, snap, EVERYONE, IDENTITY, snapshot_behind=True)
+    assert answer.metric_fallback == "replica_behind" and step.questions == [] and answer.metrics == ()

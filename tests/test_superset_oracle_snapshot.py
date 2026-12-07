@@ -143,7 +143,7 @@ def test_postgresqls_job_is_written_as_it_was(shop_file):
     assert _job(snapshot, SUPERSET_SOURCE_JOB).detail == (
         '{"database_id": 7, "schema": "public", "backend": "postgresql", "values": "not harvested"}')
     assert _job(snapshot) is None
-    assert content_version(_snapshot([_source_job()])) == "b3431222ef6b"  # moved once when every snapshot's metrics and withholdable names joined its version
+    assert content_version(_snapshot([_source_job()])) == "a8054a767fe5"  # moved once when every snapshot's metrics and withholdable names joined its version
     assert content_version(_snapshot([])) == "3edeae3693b2"  # moved once when every snapshot's metrics and withholdable names joined its version
 
 
@@ -156,6 +156,15 @@ def test_the_job_is_part_of_the_snapshots_version():
                 ({}, {"service": "otherpdb"}, {"schema": "SHOP2"}, {"values": "not harvested"},
                  {"profile": "statistics"})}
     assert len(versions) == 5 and bare not in versions
+
+
+def test_a_failed_job_is_not_the_snapshot_its_done_job_is():
+    """Superset mode serves a snapshot whose job is done and refuses one whose job failed, and a replica decides only
+    when the version moves: the job's status moves it, as its detail does."""
+    for job in (_oracle_job(), _source_job()):
+        done = _snapshot([job])
+        failed = _snapshot([job.model_copy(update={"status": "failed"})])
+        assert content_version(done) != content_version(failed), job.id
 
 
 def test_the_session_is_read_with_one_statement():

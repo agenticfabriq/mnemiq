@@ -68,3 +68,9 @@ def test_an_example_naming_a_table_another_way_moves_the_version():
 
     example = Example(question="q", sql="SELECT 1", tables=["INSPECTION"], object_id="inspection")
     assert content_version(snapshot()) != content_version(snapshot(examples=[example]))
+
+
+def test_the_order_relationships_arrive_in_does_not_move_the_version():
+    from tests.metrics.conftest import RELATIONSHIPS
+
+    assert content_version(snapshot()) == content_version(snapshot(relationships=list(reversed(RELATIONSHIPS))))

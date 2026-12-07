@@ -419,6 +419,7 @@ class Agent:
         grants: GrantSet,
         identity: IdentityContext,
         emit: Emit | None = None,
+        snapshot_behind: bool = False,
     ) -> AgentAnswer:
         if (declined := self.decline_if_too_long(packet.question)) is not None:
             return declined
@@ -427,7 +428,11 @@ class Agent:
         # paths split; anything else goes on to them unchanged, and the answer says why (`metric_fallback`).
         fallback: str | None = None
         if self.metric_step_on and self.metric_step is not None and packet.metrics:
-            if packet.history:
+            if snapshot_behind:
+                # The shared pointer names a snapshot this replica does not hold yet (`pointer_ahead`): the one it
+                # serves may still hold a metric the published one withdrew or marked upstream.
+                fallback = "replica_behind"
+            elif packet.history:
                 # A follow-up reads its earlier turns ("and by week?"), which the step is not given: the writer, which
                 # is, answers it.
                 fallback = "follow_up"

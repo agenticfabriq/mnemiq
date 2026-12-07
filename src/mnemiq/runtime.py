@@ -39,7 +39,7 @@ from mnemiq.sql.policy import AccessPolicy, build_access_policy
 from mnemiq.sql.schema import column_types, visible_schema
 from mnemiq.sql.verdict import ApprovedWrite
 from mnemiq.store.bootstrap import init_store, store_cursor
-from mnemiq.store.control import resolve_version
+from mnemiq.store.control import resolve
 from mnemiq.store.snapshot_store import load_snapshot
 from mnemiq.superset.binding import NOT_ORACLE, UNREADABLE, BindingUnread, ConnectionNotBound
 from mnemiq.superset.client import SupersetDenied, SupersetToolError
@@ -175,6 +175,10 @@ class Runtime:
     modes: dict[str, Mode] | None = None  # what each agent was built from, `Settings.mode_settings` applied
     router: Router = field(default_factory=StaticRouter)
     loaded_versions: dict[str, str] = field(default_factory=dict)
+    # Whether the shared pointer names a snapshot this replica does not hold yet (`control.resolve`), from the read of
+    # the pointer `reload_if_stale` makes: the snapshot it serves meanwhile may still hold a metric the published one
+    # withdrew or marked upstream, so the agent's metric step stands down.
+    snapshot_behind: bool = False
     sink: Any = None  # observability sink; None = NullSink (no record written)
     # A SECOND seam beside `sink`, not a widening of it. The metrics sink is a counter that wants
     # six scalars fast; this one batches, crosses a network to another product and may retry.
@@ -231,6 +235,7 @@ class Runtime:
         if not self.settings or not self.settings.control_dsn:
             return
         snapshot, versions = load_current_snapshot(self.settings, self.con)
+        self.snapshot_behind = bool(getattr(versions, "behind", False))
         if versions != self.loaded_versions:
             if self._superset_mode and (refusal := _superset_swap_refusal(snapshot, self.settings)) is not None:
                 # Held to the rule boot holds the first snapshot to, and to the dialect boot set from it. The snapshot
@@ -465,7 +470,9 @@ class Runtime:
         # corrector and the judge all read the cards the window has room for (M127).
         if fitter is not None:
             packet = fitter.fit(packet, shown, grants, card_style=self._card_style(name, picked))
-        answer = agent.answer(packet, snapshot, grants, identity, emit=emit)
+        # Told only when behind, so an agent written before the flag existed keeps answering.
+        behind = {"snapshot_behind": True} if self.snapshot_behind else {}
+        answer = agent.answer(packet, snapshot, grants, identity, emit=emit, **behind)
         if superset and (refused := adapter.terminal_refusal) is not None:
             # Superset refused the person during the answer, reading the function inventory, at the proof, or running
             # the statement: their token, their roles, or without saying why. The agent read that as a source that did
@@ -1448,15 +1455,23 @@ def load_current_snapshot(settings: Settings, con) -> tuple[Snapshot, dict[str, 
         return _current_snapshot(settings, store)
 
 
+class ResolvedVersions(dict):
+    """The version served per source, and whether any shared pointer names a snapshot this replica does not hold yet
+    (`behind`, from the same read of the pointer). Compares as the plain dict it is."""
+
+    behind: bool = False
+
+
 def _current_snapshot(settings: Settings, con) -> tuple[Snapshot, dict[str, str]]:
     specs = settings.source_specs()
-    versions: dict[str, str] = {}
+    versions = ResolvedVersions()
     if len(specs) > 1:
         from mnemiq.semantic.federation import merge_snapshots
 
         pairs = []
         for spec in specs:
-            v = resolve_version(con, settings.control_dsn, spec.id)
+            v, behind = resolve(con, settings.control_dsn, spec.id)
+            versions.behind = versions.behind or behind
             if v is None:
                 raise SnapshotMissing(
                     f"no snapshot for source {spec.id!r} -- run `mnemiq enrich` then "
@@ -1472,7 +1487,7 @@ def _current_snapshot(settings: Settings, con) -> tuple[Snapshot, dict[str, str]
     # looked for under "acme" and never found -- "run `mnemiq enrich` first", forever, after a
     # successful enrich. Without a manifest the two are the same value, so this is a no-op there.
     sid = specs[0].id
-    v = resolve_version(con, settings.control_dsn, sid)
+    v, versions.behind = resolve(con, settings.control_dsn, sid)
     if v is None:
         raise SnapshotMissing(
             f"no snapshot for source {sid!r} in {settings.store_path!r} -- "

@@ -33,12 +33,26 @@ def current_pointer(control_dsn: str, source_id: str) -> str | None:
         return row[0] if row else None
 
 
+def resolve(con: duckdb.DuckDBPyConnection, control_dsn: str | None, source_id: str) -> tuple[str | None, bool]:
+    """The version to serve, and whether the shared pointer names a snapshot this replica does not hold yet: it then
+    serves its own, which may still hold a metric the published one withdrew or marked upstream, so the metric step
+    stands down until the row arrives. One read of the pointer."""
+    if control_dsn:
+        ptr = current_pointer(control_dsn, source_id)
+        if ptr is not None:
+            if has_snapshot(con, ptr):
+                return ptr, False
+            return current_version(con, source_id), True
+    return current_version(con, source_id), False
+
+
+def pointer_ahead(con: duckdb.DuckDBPyConnection, control_dsn: str | None, source_id: str) -> bool:
+    """Whether the shared pointer names a snapshot this replica does not hold yet (`resolve`)."""
+    return resolve(con, control_dsn, source_id)[1]
+
+
 def resolve_version(
     con: duckdb.DuckDBPyConnection, control_dsn: str | None, source_id: str
 ) -> str | None:
-    """Shared pointer if set and locally available, else the local current version."""
-    if control_dsn:
-        ptr = current_pointer(control_dsn, source_id)
-        if ptr is not None and has_snapshot(con, ptr):
-            return ptr
-    return current_version(con, source_id)
+    """Shared pointer if set and locally available, else the local current version (`resolve`)."""
+    return resolve(con, control_dsn, source_id)[0]
