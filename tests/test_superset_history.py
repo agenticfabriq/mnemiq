@@ -228,7 +228,7 @@ def test_a_template_marker_in_history_is_never_sent(fake):
     [turn] = _history([_turn("SELECT region FROM policy WHERE region = '{{ current_username() }}'",
                              columns=("region",))], _adapter(fake))
     assert turn.rows == []
-    assert not any("{{" in call.request["sql"] for call in fake.calls)
+    assert not any("{{" in call.request.get("sql", "") for call in fake.calls)
     assert _reruns(fake) == []
 
 

@@ -24,19 +24,26 @@ connection `execute_sql` opens for the person, taking no statement from the call
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Callable, Sequence
 from enum import Enum
 from typing import NamedTuple
 
 from mnemiq.superset.binding import ConnectionNotBound
-from mnemiq.superset.client import SupersetDenied, SupersetRefusal, SupersetToolError, SupersetUnavailable
+from mnemiq.superset.client import (
+    SupersetDenied,
+    SupersetPermissionDenied,
+    SupersetRefusal,
+    SupersetToolError,
+    SupersetUnavailable,
+)
 from mnemiq.superset.settings import superset_dialect
 
 __all__ = ["CATALOGUE_KINDS", "CatalogueUnread", "DATASET_METRICS_BATCH", "EXTENSION_TOOLS", "PRESENCE_PROBE",
            "ExtensionMissing", "ExtensionOutdated", "SessionAnswer", "TABLE_RULES_BATCH", "TABLES_READ_ANSWER_BYTES",
            "TOOL_PREFIX", "call_tool", "catalogue_read", "dashboard_editorship", "dataset_metrics",
            "require_build_tools", "require_extension", "require_table_rules", "require_tables_read",
-           "row_rule_applies", "session_binding", "table_rules_apply", "tables_read", "TablesRead"]
+           "row_rule_applies", "session_binding", "table_rules_apply", "tables_read", "TablesRead", "tool_not_offered"]
 
 logger = logging.getLogger(__name__)
 
@@ -44,8 +51,8 @@ TOOL_PREFIX = "extensions.agenticfabriq.mnemiq."
 
 # The base name of every tool the extension offers; the single source the client and the test fake build names from.
 EXTENSION_TOOLS = ("create_dashboard", "create_dataset", "create_chart", "patch_chart", "add_saved_metric",
-                   "delete_dataset", "set_layout", "dataset_metrics", "editors_of", "get_layout", "row_rules",
-                   "table_rules", "tables_read", "session_binding", "catalogue_read")
+                   "delete_dataset", "set_dataset_sql", "set_layout", "dataset_metrics", "editors_of", "get_layout",
+                   "row_rules", "table_rules", "tables_read", "session_binding", "catalogue_read")
 
 # The most dataset ids one `dataset_metrics` call takes: the extension refuses a request naming more
 # (`reads.MAX_DATASETS` in the extension).
@@ -110,6 +117,12 @@ def _is_not_offered(tool: str, failure: SupersetToolError) -> bool:
     return message.startswith(f"Internal error in {tool}: {_MASKED}") or "unknown tool" in message.lower()
 
 
+def tool_not_offered(base: str, failure: SupersetToolError) -> bool:
+    """Whether `failure`, of a call of the extension's tool `base` that `call_tool` raised once the extension's own
+    probe answered, reads as Superset not offering that tool: an extension older than it."""
+    return _is_not_offered(TOOL_PREFIX + base, failure)
+
+
 def require_extension(client) -> None:
     """Return when Superset offers the extension's tools, as the client's caller sees them; raise `ExtensionMissing`
     when it does not. One call, of the probe. Any other failure is raised as the client raised it."""
@@ -125,7 +138,9 @@ def require_extension(client) -> None:
 # The extension's tools a build calls, probed before it is planned (`require_build_tools`): its creates (probed by
 # `create_dataset`) and the plan check's `table_rules`, on either dialect; on Oracle also `tables_read`, which every
 # statement sent there is held to, `session_binding`, which every request asks first, and `catalogue_read`, which the
-# guards read the functions and virtual columns through for every statement a build decides.
+# guards read the functions and virtual columns through for every statement a build decides. Not `set_dataset_sql`
+# (extension 0.4.0), which a build onto a dashboard rewrites earlier builds' virtual datasets with where Superset offers
+# it, and leaves them as built where it does not (`builder._fence_made_datasets`).
 _BUILD_TOOLS = (_BUILD_PROBE, "table_rules")
 _ORACLE_BUILD_TOOLS = ("tables_read", "session_binding", "catalogue_read")
 
@@ -254,7 +269,8 @@ def table_rules_apply(client, *, database_id: int, schema: str, tables: Sequence
     refusal, an entry left out, repeated, out of order, for another table or saying more) or the call fails, which is
     logged: an extension older than the tool fails it. With `raise_unavailable`, a call Superset did not answer
     (`SupersetUnavailable`) is raised instead, as the client raises it: Superset not answering is not an answer mnemiq
-    cannot read. A refusal of the caller is raised, as the client raises it."""
+    cannot read. A refusal of the caller's roles or scopes for the tool itself (`SupersetPermissionDenied`) reads
+    as cannot tell; any other refusal of the caller is raised, as the client raises it."""
     names = list(dict.fromkeys(tables))
     found: dict[str, bool | None] = {}
     for start in range(0, len(names), TABLE_RULES_BATCH):
@@ -267,13 +283,27 @@ def _table_rules(client, database_id: int, schema: str, asked: list[str],
                  raise_unavailable: bool = False) -> list[bool | None]:
     """One call's answers for `asked`, in order, read as `table_rules_apply` reads them."""
     unknown: list[bool | None] = [None] * len(asked)
+    tool = TOOL_PREFIX + "table_rules"
     try:
-        answer = client.call(TOOL_PREFIX + "table_rules", {"database_id": database_id, "schema": schema,
-                                                           "tables": asked})
+        answer = client.call(tool, {"database_id": database_id, "schema": schema, "tables": asked})
+    except SupersetPermissionDenied:
+        # The caller's roles, or a scoped key's or token's scopes, lack the tool's own permission (Dataset read): mnemiq
+        # cannot tell. On PostgreSQL every table is then fenced and the request goes on; on Oracle the request's probe
+        # of the tool (`require_table_rules`) is refused the same way, and the request ends there.
+        _log_once("permission", "Superset's roles or scopes for this caller do not permit the mnemiq extension's "
+                                "table_rules (it needs superset:dataset:read): mnemiq cannot tell where a row rule "
+                                "applies, so it reads every table through a derived table; logged once for this "
+                                "process")
+        return unknown
     except (SupersetUnavailable, SupersetToolError) as failure:
         if raise_unavailable and isinstance(failure, SupersetUnavailable):
             raise
-        logger.warning("the extension's table_rules for %d tables failed: %s", len(asked), failure)
+        if isinstance(failure, SupersetToolError) and _is_not_offered(tool, failure):
+            _log_once("not_offered", "Superset does not offer the mnemiq extension's table_rules (no extension, or "
+                                     "one older than 0.3.0): mnemiq cannot tell where a row rule applies, so it "
+                                     "reads every table through a derived table; logged once for this process")
+        else:
+            logger.warning("the extension's table_rules for %d tables failed: %s", len(asked), failure)
         return unknown
     entries = answer.get("tables") if isinstance(answer, dict) and set(answer) == {"tables"} else None
     if not isinstance(entries, list) or len(entries) != len(asked):
@@ -283,6 +313,21 @@ def _table_rules(client, database_id: int, schema: str, asked: list[str],
                 or not isinstance(entry["applies"], bool):
             return unknown
     return [entry["applies"] for entry in entries]
+
+
+# What this process has logged once of `table_rules` not answering for a caller: Superset not offering it, or the
+# caller's roles or scopes not permitting it. A request without it is still answered on PostgreSQL, each table read
+# fenced, so it is logged once, not for every statement.
+_LOGGED_ONCE: set[str] = set()
+_LOGGED_ONCE_LOCK = threading.Lock()
+
+
+def _log_once(kind: str, message: str) -> None:
+    with _LOGGED_ONCE_LOCK:
+        if kind in _LOGGED_ONCE:
+            return
+        _LOGGED_ONCE.add(kind)
+    logger.warning(message)
 
 
 # One table as `tables_read` answers it: its catalog and schema (each a name, or None), and its name.

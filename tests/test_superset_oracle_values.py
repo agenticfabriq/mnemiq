@@ -59,6 +59,7 @@ from tests.superset_fake import (
     FakeSuperset,
     RecordingClient,
     dry_run_as_sent,
+    no_rules,
     tables_read_as_mnemiq,
 )
 from tests.superset_shared import (
@@ -441,15 +442,15 @@ def test_values_not_harvested_still_withhold_what_was_read_of_a_ruled_tables_row
 
 
 def test_postgresql_asks_nothing_and_withholds_nothing():
-    """A snapshot enriched through Superset, on PostgreSQL, harvested no values: no rule is asked, and the grants are
-    what they always were."""
+    """A snapshot enriched through Superset, on PostgreSQL, harvested no values: no rule is asked but the
+    `table_rules` the statements ask, and the grants are what they always were."""
     snapshot = _harvested_snapshot(jobs=[_source_job()])
     assert not values_harvested(snapshot)
-    client = RecordingClient({"success": True, "rows": None, "columns": None, "error": None, "error_type": None,
-                              "statements": []})
+    client = RecordingClient(no_rules({"success": True, "rows": None, "columns": None, "error": None,
+                                       "error_type": None, "statements": []}))
     grants = resolve_grants(_adapter(client, dialect="postgres"), snapshot)
     assert grants == GrantSet(frozenset({ORDERS, ITEMS}), pii_clearance=frozenset())
-    assert [sent.tool for sent in client.calls] == ["execute_sql"]
+    assert [sent.tool for sent in client.calls] == [TABLE_RULES, "execute_sql"]
 
 
 def test_a_snapshot_whose_record_cannot_be_read_is_read_as_harvested():
@@ -853,8 +854,8 @@ def test_values_not_harvested_serve_no_value_index_and_decide_with_the_snapshot_
 
 
 def test_postgresql_superset_mode_is_unchanged(tmp_path, answered):
-    """On PostgreSQL nothing is asked of the extension, the snapshot a request reads is the served one, and no value
-    index is served, whatever the store holds."""
+    """On PostgreSQL nothing is asked of the extension but the `table_rules` the statements ask, the snapshot a
+    request reads is the served one, and no value index is served, whatever the store holds."""
     with FakeSuperset() as fake, StubModel(sql=f"SELECT COUNT(*) AS n FROM {ITEMS}") as model:
         fake.reply("execute_sql", lambda request, authorization: (
             {"success": True, "rows": None, "columns": None, "error": None, "error_type": None, "statements": []}
@@ -867,7 +868,7 @@ def test_postgresql_superset_mode_is_unchanged(tmp_path, answered):
             SourceBinding(id=f"sb:{t}", source_id=SOURCE_ID, object_id=t, source_object=t, binding_type="table")
             for t in ("orders", "items")]}), schema="public")
         runtime.ask("how many items?", ASKER, delegation=DelegatedToken(TOKEN))
-        assert {call.tool for call in fake.calls} == {"execute_sql"}
+        assert {call.tool for call in fake.calls} == {"execute_sql", TABLE_RULES}
     [seen] = answered
     assert seen["snapshot"] is runtime.snapshot and isinstance(seen["values"], NoValueIndex)
     assert seen["grants"].values_withheld == frozenset()

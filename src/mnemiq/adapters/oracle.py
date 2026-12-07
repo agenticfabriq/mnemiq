@@ -2525,6 +2525,20 @@ def _operational_ora() -> frozenset[int]:
                           27146, 28511})
 
 
+def code_unavailable(code: str) -> bool:
+    """Whether an Oracle error's code, as text (`DPY-4011`, `ORA-12516`), names the source not being reached rather
+    than an answer, as `unavailable_fault` reads the driver's own error: a code of `_UNAVAILABLE_DPY`, or an ORA code
+    `_ora_unavailable` counts (the TNS ranges, what a growing pool meets, the codes the driver types
+    OperationalError). For an error that reaches mnemiq only as its text, through Superset. A resolution refusal
+    (ORA-00904, ORA-00942) is none of these."""
+    match = re.fullmatch(r"(DPY|ORA)-(\d{4,5})", code.strip().upper())
+    if match is None:
+        return False
+    if match.group(1) == "DPY":
+        return match.group(0) in _UNAVAILABLE_DPY
+    return _ora_unavailable(int(match.group(2)))
+
+
 def _ora_unavailable(code: int) -> bool:
     return (code in _UNAVAILABLE_ORA or code in _operational_ora()
             or 12150 <= code <= 12236 or 12500 <= code <= 12699)

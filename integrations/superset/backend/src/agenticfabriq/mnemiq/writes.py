@@ -228,6 +228,8 @@ REQUESTS: dict[str, dict[str, _Field]] = {
     "add_saved_metric": {"dataset_id": _Field(_an_id), "metric": _Field(_a_metric),
                          "expect_changed_on": _EXPECT_CHANGED_ON},
     "delete_dataset": {"dataset_id": _Field(_an_id), "dashboard_id": _DASHBOARD_ID},
+    "set_dataset_sql": {"dataset_id": _Field(_an_id), "dashboard_id": _DASHBOARD_ID, "marker": _MARKER,
+                        "expected_sql": _Field(_text(None)), "sql": _Field(_text(None))},
     "set_layout": {"dashboard_id": _DASHBOARD_ID, "positions": _Field(_an_object),
                    "add_chart_ids": _Field(_ids, False, []), "remove_chart_ids": _Field(_ids, False, []),
                    "expect_changed_on": _EXPECT_CHANGED_ON},
@@ -1645,6 +1647,45 @@ def delete_dataset(found: dict) -> dict:
     from superset.connectors.sqla.models import SqlaTable
 
     return _locked(SqlaTable, found["dataset_id"], lambda dataset: _delete(found, dataset))
+
+
+def _set_sql(found: dict, dataset: Any) -> dict:
+    if dataset is None or not _security().can_access_datasource(dataset):
+        return _not_found("dataset")
+    if not _security().is_editor(dataset):
+        return _not_editor(dataset)
+    # The dataset the marker's step made: its description's last line is that marker, word for word.
+    lines = (dataset.description or "").rstrip().splitlines()
+    if not lines or lines[-1] != found["marker"]:
+        return {"refused": "no_marker"}
+    if dataset.sql is None:
+        return {"refused": "physical"}
+    if dataset.sql == found["sql"]:
+        return OK
+    if dataset.sql != found["expected_sql"]:
+        return {"changed": True}
+    from superset.commands.dataset.update import UpdateDatasetCommand
+
+    try:
+        UpdateDatasetCommand(dataset.id, {"sql": found["sql"]}).run()
+    except _command_errors() as exc:
+        return _command_answer("set_dataset_sql", exc, kind="dataset", editable=dataset)
+    return OK
+
+
+@_answering("set_dataset_sql")
+def set_dataset_sql(found: dict) -> dict:
+    """Replaces the SQL of a virtual dataset a build made for the dashboard (its description's last line is `marker`,
+    a marker for `dashboard_id`, exactly), under the dataset's lock, once its SQL is still `expected_sql`: `OK` once
+    it is `sql`, set now or already; `{"changed": true}` for any other SQL, which is left as it is;
+    `{"refused": "no_marker"}` for a dataset without that marker, and `{"refused": "physical"}` for one with no SQL.
+    The caller must be the dataset's editor. One `UpdateDatasetCommand`, which keeps the dataset's columns and
+    metrics."""
+    if claim_marker(found["marker"], found["dashboard_id"]) is None:
+        return BAD_MARKER
+    from superset.connectors.sqla.models import SqlaTable
+
+    return _locked(SqlaTable, found["dataset_id"], lambda dataset: _set_sql(found, dataset))
 
 
 def _member_chart_ids(dashboard_id: int) -> list[int]:

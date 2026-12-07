@@ -224,6 +224,15 @@ class MemoryBuildStore:
             rows.sort(key=lambda row: row["updated_at"], reverse=True)
             return [self._stored(row) for row in rows[:limit]]
 
+    def made_virtual_datasets(self, tenant, dashboard_id) -> list:
+        """`BuildStore.made_virtual_datasets`: every build of the dashboard's, oldest first."""
+        tenant, dashboard_id = bs._text(tenant, "tenant"), bs._id(dashboard_id, "a dashboard id")
+        with self._lock:
+            rows = sorted((row for row in self._builds.values()
+                           if row["tenant_id"] == tenant and row["dashboard_id"] == dashboard_id),
+                          key=lambda row: (row["created_at"], row["build_id"]))
+            return [made for row in rows for made in bs.made_virtual(row["build_id"], row["plan"], row["steps"])]
+
     def dashboard_building(self, tenant, dashboard_id) -> bool:
         with self._lock:
             self._release_abandoned(tenant, dashboard_id)
@@ -519,7 +528,8 @@ class World:
         extension = {"create_dashboard": self._create_dashboard, "create_dataset": self._make_dataset,
                      "create_chart": self._create_chart, "patch_chart": self._patch_chart,
                      "add_saved_metric": self._add_saved_metric, "delete_dataset": self._delete_dataset,
-                     "set_layout": self._set_layout, "dataset_metrics": self._dataset_metrics,
+                     "set_dataset_sql": self._set_dataset_sql, "set_layout": self._set_layout,
+                     "dataset_metrics": self._dataset_metrics,
                      "get_layout": self._get_layout, "editors_of": self._editors_of,
                      "row_rules": self._row_rules, "table_rules": self._table_rules,
                      "tables_read": lambda request, user: tables_read_as_mnemiq(request)}
@@ -949,6 +959,30 @@ class World:
         del self.datasets[dataset["id"]]
         return {"ok": True, "soft_deleted": True}
 
+    def _set_dataset_sql(self, request: dict, user: str) -> dict:
+        """The extension's `set_dataset_sql`: the SQL of a virtual dataset whose last description line is the marker,
+        for its editor, once it is still the SQL expected; `ok` once it is the SQL sent, and `changed` for any other."""
+        found = extension_writes.read("set_dataset_sql", request)
+        if extension_writes.claim_marker(found["marker"], found["dashboard_id"]) is None:
+            return {"refused": "marker"}
+        dataset = self.datasets.get(found["dataset_id"])
+        if dataset is None:
+            return {"not_found": "dataset"}
+        if not self._editor_of(dataset, user):
+            return {"not_editor": True, "editors": sorted(dataset["editors"])}
+        lines = (dataset["description"] or "").rstrip().splitlines()
+        if not lines or lines[-1] != found["marker"]:
+            return {"refused": "no_marker"}
+        if dataset["sql"] is None:
+            return {"refused": "physical"}
+        if dataset["sql"] == found["sql"]:
+            return {"ok": True}
+        if dataset["sql"] != found["expected_sql"]:
+            return {"changed": True}
+        dataset["sql"] = found["sql"]
+        dataset["changed_on"] = self._stamp()
+        return {"ok": True}
+
     def _delete_chart(self, request: dict, user: str) -> dict:
         """MCP's `delete_chart` under `SOFT_DELETE`: the chart's editors only, a chart a report holds refused; the
         chart goes to the trash and stays a member of its dashboards, as rc2 keeps it."""
@@ -1130,7 +1164,9 @@ class World:
         sql = request["sql"]
         if request.get("dry_run"):
             return dry_run_as_sent(request)
-        if request.get("force_refresh") or sql.rstrip().endswith("AS mnemiq_probe WHERE 1 = 0"):
+        # mnemiq's probes that keep no row (the proof's, and on Oracle `confirm_resolves`), answered as any database
+        # answers them.
+        if request.get("force_refresh") or sql.rstrip().endswith("mnemiq_probe WHERE 1 = 0"):
             return EMPTY
         described, rows = self._as(user, sql)
         names = [d[0] for d in described]

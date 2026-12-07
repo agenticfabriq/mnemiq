@@ -49,12 +49,19 @@ from mnemiq.superset.chart_form import _NOT_CHECKED_TYPES
 from mnemiq.sql.fanout_check import guard_on, key_facts
 from mnemiq.sql.guard import MAX_ROWS
 from mnemiq.superset.charts import ChartSpec, Family, Filter, SavedRef, WrittenRef, generate_chart_request
-from mnemiq.superset.client import DelegatedToken, SupersetMcp, SupersetRefusedCaller, SupersetUnavailable
+from mnemiq.superset.client import (
+    DelegatedToken,
+    SupersetMcp,
+    SupersetRefusedCaller,
+    SupersetToolError,
+    SupersetUnavailable,
+)
 from mnemiq.superset.extension import TOOL_PREFIX
 from mnemiq.superset.literals import Probes, holds_null
 from mnemiq.superset.marker import Marker, format_marker, parse_marker
 from mnemiq.superset.measures import Measure, MeasureKind
-from mnemiq.superset.names import stored_name, superset_name
+from mnemiq.superset.fence import made_dataset_sql
+from mnemiq.superset.names import for_superset, stored_name, superset_name
 from mnemiq.superset.settings import superset_dialect
 from mnemiq.superset.planner import BuildPlan, FakePlanner, PlannedDataset
 from mnemiq.superset.saved_metrics import normalized
@@ -99,7 +106,7 @@ BUILD_FIELDS = {"build_id", "status", "dashboard_id", "steps", "checks", "ran", 
 # The calls that change something in Superset: MCP's own creates and the extension's write tools.
 WRITES = {"generate_chart", "create_dataset", "create_virtual_dataset",
           *(TOOL_PREFIX + base for base in ("create_dashboard", "create_dataset", "create_chart", "patch_chart",
-                                            "add_saved_metric", "delete_dataset", "set_layout"))}
+                                            "add_saved_metric", "delete_dataset", "set_dataset_sql", "set_layout"))}
 CREATE_DATASET = TOOL_PREFIX + "create_dataset"
 CREATE_CHART = TOOL_PREFIX + "create_chart"
 # The probe a build's start sends (`require_build_tools`): the extension's `create_dataset` with an empty request,
@@ -1527,10 +1534,11 @@ def test_the_null_probe_reads_the_source_as_the_builder(live, served, enriched, 
     answers = {column: asked(column) for column in ("doc", "region")}
     again = {column: asked(column) for column in ("doc", "region")}
     calls = recorder.since(mark)
-    # On Oracle each statement is sent only once Superset's own reading of it is checked (the extension's
-    # `tables_read` and `table_rules`, and Superset's dry run), each carrying the builder's token too.
+    # Each statement is sent only once the extension's `table_rules` has said whether a row rule applies to the builder
+    # on the tables it reads, and on Oracle once Superset's own reading of it is checked (the extension's
+    # `tables_read`, and Superset's dry run), each carrying the builder's token too.
     sent = [(call.tool, call.sql, call.request.get("force_refresh")) for call in calls
-            if not live.oracle or (call.tool == "execute_sql" and not call.request.get("dry_run"))]
+            if call.tool == "execute_sql" and not call.request.get("dry_run")]
     assert answers == again == {"doc": True, "region": False}, (answers, again)
     assert sent == NULL_PROBES[live.backend], sent
     assert all(call.raised is None for call in calls)
@@ -1648,12 +1656,11 @@ def test_a_dashboard_is_built_on_by_its_editors_only(live, served, model, policy
     assert "ext.editors_of" in tools and tools <= {"execute_sql", *map(short, probes), "ext.editors_of", *reads}, tools
     for probe in probes:
         assert [(call.request, "refused" in (call.payload or {})) for call in start.calls
-                if call.tool == probe and (call.request == {} or not live.oracle)] == [({}, True)], probe
-    if live.oracle:
-        # Beside its probe, `table_rules` is read for the snapshot's tables: whether their harvested values may be
-        # shown to this builder.
-        rules = [call.request for call in start.calls if call.tool == TOOL_PREFIX + "table_rules" and call.request]
-        assert rules and all(set(asked) == {"database_id", "schema", "tables"} for asked in rules), rules
+                if call.tool == probe and call.request == {}] == [({}, True)], probe
+    # Beside its probe, `table_rules` is read for the tables each statement reads (on Oracle also for the snapshot's
+    # tables: whether their harvested values may be shown to this builder).
+    rules = [call.request for call in start.calls if call.tool == TOOL_PREFIX + "table_rules" and call.request]
+    assert rules and all(set(asked) == {"database_id", "schema", "tables"} for asked in rules), rules
     assert writes(start.calls) == []
     assert served.builds() == builds_before and made_by("west") == before
     assert_no_model_call(refused)
@@ -2084,6 +2091,66 @@ def test_a_dataset_a_build_made_whose_sql_changed_before_its_check_is_not_compar
     finally:
         if raw:
             _remove_made(live, raw, chart.key, run.final.get("dashboard_id"))
+
+
+def _offers_set_dataset_sql(live) -> bool:
+    """Whether Superset's extension offers `set_dataset_sql` (extension 0.4.0): it refuses an empty request, and an
+    extension older than the tool fails the call."""
+    try:
+        return "refused" in as_user(live, BUILDER).call(TOOL_PREFIX + "set_dataset_sql", {})
+    except SupersetToolError:
+        return False
+
+
+def test_a_build_onto_a_dashboard_fences_an_earlier_builds_dataset_where_the_extension_can(live, served, model,
+                                                                                          region_table, carried_metrics,
+                                                                                          policy_id):
+    """The carried bar's build makes its joined dataset with every table read through a derived table. An admin then
+    sets the dataset's SQL to the join as the build sent it before (`setup_superset.py set-sql`), as builds made one
+    then. Two builds onto that dashboard follow, and each runs to its end. With an extension that offers
+    `set_dataset_sql` (0.4.0) the first rewrites the dataset to the SQL a build makes now, and the second, reading that
+    SQL back, asks nothing more of it. With an older one (0.3.0) the dataset is left as it was built."""
+    run = raw = chart = None
+    dashboard_id, built = None, []
+    try:
+        run, raw, chart, _ = _carried_build_changed_before_its_check(live, served, model, region_table,
+                                                                     "fence-earlier", lambda dataset_id: None)
+        assert_ran_to_the_end(run)
+        dataset_id, dashboard_id = raw["dataset_1"]["object_id"], run.final["dashboard_id"]
+        [planned] = served.raw_plan(run.build_id)["datasets"]
+        sent, fenced = for_superset(planned["sql"]), made_dataset_sql(planned["sql"])
+        [(held,)] = metadata("SELECT sql FROM tables WHERE id = %s", (dataset_id,))
+        assert held == fenced != sent, (held, sent)
+        run_setup("set-sql", str(dataset_id), sent)
+        offered = _offers_set_dataset_sql(live)
+        asked, now = [], []
+        # Each build a measure of its own: a dashboard already showing every chart a goal plans builds nothing.
+        for index, expression in ((1, "COUNT(id)"), (2, "COUNT(DISTINCT region)")):
+            counted = Measure(name=f"fence_earlier_{index}", label=f"Policies, build {index}", expression=expression,
+                              kind=MeasureKind.COUNT, dataset_id=policy_id, description="Policies", asked_by="")
+            kpi = ChartSpec(key=f"fence_earlier_kpi_{index}", family=Family.BIG_NUMBER, title=f"Policies {index}",
+                            dataset_id=policy_id, measures=(WrittenRef(counted),), dimensions=(), time_column=None,
+                            time_grain=None, filters=(), row_limit=None, source=None, target=None)
+            plan = BuildPlan(charts=(kpi,), measures=(counted,))
+            onto = run_build(live, served, model, plan, f"fence-earlier-onto-{index}", goal=f"policies {index}",
+                             dashboard_id=dashboard_id)
+            assert_ran_to_the_end(onto)
+            built.extend(_built_charts(onto, plan).values())
+            asked.append([call.request["dataset_id"] for request in onto.requests for call in request.calls
+                          if call.tool == TOOL_PREFIX + "set_dataset_sql" and call.request])
+            [(sql,)] = metadata("SELECT sql FROM tables WHERE id = %s", (dataset_id,))
+            now.append(sql)
+        if offered:
+            assert asked == [[dataset_id], []] and now == [fenced, fenced], (asked, now)
+        else:
+            assert asked == [[dataset_id], [dataset_id]] and now == [sent, sent], (asked, now)
+        observe("fence-earlier", offered=offered, dataset_id=dataset_id, asked=asked)
+    finally:
+        builder = as_user(live, BUILDER)
+        for chart_id in built:
+            builder.call("delete_chart", {"identifier": chart_id})
+        if raw:
+            _remove_made(live, raw, chart.key, dashboard_id)
 
 
 def test_a_saved_metric_on_a_join_that_repeats_its_rows_is_refused_before_anything_is_made(live, served, model,

@@ -47,7 +47,7 @@ def refusal(tool, request):
 
 def test_every_write_tool_has_a_request_reader():
     assert set(writes.REQUESTS) == {"create_dashboard", "create_dataset", "create_chart", "patch_chart",
-                                    "add_saved_metric", "delete_dataset", "set_layout"}
+                                    "add_saved_metric", "delete_dataset", "set_dataset_sql", "set_layout"}
 
 
 @pytest.mark.parametrize("bad", [0, -3, True, False, "7", 7.0, None, [7]])
@@ -193,7 +193,7 @@ TOOLS_SOURCE = Path(writes.__file__).with_name("tools.py")
 # The class permission each write tool is gated by; its method is `write`.
 WRITE_CLASSES = {"create_dashboard": "Dashboard", "create_dataset": "Dataset", "create_chart": "Chart",
                  "patch_chart": "Chart", "add_saved_metric": "Dataset", "delete_dataset": "Dataset",
-                 "set_layout": "Dashboard"}
+                 "set_dataset_sql": "Dataset", "set_layout": "Dashboard"}
 # The class permission each read tool is gated by; its method is `read`.
 READ_CLASSES = {"dataset_metrics": "Dataset", "editors_of": "Chart", "get_layout": "Dashboard", "row_rules": "Dataset",
                 "table_rules": "Dataset", "tables_read": "Dataset", "session_binding": "Dataset",
@@ -239,7 +239,7 @@ def registration_problems(source: str) -> list[str]:
 def test_the_tools_are_mnemiqs_names_with_stock_permissions():
     from mnemiq.superset.extension import EXTENSION_TOOLS
 
-    assert set(EXTENSION_TOOLS) == set(ALL_CLASSES) and len(EXTENSION_TOOLS) == 15
+    assert set(EXTENSION_TOOLS) == set(ALL_CLASSES) and len(EXTENSION_TOOLS) == 16
     assert set(writes.REQUESTS) == set(WRITE_CLASSES)
     assert registration_problems(TOOLS_SOURCE.read_text()) == []
 
@@ -308,7 +308,7 @@ def _extension_sources() -> list[str]:
 
 def test_the_readme_documents_every_tool_and_setting():
     assert readme_problems(README.read_text(), TOOLS_SOURCE.read_text(), _extension_sources()) == []
-    assert len(registered(TOOLS_SOURCE.read_text())) == 15
+    assert len(registered(TOOLS_SOURCE.read_text())) == 16
 
 
 @pytest.mark.parametrize(("old", "new", "flagged"), [
@@ -331,6 +331,7 @@ WRITES_SOURCE = Path(writes.__file__)
 # Creating a dashboard, a dataset or a chart writes a new row and does not lock a row itself: it locks its marker
 # (`_find_or_create`), and on MySQL its second lock is a row lock taken under that (`_take_create_lock`).
 LOCKED = {"patch_chart": ("Slice", "chart_id"), "add_saved_metric": ("SqlaTable", "dataset_id"),
+          "set_dataset_sql": ("SqlaTable", "dataset_id"),
           "delete_dataset": ("SqlaTable", "dataset_id"), "set_layout": ("Dashboard", "dashboard_id")}
 UNLOCKED = {"create_dashboard", "create_dataset", "create_chart"}
 
@@ -549,6 +550,72 @@ def test_a_command_failure_is_answered_by_its_kind(deleting):
     deleting.charts = [[]]
     deleting.superset.delete = stubs.ForbiddenError()
     assert delete(_dataset(MARKED)) == {"not_editor": True, "editors": ["analyst Live"]}
+
+
+# ---------------------------------------------------------------- a made dataset's SQL, replaced
+
+HELD = 'SELECT "c"."a" AS "a" FROM "claim" AS "c"'
+FENCED = 'SELECT "c"."a" AS "a" FROM (SELECT * FROM "claim" OFFSET 0) AS "c"'
+
+
+def _virtual(description: str | None, sql: str | None = HELD) -> SimpleNamespace:
+    return SimpleNamespace(**vars(_dataset(description)), sql=sql)
+
+
+def set_sql(dataset: SimpleNamespace, *, marker: str = MARKED, expected: str = HELD, sql: str = FENCED) -> dict:
+    return writes._set_sql({"dataset_id": dataset.id, "dashboard_id": 12, "marker": marker, "expected_sql": expected,
+                            "sql": sql}, dataset)
+
+
+def test_a_made_datasets_sql_is_replaced_while_it_is_still_the_sql_expected(deleting):
+    assert set_sql(_virtual(f"Made by mnemiq for dashboard 12.\n{MARKED}")) == {"ok": True}
+    assert deleting.superset.ran == [("UpdateDatasetCommand", (4, {"sql": FENCED}))]
+
+
+def test_sql_already_replaced_is_answered_ok_and_left(deleting):
+    assert set_sql(_virtual(MARKED, sql=FENCED)) == {"ok": True}
+    assert deleting.superset.ran == []
+
+
+def test_sql_someone_changed_is_left_as_it_is(deleting):
+    assert set_sql(_virtual(MARKED, sql="SELECT 1 AS a")) == {"changed": True}
+    assert deleting.superset.ran == []
+
+
+@pytest.mark.parametrize("description", [None, "Made by hand.", f"{MARKED}\nmore",
+                                         format_marker(BUILD, "other", 12), format_marker(BUILD, "data", 13)])
+def test_only_the_dataset_carrying_the_steps_marker_is_replaced(deleting, description):
+    assert set_sql(_virtual(description)) == {"refused": "no_marker"}
+    assert deleting.superset.ran == []
+
+
+def test_a_physical_dataset_has_no_sql_to_replace(deleting):
+    assert set_sql(_virtual(MARKED, sql=None)) == {"refused": "physical"}
+    assert deleting.superset.ran == []
+
+
+def test_only_the_datasets_editor_replaces_its_sql(deleting):
+    deleting.editor = False
+    assert set_sql(_virtual(MARKED)) == {"not_editor": True, "editors": ["analyst Live"]}
+    assert writes._set_sql({"dataset_id": 4, "dashboard_id": 12, "marker": MARKED, "expected_sql": HELD,
+                            "sql": FENCED}, None) == {"not_found": "dataset"}
+    assert deleting.superset.ran == []
+
+
+@pytest.mark.parametrize("marker", ["", "mnemiq:x", format_marker(BUILD, "data", None), f" {MARKED}",
+                                    format_marker(BUILD, "data", 13)])
+def test_set_dataset_sql_refuses_a_request_whose_marker_is_not_the_dashboards(marker):
+    request = {"dataset_id": 4, "dashboard_id": 12, "marker": marker, "expected_sql": HELD, "sql": FENCED}
+    assert writes.set_dataset_sql(request) == {"refused": "marker"}
+
+
+@pytest.mark.parametrize("field", ["dataset_id", "dashboard_id", "marker", "expected_sql", "sql"])
+def test_set_dataset_sql_reads_its_request_strictly(field):
+    good = {"dataset_id": 4, "dashboard_id": 12, "marker": MARKED, "expected_sql": HELD, "sql": FENCED}
+    assert writes.read("set_dataset_sql", good) == good
+    assert refusal("set_dataset_sql", {key: value for key, value in good.items() if key != field}) == {
+        "refused": "request", "field": field}
+    assert refusal("set_dataset_sql", {**good, "extra": 1}) == {"refused": "request", "unknown": ["extra"]}
 
 
 # ---------------------------------------------------------------- waiting on a lock
@@ -3266,13 +3333,13 @@ def test_create_dataset_checks_the_marker_and_the_dashboard_before_anything(lock
     assert commands(superset) == []
 
 
-def test_the_extension_offers_exactly_the_fifteen_tools():
+def test_the_extension_offers_exactly_the_sixteen_tools():
     from mnemiq.superset.extension import EXTENSION_TOOLS
 
     assert EXTENSION_TOOLS == (
         "create_dashboard", "create_dataset", "create_chart", "patch_chart", "add_saved_metric", "delete_dataset",
-        "set_layout", "dataset_metrics", "editors_of", "get_layout", "row_rules", "table_rules", "tables_read",
-        "session_binding", "catalogue_read")
+        "set_dataset_sql", "set_layout", "dataset_metrics", "editors_of", "get_layout", "row_rules", "table_rules",
+        "tables_read", "session_binding", "catalogue_read")
     assert registered(TOOLS_SOURCE.read_text()).keys() == set(EXTENSION_TOOLS)
 
 

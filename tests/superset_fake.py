@@ -1,7 +1,8 @@
 """A stand-in for Superset's MCP service: a real MCP server over streamable HTTP on loopback, served in a thread.
 
 It offers the three tools mnemiq calls, each taking `request: dict` as Superset's do, and answers each call from a
-handler the test sets. What a handler returns reaches the client the way Superset sends it: a dict as structured
+handler the test sets; the extension's `table_rules`, which the adapter asks for the tables a statement reads,
+answers no row rule where the test sets none. What a handler returns reaches the client the way Superset sends it: a dict as structured
 content beside its JSON text, an exception as an error result whose text is `Error: ` and then the exception's message.
 That is the shape Superset's outermost middleware, `ToolResultCompatibilityMiddleware` in
 `superset/mcp_service/middleware.py`, gives every error that reaches it, a refusal from `GlobalErrorHandlerMiddleware`
@@ -102,6 +103,23 @@ def no_table_rule(request: dict) -> dict:
     return {"tables": [{"table": name, "applies": False} for name in request["tables"]]}
 
 
+def no_rules(answer: dict | Exception | Callable[[dict], dict]) -> Callable[[dict], dict]:
+    """`RecordingClient`'s `answer`, with the extension's `table_rules`, which the adapter asks for the tables a statement
+    reads on either dialect (told from `execute_sql` by its request, which carries no statement), answered with no row rule
+    (`no_table_rule`)."""
+    def answering(request: dict):
+        if "sql" not in request and ("tables" in request or request == {}):
+            return no_table_rule(request)
+        return answer(request) if callable(answer) else answer
+    return answering
+
+
+def without_rules(calls: list) -> list:
+    """`calls`, a client's or the fake's recorded calls, without the extension's `table_rules` the adapter asks for the
+    tables a statement reads: the calls a test about something else reads."""
+    return [call for call in calls if call.tool != TOOL_PREFIX + "table_rules"]
+
+
 def ruled_as_rc2(sql: str) -> str:
     """`sql` as Superset 7.0.0rc2's `apply_rls` renders it with a placeholder rule (`1 = 1`) on every table mnemiq reads
     in it (`base_tables`, read as Oracle's), the rest as sent, as `dry_run_as_sent` answers a statement: each such table,
@@ -171,7 +189,8 @@ def as_superset_runs(answer: dict | Exception | Callable[[dict], dict]) -> Calla
     statement answered as Superset and the extension answer them: a dry run as sent (`dry_run_as_sent`), `tables_read`
     with the tables mnemiq reads (`tables_read_as_mnemiq`; told from `execute_sql` by its request, which carries no
     time limit), and `table_rules` with no row rule (`no_table_rule`); and the catalogue it reads before it decides
-    one, `catalogue_read` (told by its `kind`), empty (`empty_catalogue`). A PostgreSQL adapter makes none of them."""
+    one, `catalogue_read` (told by its `kind`), empty (`empty_catalogue`). A PostgreSQL adapter makes none of them but
+    `table_rules` (`no_rules`)."""
     def answering(request: dict):
         if request.get("dry_run"):
             return dry_run_as_sent(request)
@@ -228,10 +247,11 @@ class FakeSuperset:
         object, or with `content_type="text/html"` a sign-in page, as a proxy in front of Superset might send."""
         self._http_failure = (status, content_type)
 
-    def close_stream_before_result(self, *, cut: bool = False) -> None:
-        """Answer every later tool call with an event stream that ends before it carries the call's result. With
-        `cut=True` the connection closes partway through the stream instead, so the client's read of it fails."""
-        self._close_streams = True
+    def close_stream_before_result(self, *, cut: bool = False, tool: str | None = None) -> None:
+        """Answer every later tool call (with `tool`, every later call of that tool) with an event stream that ends
+        before it carries the call's result. With `cut=True` the connection closes partway through the stream instead,
+        so the client's read of it fails."""
+        self._close_streams = tool or True
         self._cut_streams = cut
 
     def hold(self, method: str, seconds: float) -> None:
@@ -248,6 +268,10 @@ class FakeSuperset:
         if not self._extension and tool.startswith("extensions."):
             outcome: Any = RuntimeError(f"Internal error in {tool}: An unexpected error occurred. Error ID: 3f9c0a1b. "
                                         "Please contact support if this persists.")
+        elif handler is None and tool == TOOL_PREFIX + "table_rules":
+            # The extension's `table_rules`, which the adapter asks for the tables a statement reads: no row rule,
+            # unless a test replies otherwise.
+            outcome = no_table_rule(request)
         elif handler is None:
             outcome = RuntimeError(f"the fake has no reply for {tool}")
         else:
@@ -330,7 +354,8 @@ class _Transport:
             method = _jsonrpc_method(body)
             if method in self.fake._held:
                 await anyio.sleep(self.fake._held[method])
-            if self.fake._close_streams and method == "tools/call":
+            if self.fake._close_streams and method == "tools/call" \
+                    and self.fake._close_streams in (True, _jsonrpc_tool(body)):
                 if self.fake._cut_streams:
                     await send({"type": "http.response.start", "status": 200,
                                 "headers": [(b"content-type", b"text/event-stream")]})
@@ -374,6 +399,16 @@ async def _buffered(receive):
         return await receive()
 
     return body, replay
+
+
+def _jsonrpc_tool(body: bytes) -> str | None:
+    """The tool a `tools/call` request names."""
+    try:
+        message = json.loads(body)
+    except ValueError:
+        return None
+    params = message.get("params") if isinstance(message, dict) else None
+    return params.get("name") if isinstance(params, dict) else None
 
 
 def _jsonrpc_method(body: bytes) -> str | None:

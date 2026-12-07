@@ -21,6 +21,7 @@ from mnemiq.execute.runner import ExecutionError, QueryCancelledError, SourceUna
 from mnemiq.sql.guard import MAX_ROWS
 from mnemiq.sql.prove import Proof, prove_outcome
 from mnemiq.superset.adapter import JINJA_DELIMITERS, TRANSPORT_MARGIN_S, SupersetSqlAdapter, _outer_limit
+from mnemiq.superset.extension import TOOL_PREFIX
 from mnemiq.superset.client import (
     DelegatedToken,
     SupersetDenied,
@@ -33,7 +34,7 @@ from mnemiq.superset.client import (
 )
 from mnemiq.superset.payload import ResultCut, SupersetAccessRefused, SupersetQueryFailed
 from mnemiq.superset.settings import superset_dialect
-from tests.superset_fake import FakeSuperset, RecordingClient, as_superset_runs
+from tests.superset_fake import FakeSuperset, RecordingClient, as_superset_runs, no_rules
 
 SQL = "SELECT region, count(*) AS policy_count FROM policies GROUP BY region"
 REGION_COUNTS = {"success": True, "rows": [{"region": "west", "policy_count": 16666}],
@@ -56,14 +57,13 @@ def _failed(error_type: str, error: str = "Superset's own words") -> dict:
 def _adapter(answer: dict | Exception | list = REGION_COUNTS, *, oracle_checks: bool = False,
              **kwargs) -> SupersetSqlAdapter:
     """The adapter over a recording client answering `answer`, or each of a list of answers in turn. With
-    `oracle_checks`, the dry run and the `table_rules` call an Oracle adapter makes before each statement are answered
-    as Superset answers them for a statement it runs as sent (`as_superset_runs`), and the answers are the statements'
+    `oracle_checks`, the dry run an Oracle adapter makes before each statement, and its `table_rules` calls, are
+    answered as Superset answers them for a statement it runs as sent (`as_superset_runs`), and the answers are the statements'
     own."""
     if isinstance(answer, list):
         pending = list(answer)
         answer = lambda request: pending.pop(0)  # noqa: E731
-    if oracle_checks:
-        answer = as_superset_runs(answer)
+    answer = as_superset_runs(answer) if oracle_checks else no_rules(answer)
     return SupersetSqlAdapter(RecordingClient(answer), database_id=7, schema="sales", **kwargs)
 
 
@@ -72,12 +72,18 @@ def _runs(adapter: SupersetSqlAdapter) -> list:
     return [call for call in adapter.client.calls if call.tool == "execute_sql" and not call.request.get("dry_run")]
 
 
+def _sent(adapter: SupersetSqlAdapter) -> list:
+    """The `execute_sql` calls, dry runs among them: every call but the extension's `table_rules`, which the adapter
+    asks for the tables a statement reads (`no_rules` answers it with no rule)."""
+    return [call for call in adapter.client.calls if call.tool == "execute_sql"]
+
+
 def test_request_names_database_schema_and_timeout():
     adapter = _adapter()
     table = adapter.execute_arrow(SQL)
-    assert [call.tool for call in adapter.client.calls] == ["execute_sql"]
+    assert [call.tool for call in adapter.client.calls] == [TOOL_PREFIX + "table_rules", "execute_sql"]
     # No `limit`, which would replace the statement's own LIMIT, and no `template_params`.
-    assert adapter.client.calls[0].request == {"database_id": 7, "sql": SQL, "schema": "sales", "timeout": 30}
+    assert _sent(adapter)[0].request == {"database_id": 7, "sql": SQL, "schema": "sales", "timeout": 30}
     assert table.to_pylist() == [{"region": "west", "policy_count": 16666}]
     assert adapter.dialect == superset_dialect() == "postgres"
 
@@ -94,12 +100,12 @@ def test_data_statements_never_force_refresh():
 
     adapter = _adapter(answer)
     adapter.user_functions()
-    assert adapter.client.calls[0].request["force_refresh"] is True
+    assert _sent(adapter)[0].request["force_refresh"] is True
     adapter.execute_arrow(SQL)
     adapter.execute(SQL)
     adapter.validate(SQL)
     adapter.dry_run(SQL)
-    data = [call.request for call in adapter.client.calls[1:]]
+    data = [call.request for call in _sent(adapter)[1:]]
     assert len(data) == 4
     for request in data:
         assert "force_refresh" not in request
@@ -116,7 +122,7 @@ def test_timeout_is_clamped_to_superset_range(asked, sent):
     is never given less time than it asked for."""
     adapter = _adapter()
     adapter.execute_arrow(SQL, timeout_s=asked)
-    timeout = adapter.client.calls[0].request["timeout"]
+    timeout = _sent(adapter)[0].request["timeout"]
     assert timeout == sent
     assert type(timeout) is int
 
@@ -124,7 +130,7 @@ def test_timeout_is_clamped_to_superset_range(asked, sent):
 def test_the_adapter_default_timeout_is_its_own():
     adapter = _adapter(timeout_s=120.0)
     adapter.execute_arrow(SQL)
-    assert adapter.client.calls[0].request["timeout"] == 120
+    assert _sent(adapter)[0].request["timeout"] == 120
 
 
 @pytest.mark.parametrize("method", ["execute_arrow", "validate", "dry_run"])
@@ -137,7 +143,7 @@ def test_the_transport_waits_out_supersets_own_timeout(method, asked):
         adapter.execute_arrow(SQL, timeout_s=asked)
     else:
         getattr(adapter, method)(SQL)
-    call = adapter.client.calls[0]
+    call = _sent(adapter)[0]
     assert TRANSPORT_MARGIN_S == 15.0
     assert call.timeout_s == call.request["timeout"] + TRANSPORT_MARGIN_S
 
@@ -159,7 +165,7 @@ def test_jinja_delimiters_are_never_sent(delimiter):
 def test_validate_runs_the_statement_as_an_empty_subquery():
     adapter = _adapter(_answer_with_no_rows())
     assert adapter.validate(SQL) is None
-    assert adapter.client.calls[0].request == {
+    assert _sent(adapter)[0].request == {
         "database_id": 7, "sql": f"SELECT * FROM ({SQL}) AS mnemiq_probe WHERE 1 = 0", "schema": "sales",
         "timeout": 30}
 
@@ -167,7 +173,7 @@ def test_validate_runs_the_statement_as_an_empty_subquery():
 def test_validate_drops_a_trailing_semicolon():
     adapter = _adapter(_answer_with_no_rows())
     adapter.validate(f"{SQL};\n")
-    assert adapter.client.calls[0].request["sql"] == f"SELECT * FROM ({SQL}) AS mnemiq_probe WHERE 1 = 0"
+    assert _sent(adapter)[0].request["sql"] == f"SELECT * FROM ({SQL}) AS mnemiq_probe WHERE 1 = 0"
 
 
 @pytest.fixture(params=["postgres", "oracle"])
@@ -271,7 +277,7 @@ def test_validate_raises_what_superset_refuses():
 def test_dry_run_sends_dry_run():
     adapter = _adapter(DRY_RUN)
     assert adapter.dry_run(SQL) is None
-    assert adapter.client.calls[0].request == {"database_id": 7, "sql": SQL, "schema": "sales", "timeout": 30,
+    assert _sent(adapter)[0].request == {"database_id": 7, "sql": SQL, "schema": "sales", "timeout": 30,
                                                "dry_run": True}
 
 
@@ -383,7 +389,7 @@ def test_a_response_that_ends_before_its_result_reads_as_an_outage(monkeypatch, 
     monkeypatch.setattr(adapter_module, "TRANSPORT_MARGIN_S", 0.5)
     with FakeSuperset() as fake:
         fake.reply("execute_sql", lambda request, authorization: REGION_COUNTS)
-        fake.close_stream_before_result(cut=cut)
+        fake.close_stream_before_result(cut=cut, tool="execute_sql")
         adapter = SupersetSqlAdapter(SupersetMcp(fake.url, DelegatedToken("tok")), database_id=7, schema="sales")
         with pytest.raises(SupersetUnavailable):
             adapter.execute_arrow(SQL, timeout_s=1)
@@ -438,8 +444,9 @@ def test_runs_through_the_real_client():
         fake.reply("execute_sql", lambda request, authorization: REGION_COUNTS)
         adapter = SupersetSqlAdapter(SupersetMcp(fake.url, DelegatedToken("tok")), database_id=7, schema="sales")
         assert adapter.execute(SQL) == [("west", 16666)]
-    assert fake.calls[0].request == {"database_id": 7, "sql": SQL, "schema": "sales", "timeout": 30}
-    assert fake.calls[0].authorization == "Bearer tok"
+    sent = [call for call in fake.calls if call.tool == "execute_sql"]
+    assert sent[0].request == {"database_id": 7, "sql": SQL, "schema": "sales", "timeout": 30}
+    assert sent[0].authorization == "Bearer tok"
 
 
 @pytest.mark.parametrize("text", [
@@ -540,14 +547,14 @@ def test_a_cut_answer_is_its_prefix_marked():
     adapter = _adapter(CUT)
     table = adapter.execute_answer(SQL)
     assert table.num_rows == 2 and sent_of(table) == 2
-    assert len(adapter.client.calls) == 1
+    assert len(_sent(adapter)) == 1
 
 
 def test_a_refused_answer_is_asked_again_with_a_limit_sized_from_the_refusal():
     """61,234 bytes against a 50,000 limit, for at most the deciders' 1,000 rows: asked again for 653 rows."""
     adapter = _adapter([TOO_LARGE, REGION_COUNTS])
     table = adapter.execute_answer(SQL)
-    first, second = adapter.client.calls
+    first, second = _sent(adapter)
     assert "limit" not in first.request and second.request["limit"] == 653
     assert table.num_rows == 1 and sent_of(table) is None  # fewer rows than asked for: the whole answer
     assert sent_of(_adapter([TOO_LARGE, _rows(653)]).execute_answer(SQL)) == 653
@@ -563,7 +570,7 @@ def test_refused_at_every_size_down_to_one_row_is_a_cut_result():
     adapter = _adapter([TOO_LARGE] * 4)
     with pytest.raises(ResultCut):
         adapter.execute_answer(SQL)
-    assert [call.request.get("limit") for call in adapter.client.calls] == [None, 653, 1]
+    assert [call.request.get("limit") for call in _sent(adapter)] == [None, 653, 1]
 
 
 def test_a_refusal_without_its_sizes_is_a_cut_result():
@@ -572,7 +579,7 @@ def test_a_refusal_without_its_sizes_is_a_cut_result():
     adapter = _adapter([bare])
     with pytest.raises(ResultCut):
         adapter.execute_answer(SQL)
-    assert len(adapter.client.calls) == 1
+    assert len(_sent(adapter)) == 1
 
 
 def test_an_answer_cut_to_no_rows_is_a_cut_result():
@@ -591,7 +598,7 @@ def test_a_re_ask_never_asks_for_more_rows_than_the_statement_limits():
     """`execute_sql`'s limit replaces the statement's own, so a re-ask of `LIMIT 10` asks for fewer than 10, never more."""
     adapter = _adapter([TOO_LARGE, REGION_COUNTS])
     adapter.execute_answer("SELECT region FROM policies LIMIT 10")
-    assert adapter.client.calls[1].request["limit"] == 6  # floor(10 * 50,000 / 61,234 * 0.8)
+    assert _sent(adapter)[1].request["limit"] == 6  # floor(10 * 50,000 / 61,234 * 0.8)
 
 
 @pytest.mark.parametrize(("sql", "bound"), [
@@ -654,8 +661,17 @@ def test_an_answer_reads_its_row_limit_in_the_adapters_own_dialect():
 def test_a_statement_whose_limit_cannot_be_read_is_not_asked_again():
     adapter = _adapter([TOO_LARGE])
     with pytest.raises(ResultCut):
+        adapter.execute_answer("SELECT region FROM policies LIMIT 2 + 3")
+    assert len(_sent(adapter)) == 1
+
+
+def test_a_statement_mnemiq_cannot_read_is_not_sent():
+    """Which tables a statement reads decides which are read through a derived table, so a text mnemiq cannot read as
+    one query is not sent, on PostgreSQL as on Oracle."""
+    adapter = _adapter()
+    with pytest.raises(SupersetQueryFailed, match="not sent"):
         adapter.execute_answer("SELEC this is not a statement")
-    assert len(adapter.client.calls) == 1
+    assert _sent(adapter) == []
 
 
 def _sized(rows: int, width: int, allowed: int = 50_000, first: int | None = None):
@@ -682,7 +698,7 @@ def test_a_wide_result_of_few_rows_is_answered_with_the_rows_that_fit():
     next ask is sized from it."""
     adapter = _adapter(_sized(30, 2000))
     table = adapter.execute_answer(SQL)
-    limits = [call.request.get("limit") for call in adapter.client.calls]
+    limits = [call.request.get("limit") for call in _sent(adapter)]
     assert 1 in limits and len(limits) <= 4, limits
     assert sent_of(table) == table.num_rows and 5 <= table.num_rows < 30, (table.num_rows, limits)
 
@@ -692,7 +708,7 @@ def test_a_short_first_row_before_wide_ones_keeps_the_row_it_measured():
     still the answer's first, and it is the answer, said so, rather than none."""
     adapter = _adapter(_sized(30, 2000, first=10))
     table = adapter.execute_answer(SQL)
-    limits = [call.request.get("limit") for call in adapter.client.calls]
+    limits = [call.request.get("limit") for call in _sent(adapter)]
     assert sent_of(table) == table.num_rows >= 1 and table.column("region")[0].as_py() == "r0000", limits
     assert limits[-1] is not None and limits[-1] < limits[1], limits  # the ask after the measure stays below the refused one
 
@@ -702,7 +718,7 @@ def test_the_ask_after_the_measure_stays_below_the_last_refused_one():
     just refused; it stays below them."""
     adapter = _adapter(_sized(5, 20000, first=10))
     adapter.execute_answer("SELECT region, wide FROM policies LIMIT 50")
-    limits = [call.request.get("limit") for call in adapter.client.calls]
+    limits = [call.request.get("limit") for call in _sent(adapter)]
     assert limits[2] == 1 and limits[-1] < limits[1], limits
 
 

@@ -52,6 +52,14 @@ from tests.superset_build_world import (
 from tests.superset_fake import FakeSuperset, tables_read_as_mnemiq
 from tests.superset_shared import BY_REGION, ONE_BAR, POLICIES, _chart
 
+
+def made_dataset_sql(sql: str) -> str:
+    """`fence.made_dataset_sql`, imported when called: the SQL a build sends for a virtual dataset it makes."""
+    from mnemiq.superset.fence import made_dataset_sql as sent
+
+    return sent(sql)
+
+
 TENANT = "tenant-a"
 PRINCIPAL = "superset:builder"
 GOAL = "Premium and claims by region and month"
@@ -931,7 +939,9 @@ def test_a_datasets_sql_mnemiq_does_not_send_fails_its_step(fake, world, store, 
 
 # A virtual dataset's SQL on Oracle, as the build decides it, and as `for_superset` sends it.
 ORACLE_MADE = 'SELECT "PREMIUM" AS "premium" FROM "POLICY" WHERE "REGION" = \'west\''
-ORACLE_SENT = 'SELECT "PREMIUM" AS "premium" FROM policy "POLICY" WHERE "REGION" = \'west\''
+# As the build sends it: its table in Superset's spelling, read through the fence (`fence.made_dataset_sql`).
+ORACLE_SENT = ('SELECT "PREMIUM" AS "premium" FROM (SELECT * FROM policy WHERE ROWNUM > 0) "POLICY" '
+               'WHERE "REGION" = \'west\'')
 
 
 def _dry_run_answer(executed: str):
@@ -1008,17 +1018,142 @@ def test_a_datasets_dry_run_superset_does_not_finish_leaves_the_step_uncertain(f
 
 
 def test_a_datasets_sql_is_made_only_once_superset_would_run_it_as_sent(fake, world, store, superset_oracle):
-    """The dry run and the row rules of the tables it reads come before the create, which carries the text dry-run."""
+    """The dry run and the row rules of the tables it reads come before the create, which carries the text dry-run;
+    between them the same text is run keeping no row (`confirm_resolves`), as Superset's dry run never sends it to
+    the database."""
     plan = dataclasses.replace(ONE_VIRTUAL, datasets=(dataclasses.replace(JOINED, sql=ORACLE_MADE),))
     build = _start(store, plan).build_id
     _run_to(store, build, _adapter(fake), "dataset_1")
     fake.calls.clear()
     made = _next(store, build, _adapter(fake))
     assert _step(made, "dataset_1").status == "done", made
-    assert _tools(fake)[:4] == ["tables_read", "execute_sql", "table_rules", "create_dataset"], _tools(fake)
-    [dry_run] = world.calls("execute_sql")
+    assert _tools(fake)[:7] == ["tables_read", "execute_sql", "table_rules", "tables_read", "execute_sql",
+                                "execute_sql", "create_dataset"], _tools(fake)
+    dry_run, probe_dry_run, probe = world.calls("execute_sql")
     [create] = world.calls("create_dataset")
     assert dry_run.request["dry_run"] is True and dry_run.request["sql"] == create.request["sql"] == ORACLE_SENT
+    assert probe_dry_run.request["dry_run"] is True and "dry_run" not in probe.request
+    assert probe.request["sql"] == f"SELECT 1 FROM ({ORACLE_SENT}) mnemiq_probe WHERE 1 = 0"
+
+
+@pytest.mark.parametrize(("said", "status", "reason"), [
+    ("oracle error: DPY-4011: the database or network closed the connection", "uncertain", "superset_silent"),
+    ("oracle error: ORA-12516: TNS:listener could not find available handler", "uncertain", "superset_silent"),
+    ('oracle error: ORA-00904: "O"."NOTE": invalid identifier', "failed", "statement_refused"),
+])
+def test_on_oracle_a_made_datasets_zero_row_check_that_fails(fake, world, store, superset_oracle, said, status,
+                                                             reason):
+    """The made dataset's SQL, run keeping no row, answered with an error: one that says Oracle was not reached leaves
+    the step for the next request (Superset not answering); one about the SQL itself fails it as a statement refused.
+    Nothing is created either way."""
+    plan = dataclasses.replace(ONE_VIRTUAL, datasets=(dataclasses.replace(JOINED, sql=ORACLE_MADE),))
+    build = _start(store, plan).build_id
+    _run_to(store, build, _adapter(fake), "dataset_1")
+    world.hooks["execute_sql"] = Hook(instead=lambda request, _w: (
+        {"success": False, "rows": None, "columns": None, "error": said, "error_type": "GENERIC_DB_ENGINE_ERROR"}
+        if request["sql"].endswith("mnemiq_probe WHERE 1 = 0") and not request.get("dry_run") else None))
+    made = _next(store, build, _adapter(fake))
+    step = _step(made, "dataset_1")
+    assert (step.status, step.reason) == (status, reason), step
+    assert world.calls("create_dataset") == []
+
+
+def test_a_build_onto_a_dashboard_fences_the_virtual_datasets_earlier_builds_made(fake, world, store):
+    """A virtual dataset an earlier build made for the dashboard, still holding the SQL that build sent, unfenced, as
+    builds sent it before the fence: the next build onto the dashboard rewrites it at its dashboard step, every table
+    read through the fence (`fence.made_dataset_sql`). Which datasets mnemiq made is the build store's record, never a
+    name: a virtual dataset no build of the store made, named and marked as mnemiq would, is left as it is."""
+    first = _run(store, _start(store, ONE_VIRTUAL).build_id, _adapter(fake))[-1]
+    assert first.status == "done", first
+    dashboard, made = first.dashboard_id, _step(first, "dataset_1").object_id
+    assert world.datasets[made]["sql"] == made_dataset_sql(JOINED.sql)
+    world.datasets[made]["sql"] = JOINED.sql
+    stranger = max(world.datasets) + 1
+    world.datasets[stranger] = world._dataset_row(
+        stranger, world.datasets[made]["table_name"] + "_x", JOINED.sql,
+        f"Made by mnemiq for dashboard {dashboard}.\n{format_marker(str(uuid.uuid4()), 'dataset_1', dashboard)}",
+        "builder", world.superset_now())
+    world.datasets[stranger]["editors"] = list(world.datasets[made]["editors"])
+    second = _run(store, _start(store, ONE_BAR, dashboard_id=dashboard).build_id, _adapter(fake))[-1]
+    assert second.status == "done", second
+    assert world.datasets[made]["sql"] == made_dataset_sql(JOINED.sql)
+    assert world.datasets[stranger]["sql"] == JOINED.sql
+    [rewrite] = world.calls("set_dataset_sql")
+    assert rewrite.request == {"dataset_id": made, "dashboard_id": dashboard, "expected_sql": JOINED.sql,
+                               "sql": made_dataset_sql(JOINED.sql),
+                               "marker": format_marker(first.build_id, "dataset_1", dashboard)}
+
+
+def _an_unfenced_earlier_dataset(fake, world, store) -> tuple[int, int, str]:
+    """A dashboard one build made, its virtual dataset holding the SQL that build sent unfenced, as builds sent it
+    before the fence: the dashboard, the dataset and the build's id."""
+    first = _run(store, _start(store, ONE_VIRTUAL).build_id, _adapter(fake))[-1]
+    assert first.status == "done", first
+    dashboard, made = first.dashboard_id, _step(first, "dataset_1").object_id
+    world.datasets[made]["sql"] = JOINED.sql
+    return dashboard, made, first.build_id
+
+
+@pytest.mark.parametrize("answer", [{"refused": "invalid"}, {"failed": True}])
+def test_a_rewrite_superset_refuses_leaves_the_dataset_as_built_and_the_build_goes_on(fake, world, store, caplog,
+                                                                                      answer):
+    """Superset refusing the rewrite (its own check of the new SQL, `{"refused": "invalid"}`, or any other failure of
+    its update): the dataset stays as it was built, the server logs it, and the build onto the dashboard, and each one
+    after it, carries on."""
+    dashboard, made, _ = _an_unfenced_earlier_dataset(fake, world, store)
+    world.hooks["set_dataset_sql"] = Hook(instead=lambda request, _w: dict(answer))
+    for _ in range(2):
+        later = _run(store, _start(store, ONE_BAR, dashboard_id=dashboard).build_id, _adapter(fake))[-1]
+        assert later.status == "done", later
+    assert world.datasets[made]["sql"] == JOINED.sql
+    assert f"the dataset {made}, made by an earlier build, was left as built" in caplog.text
+
+
+def test_a_build_on_an_extension_without_set_dataset_sql_leaves_earlier_datasets_as_built(fake, world, store, caplog):
+    """Extension 0.3.0, which has no `set_dataset_sql`: a build onto the dashboard builds, and the virtual dataset an
+    earlier build made stays as it was built, logged."""
+    dashboard, made, _ = _an_unfenced_earlier_dataset(fake, world, store)
+    world.hooks["set_dataset_sql"] = Hook(instead=lambda request, _w: RuntimeError(
+        f"Internal error in {TOOL_PREFIX}set_dataset_sql: An unexpected error occurred. Error ID: 3f9c0a1b. Please "
+        "contact support if this persists."))
+    later = _run(store, _start(store, ONE_BAR, dashboard_id=dashboard).build_id, _adapter(fake))[-1]
+    assert later.status == "done", later
+    assert world.datasets[made]["sql"] == JOINED.sql
+    assert "does not offer set_dataset_sql" in caplog.text
+
+
+def test_a_dataset_rewritten_once_is_not_asked_about_again(fake, world, store, caplog):
+    """Once a build has rewritten it, the next build onto the dashboard reads the SQL Superset holds, finds it fenced,
+    and neither rewrites it nor logs it as left as built."""
+    dashboard, made, _ = _an_unfenced_earlier_dataset(fake, world, store)
+    for _ in range(2):
+        later = _run(store, _start(store, ONE_BAR, dashboard_id=dashboard).build_id, _adapter(fake))[-1]
+        assert later.status == "done", later
+    assert world.datasets[made]["sql"] == made_dataset_sql(JOINED.sql)
+    assert len(world.calls("set_dataset_sql")) == 1
+    assert "left as built" not in caplog.text
+
+
+def test_a_dataset_step_that_finds_its_dataset_made_unfenced_by_its_marker_rewrites_it(fake, world, store):
+    """The dataset step's create was sent before, by a build before the fence, and Superset committed it but its
+    answer was lost: sent again, the create finds that dataset by the step's marker. The step reads its SQL back,
+    finds the SQL a build sent before, unfenced, and rewrites it for the step's own marker before it is done."""
+    build = _start(store, ONE_VIRTUAL).build_id
+    state = _run_to(store, build, _adapter(fake), "dataset_1")
+    stored = store.load_build(TENANT, build, PRINCIPAL)
+    dashboard = stored.dashboard_id
+    planted = max(world.datasets, default=0) + 100
+    world.datasets[planted] = world._dataset_row(
+        planted, "mnemiq_dataset_1:policy_claim_earlier", JOINED.sql,
+        f"Made by mnemiq for dashboard {dashboard}.\n{format_marker(build, 'dataset_1', dashboard)}", "builder",
+        world.superset_now())
+    world.datasets[planted]["editors"] = list(world.dashboards[dashboard]["editors"])
+    assert state.status == "building"
+    final = _run(store, build, _adapter(fake))[-1]
+    assert final.status == "done", final
+    assert _step(final, "dataset_1").object_id == planted
+    assert world.datasets[planted]["sql"] == made_dataset_sql(JOINED.sql)
+    assert [call.request["dataset_id"] for call in world.calls("set_dataset_sql")] == [planted]
 
 
 def test_a_datasets_sql_is_not_dry_run_on_postgres(fake, world, store):
@@ -1460,7 +1595,7 @@ def test_the_check_is_handed_each_virtual_dataset_the_build_made_with_its_sql(fa
     made = _step(final, "dataset_1").object_id
     assert handed == [{made: plan.datasets[0].sql} if virtual else {}]
     if virtual:
-        assert world.datasets[made]["sql"] == plan.datasets[0].sql
+        assert world.datasets[made]["sql"] == made_dataset_sql(plan.datasets[0].sql)
 
 
 def test_a_virtual_dataset_is_named_for_its_build(fake, world, store):
@@ -1507,7 +1642,7 @@ def test_a_joined_tables_saved_metric_is_built_as_the_join_names_its_columns(fak
     assert final.status == "done", final
     [request] = [call.request for call in world.calls("create_chart")]
     made = _step(final, "dataset_1").object_id
-    assert request["dataset_id"] == made and world.datasets[made]["sql"] == plan.datasets[0].sql
+    assert request["dataset_id"] == made and world.datasets[made]["sql"] == made_dataset_sql(plan.datasets[0].sql)
     assert request["config"]["y"] == [{"sql_expression": rendered, "label": "Active premium"}]
     chart_id = _step(final, "active_by_claim_region").object_id
     assert final.checks == {chart_id: ChartStatus.CHECKED}, final.message

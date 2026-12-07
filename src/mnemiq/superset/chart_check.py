@@ -30,8 +30,9 @@ A virtual dataset is never checked with mnemiq's own SQL, except one this build 
 SQL is still the SQL the build made it with and on which no row rule applies to the builder: a row rule attached to
 the virtual dataset alone applies to queries of that dataset, not to SQL over its tables. Whether one applies is the
 extension's `row_rules`, which asks Superset as the builder and answers only whether; when one does, or mnemiq cannot
-tell, mnemiq's statement is not run. The build sent that SQL in Superset's spelling (`names.for_superset`), which is
-the text Superset must still hold, and the dataset is read with the SQL the build decided, as Superset reads a virtual
+tell, mnemiq's statement is not run. The build sent that SQL in Superset's spelling and fenced
+(`fence.made_dataset_sql`), which is the text Superset must still hold, and the dataset is read with the SQL the build
+decided, as Superset reads a virtual
 one, `FROM (<its SQL>) AS "virtual_table"`, and on Oracle `FROM (<its SQL>) virtual_table` (`_virtual_source`). Any
 other virtual dataset's saved metric is checked through `query_dataset`
 (`superset/mcp_service/dataset/tool/query_dataset.py`), which takes saved metric names only, and a measure written on
@@ -83,7 +84,8 @@ from mnemiq.superset.client import SupersetToolError, SupersetUnavailable
 from mnemiq.superset.extension import row_rule_applies
 from mnemiq.superset.display_format import CANNOT_TELL, Displayed, displayed, fits, metric_label, shows_currency
 from mnemiq.superset.measures import Measure, MeasureKind, measure_statement, run_decided
-from mnemiq.superset.names import RefusedStatement, UnreadableStatement, for_superset
+from mnemiq.superset.fence import made_dataset_sql
+from mnemiq.superset.names import RefusedStatement, UnreadableStatement
 from mnemiq.superset.payload import SupersetAccessRefused, SupersetQueryFailed
 from mnemiq.superset.saved_metrics import SavedMetric
 from mnemiq.superset.settings import superset_dialect
@@ -929,10 +931,10 @@ def _numbers(client, adapter, *, chart_id: int, form: dict, dataset_id: int, sna
     if dataset.is_virtual and dataset.dataset_id in made:
         if not isinstance(dataset.sql, str) or not dataset.sql:
             return not_checked(_SQL_UNSHOWN)
-        # Superset holds the SQL as the build sent it, in Superset's spelling (`for_superset`), and the dataset is read
-        # with the SQL the build decided, which names each table as the deciders read one.
+        # Superset holds the SQL as the build sent it, in Superset's spelling and fenced (`made_dataset_sql`), and the
+        # dataset is read with the SQL the build decided, which names each table as the deciders read one.
         try:
-            sent = for_superset(made[dataset.dataset_id])
+            sent = made_dataset_sql(made[dataset.dataset_id])
         except (RefusedStatement, UnreadableStatement) as exc:
             return not_checked(f"the chart's dataset is one this build made with SQL mnemiq does not send to Superset "
                                f"({exc}), so mnemiq does not check it with its own SQL")
@@ -1084,10 +1086,10 @@ def check_chart(adapter, *, chart_id: int, dataset_id: int, kinds: dict[str, Mea
     decided statement (whose catalogue reads, probe and run the adapter makes); whatever it raises ends the check.
 
     `made` holds each virtual dataset the caller's build made, by id, with the SQL it decided for it, which it sent in
-    Superset's spelling (`for_superset`). A virtual dataset is never checked with mnemiq's own SQL, except one in
-    `made` whose SQL Superset holds as it was sent and on which no row rule applies
-    to the caller (the extension's `row_rules`); when one applies, or mnemiq cannot tell, its statement is not run and
-    the chart is not checked. On Oracle that SQL must also be SQL Superset's own dry run says it would run as mnemiq
+    Superset's spelling and fenced (`fence.made_dataset_sql`). A virtual dataset is never checked with mnemiq's own
+    SQL, except one in `made` whose SQL Superset holds as it was sent and on which no row rule applies to the caller
+    (the extension's `row_rules`); when one applies, or mnemiq cannot tell, its statement is not run and the chart is
+    not checked. On Oracle that SQL must also be SQL Superset's own dry run says it would run as mnemiq
     reads it (`SupersetSqlAdapter.confirm_sent`), or the chart is not checked, saying why."""
     client = adapter.client if before_call is None else _BeforeEachCall(adapter.client, before_call)
     read = _read_chart(client, chart_id)

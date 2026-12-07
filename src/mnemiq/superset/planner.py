@@ -39,8 +39,10 @@ relate; mnemiq chooses each part's rows (`plan_from_draft`, through `plan_rows`)
 aggregate adds up, and each base is one dataset that every part on it reads: its table's own where its parts name no
 other table (a planned dataset over the table where it has none), else a planned virtual dataset, the base LEFT JOIN
 each table its parts name. Each measure on a virtual dataset is decided by `check_measure` over the dataset's SELECT as
-Superset reads it, `(<its SQL>) AS "virtual_table"`, the text the build sends; and each table a LEFT JOIN brings in is
-joined only by equalities of two columns of one kind (`plan_rows.comparable`), whoever wrote the join, and only by
+Superset reads it, `(<its SQL>) AS "virtual_table"`; the build sends that SELECT with every table read through a
+derived table ending in OFFSET 0 (ROWNUM > 0 on Oracle), whoever reads it (`fence.made_dataset_sql`), which reads the
+same rows and columns as the table, and which the deciders read as the table itself; and each table a LEFT JOIN brings
+in is joined only by equalities of two columns of one kind (`plan_rows.comparable`), whoever wrote the join, and only by
 columns that hold each value once, so the base's rows are each kept once: as enrichment's key facts say, or, where
 they say nothing, as the source answers the builder (`unique_live`). Before it asks the source, mnemiq asks Superset,
 as the builder, whether a row rule applies to the builder on the table: the extension's `table_rules`, which asks
@@ -1151,7 +1153,8 @@ def _joined(planned: PlannedDataset, catalogue: _Catalogue) -> _Rows | str:
     The dataset names its columns by `joined_names`: a column one joined table alone has keeps its name, and one two
     joined tables share is in the dataset once for each, as `<table>_<column>`. A measure on it is decided over the
     dataset as Superset reads it, `(<its SELECT>) AS "virtual_table"`, so the text decided is the text the dataset
-    sends, and it may name any of the dataset's columns, as a chart may."""
+    sends but for the fence on each table read (`fence.made_dataset_sql`), which reads the same rows and columns, and it
+    may name any of the dataset's columns, as a chart may."""
     # The join is the virtual dataset's SQL, which Superset renders as a template.
     if (marker := next((d for d in JINJA_DELIMITERS if d in planned.join), None)) is not None:
         return f"it holds {marker}, which Superset reads as a template marker; write it without {marker}"

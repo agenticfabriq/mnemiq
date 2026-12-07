@@ -54,11 +54,23 @@ from tests.superset_fake import (
     tables_read_as_mnemiq,
 )
 
+
+def made_dataset_sql(sql: str) -> str:
+    """`fence.made_dataset_sql`, imported when called: the SQL a build sends for a virtual dataset it makes."""
+    from mnemiq.superset.fence import made_dataset_sql as sent
+
+    return sent(sql)
+
+
 TOKEN = "tok-builder"
 CHART_ID = 41
 DATASET_ID = 12
 DATABASE_ID = 7
 SCHEMA = "public"
+# A virtual dataset this build made over policy, as Superset holds it: its table read through the fence, as the build
+# sends it (`fence.made_dataset_sql`); on Oracle, its table in Superset's spelling.
+HELD_SQL = "SELECT * FROM (SELECT * FROM policy OFFSET 0) AS policy"
+ORACLE_HELD = 'SELECT * FROM (SELECT * FROM policy WHERE ROWNUM > 0) "POLICY"'
 GRANTS = GrantSet(frozenset({"policy"}))
 SNAPSHOT = Snapshot(version="v1", source_id="only", created_at="t", columns=[
     Column(id="policy.region", object_id="policy", name="region", data_type="VARCHAR"),
@@ -115,7 +127,7 @@ def _dataset(*, virtual: bool = False, metrics=(), schema: str = SCHEMA, databas
     dataset is named as the granted table its SQL reads, the case where SQL over that table would pass the deciders and
     read it without a row rule attached to the dataset alone."""
     return {"id": dataset_id, "table_name": "policy", "schema": schema,
-            "database_id": database_id, "is_virtual": virtual, "sql": "SELECT * FROM policy" if virtual else None,
+            "database_id": database_id, "is_virtual": virtual, "sql": HELD_SQL if virtual else None,
             "metrics": [{"metric_name": name, "verbose_name": None, "expression": expression, "description": None,
                          "d3format": None} for name, expression in metrics],
             # rc2's `TableColumnInfo`: the fake table's columns, `is_dttm` on its one time column.
@@ -1721,7 +1733,8 @@ def test_before_call_runs_before_each_call_the_check_makes(fake):
     assert check.status is ChartStatus.CHECKED, check.reason
     assert seen == [0, 1, 2, 3], seen
     assert [call.tool for call in fake.calls[:3]] == ["get_chart_info", "get_dataset_info", "get_chart_data"]
-    assert len(fake.calls) > 3 and {call.tool for call in fake.calls[3:]} == {"execute_sql"}
+    # Then mnemiq's own statement: its catalogue reads, probe and run, each after the `table_rules` it asks.
+    assert len(fake.calls) > 3 and {call.tool for call in fake.calls[3:]} == {"execute_sql", TABLE_RULES}
 
 
 def test_a_before_call_that_raises_stops_the_check_before_its_next_call(fake):
@@ -1952,7 +1965,7 @@ def test_a_written_measure_off_on_a_made_dataset_is_a_mismatch(fake):
 def test_a_template_marker_in_a_made_datasets_sql_is_never_sent(fake):
     marked = "SELECT * FROM policy WHERE '{{' = '{{'"
     _serve(fake, form_data=_bar(), chart=_chart_data(["region", "Total premium"], ("east", 1200)),
-           mnemiq=_result(("east", 1200)), dataset=_dataset(virtual=True) | {"sql": marked})
+           mnemiq=_result(("east", 1200)), dataset=_dataset(virtual=True) | {"sql": made_dataset_sql(marked)})
     _rules(fake, _no_rule)
     check = _check(fake, made={DATASET_ID: marked})
     assert check.status is ChartStatus.NOT_CHECKED and "template marker" in check.reason
@@ -2825,7 +2838,7 @@ def test_an_oracle_made_dataset_superset_would_run_otherwise_is_not_checked(fake
     """On Oracle the made dataset's SQL, as Superset holds it, is dry-run before mnemiq's own statement over it is
     decided, and checked as every statement mnemiq sends there is (`executed`): SQL Superset would run otherwise than
     mnemiq reads it leaves the chart not checked, saying why, and mnemiq's own statement is not run."""
-    made, held = 'SELECT * FROM "POLICY"', 'SELECT * FROM policy "POLICY"'
+    made, held = 'SELECT * FROM "POLICY"', ORACLE_HELD
     rows = (("east", 1200), ("west", 800))
     _serve(fake, form_data=_oracle_bar(), chart=_chart_data(["region", "Total premium"], *rows),
            mnemiq=_result(*rows), dataset=_dataset(virtual=True) | {"sql": held})
@@ -2850,7 +2863,7 @@ def test_an_oracle_made_dataset_superset_would_run_otherwise_is_not_checked(fake
 
 def test_an_oracle_made_dataset_superset_refuses_at_its_dry_run_is_not_checked_without_its_words(fake,
                                                                                                 superset_oracle):
-    made, held = 'SELECT * FROM "POLICY"', 'SELECT * FROM policy "POLICY"'
+    made, held = 'SELECT * FROM "POLICY"', ORACLE_HELD
     rows = (("east", 1200), ("west", 800))
     _serve(fake, form_data=_oracle_bar(), chart=_chart_data(["region", "Total premium"], *rows),
            mnemiq=_result(*rows), dataset=_dataset(virtual=True) | {"sql": held})
@@ -2864,7 +2877,7 @@ def test_an_oracle_made_dataset_superset_refuses_at_its_dry_run_is_not_checked_w
 
 
 def _made_on_oracle(fake, execute=None):
-    made, held = 'SELECT * FROM "POLICY"', 'SELECT * FROM policy "POLICY"'
+    made, held = 'SELECT * FROM "POLICY"', ORACLE_HELD
     rows = (("east", 1200), ("west", 800))
     _serve(fake, form_data=_oracle_bar(), chart=_chart_data(["region", "Total premium"], *rows),
            mnemiq=_result(*rows), dataset=_dataset(virtual=True) | {"sql": held})
@@ -2895,11 +2908,14 @@ def test_an_oracle_made_datasets_check_superset_does_not_answer_is_not_checked(f
 
 
 def test_a_postgres_made_dataset_is_not_dry_run(fake):
-    """On PostgreSQL the made dataset's SQL is not dry-run, as before."""
+    """On PostgreSQL the made dataset's SQL is not dry-run, as before: `table_rules` is asked only for the statements
+    mnemiq runs itself, never for the dataset's SQL."""
     _made(fake)
     check = _check(fake, made={DATASET_ID: MADE_SQL})
     assert check.status is ChartStatus.CHECKED, check.reason
-    assert not [call for call in fake.calls if call.request.get("dry_run") or call.tool in (TABLE_RULES, TABLES_READ)]
+    assert not [call for call in fake.calls if call.request.get("dry_run") or call.tool == TABLES_READ]
+    assert all(call.request["tables"] != ["policy"] or call.request["schema"] == SCHEMA
+               for call in fake.calls if call.tool == TABLE_RULES)
 
 
 def test_an_oracle_made_dataset_is_read_without_as_before_its_alias(fake, superset_oracle, superset_dialect_as,
@@ -2915,7 +2931,7 @@ def test_an_oracle_made_dataset_is_read_without_as_before_its_alias(fake, supers
     written: list[str] = []
     decide = chart_check.run_decided
     monkeypatch.setattr(chart_check, "run_decided", lambda sql, **more: written.append(sql) or decide(sql, **more))
-    made, held = 'SELECT * FROM "POLICY"', 'SELECT * FROM policy "POLICY"'
+    made, held = 'SELECT * FROM "POLICY"', ORACLE_HELD
     rows = (("east", 1200), ("west", 800))
     _serve(fake, form_data=_oracle_bar(), chart=_chart_data(["region", "Total premium"], *rows),
            mnemiq=_result(*rows), dataset=_dataset(virtual=True) | {"sql": held})
@@ -2925,7 +2941,8 @@ def test_an_oracle_made_dataset_is_read_without_as_before_its_alias(fake, supers
     [mine] = written
     assert f'FROM ({made}) virtual_table WHERE ' in mine and '"virtual_table"' not in mine, mine
     [sql] = _statements(fake)
-    assert f'FROM ({held}) virtual_table WHERE ' in sql and '"virtual_table"' not in sql, sql
+    sent = 'SELECT * FROM policy "POLICY"'  # mnemiq's own statement, its table in Superset's spelling, no rule on it
+    assert f'FROM ({sent}) virtual_table WHERE ' in sql and '"virtual_table"' not in sql, sql
     assert _grouped_by(sql) == ['"REGION"']
     superset_dialect_as("postgres")
     assert chart_check._virtual_source(MADE_SQL) == f'({MADE_SQL}) AS "virtual_table"'

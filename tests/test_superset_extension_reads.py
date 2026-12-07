@@ -13,7 +13,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from mnemiq.superset.client import SupersetPermissionDenied, SupersetToolError, SupersetUnavailable
+from mnemiq.superset.client import (
+    SupersetPermissionDenied,
+    SupersetRefusedCaller,
+    SupersetToolError,
+    SupersetUnavailable,
+)
 from mnemiq.superset.extension import TABLE_RULES_BATCH, TOOL_PREFIX, table_rules_apply, tables_read
 from tests import superset_stubs as stubs
 from tests.superset_extension_path import use_extension_source
@@ -822,6 +827,12 @@ def test_one_call_unread_leaves_only_its_own_names_unknown():
     assert found == {**dict.fromkeys(names[:50]), **dict.fromkeys(names[50:], True)}
 
 
-def test_a_refusal_of_the_caller_is_raised():
-    with pytest.raises(SupersetPermissionDenied):
-        ask(Answering(SupersetPermissionDenied("no")), ["orders"])
+def test_a_refusal_of_the_callers_permission_for_the_tool_reads_as_cannot_tell():
+    """The caller's roles, or its key's or token's scopes, do not permit `table_rules` (Dataset read): every name of
+    the call is one mnemiq cannot tell of, and the request goes on."""
+    assert ask(Answering(SupersetPermissionDenied("no")), ["orders", "items"]) == {"orders": None, "items": None}
+
+
+def test_any_other_refusal_of_the_caller_is_raised():
+    with pytest.raises(SupersetRefusedCaller):
+        ask(Answering(SupersetRefusedCaller("no such user")), ["orders"])

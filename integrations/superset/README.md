@@ -148,6 +148,7 @@ from them what it already may do through Superset's own tools.
 | `patch_chart` | Chart | Sets and unsets named params keys, keeping every other key. |
 | `add_saved_metric` | Dataset | Adds one aggregating saved metric, keeping the others. |
 | `delete_dataset` | Dataset | Moves a dataset a build made to the trash once no chart uses it. |
+| `set_dataset_sql` | Dataset | Replaces the SQL of a virtual dataset a build made (its marker says so) once its SQL is still the SQL expected, for its editor alone, keeping its columns and metrics. |
 | `set_layout` | Dashboard | Writes the layout, and with it the charts, keeping filters and every tab under its id. |
 
 ### Who becomes an editor
@@ -155,7 +156,9 @@ from them what it already may do through Superset's own tools.
 In Superset 7.0.0rc2 an editor of a dataset may read its data: the access check admits a dataset's editors, and
 SQL Lab admits an editor of any dataset over a table to that table. Editors are users, roles and groups, and a role or
 a group made an editor makes every member one. So the tools choose editors with care: whether a user can already
-read a dataset is checked when the tool adds them, and the extension never changes a dataset's source.
+read a dataset is checked when the tool adds them, and the extension never changes a dataset's source but by
+`set_dataset_sql`, which only an editor of the dataset may call, on a virtual dataset a build made; mnemiq sends it
+only that dataset's own SQL with each table read through a derived table.
 
 - A dataset that `create_dataset` makes for a dashboard, or finds by its build marker when sent again, keeps its
   editors (the tool removes none) and adds the caller and each user among the dashboard's editors whose grants already

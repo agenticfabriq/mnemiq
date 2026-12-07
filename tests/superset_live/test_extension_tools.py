@@ -72,7 +72,7 @@ pytestmark = pytest.mark.integration
 BUILD = " ".join(BUILD_SCOPES)
 ASK = " ".join(ASK_SCOPES)
 WRITE_TOOLS = ("create_dashboard", "create_dataset", "create_chart", "patch_chart", "add_saved_metric",
-               "delete_dataset", "set_layout")
+               "delete_dataset", "set_dataset_sql", "set_layout")
 READ_TOOLS = ("dataset_metrics", "editors_of", "get_layout", "row_rules", "table_rules", "tables_read",
               "session_binding", "catalogue_read")
 # The builder in most tests: Alpha and sql_lab, narrowed by no row rule.
@@ -1705,6 +1705,45 @@ def test_delete_dataset_refuses_another_dashboards_marker(live, extension):
         assert call(client, "delete_dataset", dataset_id=dataset_id, dashboard_id=asking) == {
             "refused": "another_dashboard"}
         assert metadata("SELECT deleted_at FROM tables WHERE id = %s", (dataset_id,)) == [(None,)]
+
+
+def test_set_dataset_sql_replaces_a_made_datasets_sql_while_it_is_the_sql_expected(live, extension, made):
+    """A virtual dataset a build made (`create_dataset`, its marker): `set_dataset_sql` with the SQL it holds as
+    expected answers `{ok: true}` and Superset holds the new SQL, its description, editors and columns as they were;
+    sent again, `{ok: true}` and nothing changes. SQL other than the one expected is `{changed: true}` and left; another
+    step's marker is `{refused: "no_marker"}`; west, who may read the dataset and edits none of it, is answered as a
+    non-editor. A query of the dataset reads the same rows through the new SQL."""
+    client = as_user(live, BUILDER)
+    build = made.build(client, "rewrite")
+    answer = made.dataset(call(client, "create_dataset", database_id=live.database_id, schema="public",
+                               table_name=f"mnemiq_live_{uuid.uuid4().hex[:10]}", sql=POLICY_COLUMNS,
+                               description=f"Made by mnemiq for dashboard {build.dashboard_id}.",
+                               dashboard_id=build.dashboard_id, marker=build.marker("data")), build.dashboard_id)
+    dataset_id = answer["dataset_id"]
+    fenced = "SELECT id, region, status, premium, issued FROM (SELECT * FROM policy OFFSET 0) AS policy"
+    stored = "SELECT sql, description FROM tables WHERE id = %s"
+    columns = "SELECT column_name FROM table_columns WHERE table_id = %s ORDER BY column_name"
+    [(held, description)] = metadata(stored, (dataset_id,))
+    assert held == POLICY_COLUMNS
+    before_columns, before_editors = metadata(columns, (dataset_id,)), editor_ids("sqlatable_editors", "table_id",
+                                                                                     dataset_id)
+    counted = client.call("query_dataset", {"dataset_id": dataset_id, "metrics": ["count"]})
+    request = {"dataset_id": dataset_id, "dashboard_id": build.dashboard_id, "marker": build.marker("data"),
+               "expected_sql": POLICY_COLUMNS, "sql": fenced}
+    assert call(client, "set_dataset_sql", **request) == {"ok": True}
+    assert metadata(stored, (dataset_id,)) == [(fenced, description)]
+    assert metadata(columns, (dataset_id,)) == before_columns
+    assert editor_ids("sqlatable_editors", "table_id", dataset_id) == before_editors
+    assert call(client, "set_dataset_sql", **request) == {"ok": True}
+    assert call(client, "set_dataset_sql", **{**request, "sql": POLICY_COLUMNS + " WHERE 1 = 1"}) == {"changed": True}
+    assert call(client, "set_dataset_sql", **{**request, "marker": build.marker("other")}) == {"refused": "no_marker"}
+    assert metadata(stored, (dataset_id,)) == [(fenced, description)]
+    west = as_user(live, "west")
+    assert call(west, "set_dataset_sql", **request) in ({"not_editor": True, "editors": [label_of(BUILDER)]},
+                                                         {"not_found": "dataset"})
+    assert client.call("query_dataset", {"dataset_id": dataset_id, "metrics": ["count"]}).get("data") == \
+        counted.get("data")
+    observe("set_dataset_sql", dataset_id=dataset_id)
 
 
 # --- who may call them ----------------------------------------------------------------------------------------------
