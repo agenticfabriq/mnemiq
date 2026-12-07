@@ -309,3 +309,7 @@ class Snapshot(BaseModel):
     # absent from `content_version`'s body, so two snapshots asserting the same meaning from
     # different record versions still share a cache entry (M24).
     certified_refs: list[CertifiedRef] = Field(default_factory=list)
+    # Which inputs `version` covers: `VERSION_SCHEME` in `enrichment.pipeline` when the store saved a snapshot whose
+    # version is what `content_version` computes for it, else 1, as for every row an earlier engine wrote. Bookkeeping,
+    # not content, so not hashed.
+    version_scheme: int = 1

@@ -97,3 +97,10 @@ Some questions never reach the step. A follow-up, which reads its earlier turns,
 them. A certified metric is offered only where Verity's record says it carries no access rules this engine cannot
 enforce (`upstream_access_rules` false); a record from before that marker is not offered. Harvested values are offered
 only where the identity may be shown them: never under a row filter on their table, nor where they are withheld.
+
+With a control database (`MNEMIQ_CONTROL_DSN`), each replica serves metrics only from the snapshot the shared version
+pointer publishes, and only from one whose version covers its metrics, as every snapshot enriched by this release or
+later does. Until both hold, the snapshot it serves has no metrics: none is offered to the step or shown to the writer,
+and questions are answered without them. That happens while a newly published snapshot has not reached a replica's
+store yet, and, after an upgrade, until the snapshot is enriched again: `mnemiq enrich`, then `mnemiq build`. The log
+says when metrics are withheld for a source, and why.

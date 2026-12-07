@@ -38,8 +38,9 @@ from mnemiq.sql.views import inventory_for
 from mnemiq.sql.policy import AccessPolicy, build_access_policy
 from mnemiq.sql.schema import column_types, visible_schema
 from mnemiq.sql.verdict import ApprovedWrite
+from mnemiq.enrichment.pipeline import VERSION_SCHEME
 from mnemiq.store.bootstrap import init_store, store_cursor
-from mnemiq.store.control import resolve_version
+from mnemiq.store.control import resolve
 from mnemiq.store.snapshot_store import load_snapshot
 from mnemiq.superset.binding import NOT_ORACLE, UNREADABLE, BindingUnread, ConnectionNotBound
 from mnemiq.superset.client import SupersetDenied, SupersetToolError
@@ -231,8 +232,10 @@ class Runtime:
         if not self.settings or not self.settings.control_dsn:
             return
         snapshot, versions = load_current_snapshot(self.settings, self.con)
-        if versions != self.loaded_versions:
-            if self._superset_mode and (refusal := _superset_swap_refusal(snapshot, self.settings)) is not None:
+        moved = versions != self.loaded_versions
+        before = _withheld(self.loaded_versions)
+        if moved or _withheld(versions) != before:
+            if moved and self._superset_mode and (refusal := _superset_swap_refusal(snapshot, self.settings)) is not None:
                 # Held to the rule boot holds the first snapshot to, and to the dialect boot set from it. The snapshot
                 # already serving is kept in memory but answers nothing: this request is refused, on every door,
                 # rather than answered from a snapshot that may hold sample values, or from the one it was published
@@ -242,6 +245,11 @@ class Runtime:
                 raise SupersetSnapshotRefused(refusal)
             self.snapshot = snapshot
             self.loaded_versions = versions
+            _say_withheld(_withheld(versions), before)
+            if not moved:
+                # The same snapshot, its metrics withheld or served again: the advisories below read nothing that
+                # changed, and the prompt-window check already measured the larger of the two at its swap.
+                return
             # Re-run every advisory whose SUBJECT is the snapshot, because the snapshot is
             # exactly what just changed. A replica that booted healthy and swapped to one whose
             # view discovery failed would report lineage 'unknown' on every answer reading a
@@ -1448,22 +1456,75 @@ def load_current_snapshot(settings: Settings, con) -> tuple[Snapshot, dict[str, 
         return _current_snapshot(settings, store)
 
 
+class ResolvedVersions(dict):
+    """The version served per source, as a plain dict compares, and `withheld`: each source whose metrics the snapshot
+    served leaves out, with why (`_metrics_withheld`). A swap reads the two apart (`reload_if_stale`)."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.withheld: dict[str, str] = {}
+
+
+def _withheld(versions) -> dict[str, str]:
+    """`versions.withheld`, or none for versions resolved some other way."""
+    return getattr(versions, "withheld", {})
+
+
+def _metrics_withheld(settings: Settings, snapshot: Snapshot, served: str, unheld: str | None) -> str | None:
+    """Why a replica serves `snapshot` without its metrics, or None to serve them.
+
+    Only under a shared pointer: a running replica swaps snapshots only when the version moves, so it serves metrics
+    only from the published snapshot (`unheld` is the one published and not here yet), and only from one whose version
+    covers them (`version_scheme`; a snapshot keyed earlier may hold metrics the published row of that key does not).
+    Without a control database nothing swaps under a running server and its own store is the only one."""
+    if not settings.control_dsn or not snapshot.metrics:
+        return None
+    if unheld is not None:
+        return f"the published snapshot {unheld} has not reached this replica's store, which serves {served}"
+    if snapshot.version_scheme < VERSION_SCHEME:
+        return (f"its snapshot {served} was keyed before metrics joined the version; `mnemiq enrich`, then "
+                "`mnemiq build`, publishes one keyed anew")
+    return None
+
+
+def _vouched(settings: Settings, source_id: str, snapshot: Snapshot, served: str, unheld: str | None,
+             versions: ResolvedVersions) -> Snapshot:
+    """`snapshot`, as this replica may serve it: without its metrics when `_metrics_withheld` says why, noted in
+    `versions.withheld`. A request reads its snapshot once, so the step, the writer's prompt and the verifier read
+    the same."""
+    if (why := _metrics_withheld(settings, snapshot, served, unheld)) is None:
+        return snapshot
+    versions.withheld[source_id] = why
+    return snapshot.model_copy(update={"metrics": []})
+
+
+def _say_withheld(now: dict[str, str], before: dict[str, str]) -> None:
+    """Once per change: each source whose metrics are newly withheld, or withheld for a new reason, and each served
+    again."""
+    for source_id, why in sorted(now.items()):
+        if before.get(source_id) != why:
+            logger.warning("Metrics withheld for source %r: %s. Questions are answered without them until it "
+                           "serves the published snapshot, keyed by a version that covers them.", source_id, why)
+    for source_id in sorted(set(before) - set(now)):
+        logger.info("Metrics served again for source %r.", source_id)
+
+
 def _current_snapshot(settings: Settings, con) -> tuple[Snapshot, dict[str, str]]:
     specs = settings.source_specs()
-    versions: dict[str, str] = {}
+    versions = ResolvedVersions()
     if len(specs) > 1:
         from mnemiq.semantic.federation import merge_snapshots
 
         pairs = []
         for spec in specs:
-            v = resolve_version(con, settings.control_dsn, spec.id)
+            v, unheld = resolve(con, settings.control_dsn, spec.id)
             if v is None:
                 raise SnapshotMissing(
                     f"no snapshot for source {spec.id!r} -- run `mnemiq enrich` then "
                     "`mnemiq build` first"
                 )
             versions[spec.id] = v
-            pairs.append((spec, load_snapshot(con, v)))
+            pairs.append((spec, _vouched(settings, spec.id, load_snapshot(con, v), v, unheld, versions)))
         return merge_snapshots(pairs), versions
     # specs[0].id, not settings.source_id. Every multi-source branch above already keys on
     # spec.id; the single-source ones keyed on settings.source_id, which defaults to "acme" and is
@@ -1472,14 +1533,14 @@ def _current_snapshot(settings: Settings, con) -> tuple[Snapshot, dict[str, str]
     # looked for under "acme" and never found -- "run `mnemiq enrich` first", forever, after a
     # successful enrich. Without a manifest the two are the same value, so this is a no-op there.
     sid = specs[0].id
-    v = resolve_version(con, settings.control_dsn, sid)
+    v, unheld = resolve(con, settings.control_dsn, sid)
     if v is None:
         raise SnapshotMissing(
             f"no snapshot for source {sid!r} in {settings.store_path!r} -- "
             "run `mnemiq enrich` then `mnemiq build` first"
         )
     versions[sid] = v
-    return load_snapshot(con, v), versions
+    return _vouched(settings, sid, load_snapshot(con, v), v, unheld, versions), versions
 
 
 def source_adapter(settings: Settings, *, read_only: bool):
@@ -1545,6 +1606,7 @@ def build_runtime(settings: Settings) -> Runtime:
     con = init_store(settings.store_path, local_only=settings.local_only)
     # Current version per source (shared pointer when a control DSN is set, else local) + snapshot.
     snapshot, loaded_versions = load_current_snapshot(settings, con)
+    _say_withheld(_withheld(loaded_versions), {})
     if superset:
         if (refusal := superset_source_refusal(snapshot, settings)) is not None:
             raise SnapshotMissing(refusal)

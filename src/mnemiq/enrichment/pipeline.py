@@ -59,15 +59,18 @@ def _with_comments(adapter, columns: list[Column], bindings: list[SourceBinding]
 
 # What a snapshot's version covers, numbered, and hashed with it, so no version an earlier scheme computed is computed
 # again. 1: a list of what it covered, which left out metrics, examples, table facts and most dimensions. 2: everything
-# a snapshot holds but `VERSION_BOOKKEEPING`. Raise it whenever what the version covers changes.
+# a snapshot holds but `VERSION_BOOKKEEPING`. The store stamps each row with the scheme its version was computed by
+# (`save_snapshot`, `Snapshot.version_scheme`), and a replica serves metrics only from a row stamped 2 or later
+# (`runtime._metrics_withheld`). Raise it whenever what the version covers changes.
 VERSION_SCHEME = 2
 
-# What a snapshot's version leaves out: how and when it was built, never what it asserts. `version` is the key itself.
+# What a snapshot's version leaves out: how and when it was built, never what it asserts. `version` is the key itself,
+# and `version_scheme` the store's stamp of which scheme computed it.
 # `created_at` and `jobs` are the run's records; the job statuses read when answering are folded back in. The
 # `certified_refs` name the record versions that supplied the meaning, which is provenance (M24): re-certifying the
 # same payload keeps the version. Which objects are certified decides what is offered and how it is labelled, so that
 # is folded back in.
-VERSION_BOOKKEEPING = frozenset({"version", "created_at", "jobs", "certified_refs"})
+VERSION_BOOKKEEPING = frozenset({"version", "version_scheme", "created_at", "jobs", "certified_refs"})
 
 
 def content_version(snapshot: Snapshot) -> str:

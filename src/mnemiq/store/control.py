@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import duckdb
 
 from mnemiq.store.snapshot_store import current_version, has_snapshot
@@ -33,12 +35,27 @@ def current_pointer(control_dsn: str, source_id: str) -> str | None:
         return row[0] if row else None
 
 
+class Resolved(NamedTuple):
+    """The version a replica serves for a source, and the published version it does not hold yet, if any."""
+
+    version: str | None
+    unheld: str | None
+
+
+def resolve(con: duckdb.DuckDBPyConnection, control_dsn: str | None, source_id: str) -> Resolved:
+    """The shared pointer's version if this replica holds it, else its own current one, with the pointer's version as
+    `unheld`: the snapshot served then is not the one published. One read of the pointer."""
+    if control_dsn:
+        ptr = current_pointer(control_dsn, source_id)
+        if ptr is not None:
+            if has_snapshot(con, ptr):
+                return Resolved(ptr, None)
+            return Resolved(current_version(con, source_id), ptr)
+    return Resolved(current_version(con, source_id), None)
+
+
 def resolve_version(
     con: duckdb.DuckDBPyConnection, control_dsn: str | None, source_id: str
 ) -> str | None:
-    """Shared pointer if set and locally available, else the local current version."""
-    if control_dsn:
-        ptr = current_pointer(control_dsn, source_id)
-        if ptr is not None and has_snapshot(con, ptr):
-            return ptr
-    return current_version(con, source_id)
+    """Shared pointer if set and locally available, else the local current version (`resolve`)."""
+    return resolve(con, control_dsn, source_id).version
