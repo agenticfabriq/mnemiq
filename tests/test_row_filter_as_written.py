@@ -188,7 +188,7 @@ def _federated(filt: str):
 def test_a_quoted_catalog_expands_as_the_statement_s_does():
     verdict = _federated('id IN (SELECT person_id FROM "pg".entitlement)')
     assert isinstance(verdict, Approved), verdict
-    assert "FROM pg.public.entitlement)" in unpinned(verdict.target_sql), verdict.target_sql
+    assert 'FROM "pg".public.entitlement)' in unpinned(verdict.target_sql), verdict.target_sql  # as written
 
 
 def test_a_text_that_does_not_read_back_as_the_expanded_tree_is_refused(monkeypatch):

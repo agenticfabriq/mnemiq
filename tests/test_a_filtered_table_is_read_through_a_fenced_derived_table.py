@@ -103,10 +103,11 @@ def test_a_federated_read_fences_each_filtered_table_of_each_source():
 # The text that runs, each row filter held as its placeholder, as `outside_the_rewrite` reads it.
 PLACEHOLDER = "mnemiq_row_filter_0123456789abcdef"
 NARROWED = [Narrowing("claim", rows=True, columns=False)]
+ORACLE_NARROWED = [Narrowing("CLAIM", rows=True, columns=False)]  # the bare word claim as Oracle stores it
 
 
 def _outside(text, engine, policy=POLICY):
-    return outside_the_rewrite(text, engine, policy, NARROWED)
+    return outside_the_rewrite(text, engine, policy, ORACLE_NARROWED if engine == "oracle" else NARROWED)
 
 
 @pytest.mark.parametrize("engine", ENGINES)
@@ -150,7 +151,7 @@ def test_the_fence_is_the_rewrite_s_on_a_filtered_table_alone(engine):
 def test_oracle_s_rewrite_never_ends_in_offset():
     fenced = f"SELECT c.id FROM (SELECT amount, id FROM claim WHERE {PLACEHOLDER} OFFSET 0) AS c"
     refused = _outside(fenced, "oracle")
-    assert isinstance(refused, Refusal) and "`claim`" in refused.message, refused
+    assert isinstance(refused, Refusal) and "`CLAIM`" in refused.message, refused
 
 
 @pytest.mark.parametrize("engine", ENGINES)

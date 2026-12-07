@@ -93,13 +93,14 @@ def stored_key(key: str, dialect: str | None) -> str:
 def expand_tables(ast: exp.Expression, registry: dict[str, str]) -> None:
     """Rewrite each 'catalog.table' node to the executable 'catalog.schema.table', in place.
     registry maps a catalog alias to its source schema. No-op when registry is empty (single
-    source) -- so the single-source plan is unchanged."""
+    source) -- so the single-source plan is unchanged. The catalog is the identifier as written,
+    quotes kept."""
     if not registry:
         return
     for table in ast.find_all(exp.Table):
         db = table.text("db")
         if db in registry and not table.args.get("catalog"):
-            table.set("catalog", exp.to_identifier(db))
+            table.set("catalog", table.args["db"].copy())
             table.set("db", exp.to_identifier(registry[db]))
 
 

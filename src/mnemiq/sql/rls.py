@@ -441,7 +441,7 @@ def with_filters_held(tree: exp.Expression, registry: dict[str, str] | None = No
 def _expanded(text: str, registry: dict[str, str], dialect: str) -> str:
     """`text` with each `catalog.table` it reads written `catalog.schema.table`, as `expand_tables`
     writes a federated statement's tree, so a filter's own subquery names what DuckDB can find. The
-    catalog is replaced where the parse found it, by what `expand_tables` would print there, and
+    catalog, as written, quotes kept, is replaced where the parse found it, by what `expand_tables` would print there, and
     the result is read back: it must parse to the expanded tree, or ValueError."""
     tree = _parsed(text, dialect)
     spans = []
@@ -452,8 +452,7 @@ def _expanded(text: str, registry: dict[str, str], dialect: str) -> str:
         place = placed(db, token_places(text, dialect))
         if place is None:
             raise ValueError("a federated filter's catalog has no place in its text")
-        segment = exp.to_identifier(db.name).sql(dialect=dialect) + "." + exp.to_identifier(
-            registry[db.name]).sql(dialect=dialect)
+        segment = db.sql(dialect=dialect) + "." + exp.to_identifier(registry[db.name]).sql(dialect=dialect)
         spans.append((place[0], place[1] + 1, segment))
     if not spans:
         return text
@@ -2741,23 +2740,37 @@ def _known_as(table: exp.Table) -> exp.Identifier | str:
     return identifier if isinstance(identifier, exp.Identifier) else table.alias_or_name
 
 
-def _spelled_table(table: str, engine: str | None) -> exp.Table:
-    """The table a filtered derived table reads from, each dotted part quoted where the engine
-    reserves it (M233). `exp.to_table` splits on dots, so a qualified key is spelled part by part."""
-    node = exp.to_table(table)
+def _spelled_table(table: exp.Table, engine: str | None) -> exp.Table:
+    """The table a filtered derived table reads from: the statement's own reference to it, its catalog, schema and
+    name each as written, quotes kept, so the engine reads the table the statement names. Never rebuilt from the
+    table's key, which has lost its quotes: on PostgreSQL `"Claim"` is the table Claim, and the bare word `Claim` is
+    the table claim, another one or none. A part written bare is quoted where the engine reserves the bare word
+    (`bare_table_reserved`). Its ONLY is kept, so a read of an inheritance parent stays a read of that table alone.
+    Nothing else of the reference is kept: its alias, and any other clause it carries."""
+    node = _reference(table)
     for part in (node.args.get("catalog"), node.args.get("db"), node.this):
         if isinstance(part, exp.Identifier) and bare_table_reserved(part.name, engine):
             part.set("quoted", True)
     return node
 
 
+def _reference(table: exp.Table) -> exp.Table:
+    """The table a reference reads, exactly as written: its catalog, schema and name, quotes kept, and its ONLY."""
+    node = exp.Table(**{part: table.args[part].copy() for part in ("catalog", "db", "this")
+                        if table.args.get(part) is not None})
+    if table.args.get("only"):
+        node.set("only", True)
+    return node
+
+
 def _derived_table(
-    table: str, alias: str | exp.Identifier, cols: set[str], masked_cols: set[str], filt: exp.Expression | None,
+    table: exp.Table, alias: str | exp.Identifier, cols: set[str], masked_cols: set[str], filt: exp.Expression | None,
     fence: bool = False, engine: str | None = None, rows_only: str = "", pin: exp.Identifier | None = None,
 ) -> exp.Subquery:
     """(SELECT <cols, masked->NULL AS c> FROM table [WHERE filt [AND ROWNUM > 0] [OFFSET 0]]) AS alias; on Oracle, with
     no column to project, a constant named `rows_only`, for a table read for its rows alone none of whose columns may be
-    read.
+    read. `table` is the statement's reference to the table, which the derived table reads as written
+    (`_spelled_table`).
 
     With `pin` (`_pin`), the table is read as `table AS pin` and each column projected as `pin.c`, as `filt`'s own
     names already are (`_pinned_filter`): no other source in reach goes by the pin, so a column the table does not
@@ -3106,6 +3119,18 @@ class Narrowing:
     columns: bool
 
 
+@dataclass(frozen=True)
+class PinnedRead:
+    """One read the policy's rewrite put in a statement: the derived table, or the filtered copy a keyed write reads,
+    that reads `source` (its catalog, schema and name as the statement wrote them, and its ONLY) by the pin `pin`, for
+    the narrowed object `object`. The check of the text that runs finds each pin once, reading that table
+    (`as_sent.outside_the_rewrite`)."""
+
+    pin: str
+    object: str
+    source: exp.Table
+
+
 def _record(into: list[Narrowing], one: Narrowing) -> None:
     """One OBJECT, one record -- the loop walks table NODES, and an object can appear many times.
 
@@ -3256,8 +3281,8 @@ def _check_the_duckdb_fence() -> bool | None:
 
     pin = exp.to_identifier(PIN)
     filt = parse_one(f"NOT EXISTS (SELECT 1 FROM mnemiq_fence_grant AS g WHERE g.id <> {PIN}.id)", read="duckdb")
-    derived = _derived_table("mnemiq_fence_probe", "probe", {"id", "note"}, set(), filt, fence=True, engine="duckdb",
-                             pin=pin)
+    derived = _derived_table(exp.to_table("mnemiq_fence_probe"), "probe", {"id", "note"}, set(), filt, fence=True,
+                             engine="duckdb", pin=pin)
     probe = exp.select(exp.column("id", table="probe")).from_(derived).where(
         parse_one("chr(CASE WHEN probe.note = 'hidden' THEN -1 ELSE 65 END) <> ''", read="duckdb")).sql(dialect="duckdb")
     transient = (duckdb.InterruptException, duckdb.OutOfMemoryException)
@@ -3301,6 +3326,7 @@ def apply_row_and_mask(
     executes_as: str | None = None,
     live: dict | None = None,
     computed: frozenset = frozenset(),
+    reads: list | None = None,
 ) -> tuple[exp.Expression | Refusal, list[Narrowing]]:
     """Wrap each base table that has a row filter or a referenced masked column in a derived
     table that applies the filter and NULLs masked columns AT THE SOURCE. Returns the rewritten
@@ -3318,6 +3344,9 @@ def apply_row_and_mask(
     (on Oracle since M160). By identity and never by name: `UPDATE claim ... WHERE id IN (SELECT id FROM
     claim ...)` is two nodes with one name that need opposite treatment, and matching on the name
     would skip both -- the flat-name-set bypass M31 and the view rounds each paid for once.
+
+    `reads`, where given, collects one `PinnedRead` for each derived table the rewrite puts in: its pin, the object it
+    narrows and the table it reads, which the check of the text that runs holds the text to (`as_sent`).
     """
     # The list rides with the AST rather than beside it, and the return type is a tuple so a
     # caller CANNOT quietly drop it: an ignored narrowing is exactly the silence this exists to
@@ -3430,7 +3459,7 @@ def apply_row_and_mask(
             if isinstance(filt, Refusal):
                 return filt, []
         derived = _derived_table(
-            name, _known_as(table_node), visible[name] if projected is None else projected(name),
+            table_node, _known_as(table_node), visible[name] if projected is None else projected(name),
             # `.lower()`: this dict is keyed folded and `name` is the QUERY's spelling.
             # Missing it left `needs_mask` correctly true while the column set handed to
             # the projection was EMPTY, so the masked column was emitted as its real
@@ -3450,6 +3479,8 @@ def apply_row_and_mask(
             mark(derived, POLICYS, name)
             carry(table_node, derived, OCCURRENCE)
             unmark(derived.this.args["from_"].this, OCCURRENCE)
+        if reads is not None:
+            reads.append(PinnedRead(pin=pin.name, object=name, source=_reference(table_node)))
         table_node.replace(derived)
         _record(narrowed, Narrowing(object=name, rows=needs_filter, columns=needs_mask))
     return ast, narrowed
@@ -3575,7 +3606,7 @@ def _keyed_to_the_filtered_rows(where: exp.Expression, target: exp.Table, name: 
     keys = _ROW_KEYS[engine]
     known_as = _spelled_name(_known_as(target), engine)
     masked = {c for t, c in policy.masked if t.lower() == name.lower()}
-    body = _derived_table(name, _FILTERED_ROWS, columns, masked, predicate, engine=engine, pin=pin).this
+    body = _derived_table(target, _FILTERED_ROWS, columns, masked, predicate, engine=engine, pin=pin).this
     body.set("expressions", [exp.alias_(exp.column(system, table=pin.copy()), kept) for system, kept in keys]
              + body.expressions)
     copy = exp.CTE(this=body, alias=exp.TableAlias(this=exp.to_identifier(_FILTERED_ROWS)), materialized=True)
@@ -3679,6 +3710,7 @@ def apply_row_filters_to_write(
     dialect: str = "duckdb",
     executes_as: str | None = None,
     live: dict | None = None,
+    reads: list | None = None,
 ) -> tuple[exp.Expression | Refusal, list[Narrowing]]:
     """Govern a write with the read path's RLS. Returns the rewritten AST or a Refusal, and what
     the policy narrowed.
@@ -3716,7 +3748,7 @@ def apply_row_filters_to_write(
                        and policy.row_filter_for(object_key(target)) is not None)
     asked = ast.copy() if filtered_target else None
     rewritten, narrowed = apply_row_and_mask(ast, policy, visible, dialect=dialect,
-                                            exclude=target, executes_as=executes_as)
+                                            exclude=target, executes_as=executes_as, reads=reads)
     if isinstance(rewritten, Refusal):
         return rewritten, []
     ast = rewritten
@@ -3773,6 +3805,8 @@ def apply_row_filters_to_write(
         return pinned, []
     keyed, ctes = _keyed_to_the_filtered_rows(ast.args.get("where").this, target, name, visible.get(name, set()),
                                               policy, pinned, engine, pin)
+    if reads is not None:
+        reads.append(PinnedRead(pin=pin.name, object=name, source=_reference(target)))
     ast.set("where", exp.Where(this=keyed))
     ast.set(_with_arg(type(ast)), exp.With(expressions=list(ctes)))
     if _bound_past_the_copy(ctes, name, visible, policy, engine):
