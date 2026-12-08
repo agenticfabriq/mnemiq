@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
 import duckdb
@@ -373,6 +373,7 @@ def retrieve(
     card_style: str = "cards",
     grants: GrantSet | None = None,
     dialect: str | None = None,
+    withheld: Callable[[str], bool] | None = None,
 ) -> ContextPacket:
     """Hybrid retrieval, scoped to the identity's grants *before* anything is ranked.
 
@@ -392,6 +393,10 @@ def retrieve(
     question, and `authz` is not asked again (M13): a provider that re-reads its policy file per
     call could otherwise scope these cards against one version of it and the agent's decision
     against another.
+
+    `withheld`, in direct mode, says which tables the request is shown nothing enrichment read from
+    (`semantic.withheld.withheld_from`, worked out from the request's whole snapshot): no example reading one is
+    retrieved, and they are left out before the examples are cut to `k`, so none takes the place of one that may be shown.
 
     Every read of the store here runs on one store cursor of its own (`on_a_store_cursor`): requests retrieve from
     worker threads that share the store's connection.
@@ -515,6 +520,8 @@ def retrieve(
     # longer holds would pass the column check, which has no columns of that table to deny, and show its SQL. Every
     # table the example reads is checked against this set, its own included.
     eligible = set(grants.objects) & set(scoped) if snapshot is not None else set(grants.objects)
+    if withheld is not None:
+        eligible = {table for table in eligible if not withheld(table)}
     packet.examples = _retrieve_examples(con, embedding, eligible, k=k, not_raw=not_raw)
     if ontology_index is not None and packet.cards:
         packet.concepts = _resolve_concepts(

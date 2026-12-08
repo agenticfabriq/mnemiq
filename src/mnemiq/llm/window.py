@@ -178,6 +178,11 @@ def largest_prompts(con, snapshot, settings, dialect: str,
                     grants: GrantSet, describe=None) -> tuple[str, str, str, int]:
     """(system, upper bound, real packet of the same tables, cards), as `grants` may see them.
 
+    As `grants` are shown it, not the snapshot whole: the count sends the prompt to the endpoint, so it is made from what
+    a question under those grants could send. Rendered from the snapshot a direct-mode request under them is shown
+    (`filtered_scoped`), and with examples drawn only from tables it is not withheld from (`withheld_from`, judged
+    against `snapshot` whole), before they are cut to the count.
+
     `describe` is `build_cards`' own: `lambda table, column: False` gives the floor the fit (M127)
     can bring a prompt down to."""
     from mnemiq.agent.loop import STRATEGIES
@@ -193,9 +198,12 @@ def largest_prompts(con, snapshot, settings, dialect: str,
         known_relationships,
     )
 
+    from mnemiq.semantic.withheld import filtered_scoped, withheld_from
     from mnemiq.sql.policy import build_access_policy
 
     k = settings.retrieval_k
+    withheld = withheld_from(snapshot, grants)  # from the snapshot whole, before it is scoped
+    snapshot = filtered_scoped(snapshot, grants, shown=True)
     # The cards retrieval renders for this identity: its tables only, under its column policy.
     rendered = [c for c in build_cards(snapshot, policy=build_access_policy(snapshot, grants),
                                        style=settings.card_style, describe=describe,
@@ -255,7 +263,8 @@ def largest_prompts(con, snapshot, settings, dialect: str,
         enrichment_version=None, certified_metrics=certified_metric_ids(snapshot),
         certified_dimensions=certified_dimension_ids(snapshot), **sections,
     )
-    examples = _largest_examples(con, k, grants.objects)
+    examples = _largest_examples(con, k, {table for table in grants.objects
+                                          if withheld is None or not withheld(table)})
     packet.examples = examples
     # The same tables as one retrieval can bring them: each shared definition once, nothing
     # borrowed for an empty section -- though still with the largest examples, the longest

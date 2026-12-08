@@ -29,21 +29,19 @@ A table's values are shown only where the grants give the table to the person an
 says no rule applies to it; a lookup's labels only where the same holds of each table its column joins. The runtime
 hands the grants, the scoping and the index one snapshot per request (`Runtime._reloaded`), the one the grants were
 decided for, and applies both in Superset mode alone: a column the index reads as one it does not hold is asked of
-Superset, as the person, under their row rules.
+Superset, as the person, under their row rules. What is taken out of a withheld table is taken out by
+`semantic.withheld.withhold`, which direct mode reads its snapshot by too, under its own rule.
 """
 
 from __future__ import annotations
 
 from mnemiq.authz.grants import GrantSet, values_shown
 from mnemiq.contract import Snapshot
-from mnemiq.contract.semantic import Example
 from mnemiq.semantic.values import NoValueIndex, ValueIndex
+from mnemiq.semantic.withheld import lookup_sources, reads, withhold
 from mnemiq.superset.settings import NOT_HARVESTED, SUPERSET_ORACLE_JOB, oracle_source
 
 __all__ = ["ShownValues", "rows_read", "served_values", "snapshot_objects", "values_harvested", "values_scoped"]
-
-# Where a meaning was grounded from a lookup table's label column (`enrichment.grounding.ground_from_lookup`).
-_LOOKUP = "lookup"
 
 
 def rows_read(snapshot: Snapshot) -> bool:
@@ -72,7 +70,7 @@ def snapshot_objects(snapshot: Snapshot) -> frozenset[str]:
     names |= {view.object_id for view in snapshot.views}
     names |= {facts.object_id for facts in snapshot.table_facts}
     names |= {end for relationship in snapshot.relationships for end in (relationship.from_, relationship.to)}
-    names |= {table for example in snapshot.examples for table in _reads(example)}
+    names |= {table for example in snapshot.examples for table in reads(example)}
     return frozenset(name for name in names if name)
 
 
@@ -82,45 +80,15 @@ def _tables(snapshot: Snapshot) -> frozenset[str]:
     return frozenset(binding.object_id for binding in snapshot.source_bindings if binding.binding_type == "table")
 
 
-def _reads(example: Example) -> set[str]:
-    """The tables an example reads, as `compose_starters` reads them: its own, and those it names."""
-    return {*example.tables, *([example.object_id] if example.object_id else [])}
-
-
-def _lookup_sources(snapshot: Snapshot) -> dict[str, set[str | None]]:
-    """For each table holding a code list grounded from a lookup table, the tables those columns join, as the snapshot's
-    relationships record them (`ground_from_lookup` reads a column's labels across each join of it); None where a
-    column has no join recorded, which cannot say which table its labels came from."""
-    joins: dict[tuple[str, str], set[str]] = {}
-    for relationship in snapshot.relationships:
-        for key in relationship.join_keys:
-            joins.setdefault((relationship.from_, key.left), set()).add(relationship.to)
-    sources: dict[str, set[str | None]] = {}
-    for column in snapshot.columns:
-        if any(value.source == _LOOKUP for value in column.coded_values):
-            joined = joins.get((column.object_id, column.name), set())
-            sources.setdefault(column.object_id, set()).update(joined or {None})
-    return sources
-
-
 def _shown_tables(snapshot: Snapshot, grants: GrantSet) -> frozenset[str]:
     """The tables of `snapshot` whose harvested content a request under `grants` may read: each whose values are shown
     (`values_shown`: granted, and not withheld), and whose lookup-grounded code lists join only tables whose values are
     shown too, and are joined. No other object is ever one: a name the snapshot binds to no table cannot be told to be
     a shown one."""
-    lookups = _lookup_sources(snapshot)
+    lookups = lookup_sources(snapshot)
     return frozenset(name for name in _tables(snapshot)
                      if values_shown(grants, name)
                      and all(source is not None and values_shown(grants, source) for source in lookups.get(name, ())))
-
-
-# What a withheld table's columns lose in the snapshot a request shows, beside their harvested values: the counts and
-# estimates profiling read from its rows, past the rule as the values were.
-_PROFILE = {"row_count": None, "distinct_count": None, "null_count": None, "estimate": None}
-
-
-# Where a code's meaning was certified, in Verity, by a person: its provenance is known.
-_CERTIFIED = "certified"
 
 
 def values_scoped(snapshot: Snapshot, grants: GrantSet, *, shown: bool = False) -> Snapshot:
@@ -141,43 +109,8 @@ def values_scoped(snapshot: Snapshot, grants: GrantSet, *, shown: bool = False) 
     and one with nothing to take out, is returned itself; it is never changed."""
     if not rows_read(snapshot):
         return snapshot
-    harvested = values_harvested(snapshot)
-    if not (harvested or shown):
-        return snapshot
-    tables = _shown_tables(snapshot, grants)
-    columns = [column if column.object_id in tables
-               else _withheld(column, harvested=harvested, shown=shown,
-                              certified="description" in (column.certified_fields or ()))
-               for column in snapshot.columns]
-    facts = [facts for facts in snapshot.table_facts if facts.object_id in tables]
-    examples = [example for example in snapshot.examples if (read := _reads(example)) and read <= tables]
-    if (all(new is old for new, old in zip(columns, snapshot.columns)) and len(facts) == len(snapshot.table_facts)
-            and len(examples) == len(snapshot.examples)):
-        return snapshot
-    return snapshot.model_copy(update={"columns": columns, "table_facts": facts, "examples": examples})
-
-
-def _withheld(column, *, harvested: bool, shown: bool, certified: bool):
-    """`column`, of a withheld table, as `values_scoped` leaves it; `column` itself where nothing is taken out. With
-    values `harvested`, its code list, code scheme and description; else, in what is `shown`, every code but a
-    certified one, its code scheme, and its description unless a certified record stated it (`certified`). In what is
-    `shown`, its counts and estimates too."""
-    update: dict = {}
-    if harvested:
-        coded = []
-        description = None
-    else:
-        coded = [value for value in column.coded_values if value.source == _CERTIFIED]
-        description = column.description if certified else None
-    if coded != column.coded_values:
-        update["coded_values"] = coded
-    if column.code_scheme is not None:
-        update["code_scheme"] = None
-    if description != column.description:
-        update["description"] = description
-    if shown:
-        update.update({name: None for name in _PROFILE if getattr(column, name) is not None})
-    return column.model_copy(update=update) if update else column
+    return withhold(snapshot, _shown_tables(snapshot, grants).__contains__, harvested=values_harvested(snapshot),
+                    shown=shown)
 
 
 class ShownValues:

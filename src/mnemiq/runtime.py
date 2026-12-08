@@ -34,6 +34,7 @@ from mnemiq.semantic.cards import build_cards
 from mnemiq.semantic.starters import compose_starters
 from mnemiq.semantic.definition_codes import stale_codes
 from mnemiq.semantic.values import NoValueIndex, ValueIndex, shown
+from mnemiq.semantic.withheld import filtered_scoped, unjoined_lookups, withheld_from
 from mnemiq.sql.views import inventory_for
 from mnemiq.sql.policy import AccessPolicy, build_access_policy
 from mnemiq.sql.schema import column_types, visible_schema
@@ -316,6 +317,7 @@ class Runtime:
         self._warn_prompt_windows(snapshot)
         if not self._superset_mode:  # Superset mode holds no access policy to advise on
             _warn_policy_advisories(self.authz, snapshot)
+            _warn_unjoined_lookups(snapshot)
         return snapshot
 
     def _warn_prompt_windows(self, snapshot: Snapshot) -> None:
@@ -349,9 +351,11 @@ class Runtime:
             return self.snapshot.source_id
         return (self.settings.source_id if self.settings else None) or "unknown"
 
-    def _retrieve(self, question: str, identity, authz, grants, settings, name: str, picked, snapshot):
+    def _retrieve(self, question: str, identity, authz, grants, settings, name: str, picked, snapshot, served):
         """The packet `ask` retrieves, and `search` with it: one call, so the table-search check scores exactly what
         answering reads (the two doors, M81). `snapshot` is the one the request reads (`_served`)."""
+        # `served` is the request's whole snapshot, which alone says, in direct mode, the tables whose examples it is
+        # never offered (`withheld_from`): the one shown has the lookup-grounded code lists that say so taken out.
         return retrieve(
             self.con, question, identity, authz, self.embedder,
             # The default lives on the Settings field, not here. It was written out as a
@@ -377,6 +381,7 @@ class Runtime:
             # M4: lets retrieve re-render each card against this identity's column policy.
             snapshot=snapshot,
             grants=grants,
+            withheld=None if self._superset_mode or served is None else withheld_from(served, grants),
         )
 
     def _reloaded(self) -> Snapshot | None:
@@ -389,12 +394,15 @@ class Runtime:
 
     def _served(self, grants: GrantSet, snapshot: Snapshot | None, *, shown: bool = False) -> Snapshot | None:
         """`snapshot`, the request's (`_reloaded`), as a request under `grants` reads it, every reader of it handed
-        this one: in Superset mode with what the request may not use of the values enrichment harvested taken out
-        (`values_scoped`), and elsewhere `snapshot` itself. With `shown`, the one the request shows a person or the
-        model: its cards, schema and starters; without, the one it decides with."""
-        if self._superset_mode and snapshot is not None:
+        this one, with what the request may not use of what enrichment read from rows taken out: in Superset mode as
+        Superset's answers withhold it (`values_scoped`), and in direct mode as the grants' row filters do
+        (`filtered_scoped`, which is `snapshot` itself where they filter no row). With `shown`, the one the request
+        shows a person or the model: its cards, schema and starters; without, the one it decides with."""
+        if snapshot is None:
+            return None
+        if self._superset_mode:
             return values_scoped(snapshot, grants, shown=shown)
-        return snapshot
+        return filtered_scoped(snapshot, grants, shown=shown)
 
     def search(self, question: str, identity: IdentityContext, profile: str | None = None) -> SearchResult:
         """What `ask` would put before the model for `question`, without asking it: the tables retrieval ranks, best
@@ -406,8 +414,10 @@ class Runtime:
         name = self.router.route(question, None)
         settings, fitter = (picked.settings, picked.fitter) if picked else (self.settings, self.fitter)
         grants = self.authz.grants_for(identity)
-        snapshot = self._served(grants, self._reloaded())
-        packet = self._retrieve(question, identity, self.authz, grants, settings, name, picked, snapshot)
+        served = self._reloaded()
+        # The snapshot `ask` shows the model, so the fit measured is of the prompt `ask` sends.
+        snapshot = self._served(grants, served, shown=True)
+        packet = self._retrieve(question, identity, self.authz, grants, settings, name, picked, snapshot, served)
         packet.history = scope_history(None, grants.fingerprint)
         fit = (fitter.measure(packet, snapshot, grants, card_style=self._card_style(name, picked))
                if fitter is not None else None)
@@ -473,13 +483,13 @@ class Runtime:
                                     time.perf_counter(), picked)
             served = self._reloaded()
             started = time.perf_counter()
-        # Every reader of the snapshot below reads one of these, both the request's, which in Superset mode hold only
-        # what this request may use of what enrichment read from rows: the one the cards show, and the one the history
-        # and the answer decide with.
+        # Every reader of the snapshot below reads one of these, both the request's, which hold only what this request
+        # may use of what enrichment read from rows (`_served`): the one the cards show, and the one the history and the
+        # answer decide with.
         snapshot = self._served(grants, served)
         shown = self._served(grants, served, shown=True)
         with step(emit, Stage.RETRIEVE, mode=name):
-            packet = self._retrieve(question, identity, authz, grants, settings, name, picked, shown)
+            packet = self._retrieve(question, identity, authz, grants, settings, name, picked, shown, served)
         if superset:
             # No few-shot example is served, whatever the store holds: an example's SQL can carry a literal read with
             # another credential, outside Superset's row rules, and the store keeps examples under any source id.
@@ -492,7 +502,8 @@ class Runtime:
                                               timeout_s=agent.timeout_s, values=agent.values,
                                               guard_fanout=agent.guard_fanout)
         else:
-            # Scoped against THIS identity's boundary, never the one that produced the turn.
+            # The examples came from the store's index, drawn only from tables the grants' row filters withhold nothing
+            # of (`_retrieve`). Scoped against THIS identity's boundary, never the one that produced the turn.
             packet.history = scope_history(history, grants.fingerprint)
         # After the history, which the prompt carries too; before the agent, so the generator, the
         # corrector and the judge all read the cards the window has room for (M127).
@@ -1065,6 +1076,30 @@ def _warn_cut_meaning(snapshot: Snapshot | None) -> None:
         return
     for sentence in cut_meaning(snapshot):
         logger.warning("%s. Shorten it, or split it in two", sentence)
+
+
+def _warn_unjoined_lookups(snapshot: Snapshot | None) -> None:
+    """Say, at load, each table whose lookup-grounded code list has no join the snapshot records (`unjoined_lookups`).
+    Direct mode withholds such a table whole from every identity whose grants filter any table's rows, since the list
+    cannot say whose labels it carries (`filtered_scoped`); without this line it would go unsaid.
+
+    At boot and on a snapshot swap, beside the policy advisories, in direct mode alone: Superset mode reads its snapshot
+    by its own rule. One line per snapshot loaded, naming the tables, never a value. Not acknowledgeable: enriching the
+    source again records the join, or leaves no such list. A snapshot that cannot be read for it is said and skipped:
+    an advisory never stops a boot, or a swap on a user's request."""
+    if snapshot is None:
+        return
+    try:
+        tables = unjoined_lookups(snapshot)
+    except Exception as exc:  # the snapshot unreadable for it: report and go on
+        logger.warning("lookup-grounded code lists were not checked for a recorded join (%s: %s)",
+                       type(exc).__name__, exc)
+        return
+    if tables:
+        logger.warning("%s: a code list grounded from a lookup table whose join this snapshot records nowhere, so it "
+                       "cannot say whose labels it carries. To every identity whose grants filter any table's rows, "
+                       "each such table is shown nothing enrichment read from its rows. Enrich the source again to "
+                       "record the join", ", ".join(tables))
 
 
 def _row_filtered_tables(authz: AuthzProvider | None) -> set[str] | str:
@@ -1739,6 +1774,7 @@ def build_runtime(settings: Settings) -> Runtime:
     _boot_authz = DenyAll() if superset else _authz(settings)
     if not superset:
         _warn_policy_advisories(_boot_authz, snapshot)
+        _warn_unjoined_lookups(snapshot)
     if superset:
         # `_warn_source_enforcement` and `_warn_unconfirmable_functions` read the source, which this runtime holds no
         # connection to.

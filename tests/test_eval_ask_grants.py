@@ -24,7 +24,7 @@ def _engine(monkeypatch, tmp_path, grants):
 
     def retrieve(con, question, identity, authz, embedder, **kw):
         seen["retrieve"].append(authz.grants_for(identity).objects)
-        return SimpleNamespace()
+        return SimpleNamespace(examples=[])  # the door holds the packet's examples to the scope
     monkeypatch.setattr(engine, "retrieve", retrieve)
 
     class Fitter:
