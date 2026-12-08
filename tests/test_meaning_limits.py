@@ -167,6 +167,7 @@ def test_a_hot_swapped_snapshot_is_checked_again(monkeypatch, caplog):
     rt = Runtime.__new__(Runtime)
     rt.settings, rt.con, rt.authz = _Settings(), object(), None
     rt.snapshot, rt.loaded_versions = object(), {"only": "v1"}
+    rt.__post_init__()  # built without its constructor: finish it as the constructor does
     monkeypatch.setattr("mnemiq.runtime.load_current_snapshot", lambda _s, _c: (new, {"only": "v2"}))
     monkeypatch.setattr("mnemiq.runtime._warn_prompt_window", lambda *a, **k: None)
     monkeypatch.setattr("mnemiq.runtime._warn_policy_advisories", lambda *a, **k: None)

@@ -442,6 +442,7 @@ def test_a_hot_swapped_snapshot_re_runs_the_view_advisory(caplog, monkeypatch):
     rt = Runtime.__new__(Runtime)
     rt.settings, rt.con = _Settings(), object()
     rt.snapshot, rt.loaded_versions = object(), {"src": "v1"}
+    rt.__post_init__()  # built without its constructor: finish it as the constructor does
     rt.authz = None  # `_warn_policy_advisories` returns on a provider with no roles
 
     monkeypatch.setattr("mnemiq.runtime.load_current_snapshot",
@@ -468,6 +469,7 @@ def test_an_unchanged_version_does_not_re_announce(caplog, monkeypatch):
     rt = Runtime.__new__(Runtime)
     rt.settings, rt.con = _Settings(), object()
     rt.snapshot, rt.loaded_versions = object(), {"src": "v1"}
+    rt.__post_init__()  # built without its constructor: finish it as the constructor does
     rt.authz = None  # `_warn_policy_advisories` returns on a provider with no roles
 
     from mnemiq import runtime as _rt
@@ -503,6 +505,7 @@ def test_the_policy_advisory_re_runs_on_a_swap_too(monkeypatch):
     rt = Runtime.__new__(Runtime)
     rt.settings, rt.con, rt.authz = _Settings(), object(), None
     rt.snapshot, rt.loaded_versions = object(), {"src": "v1"}
+    rt.__post_init__()  # built without its constructor: finish it as the constructor does
 
     monkeypatch.setattr("mnemiq.runtime.load_current_snapshot",
                         lambda _s, _c: (object(), {"src": "v2"}))
