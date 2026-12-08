@@ -100,7 +100,7 @@ only where the identity may be shown them: never under a row filter on their tab
 
 With a control database (`MNEMIQ_CONTROL_DSN`), each replica serves metrics only from the snapshot the shared version
 pointer publishes, and only from one whose version covers its metrics, as every snapshot enriched by this release or
-later does. Until both hold, the snapshot it serves has no metrics: none is offered to the step or shown to the writer,
-and questions are answered without them. That happens while a newly published snapshot has not reached a replica's
+later does. Until both hold, the snapshot it serves has no metrics, so the step is offered none and the writer's prompt
+lists none. That happens while a newly published snapshot has not reached a replica's
 store yet, and, after an upgrade, until the snapshot is enriched again: `mnemiq enrich`, then `mnemiq build`. The log
 says when metrics are withheld for a source, and why.
