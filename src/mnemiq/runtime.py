@@ -176,9 +176,14 @@ class Runtime:
     modes: dict[str, Mode] | None = None  # what each agent was built from, `Settings.mode_settings` applied
     router: Router = field(default_factory=StaticRouter)
     loaded_versions: dict[str, str] = field(default_factory=dict)
-    # The snapshot `reload_if_stale` last installed and the state it installed it for, as one pair.
+    # The snapshot installed and the state it was installed for, as one pair, replaced in one assignment: what
+    # `reload_if_stale` compares a request's resolution with and hands it, never `snapshot` and `loaded_versions` read
+    # apart, which another request's install may have written one of. Set from them as the runtime is built.
     _installed: tuple[Snapshot | None, dict[str, str]] | None = field(default=None, init=False, repr=False,
                                                                        compare=False)
+
+    def __post_init__(self) -> None:
+        self._installed = (self.snapshot, self.loaded_versions)
     sink: Any = None  # observability sink; None = NullSink (no record written)
     # A SECOND seam beside `sink`, not a widening of it. The metrics sink is a counter that wants
     # six scalars fast; this one batches, crosses a network to another product and may retry.
@@ -241,12 +246,7 @@ class Runtime:
         if not self.settings or not self.settings.control_dsn:
             return self.snapshot
         snapshot, versions = load_current_snapshot(self.settings, self.con)
-        # The snapshot installed and the state it was installed for, read as one pair: another request may install
-        # between two separate reads. Trusted while it is still the runtime's snapshot; set directly, the fields rule.
-        installed = self._installed
-        if installed is None or installed[0] is not self.snapshot:
-            installed = (self.snapshot, self.loaded_versions)
-        served, served_versions = installed
+        served, served_versions = self._installed
         moved = versions != served_versions
         before = _withheld(served_versions)
         if not moved and _withheld(versions) == before:
@@ -263,15 +263,17 @@ class Runtime:
             logger.warning("Superset mode will not serve the snapshot published for source %r, so this request "
                            "is refused: %s", snapshot.source_id, refusal)
             raise SupersetSnapshotRefused(refusal)
+        self._installed = (snapshot, versions)
         self.snapshot = snapshot
         self.loaded_versions = versions
-        self._installed = (snapshot, versions)
         _say_withheld(_withheld(versions), before)
         if not moved:
             # The same version, its metrics withheld or served again. The advisories below read nothing that
-            # changed, but a prompt measured without metrics (a replica that booted before anything was
-            # published) is measured again when they return.
+            # changed, but the two that read a metric's text, checked without metrics (a replica that booted before
+            # anything was published), are checked again when they return: whether a formula or filter is cut, and
+            # whether the prompt fits.
             if set(before) - set(_withheld(versions)):
+                _warn_cut_meaning(snapshot)
                 self._warn_prompt_windows(snapshot)
             return snapshot
         # Re-run every advisory whose SUBJECT is the snapshot, because the snapshot is

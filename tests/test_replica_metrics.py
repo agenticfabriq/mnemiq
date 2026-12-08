@@ -306,11 +306,36 @@ def test_metrics_served_again_under_the_same_version_are_measured_against_the_wi
     import mnemiq.runtime as runtime_module
 
     rt, _agent, snap = replica
-    measured = []
+    measured, cut = [], []
     monkeypatch.setattr(runtime_module, "_warn_prompt_window", lambda *a, **k: measured.append(a[2]))
+    monkeypatch.setattr(runtime_module, "_warn_cut_meaning", lambda snapshot: cut.append(snapshot))
     _pointer(monkeypatch, None)
     rt.reload_if_stale()
     assert rt.snapshot.metrics == []
     _pointer(monkeypatch, snap.version)
     rt.reload_if_stale()
+    # Both advisories that read a metric's text: whether the prompt fits, and whether a formula or filter is cut.
     assert [m.id for m in measured[-1].metrics] == ["withdrawn_claims"]
+    assert [m.id for m in cut[-1].metrics] == ["withdrawn_claims"]
+
+
+def test_a_request_never_pairs_a_snapshot_with_a_state_it_was_not_installed_for(replica, monkeypatch):
+    """Installed without metrics, a request resolves that same withheld state while another request, which resolved the
+    publication, has written its full snapshot to the runtime but not yet its state: the request still gets the
+    snapshot installed for the state it resolved."""
+    import mnemiq.runtime as runtime_module
+
+    rt, agent, snap = replica
+    full = rt.snapshot
+    _pointer(monkeypatch, None)
+    withheld = rt._reloaded()
+    assert withheld.metrics == []
+    load = runtime_module.load_current_snapshot
+
+    def resolving_while_another_request_writes_half_its_install(settings, con):
+        resolved = load(settings, con)
+        rt.snapshot = full  # the other request's first write; its state is not written yet
+        return resolved
+
+    monkeypatch.setattr(runtime_module, "load_current_snapshot", resolving_while_another_request_writes_half_its_install)
+    assert rt._reloaded() is withheld
