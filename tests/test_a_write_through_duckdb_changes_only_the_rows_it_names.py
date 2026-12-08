@@ -7,11 +7,11 @@ through the single-source adapter and through a federation an UPDATE, a DELETE a
 on a partitioned table; those and an upsert that skips on a table others inherit from, on a foreign table and on a
 view an INSTEAD OF INSERT trigger takes rows for; every write to any other view and to a materialized view; and,
 whatever the table's kind, a plain INSERT and every upsert on a table with an INSERT rule, and every upsert on a table
-with an UPDATE rule. Every other write runs and changes exactly the rows PostgreSQL itself changes for it: a plain
-INSERT into a partitioned, parent or foreign table, or into a view an INSTEAD OF INSERT trigger takes rows for; an
-upsert that skips into a partitioned table; and every write to a plain table, and to a partition or child table named
-directly that has no partitions or children of its own and is not a foreign table; each but where a rule of the table
-refuses it. Reads are unchanged. Through PostgreSQL's own driver nothing is asked.
+with an UPDATE rule. Each other write the module runs lands as PostgreSQL's own does, changing exactly the rows
+PostgreSQL itself changes for it: a plain INSERT into a partitioned, parent or foreign table, or into a view an INSTEAD
+OF INSERT trigger takes rows for; an upsert that skips into a partitioned table; and the writes it runs on a plain
+table, and on a partition or child table named directly that has no partitions or children of its own, but where a
+rule of the table refuses one. Reads are unchanged. Through PostgreSQL's own driver nothing is asked.
 
 The decider's cases run on stand-in sources. The PostgreSQL cases run on the server MNEMIQ_TEST_PG_KEYS_DSN names, in a
 database of their own; without it they skip, or fail where MNEMIQ_TEST_PG_KEYS_REQUIRED is 1 (`tests/pg_server.py`).
@@ -637,10 +637,9 @@ def test_a_read_of_every_table_returns_what_postgresql_returns(postgres, paths, 
 
 @pytest.mark.parametrize("table", ["range_p", "inh_parent", "v_part_ctid", "ft_part", "legacy", "audited"])
 def test_postgresqls_own_driver_is_asked_nothing_and_changes_the_rows_postgresql_changes(postgres, table):
-    """The native path: decided for PostgreSQL through its own driver, every write to a partitioned or parent table, a
-    view, a foreign table or a table with an INSERT rule is approved as before, and runs as PostgreSQL runs it. (Only
-    the writes PostgreSQL itself takes: an upsert on a view, a foreign table or a table with a rule it refuses whoever
-    sends it.)"""
+    """The native path: decided for PostgreSQL through its own driver, each write here to a partitioned or parent table,
+    a view, a foreign table or a table with an INSERT rule is approved as before, and runs as PostgreSQL runs it. (No
+    upsert on a view or a table with a rule is sent here: PostgreSQL refuses one on the table here with a rule.)"""
     import psycopg
 
     from mnemiq.adapters.pg import PostgresAdapter

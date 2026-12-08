@@ -22,13 +22,15 @@ of key 4 ON CONFLICT (id) DO NOTHING into such a table added nothing, where Post
 COPY applies no rule. Measured through both paths: a plain INSERT into an inheritance parent whose INSERT rules route
 rows to its children kept the rows in the parent, one into a table whose INSERT rule does nothing instead added them,
 and one into a table whose INSERT rule also writes an audit table wrote no audit row. PostgreSQL refuses every upsert
-on a table with an UPDATE rule, a disabled one too, and on one whose INSERT rule also writes another table; where an
-INSERT rule does nothing instead it refuses no upsert: with no condition on the rule the upsert does nothing, and with
-one the upsert runs for the rows outside the condition (measured, each). Through the scanner an upsert that updates
-updated the row its key holds, and one with a new key added its row, on a table whose INSERT rule does nothing
-instead, on one whose INSERT rule also writes another table and on one whose UPDATE rule does (measured): rows
-PostgreSQL changes none of. An UPDATE or a DELETE is sent as a statement of its own, and its rules apply as to
-PostgreSQL's own (measured correct).
+on a table with an UPDATE rule, a disabled one too, and on one with an enabled INSERT rule that also writes another
+table; where an INSERT rule does nothing instead it refuses no upsert: with no condition on the rule the upsert does
+nothing, and with one the upsert runs for the rows outside the condition (measured, each). Through the scanner an
+upsert that updates updated the row its key holds, and one with a new key added its row, on a table whose INSERT rule
+does nothing instead, on one whose INSERT rule also writes another table and on one whose UPDATE rule does (measured):
+rows PostgreSQL changes none of. An UPDATE or a DELETE is sent as a statement of its own, which PostgreSQL applies the
+table's rules to: measured correct for rules whose action names the row's NEW or OLD values, for an UPDATE rule that
+redirects the update to another table or does nothing instead, and for a DELETE rule that turns the delete into an
+UPDATE.
 
 A view has no ctid of its own, and COPY reaches a view only through an INSTEAD OF INSERT trigger. Measured through both
 paths: a view that shows none of its table's ctid, and a materialized view, take no write at all (an UPDATE or DELETE
@@ -45,10 +47,10 @@ gives the writes refused on each kind, and `RULED` those refused on a table with
 INSERT, of VALUES or of a query, into a partitioned table or one others inherit from, with no INSERT rule, is approved:
 the scanner sends its rows by COPY to the table named, and PostgreSQL routes each to its partition, or keeps it in the
 parent, as it does an INSERT of its own (measured). A write to a partition holding rows of its own, named directly, to
-a child table no table inherits from, or to any ordinary table changes that table's rows alone (measured) and is
-approved, but where it is a foreign table or a rule refuses it; so is a write that only reads a table of any kind, and
-reads are unchanged. Every write asks the source, once per decision, after every check of the statement itself and
-before its proof (`decide_write`).
+a child table no table inherits from, or to any ordinary table changes no row a sibling stores at the same place
+(measured) and is approved, but where it is a foreign table, which takes only a plain INSERT, or a rule refuses it; so
+is a write that only reads a table of any kind, and reads are unchanged. Every write asks the source, once per
+decision, after every check of the statement itself and before its proof (`decide_write`).
 
 An adapter that does not write through the scanner has no `target_facts` and is asked nothing: PostgreSQL's own driver
 (`PostgresAdapter`) sends a write to PostgreSQL, which picks its rows itself.
@@ -92,9 +94,7 @@ REFUSED: dict[TableKind, frozenset[Write]] = {
 
 # The writes refused on a table with a rule of each event, whatever its kind: with an INSERT rule, every write that adds
 # rows, since the COPY that adds them does not apply the rule; with an UPDATE rule, every upsert, which PostgreSQL
-# refuses on such a table. PostgreSQL refuses an upsert on a table with an INSERT rule too, but not where the rule does
-# nothing instead: there, with no condition on the rule, the upsert does nothing, and with one it runs for the rows
-# outside the condition.
+# refuses on such a table, as it does on one with an enabled INSERT rule that also writes another table.
 RULED: dict[str, frozenset[Write]] = {
     "insert": frozenset({Write.ADDS, Write.SKIPS, Write.UPSERT}),
     "update": frozenset({Write.SKIPS, Write.UPSERT}),
