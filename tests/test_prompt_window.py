@@ -843,6 +843,7 @@ def test_a_hot_swapped_snapshot_re_measures(monkeypatch):
     rt = Runtime.__new__(Runtime)
     rt.settings, rt.con, rt.authz = _Settings(), object(), None
     rt.snapshot, rt.loaded_versions = object(), {"src": "v1"}
+    rt.__post_init__()  # built without its constructor: finish it as the constructor does
     monkeypatch.setattr("mnemiq.runtime.load_current_snapshot",
                         lambda _s, _c: (new_snapshot, {"src": "v2"}))
     monkeypatch.setattr("mnemiq.runtime._warn_prompt_window",

@@ -154,7 +154,7 @@ def test_only_the_named_bookkeeping_is_left_out():
     from mnemiq.contract import Snapshot
     from mnemiq.enrichment.pipeline import VERSION_BOOKKEEPING
 
-    assert VERSION_BOOKKEEPING == {"version", "created_at", "jobs", "certified_refs"}
+    assert VERSION_BOOKKEEPING == {"version", "version_scheme", "created_at", "jobs", "certified_refs"}
     assert VERSION_BOOKKEEPING < set(Snapshot.model_fields)
 
 

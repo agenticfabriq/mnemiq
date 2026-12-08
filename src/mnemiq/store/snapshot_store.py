@@ -15,7 +15,13 @@ def _ensure(con: duckdb.DuckDBPyConnection) -> None:
 
 
 def save_snapshot(con: duckdb.DuckDBPyConnection, snapshot: Snapshot) -> None:
+    """Write `snapshot` as its version's row, stamped with the scheme its version covers: `VERSION_SCHEME` when the
+    version is what `content_version` computes for it, else 1. Stamped here, the one place a row is written, so no path
+    that versions a snapshot can leave a row that claims more than its version covers."""
+    from mnemiq.enrichment.pipeline import VERSION_SCHEME, content_version
+
     _ensure(con)
+    scheme = VERSION_SCHEME if snapshot.version == content_version(snapshot) else 1
     seq = con.execute("SELECT coalesce(max(seq), 0) + 1 FROM snapshot").fetchone()[0]
     con.execute(
         "DELETE FROM snapshot WHERE version = ? AND source_id = ?",
@@ -28,7 +34,7 @@ def save_snapshot(con: duckdb.DuckDBPyConnection, snapshot: Snapshot) -> None:
             snapshot.source_id,
             snapshot.created_at,
             seq,
-            snapshot.model_dump_json(by_alias=True),
+            snapshot.model_copy(update={"version_scheme": scheme}).model_dump_json(by_alias=True),
         ],
     )
 

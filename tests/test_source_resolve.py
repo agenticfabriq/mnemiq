@@ -933,7 +933,9 @@ def test_a_missing_snapshot_warns_when_the_metrics_are_REMOTE(monkeypatch, tmp_p
     # The version pointer must answer "none" WITHOUT a network call, or the control DSN sends this
     # down the connection-failure branch instead of the missing-snapshot one -- which also warns,
     # so the test would have passed while never reaching the branch it names.
-    monkeypatch.setattr("mnemiq.runtime.resolve_version", lambda *a, **k: None)
+    from mnemiq.store.control import Resolved
+
+    monkeypatch.setattr("mnemiq.runtime.resolve", lambda *a, **k: Resolved(None, None))
     manifest = tmp_path / "sources.json"
     manifest.write_text(json.dumps([{"id": "warehouse", "kind": "duckdb", "target": "/w.duckdb",
                                      "catalog": "w", "schema": "main"}]))

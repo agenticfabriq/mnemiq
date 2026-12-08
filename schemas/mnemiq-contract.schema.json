@@ -949,7 +949,7 @@
     "title": "CertifiedRecord",
     "type": "object"
   },
-  "format_version": "1.9.0",
+  "format_version": "1.10.0",
   "identity_context": {
     "properties": {
       "attributes": {
@@ -2336,6 +2336,11 @@
       "version": {
         "title": "Version",
         "type": "string"
+      },
+      "version_scheme": {
+        "default": 1,
+        "title": "Version Scheme",
+        "type": "integer"
       },
       "views": {
         "items": {

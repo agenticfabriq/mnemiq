@@ -38,8 +38,9 @@ from mnemiq.sql.views import inventory_for
 from mnemiq.sql.policy import AccessPolicy, build_access_policy
 from mnemiq.sql.schema import column_types, visible_schema
 from mnemiq.sql.verdict import ApprovedWrite
+from mnemiq.enrichment.pipeline import VERSION_SCHEME
 from mnemiq.store.bootstrap import init_store, store_cursor
-from mnemiq.store.control import resolve_version
+from mnemiq.store.control import resolve
 from mnemiq.store.snapshot_store import load_snapshot
 from mnemiq.superset.binding import NOT_ORACLE, UNREADABLE, BindingUnread, ConnectionNotBound
 from mnemiq.superset.client import SupersetDenied, SupersetToolError
@@ -175,6 +176,14 @@ class Runtime:
     modes: dict[str, Mode] | None = None  # what each agent was built from, `Settings.mode_settings` applied
     router: Router = field(default_factory=StaticRouter)
     loaded_versions: dict[str, str] = field(default_factory=dict)
+    # The snapshot installed and the state it was installed for, as one pair, replaced in one assignment: what
+    # `reload_if_stale` compares a request's resolution with and hands it, never `snapshot` and `loaded_versions` read
+    # apart, which another request's install may have written one of. Set from them as the runtime is built.
+    _installed: tuple[Snapshot | None, dict[str, str]] | None = field(default=None, init=False, repr=False,
+                                                                       compare=False)
+
+    def __post_init__(self) -> None:
+        self._installed = (self.snapshot, self.loaded_versions)
     sink: Any = None  # observability sink; None = NullSink (no record written)
     # A SECOND seam beside `sink`, not a widening of it. The metrics sink is a counter that wants
     # six scalars fast; this one batches, crosses a network to another product and may retry.
@@ -222,75 +231,99 @@ class Runtime:
                      prompt_tokens=sum(client.prompt_tokens for client in loaded.clients),
                      completion_tokens=sum(client.completion_tokens for client in loaded.clients))
 
-    def reload_if_stale(self) -> None:
+    def reload_if_stale(self) -> Snapshot | None:
         """Hot-swap the in-memory snapshot when the shared version pointer has advanced to a
-        version this replica already has locally. No-op without a control DSN.
+        version this replica already has locally, or when whether its metrics are withheld changes. No-op without a
+        control DSN.
 
-        In Superset mode a newer snapshot Superset mode will not serve raises `SupersetSnapshotRefused`, on every
+        Returns the snapshot for the state this call resolved, which `_reloaded` hands the request: the one installed for
+        that state while nothing has changed, shared by every request and checked when it was installed, or else the one
+        this call resolved and installs. Never a read of `self.snapshot` after the install: the reload is not
+        serialised, and another request may install the one it resolved in between.
+
+        In Superset mode a snapshot Superset mode will not serve raises `SupersetSnapshotRefused`, on every
         request until a snapshot it will serve is published: `ask`, `schema` and `scope` all call this there first."""
         if not self.settings or not self.settings.control_dsn:
-            return
+            return self.snapshot
         snapshot, versions = load_current_snapshot(self.settings, self.con)
-        if versions != self.loaded_versions:
-            if self._superset_mode and (refusal := _superset_swap_refusal(snapshot, self.settings)) is not None:
-                # Held to the rule boot holds the first snapshot to, and to the dialect boot set from it. The snapshot
-                # already serving is kept in memory but answers nothing: this request is refused, on every door,
-                # rather than answered from a snapshot that may hold sample values, or from the one it was published
-                # to replace. Why goes to the log once here, and the person is told mnemiq's sentence.
-                logger.warning("Superset mode will not serve the snapshot published for source %r, so this request "
-                               "is refused: %s", snapshot.source_id, refusal)
-                raise SupersetSnapshotRefused(refusal)
-            self.snapshot = snapshot
-            self.loaded_versions = versions
-            # Re-run every advisory whose SUBJECT is the snapshot, because the snapshot is
-            # exactly what just changed. A replica that booted healthy and swapped to one whose
-            # view discovery failed would report lineage 'unknown' on every answer reading a
-            # view, under a boot log that said otherwise; `warn_unfiltered_dependents` reads
-            # `snapshot.relationships` and drifts the same way, so a swap that brings new
-            # dependent tables off a role's tenancy axis is the same silence one advisory over.
-            # Only on an actual SWAP -- this method runs per ask, and announcing there would be
-            # the wallpaper the disclosure split exists to avoid. Both are silent when the new
-            # snapshot is fine. The function advisory needs no equivalent: its subject is the
-            # adapter, which a reload does not replace.
-            #
-            # COST, stated rather than discovered: `_warn_policy_advisories` is boot-shaped
-            # work and this puts it on a user request. `FileAuthzProvider.grants_for` re-reads
-            # the policy file per declared role, and `warn_unfiltered_dependents` walks parents
-            # over `snapshot.relationships` for every granted table. Paid by the ask that
-            # observes a version change, not by the ones after, and the alternative is a replica
-            # answering from a snapshot nobody assessed. `_warn_prompt_window` adds a network round
-            # trip to that ask: one POST to the chat server's `/tokenize`, after building the
-            # largest prompt from the new snapshot for each distinct role grant (and the configured
-            # identity) -- local work that grows with the number of roles. The server call holds the
-            # ask at most 15 seconds (`DEADLINE_S` in `mnemiq.llm.window`), however the network
-            # behaves; building the prompt is local work and not under that bound. A call still
-            # waiting on a stalled resolver at the deadline leaves its thread behind, one per
-            # timed-out check.
-            #
-            # NOT once per swap on the threaded server, and this is measured from the code
-            # rather than assumed: `build_app` closes over ONE runtime and serves it through
-            # two doors, `/v1/ask` as a sync `def` and `/v1/chat` through `run_in_executor`
-            # (three in Superset mode, where `/v1/schema` reloads first too, as a sync `def`).
-            # Neither locks, and neither does this method -- so N workers can each pass the
-            # version test above before any of them reaches the assignment, and each pays the
-            # full walk and emits its own advisory line. The race predates
-            # this call and the duplicate lines are new. Serialising the reload is the fix and
-            # it is a behaviour change on the ask path, so it is named here rather than smuggled
-            # into a change about advisories.
-            #
-            # The MCP server is not a third door AS THIS TREE RUNS IT: `serve` builds its own
-            # runtime in its own process over stdio, sharing nothing with these two. A host
-            # that fronts the same tools in-process alongside the HTTP app would be, and that
-            # is a deployment property this repo cannot see.
-            _warn_view_inventory(snapshot, _acknowledged(self.settings))
-            _warn_cut_meaning(snapshot)
-            _warn_stale_codes(snapshot, self.con, self.authz, superset=self._superset_mode)
-            for settings, profile in ([(lp.settings, lp.profile) for lp in self.profiles.values()] if self.profiles
-                                      else [(self.settings, None)]):
-                _warn_prompt_window(settings, self.con, snapshot, getattr(self, "adapter", None),
-                                    self.authz, _acknowledged(self.settings), profile)
-            if not self._superset_mode:  # Superset mode holds no access policy to advise on
-                _warn_policy_advisories(self.authz, snapshot)
+        served, served_versions = self._installed
+        moved = versions != served_versions
+        before = _withheld(served_versions)
+        if not moved and _withheld(versions) == before:
+            # Unchanged: every request shares the snapshot installed for this state, checked when it was installed,
+            # rather than a copy each, and a row replaced under its version without changing either is not served.
+            return served
+        # Every install is checked, one for its metrics alone included: a row replaced under its version can differ
+        # in what the check reads.
+        if self._superset_mode and (refusal := _superset_swap_refusal(snapshot, self.settings)) is not None:
+            # Held to the rule boot holds the first snapshot to, and to the dialect boot set from it. The snapshot
+            # already serving is kept in memory but answers nothing: this request is refused, on every door,
+            # rather than answered from a snapshot that may hold sample values, or from the one it was published
+            # to replace. Why goes to the log once here, and the person is told mnemiq's sentence.
+            logger.warning("Superset mode will not serve the snapshot published for source %r, so this request "
+                           "is refused: %s", snapshot.source_id, refusal)
+            raise SupersetSnapshotRefused(refusal)
+        self._installed = (snapshot, versions)
+        self.snapshot = snapshot
+        self.loaded_versions = versions
+        _say_withheld(_withheld(versions), before)
+        # Every install re-runs the advisories below, not only one with a new version: metrics withheld or served again
+        # change what the prompt-window and cut-meaning advisories read, and a row an earlier engine keyed can be
+        # replaced under its key with other content, installed because only the reason its metrics are withheld changed.
+        # Re-run every advisory whose SUBJECT is the snapshot, because the snapshot is
+        # exactly what just changed. A replica that booted healthy and swapped to one whose
+        # view discovery failed would report lineage 'unknown' on every answer reading a
+        # view, under a boot log that said otherwise; `warn_unfiltered_dependents` reads
+        # `snapshot.relationships` and drifts the same way, so a swap that brings new
+        # dependent tables off a role's tenancy axis is the same silence one advisory over.
+        # Only on an actual SWAP -- this method runs per ask, and announcing there would be
+        # the wallpaper the disclosure split exists to avoid. Both are silent when the new
+        # snapshot is fine. The function advisory needs no equivalent: its subject is the
+        # adapter, which a reload does not replace.
+        #
+        # COST, stated rather than discovered: `_warn_policy_advisories` is boot-shaped
+        # work and this puts it on a user request. `FileAuthzProvider.grants_for` re-reads
+        # the policy file per declared role, and `warn_unfiltered_dependents` walks parents
+        # over `snapshot.relationships` for every granted table. Paid by the ask that
+        # observes a version change, not by the ones after, and the alternative is a replica
+        # answering from a snapshot nobody assessed. `_warn_prompt_window` adds a network round
+        # trip to that ask: one POST to the chat server's `/tokenize`, after building the
+        # largest prompt from the new snapshot for each distinct role grant (and the configured
+        # identity) -- local work that grows with the number of roles. The server call holds the
+        # ask at most 15 seconds (`DEADLINE_S` in `mnemiq.llm.window`), however the network
+        # behaves; building the prompt is local work and not under that bound. A call still
+        # waiting on a stalled resolver at the deadline leaves its thread behind, one per
+        # timed-out check.
+        #
+        # NOT once per swap on the threaded server, and this is measured from the code
+        # rather than assumed: `build_app` closes over ONE runtime and serves it through
+        # two doors, `/v1/ask` as a sync `def` and `/v1/chat` through `run_in_executor`
+        # (three in Superset mode, where `/v1/schema` reloads first too, as a sync `def`).
+        # Neither locks, and neither does this method -- so N workers can each pass the
+        # version test above before any of them reaches the assignment, and each pays the
+        # full walk and emits its own advisory line. The race predates
+        # this call and the duplicate lines are new. Serialising the reload is the fix and
+        # it is a behaviour change on the ask path, so it is named here rather than smuggled
+        # into a change about advisories.
+        #
+        # The MCP server is not a third door AS THIS TREE RUNS IT: `serve` builds its own
+        # runtime in its own process over stdio, sharing nothing with these two. A host
+        # that fronts the same tools in-process alongside the HTTP app would be, and that
+        # is a deployment property this repo cannot see.
+        _warn_view_inventory(snapshot, _acknowledged(self.settings))
+        _warn_cut_meaning(snapshot)
+        _warn_stale_codes(snapshot, self.con, self.authz, superset=self._superset_mode)
+        self._warn_prompt_windows(snapshot)
+        if not self._superset_mode:  # Superset mode holds no access policy to advise on
+            _warn_policy_advisories(self.authz, snapshot)
+        return snapshot
+
+    def _warn_prompt_windows(self, snapshot: Snapshot) -> None:
+        """The prompt-window advisory for `snapshot`, under each profile's settings, or the deployment's."""
+        for settings, profile in ([(lp.settings, lp.profile) for lp in self.profiles.values()] if self.profiles
+                                  else [(self.settings, None)]):
+            _warn_prompt_window(settings, self.con, snapshot, getattr(self, "adapter", None),
+                                self.authz, _acknowledged(self.settings), profile)
 
     def _card_style(self, mode: str, picked: LoadedProfile | None = None) -> str:
         """The schema form this mode's prompt carries."""
@@ -350,9 +383,9 @@ class Runtime:
         """The snapshot a request reads, read once, after the reload: an answer's or the schema's grants, value index
         and scoping are all handed this one reference (asks, `scope` and `schema`). The reload is not serialised and
         resolving the grants waits on Superset, so a snapshot swapped in by another request meanwhile is never read by
-        such a request: its grants were decided for this snapshot alone."""
-        self.reload_if_stale()
-        return self.snapshot
+        such a request: its grants were decided for this snapshot alone. The one this request's reload resolved, never
+        `self.snapshot` read after it, which another request may have replaced."""
+        return self.reload_if_stale()
 
     def _served(self, grants: GrantSet, snapshot: Snapshot | None, *, shown: bool = False) -> Snapshot | None:
         """`snapshot`, the request's (`_reloaded`), as a request under `grants` reads it, every reader of it handed
@@ -1448,22 +1481,79 @@ def load_current_snapshot(settings: Settings, con) -> tuple[Snapshot, dict[str, 
         return _current_snapshot(settings, store)
 
 
+class ResolvedVersions(dict):
+    """The version served per source, as a plain dict compares, and `withheld`: each source whose metrics the snapshot
+    served leaves out, with why (`_metrics_withheld`). A swap reads the two apart (`reload_if_stale`)."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.withheld: dict[str, str] = {}
+
+
+def _withheld(versions) -> dict[str, str]:
+    """`versions.withheld`, or none for versions resolved some other way."""
+    return getattr(versions, "withheld", {})
+
+
+def _metrics_withheld(settings: Settings, snapshot: Snapshot, served: str, published: str | None) -> str | None:
+    """Why a replica serves `snapshot` without its metrics, or None to serve them.
+
+    Only under a shared pointer: a running replica swaps snapshots only when the version moves, so it serves metrics
+    only from the snapshot `published` names, once published and held, and only from one whose version covers them
+    (`version_scheme`; a snapshot keyed earlier may hold metrics the published row of that key does not). Decided
+    whether or not `snapshot` holds any: a row replaced under its version by one without them is swapped in like any
+    other, never left serving the metrics it dropped. Without a control database nothing swaps under a running server
+    and its own store is the only one."""
+    if not settings.control_dsn:
+        return None
+    if published is None:
+        return "no snapshot is published for it yet; `mnemiq build` publishes one"
+    if published != served:
+        return f"the published snapshot {published} has not reached this replica's store, which serves {served}"
+    if snapshot.version_scheme < VERSION_SCHEME:
+        return (f"its snapshot {served} was keyed before metrics joined the version; `mnemiq enrich`, then "
+                "`mnemiq build`, publishes one keyed anew")
+    return None
+
+
+def _vouched(settings: Settings, source_id: str, snapshot: Snapshot, served: str, published: str | None,
+             versions: ResolvedVersions) -> Snapshot:
+    """`snapshot`, as this replica may serve it: without its metrics when `_metrics_withheld` says why, noted in
+    `versions.withheld`. A request reads its snapshot once, so the step, the writer's prompt and the verifier read
+    the same."""
+    if (why := _metrics_withheld(settings, snapshot, served, published)) is None:
+        return snapshot
+    versions.withheld[source_id] = why
+    return snapshot.model_copy(update={"metrics": []})
+
+
+def _say_withheld(now: dict[str, str], before: dict[str, str]) -> None:
+    """Once per change: each source whose metrics are newly withheld, or withheld for a new reason, and each served
+    again."""
+    for source_id, why in sorted(now.items()):
+        if before.get(source_id) != why:
+            logger.warning("Metrics withheld for source %r: %s. Questions are answered without them until it "
+                           "serves the published snapshot, keyed by a version that covers them.", source_id, why)
+    for source_id in sorted(set(before) - set(now)):
+        logger.info("Metrics served again for source %r.", source_id)
+
+
 def _current_snapshot(settings: Settings, con) -> tuple[Snapshot, dict[str, str]]:
     specs = settings.source_specs()
-    versions: dict[str, str] = {}
+    versions = ResolvedVersions()
     if len(specs) > 1:
         from mnemiq.semantic.federation import merge_snapshots
 
         pairs = []
         for spec in specs:
-            v = resolve_version(con, settings.control_dsn, spec.id)
+            v, published = resolve(con, settings.control_dsn, spec.id)
             if v is None:
                 raise SnapshotMissing(
                     f"no snapshot for source {spec.id!r} -- run `mnemiq enrich` then "
                     "`mnemiq build` first"
                 )
             versions[spec.id] = v
-            pairs.append((spec, load_snapshot(con, v)))
+            pairs.append((spec, _vouched(settings, spec.id, load_snapshot(con, v), v, published, versions)))
         return merge_snapshots(pairs), versions
     # specs[0].id, not settings.source_id. Every multi-source branch above already keys on
     # spec.id; the single-source ones keyed on settings.source_id, which defaults to "acme" and is
@@ -1472,14 +1562,14 @@ def _current_snapshot(settings: Settings, con) -> tuple[Snapshot, dict[str, str]
     # looked for under "acme" and never found -- "run `mnemiq enrich` first", forever, after a
     # successful enrich. Without a manifest the two are the same value, so this is a no-op there.
     sid = specs[0].id
-    v = resolve_version(con, settings.control_dsn, sid)
+    v, published = resolve(con, settings.control_dsn, sid)
     if v is None:
         raise SnapshotMissing(
             f"no snapshot for source {sid!r} in {settings.store_path!r} -- "
             "run `mnemiq enrich` then `mnemiq build` first"
         )
     versions[sid] = v
-    return load_snapshot(con, v), versions
+    return _vouched(settings, sid, load_snapshot(con, v), v, published, versions), versions
 
 
 def source_adapter(settings: Settings, *, read_only: bool):
@@ -1545,6 +1635,7 @@ def build_runtime(settings: Settings) -> Runtime:
     con = init_store(settings.store_path, local_only=settings.local_only)
     # Current version per source (shared pointer when a control DSN is set, else local) + snapshot.
     snapshot, loaded_versions = load_current_snapshot(settings, con)
+    _say_withheld(_withheld(loaded_versions), {})
     if superset:
         if (refusal := superset_source_refusal(snapshot, settings)) is not None:
             raise SnapshotMissing(refusal)
