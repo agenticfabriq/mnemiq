@@ -267,15 +267,9 @@ class Runtime:
         self.snapshot = snapshot
         self.loaded_versions = versions
         _say_withheld(_withheld(versions), before)
-        if not moved:
-            # The same version, its metrics withheld or served again. The advisories below read nothing that
-            # changed, but the two that read a metric's text, checked without metrics (a replica that booted before
-            # anything was published), are checked again when they return: whether a formula or filter is cut, and
-            # whether the prompt fits.
-            if set(before) - set(_withheld(versions)):
-                _warn_cut_meaning(snapshot)
-                self._warn_prompt_windows(snapshot)
-            return snapshot
+        # Every install re-runs the advisories below, not only one with a new version: metrics withheld or served again
+        # change what the prompt-window and cut-meaning advisories read, and a row an earlier engine keyed can be
+        # replaced under its key with other content, installed because only the reason its metrics are withheld changed.
         # Re-run every advisory whose SUBJECT is the snapshot, because the snapshot is
         # exactly what just changed. A replica that booted healthy and swapped to one whose
         # view discovery failed would report lineage 'unknown' on every answer reading a

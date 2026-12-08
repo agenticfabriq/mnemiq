@@ -339,3 +339,24 @@ def test_a_request_never_pairs_a_snapshot_with_a_state_it_was_not_installed_for(
 
     monkeypatch.setattr(runtime_module, "load_current_snapshot", resolving_while_another_request_writes_half_its_install)
     assert rt._reloaded() is withheld
+
+
+def test_every_install_runs_the_advisories_on_what_it_installs(replica, monkeypatch):
+    """A row an earlier engine keyed can be replaced under its key with other content, and the replacement installed
+    because only the reason its metrics are withheld changed: the advisories read what it installs, a cut definition
+    included."""
+    import mnemiq.runtime as runtime_module
+    from mnemiq.contract.semantic import Definition
+
+    rt, _agent, snap = replica
+    seen = {"views": [], "cut": []}
+    monkeypatch.setattr(runtime_module, "_warn_view_inventory", lambda snapshot, *a: seen["views"].append(snapshot))
+    monkeypatch.setattr(runtime_module, "_warn_cut_meaning", lambda snapshot: seen["cut"].append(snapshot))
+    _pointer(monkeypatch, None)
+    rt.reload_if_stale()
+    long = Definition(id="withdrawal", term="withdrawal", domain="claims", definition="w" * 2400)
+    save_snapshot(rt.con, snap.model_copy(update={"definitions": [long]}))  # under its key, now not its content's
+    _pointer(monkeypatch, snap.version)
+    installed = rt.reload_if_stale()
+    assert installed.definitions == [long] and installed.metrics == []
+    assert seen["cut"][-1] is installed and seen["views"][-1] is installed
