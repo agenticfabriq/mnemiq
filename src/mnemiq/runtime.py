@@ -176,6 +176,9 @@ class Runtime:
     modes: dict[str, Mode] | None = None  # what each agent was built from, `Settings.mode_settings` applied
     router: Router = field(default_factory=StaticRouter)
     loaded_versions: dict[str, str] = field(default_factory=dict)
+    # The snapshot `reload_if_stale` last installed and the state it installed it for, as one pair.
+    _installed: tuple[Snapshot | None, dict[str, str]] | None = field(default=None, init=False, repr=False,
+                                                                       compare=False)
     sink: Any = None  # observability sink; None = NullSink (no record written)
     # A SECOND seam beside `sink`, not a widening of it. The metrics sink is a counter that wants
     # six scalars fast; this one batches, crosses a network to another product and may retry.
@@ -240,7 +243,7 @@ class Runtime:
         snapshot, versions = load_current_snapshot(self.settings, self.con)
         # The snapshot installed and the state it was installed for, read as one pair: another request may install
         # between two separate reads. Trusted while it is still the runtime's snapshot; set directly, the fields rule.
-        installed = self.__dict__.get("_installed")
+        installed = self._installed
         if installed is None or installed[0] is not self.snapshot:
             installed = (self.snapshot, self.loaded_versions)
         served, served_versions = installed
