@@ -32,7 +32,8 @@ jobs:
   # the rows the filter hides hold, whose PostgreSQL cases, and DuckDB's over an attached
   # PostgreSQL and in a federation, need this server too, and so do the tests that a write through
   # DuckDB to a table with partitions or child tables changes only the rows it names or is refused,
-  # alone and in a federation. `unit` still collects all fourteen files; its selection is unchanged.
+  # alone and in a federation, some of them in a database they create with the en_US.UTF-8 locale,
+  # which this image provides. `unit` still collects all fourteen files; its selection is unchanged.
   #
   # From the network it needs what `unit` needs (the actions, Python packages through uv) and two
   # things more: the `postgres:16` image, from Docker Hub, and DuckDB's `postgres` extension,

@@ -476,64 +476,87 @@ def _far(name: str) -> str:
     return f"{name}_far"
 
 
-def _refill(dsn: str) -> None:
-    """Every table emptied and filled again by COPY, so each row is back at its place and no rule fires."""
+def _fill(dsn: str, tables: dict) -> None:
+    """Each of `tables` (a name, or a schema and a name) emptied and given its rows by COPY, so each row is back at
+    its place and no rule fires."""
     import psycopg
     from psycopg import sql as pgsql
+
+    def ident(table):
+        return pgsql.Identifier(*((table,) if isinstance(table, str) else table))
+
+    with psycopg.connect(dsn, autocommit=True) as con:
+        con.execute(pgsql.SQL("TRUNCATE {}").format(pgsql.SQL(", ").join(map(ident, tables))))
+        for table, rows in tables.items():
+            with con.cursor() as cur, cur.copy(pgsql.SQL("COPY {} FROM STDIN").format(ident(table))) as copy:
+                for row in rows:
+                    copy.write_row(row)
+
+
+def _refill(dsn: str) -> None:
+    """Every table of the module's database, and of the database its foreign tables read, filled again (`_fill`)."""
+    import psycopg
     from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
-    far = make_conninfo(dsn, dbname=_far(conninfo_to_dict(dsn)["dbname"]))
-    for target, tables in ((dsn, ROWS), (far, FAR_ROWS)):
-        with psycopg.connect(target, autocommit=True) as con:
-            con.execute("TRUNCATE " + ", ".join(tables))
-            for table, rows in tables.items():
-                with con.cursor() as cur, cur.copy(pgsql.SQL("COPY {} FROM STDIN").format(
-                        pgsql.Identifier(table))) as copy:
-                    for row in rows:
-                        copy.write_row(row)
-            if target == dsn:
-                con.execute("REFRESH MATERIALIZED VIEW mv")
+    _fill(dsn, ROWS)
+    _fill(make_conninfo(dsn, dbname=_far(conninfo_to_dict(dsn)["dbname"])), FAR_ROWS)
+    with psycopg.connect(dsn, autocommit=True) as con:
+        con.execute("REFRESH MATERIALIZED VIEW mv")
 
 
-def _rows(cur) -> dict[str, tuple]:
-    """Every row each table that stores rows holds itself, the materialized view's and the foreign tables' (read
-    through them, so within `cur`'s transaction), keyed `table#id`."""
+def _rows(cur, tables=None) -> dict:
+    """Every row each table holds, as a multiset of whole rows by table, read within `cur`'s transaction: by default
+    each table of the module's database that stores rows, its own rows only, and the materialized view's and the
+    foreign tables', read through them; else each of `tables` (a name, or a schema and a name), its own rows only. A
+    multiset, since a table with no unique key can hold one row twice, and a write that adds the second is a change."""
+    from collections import Counter
+
     from psycopg import sql as pgsql
 
     found = {}
-    for table in (*ROWS, "mv", *FOREIGN_TABLES):
-        only = "ONLY " if table in ROWS else ""
-        for row in cur.execute(pgsql.SQL(f"SELECT id, region, amount FROM {only}{{}}").format(
-                pgsql.Identifier(table))):
-            found[f"{table}#{row[0]}"] = row[1:]
+    for table in (*ROWS, "mv", *FOREIGN_TABLES) if tables is None else tables:
+        parts = (table,) if isinstance(table, str) else table
+        only = "ONLY " if tables is not None or table in ROWS else ""
+        found[".".join(parts)] = Counter(cur.execute(pgsql.SQL(f"SELECT id, region, amount FROM {only}{{}}").format(
+            pgsql.Identifier(*parts))).fetchall())
     return found
 
 
 def _changes(before: dict, after: dict) -> dict:
-    return {key: (before.get(key), after.get(key)) for key in set(before) | set(after)
-            if before.get(key) != after.get(key)}
+    """Each table whose rows differ, with the rows it no longer holds and the rows it holds anew, each sorted, a row
+    held twice listed twice."""
+    from collections import Counter
+
+    out = {}
+    for table in before.keys() | after.keys():
+        was, now = before.get(table, Counter()), after.get(table, Counter())
+        gone, new = was - now, now - was
+        if gone or new:
+            out[table] = (sorted(gone.elements(), key=repr), sorted(new.elements(), key=repr))
+    return out
 
 
-def _now(dsn: str) -> dict:
+def _now(dsn: str, tables=None) -> dict:
     import psycopg
 
     with psycopg.connect(dsn, autocommit=True) as con, con.cursor() as cur:
-        return _rows(cur)
+        return _rows(cur, tables)
 
 
-def _meant(dsn: str, sql: str) -> dict | None:
-    """The rows PostgreSQL itself changes for `sql`, in a transaction rolled back; None where PostgreSQL refuses it."""
+def _meant(dsn: str, sql: str, tables=None, refill=_refill) -> dict | None:
+    """The rows PostgreSQL itself changes for `sql`, in a transaction rolled back, after `refill`, read as `_rows`
+    reads `tables`; None where PostgreSQL refuses it."""
     import psycopg
 
-    _refill(dsn)
+    refill(dsn)
     with psycopg.connect(dsn) as con, con.cursor() as cur:
-        before = _rows(cur)
+        before = _rows(cur, tables)
         try:
             cur.execute(sql)
         except psycopg.Error:
             con.rollback()
             return None
-        changed = _changes(before, _rows(cur))
+        changed = _changes(before, _rows(cur, tables))
         con.rollback()
     return changed
 
@@ -552,8 +575,8 @@ class _WritesEnabled:
     control_dsn = None
 
 
-def _runtime(adapter, prefix: str) -> Runtime:
-    keys = [f"{prefix}{table}" for table in TABLES]
+def _runtime(adapter, prefix: str, tables=TABLES) -> Runtime:
+    keys = [f"{prefix}{table}" for table in tables]
     snapshot = Snapshot(version="v1", source_id="parents", created_at="t", columns=[
         Column(id=f"{key}.{c}", object_id=key, name=c, data_type="VARCHAR" if c == "region" else "INTEGER")
         for key in keys for c in ("id", "region", "amount")])
@@ -618,7 +641,10 @@ def test_the_scanner_changes_a_row_of_every_partition_or_child_at_the_place_name
         _refill(postgres)
         before = _now(postgres)
         adapter.execute(f"UPDATE {table} SET amount = amount + 1000 WHERE id = 2")
-        assert len(_changes(before, _now(postgres))) == 2, table
+        changed = _changes(before, _now(postgres))
+        # Two rows, each in a table of its own, each replaced by its updated self.
+        assert len(changed) == 2 and all(len(gone) == len(new) == 1 for gone, new in changed.values()), (table,
+                                                                                                         changed)
 
 
 @pytest.mark.parametrize("path", ["single", "federation"])
@@ -726,9 +752,9 @@ def test_each_relation_is_read_as_its_kind(postgres, paths, path):
 
 
 def test_a_name_two_relations_share_but_for_case_is_read_as_the_stricter(postgres):
-    """DuckDB binds a name to the relation spelled exactly, else to one differing in case, so every relation it could
-    write is read, the answer is the one a write is refused on most, a rule on any of them counts, and the answer says
-    the name matched several."""
+    """DuckDB binds a name to the relation spelled exactly, else to one differing in the case of ASCII letters, so
+    every relation it could write is read, the answer is the one a write is refused on most, a rule on any of them
+    counts, and the answer says the name matched several."""
     import psycopg
 
     with psycopg.connect(postgres, autocommit=True) as con:
@@ -754,8 +780,9 @@ def test_a_name_two_relations_share_but_for_case_is_read_as_the_stricter(postgre
 
 
 def test_a_name_relations_share_but_for_case_is_refused_naming_none_of_them(postgres):
-    """Where the name written matches relations differing only in case, the refusal says a relation DuckDB could bind
-    the name to is one it does not write as written, and claims nothing of the table named, nor names the other."""
+    """Where the name written matches relations differing only in the case of ASCII letters, the refusal says a
+    relation DuckDB could bind the name to is one it does not write as written, and claims nothing of the table named,
+    nor names the other."""
     import psycopg
 
     with psycopg.connect(postgres, autocommit=True) as con:
@@ -775,6 +802,179 @@ def test_a_name_relations_share_but_for_case_is_refused_naming_none_of_them(post
     finally:
         with psycopg.connect(postgres, autocommit=True) as con:
             con.execute('DROP TABLE "Mix", mix')
+
+
+# -- in a database whose collation folds letters beyond ASCII --------------------------------------------------------
+#
+# DuckDB binds a name to the relation spelled exactly, else to one differing only in ASCII letter case: "Ö" is not read
+# as "ö", nor a name holding the Kelvin sign as one holding a "k" (measured). PostgreSQL's lower() folds in the
+# collation it is given, and a catalogue name's is "C", which folds ASCII letters alone, where in a database created
+# with an en_US.UTF-8 locale its default collation folds "Ä" to "ä", and "İ" and the Kelvin sign to ASCII letters.
+
+KELVIN = "Kind"  # the Kelvin sign, then "ind"
+# Each table of that database: its kind, and a word for it in ASCII, for the test ids.
+LOCALE_TABLES = {
+    "Ä": (PARTITIONED, "A-diaeresis"), "ä": (ORDINARY, "a-diaeresis"),
+    "Ö": (ORDINARY, "O-diaeresis"), "ö": (PARTITIONED, "o-diaeresis"),
+    "Ø": (ORDINARY, "O-stroke-alone"),
+    "İtem": (PARTITIONED, "dotted-I-tem"), "item": (ORDINARY, "item"),
+    KELVIN: (PARTITIONED, "Kelvin-ind"), "kind": (ORDINARY, "kind"),
+}
+# Two schemas whose names differ beyond ASCII alone, each holding a `t` and a `u` of the other kind.
+LOCALE_SCHEMAS = {("Ö", "t"): PARTITIONED, ("ö", "t"): ORDINARY, ("Ö", "u"): ORDINARY, ("ö", "u"): PARTITIONED}
+
+
+def _quoted(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
+
+
+def _locale_database() -> tuple[str, dict]:
+    """The statements making `LOCALE_TABLES` and `LOCALE_SCHEMAS`, and the rows each table storing rows holds: a
+    partitioned table's in two partitions of ASCII names, the row the writes below name sharing its place with a row of
+    the other partition."""
+    ddl, rows = ['CREATE SCHEMA "Ö"; CREATE SCHEMA "ö";'], {}
+    tables = [(("public", name), kind, word) for name, (kind, word) in LOCALE_TABLES.items()]
+    tables += [(key, kind, f"{LOCALE_TABLES[key[0]][1]}_{key[1]}") for key, kind in LOCALE_SCHEMAS.items()]
+    for (schema, name), kind, word in tables:
+        table = f"{_quoted(schema)}.{_quoted(name)}"
+        if kind == ORDINARY:
+            ddl.append(f"CREATE TABLE {table} (id int PRIMARY KEY, region text, amount int);")
+            rows[(schema, name)] = [(1, "east", 10), (2, "east", 20)]
+            continue
+        lo, hi = (word.replace("-", "_").lower() + end for end in ("_lo", "_hi"))
+        ddl += [f"CREATE TABLE {table} (id int PRIMARY KEY, region text, amount int) PARTITION BY RANGE (id);",
+                f"CREATE TABLE {_quoted(schema)}.{lo} PARTITION OF {table} FOR VALUES FROM (0) TO (100);",
+                f"CREATE TABLE {_quoted(schema)}.{hi} PARTITION OF {table} FOR VALUES FROM (100) TO (200);"]
+        rows[(schema, lo)] = [(1, "east", 10), (2, "east", 20)]
+        rows[(schema, hi)] = [(101, "west", 30), (102, "west", 40)]
+    return "\n".join(ddl), rows
+
+
+LOCALE_DDL, LOCALE_ROWS = _locale_database()
+LOCALE_WRITES = {
+    "update": ("UPDATE {t} SET amount = amount + 1000 WHERE id = 2", CHANGES),
+    "delete": ("DELETE FROM {t} WHERE id = 2", CHANGES),
+    "on conflict do update": ("INSERT INTO {t} (id, region, amount) VALUES (2, 'east', 7777) "
+                              "ON CONFLICT (id) DO UPDATE SET amount = excluded.amount", UPSERT),
+    "insert values": ("INSERT INTO {t} (id, region, amount) VALUES (50, 'east', 777)", ADDS),
+}
+
+
+@pytest.fixture(scope="module")
+def postgres_utf8() -> str:
+    """A database of its own, created with the en_US.UTF-8 locale (libc), holding `LOCALE_TABLES` and
+    `LOCALE_SCHEMAS`. Fails, rather than passing on a database that proves nothing, where lower() there does not
+    fold "Ä", "İ" and the Kelvin sign in the default collation and leave "Ä" as it is in "C"."""
+    import psycopg
+    from psycopg import sql as pgsql
+    from psycopg.conninfo import make_conninfo
+
+    server = server_dsn()
+    name = f"mnemiq_locale_{uuid.uuid4().hex[:12]}"
+    with psycopg.connect(server, autocommit=True) as admin:
+        admin.execute(pgsql.SQL("CREATE DATABASE {} TEMPLATE template0 ENCODING 'UTF8' LOCALE_PROVIDER libc "
+                                "LOCALE 'en_US.UTF-8'").format(pgsql.Identifier(name)))
+    try:
+        dsn = make_conninfo(server, dbname=name)
+        with psycopg.connect(dsn, autocommit=True) as con:
+            folds = con.execute("SELECT lower('Ä'), lower('İtem'), lower(%s), lower('Ä' COLLATE \"C\")",
+                                (KELVIN,)).fetchone()
+            assert folds == ("ä", "item", "kind", "Ä"), folds
+            con.execute(LOCALE_DDL)
+        yield dsn
+    finally:
+        with psycopg.connect(server, autocommit=True) as admin:
+            admin.execute(pgsql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(pgsql.Identifier(name)))
+
+
+def _locale_refill(dsn: str) -> None:
+    _fill(dsn, LOCALE_ROWS)
+
+
+@pytest.fixture(scope="module")
+def locale_paths(postgres_utf8, tmp_path_factory):
+    """`paths`, on the en_US.UTF-8 database's `public` schema."""
+    single = DuckDBAdapter.postgres(postgres_utf8, read_only=False, statement_timeout_s=30)
+    federation = FederatedAdapter(
+        [SourceSpec(id="pg", kind="postgres", target=postgres_utf8, catalog="pg", schema="public"),
+         SourceSpec(id="lite", kind="sqlite", target=_lite(tmp_path_factory), catalog="lite", schema="main")],
+        read_only=False, statement_timeout_s=30)
+    return {"single": (single, _runtime(single, "", LOCALE_TABLES), ""),
+            "federation": (federation, _runtime(federation, "pg.", LOCALE_TABLES), "pg.")}
+
+
+@pytest.mark.parametrize("path", ["single", "federation"])
+def test_a_name_is_read_folded_as_duckdb_folds_it_whatever_the_databases_collation(locale_paths, path):
+    """Each name is read as the relation DuckDB binds it to, in a database whose collation folds letters beyond
+    ASCII: "Ä" as itself, not as "ä"; "Ö" as itself, not as "ö"; "Ø", which no other name folds to, as itself; "İtem"
+    and the Kelvin sign's name as themselves, not as "item" and "kind"; and no name as several."""
+    adapter, _runtime_, prefix = locale_paths[path]
+    assert adapter.target_facts([f"{prefix}{name}" for name in LOCALE_TABLES]) == {
+        f"{prefix}{name}": _facts(kind) for name, (kind, _word) in LOCALE_TABLES.items()}
+
+
+@pytest.mark.parametrize("path", ["single", "federation"])
+@pytest.mark.parametrize(("name", "label"), [(n, w) for n in LOCALE_TABLES for w in LOCALE_WRITES],
+                         ids=[f"{LOCALE_TABLES[n][1]}-{w}" for n in LOCALE_TABLES for w in LOCALE_WRITES])
+def test_a_write_to_a_name_folded_beyond_ascii_changes_what_postgresql_changes_or_is_refused(postgres_utf8,
+                                                                                            locale_paths, path, name,
+                                                                                            label):
+    """A partitioned table beside an ordinary one whose name its own folds to in the database's collation, but not
+    in DuckDB's, refuses an UPDATE, a DELETE and an upsert that updates and changes nothing; an ordinary table, beside a
+    partitioned one so named or alone, takes each, changing exactly the rows PostgreSQL's own statement changes; and a
+    plain INSERT lands as PostgreSQL's in either."""
+    sql, meets = LOCALE_WRITES[label]
+    _adapter, runtime, prefix = locale_paths[path]
+    kind = LOCALE_TABLES[name][0]
+    refused = meets in REFUSED[kind]
+    stores = list(LOCALE_ROWS)
+    meant = None if refused else _meant(postgres_utf8, sql.format(t=_quoted(name)), stores, _locale_refill)
+    _locale_refill(postgres_utf8)
+    before = _now(postgres_utf8, stores)
+    result = runtime.write(sql.format(t=f"{prefix}{_quoted(name)}"), IDENTITY)
+    changed = _changes(before, _now(postgres_utf8, stores))
+    if refused:
+        assert not result.approved, (result, changed)
+        assert result.refusal.startswith(f"'{prefix}{name}' ") and SAYS[kind] in result.refusal, result.refusal
+        assert changed == {}, changed
+    else:
+        assert meant, "PostgreSQL changes nothing for a write this test expects to change a row"
+        assert result.approved, result
+        assert changed == meant, (changed, meant)
+
+
+@pytest.mark.parametrize("path", ["single", "federation"])
+def test_a_schema_named_beyond_ascii_is_read_as_duckdb_binds_it(postgres_utf8, tmp_path_factory, path):
+    """A source configured for schema "Ö", alone or in a federation, is read in "Ö" and not in "ö", which the
+    database's collation folds "Ö" to: there `t` is partitioned and `u` an ordinary table, the other way round from
+    "ö". So an UPDATE of `t` is refused and changes nothing, and an UPDATE of `u` changes what PostgreSQL's own does."""
+    from mnemiq.adapters.resolve import adapter_for
+
+    if path == "single":
+        adapter = adapter_for(SourceSpec(id="umlaut", kind="postgres", target=postgres_utf8, catalog="src",
+                                         schema="Ö"), read_only=False, statement_timeout_s=30)
+        prefix = ""
+    else:
+        adapter = FederatedAdapter(
+            [SourceSpec(id="pg", kind="postgres", target=postgres_utf8, catalog="pg", schema="Ö"),
+             SourceSpec(id="lite", kind="sqlite", target=_lite(tmp_path_factory), catalog="lite", schema="main")],
+            read_only=False, statement_timeout_s=30)
+        prefix = "pg."
+    assert adapter.target_facts([f"{prefix}t", f"{prefix}u"]) == {
+        f"{prefix}t": _facts(LOCALE_SCHEMAS[("Ö", "t")]), f"{prefix}u": _facts(LOCALE_SCHEMAS[("Ö", "u")])}
+    runtime = _runtime(adapter, prefix, ("t", "u"))
+    stores = list(LOCALE_ROWS)
+    _locale_refill(postgres_utf8)
+    before = _now(postgres_utf8, stores)
+    refused = runtime.write(f"UPDATE {prefix}t SET amount = amount + 1000 WHERE id = 2", IDENTITY)
+    assert not refused.approved and SAYS[PARTITIONED] in refused.refusal, refused
+    assert _changes(before, _now(postgres_utf8, stores)) == {}
+    meant = _meant(postgres_utf8, 'UPDATE "Ö".u SET amount = amount + 1000 WHERE id = 2', stores, _locale_refill)
+    _locale_refill(postgres_utf8)
+    before = _now(postgres_utf8, stores)
+    approved = runtime.write(f"UPDATE {prefix}u SET amount = amount + 1000 WHERE id = 2", IDENTITY)
+    assert approved.approved, approved
+    assert meant and _changes(before, _now(postgres_utf8, stores)) == meant, meant
 
 
 class _Rows:

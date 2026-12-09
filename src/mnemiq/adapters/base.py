@@ -75,8 +75,8 @@ class TargetFacts:
     """An adapter's own word for a table a write through DuckDB's PostgreSQL scanner names (`target_facts`): its `kind`;
     whether it has an INSERT rule (`insert_rule`), which the COPY the scanner adds rows by does not apply, or an UPDATE
     rule (`update_rule`), which PostgreSQL refuses an upsert on; and whether the name matched more than one
-    relation, differing only in letter case (`several`), the kind then the strictest of theirs and a rule any of
-    theirs."""
+    relation, differing only in the case of ASCII letters (`several`), the kind then the strictest of theirs and a
+    rule any of theirs."""
 
     kind: TableKind
     insert_rule: bool = False

@@ -69,8 +69,11 @@ def _target_facts_statement(schema: str, tables: Sequence[str]) -> str:
     `pg_inherits` too), whether an INSTEAD OF INSERT trigger is on it (`tgtype` bits 64, INSTEAD, and 4, INSERT; a
     view's trigger cannot be disabled, measured on PostgreSQL 16), and whether an INSERT rule or an UPDATE rule is on it
     (`ev_type` 3 or 2).
-    Schema and table are matched without regard to case, as DuckDB binds a name (an exact match first, else one
-    differing in case, measured), so every relation it could write is among the rows."""
+    Schema and table are matched without regard to ASCII letter case, as DuckDB binds a name (an exact match first,
+    else one differing in the case of ASCII letters alone, measured), so every relation it could write is among the
+    rows and none it could not. Both sides are lowered in the "C" collation, which folds ASCII letters alone: a
+    catalogue name's own, where the name asked, a text, would otherwise be lowered in the database's default
+    collation, which in a UTF-8 locale folds other letters too ("Ä" to "ä", measured)."""
     asked = ", ".join(schema_literal(table) for table in tables)
     # Each column named: `postgres_query` refuses a result holding two of one name, as two bare EXISTS are (measured).
     return ("SELECT asked.name AS name, c.relkind::text AS relkind, "
@@ -82,9 +85,10 @@ def _target_facts_statement(schema: str, tables: Sequence[str]) -> str:
             "EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite AS r WHERE r.ev_class = c.oid AND r.ev_type = '2') "
             "AS update_rule "
             f"FROM unnest(ARRAY[{asked}]::text[]) AS asked(name) "
-            "JOIN pg_catalog.pg_class AS c ON lower(c.relname) = lower(asked.name) "
+            'JOIN pg_catalog.pg_class AS c ON lower(c.relname COLLATE "C") = lower(asked.name COLLATE "C") '
             "JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace "
-            f"WHERE lower(n.nspname) = lower({schema_literal(schema)}) AND c.relkind IN {_PG_SCANNED_KINDS}")
+            f'WHERE lower(n.nspname COLLATE "C") = lower({schema_literal(schema)} COLLATE "C") '
+            f"AND c.relkind IN {_PG_SCANNED_KINDS}")
 
 
 def _kind_of(relkind: str, inherited: bool, insert_trigger: bool) -> TableKind:
@@ -104,10 +108,11 @@ def _kind_of(relkind: str, inherited: bool, insert_trigger: bool) -> TableKind:
 def postgres_target_facts(cursor, catalog: str, schema: str, tables: Sequence[str]) -> dict[str, TargetFacts]:
     """What each of `tables` in `schema` of the attached PostgreSQL `catalog` is, for a write through DuckDB's scanner
     (`mnemiq.sql.write_targets`). Read on `cursor` through `postgres_query`, as declared keys are, since DuckDB's
-    catalogue lists every relation as a plain table. Where a name matches several relations, the latest of their kinds
-    in `STRICTNESS` stands, the one a write is refused on most, a rule on any of them counts, and the answer says so
-    (`several`). A table no relation matches is absent, so its caller cannot tell what it is. A name `schema_literal`
-    cannot write raises."""
+    catalogue lists every relation as a plain table. A name matches each relation DuckDB could bind it to, one
+    differing from it in the case of ASCII letters alone included (`_target_facts_statement`). Where a name matches
+    several relations, the latest of their kinds in `STRICTNESS` stands, the one a write is refused on most, a rule on
+    any of them counts, and the answer says so (`several`). A table no relation matches is absent, so its caller cannot
+    tell what it is. A name `schema_literal` cannot write raises."""
     names = list(dict.fromkeys(tables))
     if not names:
         return {}

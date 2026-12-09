@@ -13,11 +13,12 @@ place, setting both to row 2's new amount, and DuckDB reported one row changed; 
 updating row 2 updated both. So did each on a table partitioned by list, a sub-partitioned table, a partition that is
 itself partitioned, and an inheritance parent with a child.
 
-An upsert's scan reads every partition or child, as a read of the table does. On a partitioned table that agrees with
-PostgreSQL, whose unique key on it spans every partition, so an upsert that only skips a row whose key is held (ON
-CONFLICT ... DO NOTHING, INSERT OR IGNORE) adds the rows PostgreSQL adds (measured, a held key and a new one). A table
-other tables inherit from keys only its own rows, so there the scan finds keys PostgreSQL does not: measured, an INSERT
-of key 4 ON CONFLICT (id) DO NOTHING into such a table added nothing, where PostgreSQL adds the row, 4 being a child's.
+An upsert's scan reads every partition or child, as a read of the table does. On a partitioned table the keys it finds
+are those PostgreSQL's unique key on the table holds, which spans every partition: measured, an upsert that only skips a
+row whose key is held (ON CONFLICT ... DO NOTHING, INSERT OR IGNORE) skipped a held key, and added a new key's row to
+its partition, as PostgreSQL's own did. A table other tables inherit from keys only its own rows, so there the scan
+finds keys PostgreSQL does not: measured, an INSERT of key 4 ON CONFLICT (id) DO NOTHING into such a table added
+nothing, where PostgreSQL adds the row, 4 being a child's.
 
 COPY applies no rule. Measured through both paths: a plain INSERT into an inheritance parent whose INSERT rules route
 rows to its children kept the rows in the parent, one into a table whose INSERT rule does nothing instead added them,
@@ -104,12 +105,12 @@ RULED: dict[str, frozenset[Write]] = {
 _WHY = {
     TableKind.PARTITIONED: ("is a PostgreSQL table with partitions, and this deployment writes it through DuckDB, "
                             "which changes a row of it by the row's place in its partition, a place every partition "
-                            "has: an UPDATE, a DELETE or an upsert that updates would change rows of other partitions "
+                            "has: an UPDATE, a DELETE or an upsert that updates can change rows of other partitions "
                             "too. Write the partition that holds the rows, where you may."),
     TableKind.INHERITANCE_PARENT: ("is a PostgreSQL table other tables inherit from, and this deployment writes it "
                                    "through DuckDB, which changes a row of it by the row's place in its table, a place "
                                    "every child table has, and finds a key among the children's rows too: an UPDATE, "
-                                   "a DELETE or an upsert (ON CONFLICT, INSERT OR REPLACE, INSERT OR IGNORE) would "
+                                   "a DELETE or an upsert (ON CONFLICT, INSERT OR REPLACE, INSERT OR IGNORE) can "
                                    "change or skip other rows than it names. Write the child table that holds the "
                                    "rows, where you may."),
     TableKind.FOREIGN: ("is a PostgreSQL foreign table, and this deployment writes it through DuckDB, which changes a "
@@ -130,7 +131,7 @@ _WHY = {
 }
 _WHY_RULED = {
     "insert": ("has an INSERT rule, and this deployment writes it through DuckDB, which adds rows by COPY, and COPY "
-               "applies no rule: an INSERT or an upsert would add other rows than PostgreSQL's own INSERT adds. An "
+               "applies no rule: an INSERT or an upsert can add other rows than PostgreSQL's own INSERT adds. An "
                "UPDATE or a DELETE that its table's kind allows is accepted."),
     "update": ("has an UPDATE rule, and PostgreSQL refuses an upsert on such a table, where through DuckDB one would "
                "run: an upsert (ON CONFLICT, INSERT OR REPLACE, INSERT OR IGNORE) is refused. An UPDATE, a DELETE or "
@@ -202,8 +203,9 @@ def check_write_target(ast: exp.Expression, target: str, adapter: Any) -> Refusa
         if why is None:
             return None
     if facts.several:
-        # The name matched relations differing only in case, and the answer is the strictest of theirs: it says
-        # nothing about the table the writer named, and names no relation the writer may hold no grant on.
+        # The name matched relations differing only in the case of ASCII letters, and the answer is the strictest
+        # of theirs: it says nothing about the table the writer named, and names no relation the writer may hold no
+        # grant on.
         return Refusal(
             code=RefusalCode.WRITE_TARGET_UNSUPPORTED,
             message=(f"A relation DuckDB could bind {target!r} to is one this deployment does not write through DuckDB "
