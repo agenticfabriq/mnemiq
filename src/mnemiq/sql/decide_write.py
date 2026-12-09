@@ -37,6 +37,7 @@ from mnemiq.sql.rls import (apply_row_filters_to_write, as_written, check_filter
                             check_filtered_insert, unplaceable_policy, with_filters_held)
 from mnemiq.sql.verdict import ApprovedWrite, Refusal, RefusalCode
 from mnemiq.sql.views import check_views
+from mnemiq.sql.write_targets import check_write_target
 
 _WRITE_ROOTS = (exp.Insert, exp.Update, exp.Delete)
 
@@ -648,6 +649,14 @@ def decide_write(
         return unprintable(target, exc, policys=True, tree=shaped)
     if rendered is not None:
         return rendered
+    # A write the adapter sends through DuckDB's PostgreSQL scanner to a table that would not take it as written (one
+    # with partitions or child tables, a view, a foreign table, or a table with an INSERT or UPDATE rule), refused.
+    # Asked of the source at the time of the write, as the proof below is, since a table can be partitioned, inherited
+    # from, replaced by a view or given a rule after the snapshot was read; and after every check of the statement
+    # itself, so a write refused for itself costs no catalogue read.
+    unsupported = check_write_target(shaped, tgt, adapter)
+    if unsupported is not None:
+        return unsupported
     if adapter is not None:
         # the snapshot can be stale, and only the source knows the truth. `prove` picks the proof
         # the source understands -- `EXPLAIN` is not Oracle syntax (see mnemiq.sql.prove).
