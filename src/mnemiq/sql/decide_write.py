@@ -14,6 +14,7 @@ from mnemiq.sql.authz_guard import (
     check_unmodelled_calls,
     check_unmodelled_source,
     not_read_as_written,
+    unsent_calls,
 )
 from mnemiq.sql.functions import (
     UnreadableCalls,
@@ -23,6 +24,7 @@ from mnemiq.sql.functions import (
     opaque_columns,
 )
 from mnemiq.sql.cls import check_cls
+from mnemiq.sql.date_trunc import oracle_truncations
 from mnemiq.sql.guard import (a_table_clause_not_literal, bound_by_position, lacked_by_the_engine,
                                live_columns_for_bare_words, misgrouped_set_chain, niladic_names, qualify_bound,
                                unnamed_read)
@@ -389,12 +391,21 @@ def _checked_write(shaped: exp.Expression, sql: str, visible: dict[str, set[str]
     # Asked about the names this statement calls, where per-name is sound (M101): reading a
     # whole Oracle dictionary cost 4.8 s a decision at 107,886 synonyms. A statement whose calls
     # cannot be read gets the whole-source answer, so the guard decides it as it always did.
+    # On Oracle also each call the write as written writes that its rendering sends under another name, which Oracle
+    # would run as written (`unsent_calls`), as on the read path: a write is decided on its rendering's calls. A write
+    # Oracle's printer cannot print adds none: it is refused where it is rendered to be sent (`reading.unprintable`).
     try:
-        called = called_in(sql) if rendered else called_names(shaped, dialect, target)
+        sent = shaped.sql(dialect="oracle") if target.lower() == "oracle" else None
+    except (ValueError, sqlglot.errors.SqlglotError):
+        sent = None
+    try:
+        also = unsent_calls(sql, dialect, sent) if sent is not None else frozenset()
+        called = (called_in(sql) if rendered else called_names(shaped, dialect, target)) | also
     except UnreadableCalls:
-        called = None
+        also, called = frozenset(), None
     functions = (facts.inventory_for(called) if facts is not None else None) or inventory_from(adapter, called=called)
-    opaque = check_unmodelled_calls(shaped, functions, dialect, target, called=called if rendered else None)
+    opaque = check_unmodelled_calls(shaped, functions, dialect, target, called=called if rendered else None,
+                                    also=also)
     if opaque is not None:
         return opaque
 
@@ -555,6 +566,13 @@ def decide_write(
     shaped = check_write_shape(sql, dialect=dialect, executes_as=target, columns=visible)
     if isinstance(shaped, Refusal):
         return shaped
+    if target.lower() == "oracle":
+        # Each date truncation another dialect writes is made Oracle's TRUNC by the format meaning its unit, or the
+        # write refused (`date_trunc`), as a read is where it is rendered for Oracle (`decide._as_oracle_receives`):
+        # a write has no tree as Oracle receives it, and is decided and rendered from this one.
+        untruncatable = oracle_truncations(shaped, sql, dialect)
+        if untruncatable is not None:
+            return untruncatable
     checked = _checked_write(shaped, sql, visible, grants, policy, adapter, dialect, target, views, registry)
     if isinstance(checked, Refusal):
         return checked

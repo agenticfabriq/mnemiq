@@ -49,6 +49,7 @@ from mnemiq.sql.reading import UNSUPPORTED_RAISES, _types_as_written, rendered_f
 from mnemiq.sql.rls import (apply_row_and_mask, as_written, check_filter_targets, unplaceable_policy,
                             with_filters_held)
 from mnemiq.sql.values_check import check_values, ground_values
+from mnemiq.sql.date_trunc import oracle_truncations
 from mnemiq.sql.date_units import date_unit_refusal
 from mnemiq.sql.views import check_views
 from mnemiq.sql.verdict import Approved, Refusal, RefusalCode, Verdict
@@ -75,10 +76,14 @@ _SHAPE_MARKS = (ROW_CAP, WROTE_LIMIT, NULL_ORDER_WRITTEN)
 def _as_oracle_receives(shaped: exp.Expression, columns, sql: str, dialect: str) -> exp.Expression | Refusal:
     """The statement Oracle will be sent, as the tree every check and rewrite runs on: `shaped` rendered for Oracle by
     Oracle's printer alone (no comments, a construct Oracle's printer lacks raising; read in another dialect, each data
-    type first read as that dialect writes it, as `reading.rendered_for` renders a statement for another engine) and
+    type first read as that dialect writes it, as `reading.rendered_for` renders a statement for another engine; each
+    date truncation another dialect writes made Oracle's TRUNC by the format meaning its unit, `date_trunc`) and
     read back by Oracle's parser, refused where it does not render or read back, and where, read back, it fails
     `check_oracle_received` against `sql`, the text as written in `dialect`. Carries `shaped`'s marks."""
-    rendering = shaped if (dialect or "").lower() == "oracle" else _types_as_written(shaped.copy(), dialect)
+    rendering = shaped.copy() if (dialect or "").lower() == "oracle" else _types_as_written(shaped.copy(), dialect)
+    untruncatable = oracle_truncations(rendering, sql, dialect)
+    if untruncatable is not None:
+        return untruncatable
     try:
         text = rendering.sql(dialect="oracle", comments=False, **UNSUPPORTED_RAISES)
     except (ValueError, sqlglot.errors.SqlglotError) as exc:
