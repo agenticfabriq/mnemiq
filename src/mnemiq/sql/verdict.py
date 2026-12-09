@@ -63,6 +63,11 @@ class RefusalCode(StrEnum):
     # decision must not be made against a guess: the previous fallback picked the first table in
     # the tree, which for a multi-target DELETE is a SOURCE.
     AMBIGUOUS_WRITE_TARGET = "ambiguous_write_target"
+    # A write through DuckDB's PostgreSQL scanner to a table that would not take it as written --
+    # one with partitions or inheritance children, a view, a foreign table, or a table with an
+    # INSERT or UPDATE rule -- or to a table the source could not say the kind of (`write_targets`).
+    # The deployment's limit, not the caller's grants.
+    WRITE_TARGET_UNSUPPORTED = "write_target_unsupported"
     # A row or column policy, decided for an engine whose binding of a CTE name the scope rule does
     # not model (M150), or whose rewrite the target's generator cannot print where the statement as
     # asked prints (`unprintable`, round 61 of #160): the deployment's configuration, which a rewrite

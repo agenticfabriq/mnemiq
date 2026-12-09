@@ -3638,6 +3638,20 @@ def _in_a_source_body(node: exp.Expression, root: exp.Expression) -> bool:
 _ADDS_ROWS_ONLY = frozenset({"this", "expression", "default", "by_name", "returning"})
 
 
+def insert_parts_beyond_adding(ast: exp.Insert) -> dict[str, object]:
+    """The parts of INSERT `ast` outside `_ADDS_ROWS_ONLY`, by the name sqlglot keeps each under: empty for a plain
+    INSERT, which adds rows and reads none of its table's own. Absent is None or False as sqlglot stores it; anything
+    else set, an empty value included, is a part."""
+    return {key: value for key, value in ast.args.items()
+            if key not in _ADDS_ROWS_ONLY and value is not None and value is not False}
+
+
+def adds_rows_only(ast: exp.Insert) -> bool:
+    """Whether INSERT `ast` only adds rows: no part outside `_ADDS_ROWS_ONLY`, and no hint anywhere in it, its query's
+    included."""
+    return not insert_parts_beyond_adding(ast) and ast.find(exp.Hint) is None
+
+
 def check_filtered_insert(ast: exp.Expression, policy: AccessPolicy, target: exp.Expression | None,
                           engine: str | None = None) -> Refusal | None:
     """Refuse an INSERT into a table with a row filter that reads the rows already in that table.
@@ -3654,9 +3668,7 @@ def check_filtered_insert(ast: exp.Expression, policy: AccessPolicy, target: exp
     name = object_key(target)
     if policy.row_filter_for(name) is None:
         return None
-    # Absent is None or False as sqlglot stores it; anything else set, an empty value included, is a part.
-    if not any(key not in _ADDS_ROWS_ONLY and value is not None and value is not False
-               for key, value in ast.args.items()) and ast.find(exp.Hint) is None:
+    if adds_rows_only(ast):
         return None
     keyed = (engine or "").lower() in _ROW_KEYS
     return Refusal(
