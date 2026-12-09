@@ -601,8 +601,9 @@ def decide_write(
     if unpinned is not None:
         return unpinned
     asked = shaped.copy()  # M51: the write as asked, before the row-filter rewrite
+    reads: list = []  # each read the rewrite puts in, by its pin (`as_sent.outside_the_rewrite`)
     governed, narrowed = apply_row_filters_to_write(
-        shaped, policy, visible, _target_node(shaped), dialect, executes_as=target, live=live)
+        shaped, policy, visible, _target_node(shaped), dialect, executes_as=target, live=live, reads=reads)
     if isinstance(governed, Refusal):
         return governed
     shaped = governed
@@ -640,7 +641,7 @@ def decide_write(
         target_sql = asked_sql if asked_plan == plan_sql else rendered_for(held, dialect, target)
         # Each table the policy narrowed is read through its derived table, the target aside, as on the read side
         # (`as_sent.outside_the_rewrite`).
-        outside = outside_the_rewrite(target_sql, target, policy, narrowed, registry)
+        outside = outside_the_rewrite(target_sql, target, policy, narrowed, registry, reads=reads)
         # A lambda the printer writes for the target is held to the rules as on the read side (`lambdas.check_rendered`).
         rendered = outside or check_rendered(target_sql, target, known_columns(visible, policy))
         plan_sql, target_sql = as_written(plan_sql, written, dialect), as_written(target_sql, written, target)

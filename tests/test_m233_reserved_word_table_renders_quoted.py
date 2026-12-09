@@ -85,7 +85,7 @@ def test_a_dotted_reserved_name_quotes_only_the_reserved_part() -> None:
     # `null` but leave the non-reserved catalog `cat` bare -- `cat."null"`, not `"cat.null"`.
     from mnemiq.sql.rls import _derived_table
 
-    out = _derived_table("cat.null", "null", {"id"}, set(), sqlglot.parse_one("flag"),
+    out = _derived_table(sqlglot.exp.to_table("cat.null"), "null", {"id"}, set(), sqlglot.parse_one("flag"),
                          engine="duckdb").sql(dialect="duckdb")
     assert 'cat."null"' in out, out
     assert '"cat"' not in out, out
@@ -100,7 +100,8 @@ def test_a_reserved_word_table_runs_on_native_sqlite_through_a_derived_table() -
     # SQLite's native adapter (eval runners): `null` is reserved as a bare table on SQLite, so a derived table over
     # it must render quoted there too. A row filter itself is applied on no SQLite statement (SQLite fences no
     # derived table), so the derived table is built directly, as the rewrite builds it.
-    derived = _derived_table("null", "null", {"id", "flag"}, set(), sqlglot.parse_one("flag"), engine="sqlite")
+    derived = _derived_table(sqlglot.exp.to_table("null"), "null", {"id", "flag"}, set(), sqlglot.parse_one("flag"),
+                             engine="sqlite")
     governed = sqlglot.exp.select("id").from_(derived).sql(dialect="sqlite")
     refused, _ = apply_row_and_mask(sqlglot.parse_one('SELECT id FROM "null"', read="sqlite"),
                                     AccessPolicy(row_filters={"null": "flag"}), {"null": {"id", "flag"}},
@@ -121,8 +122,10 @@ def test_reserved_rendering_per_engine() -> None:
 
     flag = sqlglot.parse_one("flag")
     # Postgres reserves null/true/false -> quoted.
-    pg = _derived_table("true", "true", {"id"}, set(), flag, engine="postgres").sql(dialect="postgres")
+    pg = _derived_table(sqlglot.exp.to_table("true"), "true", {"id"}, set(), flag, engine="postgres").sql(
+        dialect="postgres")
     assert '"true"' in pg, pg
     # Oracle does not reserve a non-reserved name -> stays bare, as a trailing alias with no AS.
-    ora = _derived_table("claim", "claim", {"id"}, set(), flag, engine="oracle").sql(dialect="oracle")
+    ora = _derived_table(sqlglot.exp.to_table("claim"), "claim", {"id"}, set(), flag, engine="oracle").sql(
+        dialect="oracle")
     assert '"claim"' not in ora and "claim" in ora, ora

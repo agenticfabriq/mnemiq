@@ -21,6 +21,7 @@ from sqlglot import exp
 
 from mnemiq.sql.decide import decide
 from mnemiq.sql.policy import AccessPolicy
+from mnemiq.sql.qualify import object_key
 from mnemiq.sql.rls import PIN_NAME
 from mnemiq.sql.verdict import Approved, Refusal, RefusalCode
 from tests.test_function_inventory_by_name import _ByName
@@ -184,6 +185,8 @@ def test_the_policys_derived_table_reads_the_table_and_is_named_as_the_statement
 def test_a_rewrite_that_reads_a_table_by_another_name_than_the_statement_is_refused(monkeypatch):
     import mnemiq.sql.rls as rls
 
+    # A rewrite that spells the table from its key, which has lost its quotes, and reads it as spelled.
+    monkeypatch.setattr(rls, "_spelled_table", lambda table, engine: exp.to_table(object_key(table)))
     monkeypatch.setattr(rls, "_as_written_on_oracle", lambda derived, table_node: None)
     visible = {"Claim": {"X"}}
     _refused(_decide('SELECT X FROM "Claim"', visible, AccessPolicy(row_filters={"Claim": "1 = 1"},
@@ -1483,10 +1486,10 @@ def test_a_derived_table_with_no_column_to_project_projects_a_constant_on_oracle
     from mnemiq.sql.rls import ROWS_ONLY, _derived_table
 
     filt = sqlglot.parse_one("1 = 1")
-    oracle = _derived_table("t", "t", set(), set(), filt.copy(), engine="oracle").sql(dialect="oracle")
+    oracle = _derived_table(exp.to_table("t"), "t", set(), set(), filt.copy(), engine="oracle").sql(dialect="oracle")
     assert ROWS_ONLY in oracle, oracle
     for engine in ("postgres", "duckdb"):
-        rendered = _derived_table("t", "t", set(), set(), filt.copy(), engine=engine).sql(dialect=engine)
+        rendered = _derived_table(exp.to_table("t"), "t", set(), set(), filt.copy(), engine=engine).sql(dialect=engine)
         assert ROWS_ONLY not in rendered, (engine, rendered)
 
 

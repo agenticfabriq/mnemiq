@@ -501,6 +501,8 @@ def decide(
         return unpinned
 
     narrowed: list = []
+    # Each read the rewrite puts in, by its pin, which the check of the text that runs holds the text to.
+    reads: list = []
     # M51: the statement as asked, kept before any policy rewrite -- what a caller is shown.
     asked = shaped.copy()
     unplaceable = unplaceable_policy(shaped, policy, target)
@@ -511,7 +513,7 @@ def decide(
         mark_decided(shaped, known_columns(visible, policy))
     if not policy.empty:
         shaped, narrowed = apply_row_and_mask(shaped, policy, visible, dialect=dialect,
-                                              executes_as=target, live=live, computed=computed_columns)
+                                              executes_as=target, live=live, computed=computed_columns, reads=reads)
         if isinstance(shaped, Refusal):
             return shaped
     # The statement as rendered for the engine is decided again, and approved only where it reads what this
@@ -553,7 +555,7 @@ def decide(
         return target_sql
     # The text that runs reads each table the policy narrowed through the policy's own derived table over it, every
     # such read (`as_sent.outside_the_rewrite`).
-    outside = outside_the_rewrite(target_sql, target, policy, narrowed, registry)
+    outside = outside_the_rewrite(target_sql, target, policy, narrowed, registry, reads=reads)
     if outside is not None:
         return outside
     # The printer writes some calls for the target with a lambda the statement did not hold: the statement that runs

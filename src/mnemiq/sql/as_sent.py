@@ -21,7 +21,7 @@ from sqlglot import exp
 
 from mnemiq.sql.identifiers import engine_name, resolve_identifier
 from mnemiq.sql.marks import parse_one, placed, token_places
-from mnemiq.sql.qualify import names_one_object, object_key
+from mnemiq.sql.qualify import engine_parts, expand_tables, names_one_object, object_key, stored_key, stored_parts
 from mnemiq.sql.reading import rendered_for
 from mnemiq.sql.rls import _FILTERED_KEYS, _FILTERED_ROWS, _PLACEHOLDER, _ROW_KEYS, OFFSET_FENCED, PIN_NAME
 from mnemiq.sql.scope import base_tables, column_tables, write_clause_tables
@@ -153,19 +153,32 @@ def sent_as_decided(decided: frozenset, sent: frozenset, engine: str | None, pol
 
 
 def outside_the_rewrite(text: str, engine: str | None, policy, narrowed,
-                        registry: dict[str, str] | None = None) -> Refusal | None:
+                        registry: dict[str, str] | None = None, reads: list | None = None) -> Refusal | None:
     """The refusal of `text`, the policy's rewrite of a statement rendered for `engine` (the text that runs, a row
     filter held as its placeholder), where it reads a table the rewrite narrowed (`narrowed`) other than through the
     rewrite's own derived table over it: one whose query reads that table alone, projects its columns by name with
     each masked column as NULL, and is filtered by the table's row filter where it has one. A write's own target is
-    the write decider's to govern, and is not asked about. None where every such read is the rewrite's."""
-    names = {}
+    the write decider's to govern, and is not asked about. None where every such read is the rewrite's.
+
+    With `reads`, the reads the rewrite put in (`rls.PinnedRead`, one for each derived table and for a keyed write's
+    filtered copy), each is found once in the text, by its pin, reading exactly the table it was made over -- the
+    same catalog, schema and name as the engine reads them (`qualify.engine_parts`, after a federation's
+    `qualify.expand_tables`), and ONLY where the statement wrote it -- and in the rewrite's own shape. A pin found
+    twice, one not found, and any other read of a narrowed table (by a pin the rewrite did not make, or none) are
+    refused.
+
+    Without `reads`, each read whose name is a narrowed table's in any case is asked about, and the derived table
+    over it is the rewrite's only where the engine reads its table as that one, part by part (`qualify.engine_parts`
+    against `qualify.stored_parts`): on PostgreSQL the bare word `Claim` is the table claim, never `"Claim"`."""
+    names: dict[str, list[tuple[str, tuple[str, ...]]]] = {}
     for one in narrowed:
-        names[one.object.lower()] = one.object
+        names.setdefault(one.object.lower(), []).append((one.object, stored_parts(one.object, registry, engine)))
         catalog, dot, rest = one.object.partition(".")
         if dot and registry and catalog in registry:
-            names[f"{catalog}.{registry[catalog]}.{rest}".lower()] = one.object
-    if not names:
+            # A federation's table as it is sent, `catalog.schema.table` (`qualify.expand_tables`).
+            names.setdefault(f"{catalog}.{registry[catalog]}.{rest}".lower(), []).append(
+                (one.object, tuple(stored_key(part, engine) for part in (catalog, registry[catalog], rest))))
+    if not names and not reads:
         return None
     try:
         tree = parse_one(text, read=engine)
@@ -174,15 +187,64 @@ def outside_the_rewrite(text: str, engine: str | None, policy, narrowed,
     written = _write_target(tree)
     # Each token of the text, by its place: an OFFSET fence is read from the text as written (`_an_offset_fence`).
     tokens = sorted(token_places(text, engine).items())
+    if reads is not None:
+        return _pinned_reads_refusal(tree, written, tokens, engine, policy, names, reads, registry)
     for table in base_tables(tree, engine):
-        governed = names.get(object_key(table).lower())
-        if governed is None or table is written or _the_rewrites(table, governed, policy, engine, tokens):
+        held = names.get(object_key(table).lower())
+        if held is None or table is written:
             continue
-        return Refusal(code=RefusalCode.UNMODELLED_CALL,
-                       message=(f"The statement as rendered for {engine_name(engine)} reads `{governed}` other than "
-                                "through the access policy's rewrite of it. Write the statement so that it names what "
-                                "it reads itself."),
-                       subject=governed)
+        read = engine_parts(table, engine)
+        governed = next((name for name, parts in held if read is not None and parts == read), None)
+        if governed is not None and _the_rewrites(table, governed, policy, engine, tokens):
+            continue
+        return _read_outside(governed or held[0][0], engine)
+    return None
+
+
+def _read_outside(governed: str, engine: str | None) -> Refusal:
+    return Refusal(code=RefusalCode.UNMODELLED_CALL,
+                   message=(f"The statement as rendered for {engine_name(engine)} reads `{governed}` other than "
+                            "through the access policy's rewrite of it. Write the statement so that it names what it "
+                            "reads itself."),
+                   subject=governed)
+
+
+def _pinned_reads_refusal(tree, written, tokens, engine, policy, names, reads, registry) -> Refusal | None:
+    """`outside_the_rewrite` with the rewrite's own reads: each pin once, over its own table, in the rewrite's shape."""
+    expected = {}
+    for one in reads:
+        source = one.source.copy()
+        expand_tables(source, registry or {})
+        expected[one.pin.lower()] = (one, engine_parts(source, engine), bool(one.source.args.get("only")))
+    seen: set[str] = set()
+    for table in base_tables(tree, engine):
+        if table is written:
+            continue
+        pin = _pin_of(table)
+        if pin not in expected:
+            # The statement's own read (its alias may look like a pin: the rewrite's pins are names it does not use),
+            # or a read of a narrowed table not by one of the rewrite's pins.
+            held = names.get(object_key(table).lower())
+            if held:
+                return _read_outside(held[0][0], engine)
+            continue
+        if pin in seen:
+            return _read_outside(expected[pin][0].object, engine)
+        seen.add(pin)
+        one, parts, only = expected[pin]
+        if (parts is None or engine_parts(table, engine) != parts or bool(table.args.get("only")) != only
+                or not _the_rewrites(table, one.object, policy, engine, tokens)):
+            return _read_outside(one.object, engine)
+    missing = [one for pin, (one, _, _) in expected.items() if pin not in seen]
+    return _read_outside(missing[0].object, engine) if missing else None
+
+
+def _pin_of(table: exp.Table) -> str | None:
+    """The pin `table` is read by, folded, where its alias is one (`rls.PIN_NAME`, unquoted); else None."""
+    alias = table.args.get("alias")
+    pin = alias.this if alias is not None and not alias.columns else None
+    if isinstance(pin, exp.Identifier) and not pin.quoted and PIN_NAME.fullmatch(pin.name):
+        return pin.name.lower()
     return None
 
 
@@ -217,7 +279,7 @@ def _the_rewrites(table: exp.Table, governed: str, policy, engine: str | None = 
     if fenced and not _an_offset_fence(select.args.get("offset"), tokens):
         return False
     oracle = (engine or "").lower() == "oracle"
-    kept = ("this", "db", "catalog", *(_ORACLE_TABLE_CLAUSES if oracle else ()))
+    kept = ("this", "db", "catalog", "only", *(_ORACLE_TABLE_CLAUSES if oracle else ()))
     alias = table.args.get("alias")
     pin = None
     if alias is not None:
@@ -250,6 +312,10 @@ def _the_rewrites(table: exp.Table, governed: str, policy, engine: str | None = 
     conjuncts = _conjuncts(where.this) if isinstance(where, exp.Where) else []
     held = [c for c in conjuncts if isinstance(c, exp.Column) and not c.table and _PLACEHOLDER.fullmatch(c.name)]
     if any(c not in held and not (oracle and _a_fence(c)) for c in conjuncts):
+        return False
+    # On Oracle a filtered table's derived table holds its fence, exactly once: without it Oracle may evaluate the
+    # statement's own conditions on rows the filter removes.
+    if oracle and policy.row_filter_for(governed) is not None and sum(map(_a_fence, conjuncts)) != 1:
         return False
     return bool(held) or policy.row_filter_for(governed) is None
 
@@ -317,9 +383,12 @@ def _conjuncts(node: exp.Expression) -> list[exp.Expression]:
 
 
 def _a_fence(node: exp.Expression) -> bool:
-    """`ROWNUM > 0`, which the rewrite adds after a row filter on an engine whose optimizer must not reach past it."""
+    """`ROWNUM > 0`, ROWNUM unquoted (quoted it is a column of that name), which the rewrite adds after a row filter
+    on an engine whose optimizer must not reach past it."""
     return (isinstance(node, exp.GT) and isinstance(node.this, exp.Column) and node.this.name.upper() == "ROWNUM"
-            and not node.this.table and isinstance(node.expression, exp.Literal) and node.expression.name == "0")
+            and isinstance(node.this.this, exp.Identifier) and not node.this.this.args.get("quoted")
+            and not node.this.table and isinstance(node.expression, exp.Literal) and not node.expression.is_string
+            and node.expression.name == "0")
 
 
 def _an_offset_fence(node, tokens: list | None) -> bool:

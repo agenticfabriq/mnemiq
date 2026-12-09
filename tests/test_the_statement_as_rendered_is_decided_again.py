@@ -495,10 +495,12 @@ def test_a_write_s_own_target_and_its_governed_reads_are_approved(engine):
     assert not isinstance(verdict, Refusal), verdict
 
 
-def _rewrite(text, variant, engine="duckdb", objects=("claim",), registry=None):
+def _rewrite(text, variant, engine="duckdb", objects=None, registry=None):
     from mnemiq.sql.as_sent import outside_the_rewrite
     from mnemiq.sql.rls import Narrowing
 
+    if objects is None:  # claim as each engine stores the bare word: Oracle as CLAIM
+        objects = ("CLAIM",) if engine == "oracle" else ("claim",)
     narrowed = [Narrowing(name, rows=True, columns=True) for name in objects]
     return outside_the_rewrite(text, engine, _governed(variant), narrowed, registry)
 
@@ -588,12 +590,13 @@ def test_the_oracle_policy_s_own_derived_table_is_its_read(text, variant):
 ])
 def test_any_other_read_of_a_narrowed_table_is_refused_on_oracle(text, variant):
     refused = _rewrite(text, variant, engine="oracle")
-    assert isinstance(refused, Refusal) and "`claim`" in refused.message, refused
+    assert isinstance(refused, Refusal) and "`CLAIM`" in refused.message, refused
 
 
 @pytest.mark.parametrize("engine", ["duckdb", "postgres"])
 def test_the_rows_only_constant_is_the_rewrite_s_on_oracle_alone(engine):
-    text = f"SELECT o.id FROM other o WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS MNEMIQ_ROW FROM claim WHERE {PLACEHOLDER}) k)"
+    text = (f"SELECT o.id FROM other o WHERE EXISTS (SELECT 1 FROM (SELECT 1 AS MNEMIQ_ROW FROM claim WHERE {PLACEHOLDER} "
+            "AND ROWNUM > 0) k)")
     assert _rewrite(text, "rowfilter", engine="oracle") is None
     refused = _rewrite(text, "rowfilter", engine=engine)
     assert isinstance(refused, Refusal) and "`claim`" in refused.message, refused
