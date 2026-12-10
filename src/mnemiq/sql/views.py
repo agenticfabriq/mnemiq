@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import logging
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -297,6 +298,8 @@ def check_views(
     known: set[str] | None = None,
     granted: set[str] | None = None,
     dialect: str | None = None,
+    *,
+    indexed: _Request | None = None,
 ) -> Refusal | None:
     """Refuse a granted view that reads a row-filtered table, and one this engine cannot read.
 
@@ -341,6 +344,13 @@ def check_views(
     view's own columns independently -- `customer_list.phone` carries its own `pii_level` -- so
     CLS already governs them at the view. Including them was measured on Pagila: all seven
     views refuse for all three roles, including one with no row filters at all.
+
+    `indexed` is a request built over these same `views`, `known` and `filtered` (the very
+    objects, unchanged since), whose indexes of them this call reads instead of building its own: a caller asking
+    the guard of many statements under one inventory (`views_read_around`) indexes it once, where
+    each call indexing the whole inventory again made asking of every object quadratic. The walk
+    still starts from nothing, so the answer is the one this call gives without it. Built over any
+    other objects, it is not read.
     """
     if not filtered:
         # No row filters: there is nothing a view could carry the caller around, so an unknown
@@ -358,9 +368,10 @@ def check_views(
     # Exact names -- never `spellings`, whose bare last segment would let a grant on
     # `sales.customer` name a filtered `public.customer` the caller does not hold, nor folded,
     # which let a grant on `ä` name a filtered `Ä`.
+    request = (indexed.unwalked() if indexed is not None and indexed.indexes(views, known, filtered)
+               else _Request(views, known, filtered))
     return _walk(ast, views, filtered, known, (), 0, "", "",
-                 set(granted) if granted else set(), _Request(views, known, filtered),
-                 cte_binder(ast, dialect))
+                 set(granted) if granted else set(), request, cte_binder(ast, dialect))
 
 
 def _refuse(code: RefusalCode, view: str, message: str, detail: str) -> Refusal:
@@ -386,18 +397,22 @@ def views_read_around(snapshot, filtered: set[str], views: ViewInventory | None 
         return frozenset()
     views = inventory_for(snapshot) if views is None else views
     known = {column.object_id for column in snapshot.columns}
+    filtered = set(filtered)
     objects = known | set(views) | {binding.object_id for binding in snapshot.source_bindings}
     federated = bool(getattr(snapshot, "registry", None))
+    # The inventory, the known objects and the filters indexed once for every object asked of, as one call of the guard
+    # indexes them (`indexed`): each object's walk still starts from nothing, so each answer is the guard's own.
+    index = _Request(views, known, filtered)
     if views.available:
         # The guard walks a reference only where one of its fold's buckets holds a view (`_walk`), so an object whose
         # buckets hold none is never refused for one: left unasked, which leaves the answer as it is.
-        holding = _Request(views, known, set(filtered)).by_coarse
-        objects = {name for name in objects if any(b in holding for b in _buckets(_reference(name, federated), ""))}
+        objects = {name for name in objects
+                   if any(b in index.by_coarse for b in _buckets(_reference(name, federated), ""))}
     asked = _REFUSALS_LOGGED.set(False)
     try:
         return frozenset(name for name in objects
-                         if check_views(exp.select("*").from_(_reference(name, federated)), views, set(filtered),
-                                        known=known, granted={name}) is not None)
+                         if check_views(exp.select("*").from_(_reference(name, federated)), views, filtered,
+                                        known=known, granted={name}, indexed=index) is not None)
     finally:
         _REFUSALS_LOGGED.reset(asked)
 
@@ -496,6 +511,18 @@ class _Request:
         # segment, so a body saying `customer` still matches a filter keyed `public.customer`.
         # Both directions, because a miss here means not refusing.
         self.wanted = _restricting(set(self.filtered))
+
+    def indexes(self, views, known, filtered) -> bool:
+        """Whether this request was built over these very objects, whose indexes it holds while they are unchanged."""
+        return self.views is views and self.known is known and self.filtered is filtered
+
+    def unwalked(self) -> _Request:
+        """A request reading this one's indexes, which its inventory, known objects and filters alone decide, with
+        nothing walked yet: what `check_views` builds for another statement under them, without indexing them again.
+        Every view and bucket is walked again from nothing, as it is for a request built afresh."""
+        fresh = copy.copy(self)
+        fresh.clean, fresh.clean_buckets = {}, {}
+        return fresh
 
     def recognised(self, dialect: str | None) -> set[str]:
         """Every spelling of a known object or a view, folded as `dialect` folds."""

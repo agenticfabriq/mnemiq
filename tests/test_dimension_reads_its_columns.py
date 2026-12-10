@@ -65,7 +65,7 @@ def test_retrieve_offers_the_packet_only_the_dimensions_whose_columns_are_read(t
 
     def offered(*levels):
         packet = retrieve(_con(tmp_path), "claim_identifier", _identity(), _Cleared(*levels),
-                          FakeEmbedder(), dimensions=[dimension], columns=[column])
+                          FakeEmbedder(), dimensions=[dimension], columns=[column], withheld=None)
         assert [c.object_id for c in packet.cards] == ["claim"], "setup: the table is in context"
         return [d.id for d in packet.dimensions]
 

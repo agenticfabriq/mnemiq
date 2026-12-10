@@ -136,7 +136,7 @@ def test_ask_retrieves_scoped_and_delegates_to_the_agent(monkeypatch):
     def fake_retrieve(con, question, identity, authz, embedder, k=5, table_facts=(), **kwargs):
         calls["retrieve"] = (question, k, list(table_facts))
         return ContextPacket(question=question, cards=[], grant_fingerprint="fp",
-                             enrichment_version="v1")
+                             enrichment_version="v1", withheld=None)
 
     class _Agent:
         def decline_if_too_long(self, question):  # the doors ask before retrieval (M147)
@@ -167,7 +167,7 @@ def test_ask_dispatches_to_the_mode_agent_and_stamps_the_mode(monkeypatch):
     monkeypatch.setattr(
         rt_mod, "retrieve",
         lambda *a, **k: ContextPacket(question="q", cards=[], grant_fingerprint="fp",
-                                      enrichment_version="v1"),
+                                      enrichment_version="v1", withheld=None),
     )
 
     class _A:
@@ -342,7 +342,7 @@ def test_ask_threads_ontology_index_columns_and_definitions(monkeypatch):
         from mnemiq.semantic.retrieval import ContextPacket
 
         return ContextPacket(question=question, cards=[], grant_fingerprint="f",
-                             enrichment_version=None)
+                             enrichment_version=None, withheld=None)
 
     monkeypatch.setattr(rt_mod, "retrieve", fake_retrieve)
 
@@ -458,7 +458,7 @@ def test_ask_hands_retrieval_the_configured_card_style(monkeypatch, tmp_path):
     def fake_retrieve(con, question, identity, authz, embedder, **kwargs):
         seen["card_style"] = kwargs.get("card_style")
         return ContextPacket(question=question, cards=[], grant_fingerprint="fp",
-                             enrichment_version=None)
+                             enrichment_version=None, withheld=None)
 
     class _Agent:
         def decline_if_too_long(self, question):  # the doors ask before retrieval (M147)

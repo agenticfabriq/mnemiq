@@ -119,7 +119,7 @@ def test_retrieve_scopes_all_three_to_the_identity(tmp_path):
         return retrieve(con, "how many orders with type 2 diabetes", IdentityContext(
                             tenant_id="t", principal_id="p", roles=["r"]),
                         _Authz(grants), embedder, metrics=[_SECRET_METRIC, _PLAIN_METRIC],
-                        columns=_COLUMNS, ontology_index=OntologyIndex(con), snapshot=_snapshot())
+                        columns=_COLUMNS, ontology_index=OntologyIndex(con), snapshot=_snapshot(), withheld=None)
 
     uncleared, cleared = ask(_UNCLEARED), ask(_CLEARED)
     assert [m.id for m in uncleared.metrics] == [_PLAIN_METRIC.id]
@@ -288,7 +288,7 @@ def test_retrieve_scopes_the_facts_block_too(tmp_path):
     packet = retrieve(con, "how many orders", IdentityContext(tenant_id="t", principal_id="p",
                                                                roles=["r"]),
                       _Authz(_UNCLEARED), embedder, columns=_COLUMNS, table_facts=[_facts()],
-                      snapshot=_snapshot())
+                      snapshot=_snapshot(), withheld=None)
     text = "\n".join(c.card for c in packet.cards)
     assert "count(id)" in text, "the facts block has to arrive, or this proves nothing"
     assert "secret_code" not in text

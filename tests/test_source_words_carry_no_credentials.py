@@ -107,7 +107,7 @@ def test_the_model_is_never_handed_the_credential():
         Column(id="claim.id", object_id="claim", name="id")])
     packet = ContextPacket(question="how many claims?",
                            cards=[RetrievedCard(object_id="claim", card="TABLE claim", score=1.0)],
-                           grant_fingerprint="fp", enrichment_version="v1")
+                           grant_fingerprint="fp", enrichment_version="v1", withheld=None)
     generator = FakeGenerator(['{"sql": "SELECT id FROM claim"}'] * 2)
     plan_query(packet, snapshot, GrantSet(frozenset({"claim"})), generator,
                adapter=_Refusing(times=1), target="duckdb")

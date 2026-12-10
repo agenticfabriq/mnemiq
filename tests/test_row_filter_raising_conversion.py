@@ -1031,7 +1031,7 @@ def test_through_the_agent_the_hidden_value_reaches_no_one(tmp_path):
                   adapter=DuckDBAdapter.duckdb(path), cache=TwoTierCache(L1Cache()))
     packet = ContextPacket(question="which claims?", grant_fingerprint=grants.fingerprint,
                            enrichment_version="v1",
-                           cards=[RetrievedCard(object_id="claim", card="TABLE claim", score=1.0)])
+                           cards=[RetrievedCard(object_id="claim", card="TABLE claim", score=1.0)], withheld=None)
     answer = agent.answer(packet, _snapshot(), grants,
                           IdentityContext(tenant_id="t", principal_id="u", roles=["r"]))
     assert len(generator.calls) == 1, generator.calls

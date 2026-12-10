@@ -57,7 +57,7 @@ def _identity():
 def _ask(engine, question, allowed):
     con, snapshot, adapter, settings = engine
     authz = _StaticAuthz(allowed)
-    packet = retrieve(con, question, _identity(), authz, LLMEmbedder(settings), k=5)
+    packet = retrieve(con, question, _identity(), authz, LLMEmbedder(settings), k=5, withheld=None)
     return plan_query(
         packet,
         snapshot,

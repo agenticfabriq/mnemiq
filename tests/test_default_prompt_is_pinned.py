@@ -46,7 +46,7 @@ def _sha(text: str) -> str:
 def rendered() -> tuple[str, str]:
     cards = [RetrievedCard(object_id=c.object_id, card=c.text, score=1.0) for c in build_cards(_snapshot())]
     packet = ContextPacket(question="How many open orders?", cards=cards, grant_fingerprint="fp",
-                           enrichment_version=None)
+                           enrichment_version=None, withheld=None)
     return system_prompt(dialect="duckdb"), user_prompt(packet)
 
 

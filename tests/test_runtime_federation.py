@@ -23,7 +23,7 @@ def test_plan_query_uses_registry_from_federated_snapshot():
         question="q",
         cards=[RetrievedCard("pg.person", "TABLE pg.person", 1.0)],
         grant_fingerprint=grants.fingerprint,
-        enrichment_version="fed-x",
+        enrichment_version="fed-x", withheld=None
     )
     out = plan_query(packet, snap, grants, _Gen(), dialect="duckdb", target="duckdb")
     assert isinstance(out, Approved)

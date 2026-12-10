@@ -1139,3 +1139,313 @@ def test_a_snapshot_recording_no_view_discovery_is_counted_and_retrieved_from_as
     assert answered[-1]["packet"].examples == []
     runtime.ask("how many items went to the depot?", _identity(FREE))
     assert answered[-1]["packet"].examples
+
+
+# --- the metric step's offer ------------------------------------------------------------------------------------------
+
+# A station name only the rows a filter on STATION_BASE hides hold, in the value index under the `station` dimension.
+HIDDEN_STATION = "STATION_ONLY_IN_HIDDEN_ROWS"
+
+
+def _plant(through: str) -> Snapshot:
+    """The metric tests' plant (`tests.metrics.conftest`), its views discovered, with STATION_BASE beside STATION, which
+    the `station` dimension reads: STATION a view over STATION_BASE (`view`), or a table whose station-name code list
+    was grounded from STATION_BASE's labels across a recorded join (`lookup`)."""
+    from mnemiq.contract.semantic import ViewDefinition
+    from tests.metrics.conftest import snapshot as plant
+
+    snapshot = plant()
+    base = [Column(id=f"station_base.{name}", object_id="station_base", name=name, data_type=kind)
+            for name, kind in (("station_id", "integer"), ("station_name", "text"))]
+    update: dict = {"columns": [*snapshot.columns, *base], "jobs": [_discovered(snapshot.source_id)]}
+    if through == "view":
+        update["views"] = [ViewDefinition(object_id="station", dialect="duckdb", definition=(
+            "CREATE VIEW station AS SELECT station_id, station_name FROM station_base"))]
+        coded = ("station_name", CodedValue(code=HIDDEN_STATION, meaning=None, source="correlated"))
+    else:
+        update["relationships"] = [*snapshot.relationships, Relationship(
+            id="station_lookup", **{"from": "station"}, to="station_base", cardinality="many_to_one",
+            join_keys=[JoinKey(left="station_id", right="station_id")])]
+        coded = ("station_id", CodedValue(code="1", meaning=HIDDEN_STATION, source="lookup"))
+    update["columns"] = [column.model_copy(update={"coded_values": [coded[1]]})
+                         if (column.object_id, column.name) == ("station", coded[0]) else column
+                         for column in update["columns"]]
+    return snapshot.model_copy(update=update)
+
+
+@pytest.mark.parametrize("through", ["view", "lookup"])
+def test_the_metric_step_is_offered_no_value_of_a_dimension_its_request_is_withheld_from(through):
+    """The metric step's prompt lists each offered dimension's values from the value index, which read every row. A
+    request filtering STATION_BASE is shown nothing read from the rows of STATION, a view over it or a table carrying
+    its labels, and the step is offered none of STATION's values either: by the packet's `withheld`, the one predicate
+    retrieval was handed, not by the filter's own name alone. Another dimension keeps its values, and a request with no
+    filter is offered STATION's as before."""
+    from mnemiq.metrics.offer import build_offer
+    from mnemiq.metrics.step import user_text
+    from mnemiq.semantic.withheld import filtered_scoped, withheld_from
+    from tests.metrics.conftest import TABLES, Values, packet
+
+    snapshot = _plant(through)
+    values = Values({("station", "station_name"): ["S1", HIDDEN_STATION], ("inspection", "grade_code"): ["G0", "G1"]})
+    every = frozenset({*TABLES, "station_base"})
+    ruled = GrantSet(every, pii_clearance=frozenset({"phi"}), row_filters={"station_base": "station_id = 1"})
+    free = GrantSet(every, pii_clearance=frozenset({"phi"}))
+
+    def offered(grants: GrantSet) -> tuple[dict[str, tuple[str, ...]], str]:
+        decided = filtered_scoped(snapshot, grants)
+        asked = packet(decided)
+        asked.withheld = withheld_from(snapshot, grants)
+        offer = build_offer(asked, decided, grants, values)
+        rate = next(m for m in offer.metrics if m.metric.id == "defect_rate")
+        return {d.dimension.id: d.values for d in rate.dimensions}, user_text("defect rate by station", offer)
+
+    assert withheld_from(snapshot, ruled)("station")
+    dimensions, prompt = offered(ruled)
+    assert dimensions["station"] == () and HIDDEN_STATION not in prompt
+    assert dimensions["grade"] == ("G0", "G1")
+    dimensions, prompt = offered(free)
+    assert dimensions["station"] == ("S1", HIDDEN_STATION) and HIDDEN_STATION in prompt
+
+
+def test_the_metric_step_a_filtered_request_asks_lists_no_value_of_a_view_over_its_filtered_table(tmp_path, model):
+    """Through `Runtime.ask`, with the metric step on: a dimension on ORDERS_V, a view over the filtered ORDERS, carries
+    the value index's values of the view into the step's prompt for the identity with no filter, and none for the one
+    filtering ORDERS, whose cards show none of the view's either. The step is asked, and offered the dimension, both."""
+    from mnemiq.contract import MeasureExpr, Metric
+    from mnemiq.contract.semantic import Dimension
+    from mnemiq.metrics.step import METRIC_STEP_PROMPT
+    from mnemiq.semantic.values import clear_value_index
+
+    snapshot = _with_views([("orders_v", f"SELECT id, status FROM {ORDERS}")])
+    snapshot = snapshot.model_copy(update={
+        "columns": [*snapshot.columns, _plain("orders_v", "id", "INTEGER"), _plain(ITEMS, "made_on", "DATE")],
+        "relationships": [*snapshot.relationships, Relationship(
+            id="r-orders-v", **{"from": ITEMS}, to="orders_v", cardinality="many_to_one",
+            join_keys=[JoinKey(left="id", right="id")])],
+        "metrics": [Metric(id="item_count", label="Item count", status="s", owner="o", grain=ITEMS,
+                           measure=MeasureExpr(expr="COUNT(*)", source=ITEMS), time_dimension="made_on",
+                           compatible_dimensions=["order_status"])],
+        "dimensions": [Dimension(id="order_status", label="Order status", source="orders_v", expr="status")]})
+    objects = [*EVERY, "orders_v"]
+    policy = {"roles": {FREE: {"read": objects}, RULED: {"read": objects, "row_filters": {ORDERS: "id > 0"}}}}
+    settings = _deployment(tmp_path, model, snapshot, policy=policy, mode_settings={"thinking": {"metric_step": True}})
+    store = duckdb.connect(settings.store_path)
+    clear_value_index(store, SOURCE_ID)
+    store.executemany("INSERT INTO value_index (source_id, object_id, column_name, value_text) VALUES (?, ?, ?, ?)",
+                      [[SOURCE_ID, "orders_v", "status", value] for value in (SHOWN_CODE, HIDDEN_CODE)])
+    store.close()
+    runtime = build_runtime(settings)
+
+    def step_prompt(role: str) -> str:
+        since = len(model.requests)
+        runtime.ask("how many items by order status?", _identity(role))
+        asked = [request for request in model.requests[since:]
+                 if request["messages"][0]["content"] == METRIC_STEP_PROMPT]
+        assert len(asked) == 1, "the metric step was not asked"
+        return asked[0]["messages"][-1]["content"]
+
+    free, ruled = step_prompt(FREE), step_prompt(RULED)
+    assert "order_status" in free and HIDDEN_CODE in free and SHOWN_CODE in free
+    assert "order_status" in ruled and HIDDEN_CODE not in ruled and SHOWN_CODE not in ruled
+
+
+# --- the examples' cut, where an example reads more than its own table ------------------------------------------------
+
+# Three examples ITEMS owns that read ORDERS too, asked exactly as the question below is, so they rank first; and one
+# that reads ITEMS alone, asked otherwise.
+JOINING_QUESTION = "how many items per order status?"
+JOINING = [Example(question=JOINING_QUESTION, tables=[ITEMS, ORDERS], object_id=ITEMS,
+                   sql=f"SELECT o.status, COUNT(*) AS n{i} FROM items i JOIN orders o ON o.id = i.id GROUP BY 1")
+           for i in range(3)]
+ALONE = Example(question="how many items are there in all?", sql="SELECT COUNT(*) AS n FROM items", tables=[ITEMS],
+                object_id=ITEMS)
+# Granted ITEMS and SUPPLIERS, never ORDERS, and filtering nothing.
+NO_ORDERS = "no_orders"
+
+
+def test_examples_reading_a_table_a_request_may_not_be_shown_never_fill_the_cut(tmp_path, model, answered):
+    """Every table an example reads, not only its own, is checked before the examples are cut, so examples reading a
+    table the request is withheld from, or is not granted, never take the room of one it may be shown. With room for
+    one, the three nearest read ORDERS: the identity filtering ORDERS, and the one not granted it, are offered the
+    example reading ITEMS alone, where before none was left them. The identity granted and filtering nothing is offered
+    the nearest, as before."""
+    snapshot = _snapshot().model_copy(update={"examples": [*JOINING, ALONE]})
+    policy = {"roles": {**POLICY["roles"], NO_ORDERS: {"read": [ITEMS, SUPPLIERS]}}}
+    runtime = build_runtime(_deployment(tmp_path, model, snapshot, policy=policy, retrieval_k=1))
+    offered = {}
+    for role in (FREE, RULED, NO_ORDERS):
+        runtime.ask(JOINING_QUESTION, _identity(role))
+        offered[role] = [example.sql for example in answered[-1]["packet"].examples]
+    assert offered == {FREE: [JOINING[0].sql], RULED: [ALONE.sql], NO_ORDERS: [ALONE.sql]}
+
+
+# --- the view guard, asked of every object of a snapshot --------------------------------------------------------------
+
+
+def _many_views(count: int) -> Snapshot:
+    """A snapshot of `count` tables and as many views, each over its own table, and one view more, W, over V0's view;
+    its views discovered."""
+    from mnemiq.contract.semantic import ViewDefinition
+
+    columns, bindings, views = [], [], []
+    for i in range(count):
+        for name in (f"t{i}", f"v{i}"):
+            columns.append(_plain(name, "id", "INTEGER"))
+            bindings.append(SourceBinding(id=f"sb:{name}", source_id=SOURCE_ID, object_id=name, source_object=name,
+                                          binding_type="table"))
+        views.append(ViewDefinition(object_id=f"v{i}", dialect="duckdb",
+                                    definition=f"CREATE VIEW v{i} AS SELECT id FROM t{i}"))
+    views.append(ViewDefinition(object_id="w", dialect="duckdb", definition="CREATE VIEW w AS SELECT * FROM v0"))
+    columns.append(_plain("w", "id", "INTEGER"))
+    return Snapshot(version="v", source_id=SOURCE_ID, created_at="t", columns=columns, source_bindings=bindings,
+                    views=views, jobs=[_discovered(SOURCE_ID)])
+
+
+def test_the_view_guard_indexes_the_inventory_once_for_every_object_it_is_asked_of(monkeypatch):
+    """Working out the views a filtered request is withheld from asks the deciders' view guard of every object
+    (`views_read_around`). Each asking indexed the whole inventory again, so a cold reading grew with the square of the
+    views; the inventory is now indexed once for them all, and each object is answered as the guard answers it asked
+    alone."""
+    from sqlglot import exp
+
+    from mnemiq.sql import views as guard
+
+    snapshot = _many_views(200)
+    built = []
+    real = guard._Request.__post_init__
+
+    def counting(self):
+        built.append(self)
+        real(self)
+
+    monkeypatch.setattr(guard._Request, "__post_init__", counting)
+    around = guard.views_read_around(snapshot, {"t0"})
+    assert around == {"v0", "w"}
+    assert len(built) == 1
+    inventory, known = guard.inventory_for(snapshot), {c.object_id for c in snapshot.columns}
+    alone = {name for name in known if guard.check_views(exp.select("*").from_(guard._reference(name, False)),
+                                                         inventory, {"t0"}, known=known, granted={name}) is not None}
+    assert around == alone
+
+
+def test_the_view_guard_reads_an_index_only_of_the_inventory_it_is_asked_with():
+    """An index handed the guard is read only where it was built over the very inventory, known objects and filters
+    the guard is asked with: built over another inventory, where V reads the filtered ORDERS, it does not refuse a V
+    that reads nothing filtered. Read, it is never walked itself, so each statement asked with it is walked from
+    nothing, as one asked without it is."""
+    import sqlglot
+
+    from mnemiq.contract.semantic import ViewDefinition
+    from mnemiq.sql.views import ViewInventory, _Request, check_views
+
+    def inventory(body: str) -> ViewInventory:
+        definition = f"CREATE VIEW v AS {body}"
+        return ViewInventory({"v": ViewDefinition(object_id="v", dialect="duckdb", definition=definition)})
+
+    known, filtered = {"orders", "regions", "v"}, {"orders"}
+    harmless, reading = inventory("SELECT id FROM regions"), inventory("SELECT id FROM orders")
+    query = sqlglot.parse_one("SELECT id FROM v", read="duckdb")
+    other = _Request(reading, known, filtered)
+    assert check_views(query, harmless, filtered, known=known, granted={"v"}, indexed=other) is None
+    assert check_views(query, reading, filtered, known=known, granted={"v"}, indexed=other) is not None
+    own = _Request(harmless, known, filtered)
+    assert check_views(query, harmless, filtered, known=known, granted={"v"}, indexed=own) is None
+    assert own.clean == {} and own.clean_buckets == {}
+
+
+# --- every door hands the agent the request's own predicate --------------------------------------------------------------
+
+
+def test_a_packet_or_a_retrieval_that_does_not_say_what_it_withholds_is_never_built():
+    """`ContextPacket.withheld`, which the metric step's offer reads, and `retrieve`'s `withheld` have no default: None
+    reads as nothing withheld, so a packet built, or a retrieval asked, without saying what it withholds fails at once,
+    where a default would offer such a request's withheld values without a word."""
+    import dataclasses
+    import inspect
+
+    from mnemiq.semantic.retrieval import ContextPacket, retrieve
+
+    field = {f.name: f for f in dataclasses.fields(ContextPacket)}["withheld"]
+    assert field.default is dataclasses.MISSING and field.default_factory is dataclasses.MISSING
+    try:
+        ContextPacket(question="q", cards=[], grant_fingerprint="g", enrichment_version=None)
+    except TypeError as exc:
+        assert "withheld" in str(exc)
+    else:
+        raise AssertionError("a packet was built without saying what it withholds")
+    parameter = inspect.signature(retrieve).parameters["withheld"]
+    assert parameter.default is inspect.Parameter.empty and parameter.kind is inspect.Parameter.KEYWORD_ONLY
+
+
+# What each role's packet says it withholds, of ORDERS, ITEMS and SUPPLIERS: None for the role filtering nothing; ITEMS
+# for the role filtering SUPPLIERS through its lookup-grounded code list, which only the whole snapshot records.
+DOOR_WITHHOLDS = {FREE: None, RULED: [ORDERS], SUPPLIER_RULED: [ITEMS, SUPPLIERS]}
+
+
+def _packet_withholds(packet) -> list[str] | None:
+    return None if packet.withheld is None else sorted(t for t in EVERY if packet.withheld(t))
+
+
+def _openai_door(runtime, tmp_path):
+    """A client of the OpenAI-compatible door, as Open WebUI calls it, and the headers that ask as each role."""
+    from mnemiq.auth.config import auth_config_from_settings
+    from mnemiq.auth.doors import HttpDoors
+    from tests.auth_keys import hs256, owui_claims
+
+    secret, key = "s" * 32, "k" * 32
+    roles = {f"u-{role}": [role] for role in DOOR_WITHHOLDS}
+    (tmp_path / "identity-map.json").write_text(json.dumps({"open-webui": {"sub": roles}}))
+    doors = HttpDoors(auth_config_from_settings(Settings(
+        tenant="t", openwebui_jwt_secret=secret, openwebui_connection_key_header="X-Mnemiq-Connection",
+        openwebui_connection_key=key, identity_map_path=str(tmp_path / "identity-map.json"))))
+    client = TestClient(build_app(runtime, _identity(FREE), doors=doors))
+    return client, lambda role: {"X-OpenWebUI-User-Jwt": hs256(owui_claims(sub=f"u-{role}"), secret.encode()),
+                                 "X-Mnemiq-Connection": key, "X-Mnemiq-Task": ""}
+
+
+def test_every_door_that_answers_in_direct_mode_hands_the_agent_the_requests_own_predicate(tmp_path, runtime,
+                                                                                         answered, monkeypatch):
+    """Each door a direct-mode question is answered through hands `Agent.answer` a packet carrying the predicate worked
+    out for its request from the whole snapshot (`withheld_from`), which the metric step's offer reads: `Runtime.ask`,
+    HTTP's /v1/ask and /v1/chat, the OpenAI-compatible door, MCP's db_read, and the eval door. Each role's own: ORDERS
+    for the role filtering it, ITEMS beside SUPPLIERS for the role filtering SUPPLIERS, whose labels ITEMS' code list
+    carries, and none for the role filtering nothing."""
+    import mnemiq.eval.engine as engine
+
+    question = "how many items are there?"
+    openai, openai_as = _openai_door(runtime, tmp_path)
+
+    def ok(response):
+        assert response.status_code == 200, response.text
+        return response
+
+    doors = {
+        "Runtime.ask": lambda role: runtime.ask(question, _identity(role)),
+        "HTTP /v1/ask": lambda role: ok(TestClient(build_app(runtime, _identity(role))).post(
+            "/v1/ask", json={"question": question})),
+        "HTTP /v1/chat": lambda role: ok(TestClient(build_app(runtime, _identity(role))).post(
+            "/v1/chat", json={"question": question})),
+        "HTTP /openai/v1/chat/completions": lambda role: ok(openai.post(
+            "/openai/v1/chat/completions", headers=openai_as(role),
+            json={"model": runtime.default_profile, "messages": [{"role": "user", "content": question}]})),
+        "MCP db_read": lambda role: asyncio.run(build_mcp(runtime, _identity(role)).call_tool(
+            "db_read", {"question": question})),
+    }
+    seen = {}
+    for door, ask in doors.items():
+        for role in DOOR_WITHHOLDS:
+            since = len(answered)
+            ask(role)
+            assert len(answered) == since + 1, (door, role, "the agent was not asked")
+            seen[door, role] = _packet_withholds(answered[-1]["packet"])
+    snapshot = _snapshot()
+    monkeypatch.setattr(engine, "build_index",
+                        lambda con, *a, **k: build_index(con, snapshot, LLMEmbedder(runtime.settings)))
+    ask, _ = engine.build_engine(snapshot, adapter=runtime.adapter, settings=runtime.settings,
+                                 grants=GrantSet(frozenset(EVERY)))
+    for role in DOOR_WITHHOLDS:
+        filters = POLICY["roles"][role].get("row_filters", {})
+        ask(question, grants=GrantSet(frozenset(EVERY), row_filters=filters))
+        seen["eval door", role] = _packet_withholds(answered[-1]["packet"])
+    expected = {(door, role): DOOR_WITHHOLDS[role] for door in (*doors, "eval door") for role in DOOR_WITHHOLDS}
+    assert seen == expected

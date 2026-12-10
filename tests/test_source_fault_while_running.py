@@ -84,7 +84,7 @@ def _ask(adapter, candidates: int = 1):
                   cache=TwoTierCache(L1Cache()), candidates=candidates)
     packet = ContextPacket(question="which claims?", grant_fingerprint=_GRANTS.fingerprint,
                            enrichment_version="v1",
-                           cards=[RetrievedCard(object_id="claim", card="TABLE claim", score=1.0)])
+                           cards=[RetrievedCard(object_id="claim", card="TABLE claim", score=1.0)], withheld=None)
     snapshot = Snapshot(version="v1", source_id="s", created_at="2026-10-21T00:00:00Z",
                         columns=[Column(id="claim.id", object_id="claim", name="id")])
     return agent.answer(packet, snapshot, _GRANTS, _IDENTITY), generator
@@ -647,7 +647,7 @@ def _ask_again(adapter):
                   cache=TwoTierCache(L1Cache()), candidates=3, min_agreement=0.6, short_vote="reask")
     packet = ContextPacket(question="which claims?", grant_fingerprint=_GRANTS.fingerprint,
                            enrichment_version="v1",
-                           cards=[RetrievedCard(object_id="claim", card="TABLE claim", score=1.0)])
+                           cards=[RetrievedCard(object_id="claim", card="TABLE claim", score=1.0)], withheld=None)
     snapshot = Snapshot(version="v1", source_id="s", created_at="2026-10-21T00:00:00Z",
                         columns=[Column(id="claim.id", object_id="claim", name="id")])
     return agent.answer(packet, snapshot, _GRANTS, _IDENTITY), generator

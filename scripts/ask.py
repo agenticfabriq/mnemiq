@@ -15,6 +15,7 @@ from mnemiq.generate.plan_query import Deferred, plan_query
 from mnemiq.llm.client import LLMClient
 from mnemiq.llm.embeddings import LLMEmbedder
 from mnemiq.semantic.retrieval import retrieve
+from mnemiq.semantic.withheld import withheld_from
 from mnemiq.store.bootstrap import init_store
 from mnemiq.store.snapshot_store import current_version, load_snapshot
 
@@ -95,7 +96,10 @@ def main() -> int:
                       columns=snapshot.columns if snapshot else (),
                       metrics=snapshot.metrics if snapshot else (),
                       dimensions=snapshot.dimensions if snapshot else (),
-                      snapshot=snapshot, grants=grants)
+                      snapshot=snapshot, grants=grants,
+                      # What these grants are shown nothing read from the rows of, from the snapshot whole, as the
+                      # runtime hands it; none without a snapshot to work it out from.
+                      withheld=withheld_from(snapshot, grants) if snapshot is not None else None)
     print(f"retrieved: {[c.object_id for c in packet.cards]}")
 
     adapter = (DuckDBPostgresAdapter(settings.pg_dsn, local_only=settings.local_only,

@@ -58,7 +58,7 @@ def _packet(**meaning) -> ContextPacket:
     packet = ContextPacket(
         question="what is the net payment volume?",
         cards=[RetrievedCard(object_id="payment_transaction", card=_CARD, score=1.0)],
-        grant_fingerprint="f", enrichment_version="v")
+        grant_fingerprint="f", enrichment_version="v", withheld=None)
     for name, value in meaning.items():
         setattr(packet, name, value)
     return packet
@@ -149,6 +149,9 @@ def test_every_packet_field_is_judged_or_left_out_on_purpose():
         # each is listed under, so set alone they change nothing the judge reads.
         "certified_metrics": frozenset({"m"}),
         "certified_dimensions": frozenset({"d"}),
+        # Which tables the request is shown nothing read from the rows of: what retrieval and the metric step's offer
+        # leave out, not text of its own.
+        "withheld": lambda table: True,
     }
     assert {f.name for f in dataclasses.fields(ContextPacket)} == judged | set(left_out)
     filled = {**_meaning(), "history": [_TURN]}

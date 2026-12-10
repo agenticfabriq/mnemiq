@@ -33,7 +33,7 @@ class _Client:
 
 def _packet() -> ContextPacket:
     return ContextPacket(question="how many claims?", cards=[RetrievedCard(object_id="claim", card="TABLE claim", score=1.0)],
-                         grant_fingerprint="g", enrichment_version="v1")
+                         grant_fingerprint="g", enrichment_version="v1", withheld=None)
 
 
 def _settings(**fields) -> Settings:

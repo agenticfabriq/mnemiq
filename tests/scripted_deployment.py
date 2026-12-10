@@ -57,6 +57,6 @@ def retrieve_the_one_table(monkeypatch) -> None:
     def retrieve(con, question, identity, authz, embedder, **kwargs):
         return ContextPacket(question=question, cards=[RetrievedCard(object_id="wide", card="wide (col_0 TEXT)",
                                                                      score=1.0)],
-                             grant_fingerprint="fp", enrichment_version=None)
+                             grant_fingerprint="fp", enrichment_version=None, withheld=None)
 
     monkeypatch.setattr(runtime_module, "retrieve", retrieve)

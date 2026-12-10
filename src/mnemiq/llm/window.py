@@ -218,7 +218,7 @@ def largest_prompts(con, snapshot, settings, dialect: str,
                       columns=snapshot.columns, relationships=known_relationships(snapshot))
         ids = [c.object_id for c in cards]
         return ContextPacket(
-            question="", cards=cards, grant_fingerprint="", enrichment_version=None,
+            question="", cards=cards, grant_fingerprint="", enrichment_version=None, withheld=withheld,
             # Bound definitions ride with their tables whatever the question says; "" names no term.
             definitions=select_definitions("", snapshot.definitions, shown, ids),
             metrics=select_metrics(ids, snapshot.metrics, shown, columns=snapshot.columns),
@@ -260,7 +260,7 @@ def largest_prompts(con, snapshot, settings, dialect: str,
             items.extend(filled[:1])
     packet = ContextPacket(
         question="", cards=[p.cards[0] for p in per_table], grant_fingerprint="",
-        enrichment_version=None, certified_metrics=certified_metric_ids(snapshot),
+        enrichment_version=None, withheld=withheld, certified_metrics=certified_metric_ids(snapshot),
         certified_dimensions=certified_dimension_ids(snapshot), **sections,
     )
     examples = _largest_examples(con, k, {table for table in grants.objects
@@ -299,7 +299,8 @@ def _largest_examples(con, k: int, allowed) -> list:
                 for q, s, t, o in con.execute(
                     "SELECT question, sql, tables, object_id FROM example").fetchall()
                 if o in allowed and set(json.loads(t)) <= allowed]
-    empty = ContextPacket(question="", cards=[], grant_fingerprint="", enrichment_version=None)
+    # Measures an example's rendering alone, for no request: nothing to withhold.
+    empty = ContextPacket(question="", cards=[], grant_fingerprint="", enrichment_version=None, withheld=None)
 
     def adds(example) -> int:
         once = len(user_prompt(replace(empty, examples=[example])))

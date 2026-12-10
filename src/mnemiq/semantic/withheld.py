@@ -20,7 +20,8 @@ is each mode's own rule:
   (`unjoined_lookups`). A snapshot merged from several sources records each source's lookups as that source's own
   snapshot joins them (`FederatedSnapshot.lookups`). A request whose grants filter no row reads the snapshot itself.
   The examples a direct-mode request retrieves from the store's index, not from the snapshot, are drawn only from the
-  tables it is not withheld from (`semantic.retrieval.retrieve`, given `withheld_from`).
+  tables it is not withheld from (`semantic.retrieval.retrieve`, given `withheld_from`), and the metric step is offered
+  no value from the value index of a dimension on one (`metrics.offer.build_offer`, by the packet's `withheld`).
 """
 
 from __future__ import annotations
@@ -203,7 +204,8 @@ def withheld_from(snapshot: Snapshot, grants: GrantSet) -> Callable[[str], bool]
     `snapshot`, the request's whole snapshot (`_filtered`); None where the grants filter no row and withhold nothing.
     Never from a snapshot `filtered_scoped` returned: scoping takes out the lookup-grounded code lists that say which
     tables carry a filtered table's labels. Retrieval draws its examples only from tables this does not hold of
-    (`semantic.retrieval.retrieve`), before it cuts them to its count."""
+    (`semantic.retrieval.retrieve`), before it cuts them to its count, and hands it on in the packet, by which the
+    metric step's offer leaves out the values of a dimension on such a table (`ContextPacket.withheld`)."""
     return _filtered(snapshot, grants) if _filters_rows(grants) else None
 
 

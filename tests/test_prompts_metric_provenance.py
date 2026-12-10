@@ -22,7 +22,7 @@ def _metric(metric_id: str = "defect_rate", **over) -> Metric:
 
 def _packet(metrics, certified=frozenset()) -> ContextPacket:
     return ContextPacket(question="q", cards=[], grant_fingerprint="g", enrichment_version=None, metrics=list(metrics),
-                         certified_metrics=frozenset(certified))
+                         certified_metrics=frozenset(certified), withheld=None)
 
 
 def test_an_imported_metric_is_never_listed_as_certified():
@@ -101,7 +101,7 @@ def _dim(dim_id: str):
 
 def test_an_imported_dimension_is_never_listed_as_certified():
     packet = ContextPacket(question="q", cards=[], grant_fingerprint="g", enrichment_version=None,
-                           dimensions=[_dim("a"), _dim("b")], certified_dimensions=frozenset({"a"}))
+                           dimensions=[_dim("a"), _dim("b")], certified_dimensions=frozenset({"a"}), withheld=None)
     lines = meaning_sections(packet)
     certified_at = lines.index(CERTIFIED_DIMENSIONS)
     imported_at = next(i for i, line in enumerate(lines) if line.startswith("IMPORTED DIMENSIONS"))

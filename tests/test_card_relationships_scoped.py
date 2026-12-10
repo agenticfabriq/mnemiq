@@ -46,7 +46,7 @@ def _orders_card(tmp_path, granted, style="cards", snap=SNAP, cleared=frozenset(
     build_index(con, snap, FakeEmbedder())
     packet = retrieve(con, "orders plan", IdentityContext(tenant_id="t", principal_id="p", roles=[]),
                       _Grants(*granted, cleared=cleared), FakeEmbedder(), snapshot=snap,
-                      card_style=style)
+                      card_style=style, withheld=None)
     return next(c.card for c in packet.cards if c.object_id == "orders")
 
 

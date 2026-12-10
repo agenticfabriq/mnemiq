@@ -270,7 +270,8 @@ def test_each_mode_asks_retrieval_and_the_fit_for_its_own_form(monkeypatch, tmp_
 
     def fake_retrieve(con, question, identity, authz, embedder, **kwargs):
         retrieved.append((kwargs["card_style"], kwargs["dialect"]))
-        return ContextPacket(question=question, cards=[], grant_fingerprint="fp", enrichment_version=None)
+        return ContextPacket(question=question, cards=[], grant_fingerprint="fp", enrichment_version=None,
+                             withheld=None)
 
     class _Fitter:
         def fit(self, packet, snapshot, grants, card_style=None):
@@ -345,7 +346,7 @@ def _packet(snapshot: Snapshot, style: str) -> ContextPacket:
     return ContextPacket(
         question="q", grant_fingerprint="fp", enrichment_version=None,
         cards=[RetrievedCard(object_id=c.object_id, card=c.text, score=1.0)
-               for c in build_cards(snapshot, style=style, dialect="duckdb")])
+               for c in build_cards(snapshot, style=style, dialect="duckdb")], withheld=None)
 
 
 def test_the_fit_renders_the_form_it_is_asked_for_not_its_own_default():

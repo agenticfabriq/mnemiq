@@ -381,6 +381,9 @@ class Runtime:
             # M4: lets retrieve re-render each card against this identity's column policy.
             snapshot=snapshot,
             grants=grants,
+            # None in Superset mode on purpose: its snapshot and value index are already scoped by Superset's own rule
+            # (`values_scoped`, `served_values`) and it serves no example; and None with no snapshot loaded, which
+            # leaves nothing to work the predicate out from.
             withheld=None if self._superset_mode or served is None else withheld_from(served, grants),
         )
 

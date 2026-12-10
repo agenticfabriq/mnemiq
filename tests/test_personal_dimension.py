@@ -275,7 +275,7 @@ def test_the_prompt_offers_a_personal_dimension_only_to_the_cleared(tmp_path):
 
     def prompt(grants):
         packet = retrieve(_con(tmp_path), "claim_identifier", _identity(), _Authz(grants),
-                          FakeEmbedder(), dimensions=out.dimensions)
+                          FakeEmbedder(), dimensions=out.dimensions, withheld=None)
         assert [c.object_id for c in packet.cards][:1] == ["claim"], "setup: the claim card"
         return user_prompt(packet)
 

@@ -69,7 +69,9 @@ def main() -> int:
                      for c in build_cards(snap)]
             ev = (r.get("evidence") or "").strip()
             q = f"{r['question']}\n\nHint: {ev}" if ev else r["question"]
-            packet = ContextPacket(question=q, cards=cards, grant_fingerprint="", enrichment_version=None)
+            # Training text, for no request's grants: nothing to withhold.
+            packet = ContextPacket(question=q, cards=cards, grant_fingerprint="", enrichment_version=None,
+                                   withheld=None)
             target = json.dumps({"sql": duck, "reason": ""})
             fh.write(json.dumps({"messages": [
                 {"role": "system", "content": sys_prompt},

@@ -75,7 +75,7 @@ def _answer(source, mode):
                         verifier=None)
     packet = ContextPacket(question="Which orders are open?",
                            cards=[RetrievedCard(object_id="orders", card=_CARD, score=1.0)],
-                           grant_fingerprint=_GRANTS.fingerprint, enrichment_version="v1")
+                           grant_fingerprint=_GRANTS.fingerprint, enrichment_version="v1", withheld=None)
     return agent.answer(packet, snap, _GRANTS, _IDENTITY)
 
 
