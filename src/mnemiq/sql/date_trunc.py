@@ -5,8 +5,9 @@ as sqlglot renders it: `TRUNC(created, 'DAY')`, the unit's name as Oracle's form
 day of the week, by the session's territory, so a daily grouping returns weekly numbers and looks right. `'WEEK'`,
 `'QUARTER'`, `'HOUR'` and `'MINUTE'` are no format of Oracle's at all, and `'MONTH'` and `'YEAR'` happen to be the
 right ones. Each such call is written instead with the format that truncates to its unit exactly
-(`ORACLE_TRUNC_FORMATS`); a call by any other unit, by a unit not written as a plain string or keyword, or with
-more than its unit and its value, is refused rather than sent.
+(`ORACLE_TRUNC_FORMATS`); a call by any other unit, by a unit not written as a plain string or keyword, by a keyword
+where the writer's dialect reads a bare word as a column (DuckDB and PostgreSQL), or with more than its unit and its
+value, is refused rather than sent.
 
 sqlglot reads Oracle's own `TRUNC(created, 'DAY')` and a `DATE_TRUNC('day', created)` written in Oracle into one node,
 so how a call was written is read from the statement's tokens: the name at the place the parse found the call
@@ -28,6 +29,7 @@ from sqlglot import exp
 from sqlglot.dialects.dialect import Dialect
 from sqlglot.tokens import TokenType
 
+from mnemiq.sql.identifiers import engine_name
 from mnemiq.sql.marks import placed
 from mnemiq.sql.verdict import Refusal, RefusalCode
 
@@ -52,17 +54,22 @@ _OTHERWISE = {"TIMESTAMP_TRUNC": frozenset({"week"})}
 # What a unit is written as: one plain string, or one unquoted word. A quoted name is a column's in PostgreSQL and
 # DuckDB, which sqlglot reads as a unit all the same.
 _PLAIN = (TokenType.STRING, TokenType.VAR)
+# The dialects that read an unquoted word among a call's arguments as a column's name, never as a unit, where sqlglot
+# reads it as a unit all the same: DuckDB's and PostgreSQL's DATE_TRUNC(DAY, TS) truncates by the unit a column DAY
+# holds, and fails where no column has that name. Oracle and SQLite have no DATE_TRUNC of their own, and a writer in
+# either is read as writing the keyword.
+_A_WORD_IS_A_COLUMN = frozenset({"duckdb", "postgres"})
 _OPENING = (TokenType.L_PAREN, TokenType.L_BRACKET, TokenType.L_BRACE)
 _CLOSING = (TokenType.R_PAREN, TokenType.R_BRACKET, TokenType.R_BRACE)
 
 
-def _not_sent(call: str, subject: str | None) -> Refusal:
+def _not_sent(call: str, subject: str | None, repair: str = "Truncate by one of those") -> Refusal:
     return Refusal(
         code=RefusalCode.UNPRINTABLE_FOR_TARGET,
         message=(f"{call} is not sent to Oracle, which has no DATE_TRUNC: this engine sends one there, as Oracle's "
                  "TRUNC, only by a unit written as one of 'minute', 'hour', 'day', 'week' (from Monday), 'month', "
-                 "'quarter' or 'year', and the value it truncates, with nothing else. Truncate by one of those, or "
-                 "write the statement with Oracle's own date functions."),
+                 f"'quarter' or 'year', and the value it truncates, with nothing else. {repair}, or write the statement "
+                 "with Oracle's own date functions."),
         subject=subject)
 
 
@@ -95,9 +102,9 @@ def _written(sql: str, tokens: list) -> str:
     return sql[tokens[0].start:tokens[-1].end + 1]
 
 
-def _unit(name: str | None, arguments: list | None, sql: str) -> str | Refusal:
-    """The unit of `ORACLE_TRUNC_FORMATS` a call written as `name` with `arguments` truncates to, as `sql` spells it; or
-    the refusal, naming the unit so."""
+def _unit(name: str | None, arguments: list | None, sql: str, dialect: str | None) -> str | Refusal:
+    """The unit of `ORACLE_TRUNC_FORMATS` a call written as `name` with `arguments` truncates to, as `sql`, written in
+    `dialect`, spells it; or the refusal, naming the unit so."""
     if name not in _UNIT_AT:
         return _not_sent("A date truncation this engine cannot match to the statement as written", None)
     count = len(arguments) if arguments is not None else 0
@@ -109,6 +116,9 @@ def _unit(name: str | None, arguments: list | None, sql: str) -> str | Refusal:
     # as a unit too, and spells some abbreviations out (a 'D' as DAY, a 'q' as QUARTER) where PostgreSQL has none.
     if len(argument) != 1 or argument[0].token_type not in _PLAIN:
         return _not_sent(f"{name} by {written}, a unit not written as a plain string or keyword,", written)
+    if argument[0].token_type is TokenType.VAR and (dialect or "").lower() in _A_WORD_IS_A_COLUMN:
+        return _not_sent(f"{name} by {written}, which {engine_name(dialect)} reads as a column's name, not a unit,",
+                         written, repair="Write the unit as a string, such as 'day'")
     # One of the words in ASCII letters, in any case: Python lower-cases a letter outside ASCII to an ASCII one (the
     # Kelvin sign to k), which no engine reads as that letter.
     part = argument[0].text.lower() if argument[0].text.isascii() else None
@@ -136,7 +146,7 @@ def oracle_truncations(tree: exp.Expression, sql: str, dialect: str | None) -> R
         name = places[place].upper() if place is not None else None
         if name == "TRUNC":
             continue  # Oracle's own TRUNC: the writer's format, read as Oracle reads it
-        unit = _unit(name, _arguments(tokens, index[place]) if place is not None else None, sql)
+        unit = _unit(name, _arguments(tokens, index[place]) if place is not None else None, sql, dialect)
         if isinstance(unit, Refusal):
             return unit
         units.append((call, unit))

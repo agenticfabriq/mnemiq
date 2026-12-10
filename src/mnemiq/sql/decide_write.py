@@ -11,9 +11,12 @@ from mnemiq.contract import ViewDefinition
 from mnemiq.sql.authz_guard import (
     check_access,
     check_opaque_columns,
+    check_tables,
     check_unmodelled_calls,
     check_unmodelled_source,
     not_read_as_written,
+    not_read_back_by_oracle,
+    renamed_for_oracle,
     unsent_calls,
 )
 from mnemiq.sql.functions import (
@@ -29,7 +32,7 @@ from mnemiq.sql.guard import (a_table_clause_not_literal, bound_by_position, lac
                                live_columns_for_bare_words, misgrouped_set_chain, niladic_names, qualify_bound,
                                unnamed_read)
 from mnemiq.sql.lambdas import check_lambdas, check_rendered, check_words
-from mnemiq.sql.marks import RefusedText, parse, refusal_for
+from mnemiq.sql.marks import RefusedText, parse, parse_one, refusal_for
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.prove import prove_governed
 from mnemiq.sql.qualify import expand_tables, object_key
@@ -327,6 +330,62 @@ def check_write_shape(sql: str, dialect: str = "duckdb", executes_as: str | None
     return ast
 
 
+def _write_cls(shaped: exp.Expression, policy: AccessPolicy, visible: dict[str, set[str]],
+               target: str) -> Refusal | None:
+    """`check_cls` for a write, which needs RAW access: a masked column is treated as denied for writes."""
+    return check_cls(shaped, AccessPolicy(denied=policy.denied | policy.masked), target,
+                     columns=known_columns(visible, policy))
+
+
+def _written_table(shaped: exp.Expression, grants: GrantSet, target: str,
+                   registry: dict[str, str] | None) -> str | Refusal:
+    """The one table the write writes, where the write grant holds it as the engine reads its name; else the refusal."""
+    tgt = _target_table(shaped)
+    if tgt is None:
+        return Refusal(
+            code=RefusalCode.AMBIGUOUS_WRITE_TARGET,
+            message="This engine cannot tell which single table this statement writes to.",
+        )
+    # An INSERT's target is not a base table, so the grant check's test that the engine reads
+    # a name as written (M223) has not seen it: on Oracle a write grant on a quoted `sales`
+    # approved `INSERT INTO sales`, which writes SALES.
+    misread = not_read_as_written(_target_node(shaped), grants.writable, target, registry)
+    if misread is not None:
+        return misread
+    if not grants.allows_write(tgt):
+        return Refusal(
+            code=RefusalCode.UNAUTHORIZED_WRITE,
+            message=f"You may not write to {tgt!r}.",
+            subject=tgt,
+        )
+    return tgt
+
+
+def _refused_access(shaped: exp.Expression, visible: dict[str, set[str]], grants: GrantSet, policy: AccessPolicy,
+                    target: str, registry: dict[str, str] | None) -> Refusal | None:
+    """The write as written refused for what it may not read or write, in the order `_checked_write` reaches each: a
+    table it reads that the grant does not hold (`check_tables`), a column the policy denies or masks
+    (`_write_cls`), and a table the write grant does not hold (`_written_table`). For a refusal reached before those
+    checks, so a table or column the request may not read is still the refusal returned."""
+    refused = check_tables(shaped, visible, target, registry) or _write_cls(shaped, policy, visible, target)
+    if refused is not None:
+        return refused
+    written = _written_table(shaped, grants, target, registry)
+    return written if isinstance(written, Refusal) else None
+
+
+def _renamed_on_oracle(sql: str, dialect: str, sent: str) -> Refusal | None:
+    """`renamed_for_oracle` of the write as written (`sql`, in `dialect`) against its rendering for Oracle (`sent`),
+    read back by Oracle's parser, refused as the read path words it, as the statement rendered for Oracle. A rendering
+    that cannot be read back is refused as on the read path too (`check_access` reads the same one back first)."""
+    try:
+        received = parse_one(sent, read="oracle")
+    except Exception:  # noqa: BLE001 -- what cannot be read back cannot be decided
+        return not_read_back_by_oracle()
+    renamed = renamed_for_oracle(sql, dialect, sent, received)
+    return as_rendered(renamed, "oracle") if renamed is not None else None
+
+
 def _checked_write(shaped: exp.Expression, sql: str, visible: dict[str, set[str]], grants: GrantSet,
                    policy: AccessPolicy, adapter, dialect: str, target: str,
                    views: dict[str, ViewDefinition] | None, registry: dict[str, str] | None, *, rendered: bool = False,
@@ -398,6 +457,12 @@ def _checked_write(shaped: exp.Expression, sql: str, visible: dict[str, set[str]
         sent = shaped.sql(dialect="oracle") if target.lower() == "oracle" else None
     except (ValueError, sqlglot.errors.SqlglotError):
         sent = None
+    if sent is not None and not rendered:
+        # A call or a type the write as written names that its rendering writes under another name for Oracle, refused
+        # as on the read path, where the statement is rendered for Oracle (`decide._as_oracle_receives`).
+        renamed = _renamed_on_oracle(sql, dialect, sent)
+        if renamed is not None:
+            return renamed
     try:
         also = unsent_calls(sql, dialect, sent) if sent is not None else frozenset()
         called = (called_in(sql) if rendered else called_names(shaped, dialect, target)) | also
@@ -418,31 +483,13 @@ def _checked_write(shaped: exp.Expression, sql: str, visible: dict[str, set[str]
     if computed is not None:
         return computed
 
-    # A write needs RAW access: a masked column is treated as denied for writes.
-    write_cls = check_cls(shaped, AccessPolicy(denied=policy.denied | policy.masked), target,
-                          columns=known_columns(visible, policy))
+    write_cls = _write_cls(shaped, policy, visible, target)
     if write_cls is not None:
         return write_cls
 
-
-    tgt = _target_table(shaped)
-    if tgt is None:
-        return Refusal(
-            code=RefusalCode.AMBIGUOUS_WRITE_TARGET,
-            message="This engine cannot tell which single table this statement writes to.",
-        )
-    # An INSERT's target is not a base table, so the grant check's test that the engine reads
-    # a name as written (M223) has not seen it: on Oracle a write grant on a quoted `sales`
-    # approved `INSERT INTO sales`, which writes SALES.
-    misread = not_read_as_written(_target_node(shaped), grants.writable, target, registry)
-    if misread is not None:
-        return misread
-    if not grants.allows_write(tgt):
-        return Refusal(
-            code=RefusalCode.UNAUTHORIZED_WRITE,
-            message=f"You may not write to {tgt!r}.",
-            subject=tgt,
-        )
+    tgt = _written_table(shaped, grants, target, registry)
+    if isinstance(tgt, Refusal):
+        return tgt
     # An INSERT that reads the rows already in a row-filtered table, refused; after the grant check, so a caller who
     # may not write the table is told only that. Here, so the write as rendered is held to it too.
     reads_its_rows = check_filtered_insert(shaped, policy, _target_node(shaped), target)
@@ -569,10 +616,11 @@ def decide_write(
     if target.lower() == "oracle":
         # Each date truncation another dialect writes is made Oracle's TRUNC by the format meaning its unit, or the
         # write refused (`date_trunc`), as a read is where it is rendered for Oracle (`decide._as_oracle_receives`):
-        # a write has no tree as Oracle receives it, and is decided and rendered from this one.
+        # a write has no tree as Oracle receives it, and is decided and rendered from this one. As on a read, what the
+        # write may not read or write is refused first (`_refused_access`).
         untruncatable = oracle_truncations(shaped, sql, dialect)
         if untruncatable is not None:
-            return untruncatable
+            return _refused_access(shaped, visible, grants, policy, target, registry) or untruncatable
     checked = _checked_write(shaped, sql, visible, grants, policy, adapter, dialect, target, views, registry)
     if isinstance(checked, Refusal):
         return checked
