@@ -223,7 +223,7 @@ def _checked(shaped: exp.Expression, sql: str, visible: dict[str, set[str]], ada
                        message="This engine could not confirm which column a name in the query reads. Try again, "
                                "or name the column with its table.")
     named = niladic_names(shaped, known_columns(visible, policy), dialect, target, live=live,  # advice in the model's dialect
-                          printed=sql if rendered else None)
+                          printed=sql if rendered else None, visible=visible, registry=registry)
     if named is not None:
         return named
     # M150: before any policy is applied, refuse an engine whose CTE binding the rewrite misreads.
@@ -573,7 +573,7 @@ def decide(
         return target_sql
     # The text that runs reads each table the policy narrowed through the policy's own derived table over it, every
     # such read (`as_sent.outside_the_rewrite`).
-    outside = outside_the_rewrite(target_sql, target, policy, narrowed, registry, reads=reads)
+    outside = outside_the_rewrite(target_sql, target, policy, narrowed, registry, reads=reads, visible=visible)
     if outside is not None:
         return outside
     # The printer writes some calls for the target with a lambda the statement did not hold: the statement that runs

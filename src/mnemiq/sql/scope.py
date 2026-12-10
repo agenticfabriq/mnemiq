@@ -13,8 +13,8 @@ from sqlglot.errors import OptimizeError
 from sqlglot.optimizer.scope import ScopeType, build_scope
 
 from mnemiq.sql.deadline import paused
-from mnemiq.sql.identifiers import (entry_name, resolve, resolve_exactly, resolve_identifier, resolve_name,
-                                    resolve_stored, rules_for)
+from mnemiq.sql.identifiers import (columns_read, entry_name, reads_column_names, resolve, resolve_exactly,
+                                    resolve_identifier, resolve_name, resolve_stored, rules_for)
 from mnemiq.sql.qualify import object_key
 
 
@@ -872,9 +872,12 @@ class KnownColumns(dict):
     """A schema, table key to column names, that also says which tables it lists in full:
     `complete` holds the policy schema's tables, every column of the snapshot's (M181). A table
     listed in full that lacks a name does not have it; one listed from the grant alone may hide
-    it."""
+    it. `stored` is each table's names as a catalog stores them, the grant's and the policy
+    schema's, without the spelling a deny or a mask gives a name, which may be another spelling
+    of a stored one; None where every name listed is one."""
 
     complete: frozenset[str] = frozenset()
+    stored: dict[str, set[str]] | None = None
 
 
 def known_columns(visible, policy=None) -> KnownColumns:
@@ -883,6 +886,7 @@ def known_columns(visible, policy=None) -> KnownColumns:
     if policy is not None:
         for table, names in (policy.policy_schema or {}).items():
             known.setdefault(table, set()).update(names)
+        known.stored = {table: set(names) for table, names in known.items()}
         for table, name in (*policy.denied, *policy.masked):
             known.setdefault(table, set()).add(name)
         known.complete = frozenset(policy.policy_schema or {})
@@ -973,20 +977,32 @@ def _stored_matches(stored: str, name: str, dialect: str | None) -> bool:
 
 
 def _schema_lists(columns, key: str, column: exp.Column, dialect: str | None) -> bool:
-    """Whether the schema lists table `key` with the column, compared as the engine compares names
-    (`check_access`'s rule, M170): both sides fold where the engine folds, as typed where quoting
-    keeps case. On Oracle the reference is read as Oracle reads it, an unquoted name folded and a
-    quoted one as written, against the stored names as they are: the one reading of a column's name
-    that Oracle's binding (`oracle_bindings`) makes too."""
+    """Whether the schema lists table `key` with a column the engine reads the reference's name as
+    (`identifiers.columns_read`, the grant check's reading too): the name read as the engine reads
+    it, an unquoted one folded and a quoted one as written, against the stored names as the engine
+    reads them. On PostgreSQL an unquoted `Ssn` is held by a table with a column ssn and by none
+    whose column is `"Ssn"` alone, so it binds where PostgreSQL binds it, in another source of the
+    FROM or an enclosing query's where that one has ssn; on Oracle the reading Oracle's binding
+    (`oracle_bindings`) makes too. A node that is no name (a star) names no column here.
+
+    A name the engine's rules leave unread (`identifiers.resolve_exactly` is None: on Oracle, a letter it may fold
+    another way) cannot be told absent: it is held by a table listing it as the rules keep it, as it was before, so
+    it binds no further out on a reading nobody measured; `check_access` refuses it (`_unmeasured_name`).
+
+    On an engine whose rules this package does not hold (`identifiers.reads_column_names`), MySQL among them, the name
+    as written against the stored names as they are, whatever node holds it, as before: MySQL parses `c."Amount"` with
+    a string where the name stands."""
     if columns is None or key not in columns:
         return False
-    stored = columns[key]
-    if (dialect or "").lower() == _ORACLE:
-        return resolve_identifier(column.this, dialect) in stored
-    if rules_for(dialect).quoting_preserves_case:
-        return column.name in stored
-    name = resolve_identifier(column.this, dialect)
-    return name in ({resolve_stored(n, dialect) for n in stored} | set(stored))
+    if not reads_column_names(dialect):
+        return column.name in columns[key]
+    if not isinstance(column.this, exp.Identifier):
+        return False
+    quoted = bool(column.this.args.get("quoted"))
+    if columns_read(column.name, quoted=quoted, stored=columns[key], dialect=dialect):
+        return True
+    return resolve_exactly(column.name, quoted=quoted, dialect=dialect) is None and resolve(
+        column.name, quoted=quoted, dialect=dialect) in {resolve(n, quoted=True, dialect=dialect) for n in columns[key]}
 
 
 def _names_item(item: exp.Expression, name: str, dialect: str | None) -> bool:
@@ -2863,7 +2879,13 @@ def column_tables(ast: exp.Expression, dialect: str | None = None,
         # the alias and this reads the source, the cost is a refusal, never a reading.
         in_having: list = []
         if isinstance(scope.expression, exp.Select):
-            own = {resolve(projection.alias, quoted=False, dialect=dialect)
+            # Each output name as the engine reads it, its quoting kept: sqlglot drops from the scope a bare ORDER BY or
+            # DISTINCT ON name spelled as an output, but on PostgreSQL `ORDER BY Ssn` beside `note AS "Ssn"` is no read
+            # of that output (it is ssn) and reads the column ssn, which is bound here then. On an engine this package
+            # has no rules for (`identifiers.reads_column_names`), MySQL among them, an output name is folded as
+            # written whatever its quoting, as it was before the engines with rules read it as they do.
+            own = {resolve_identifier(projection.args.get("alias"), dialect) if reads_column_names(dialect)
+                   else resolve(projection.alias, quoted=False, dialect=dialect)
                    for projection in scope.expression.selects
                    if isinstance(projection, exp.Alias) and projection.alias}
             listed_ids = {id(column) for column in getattr(scope, "columns", ())}

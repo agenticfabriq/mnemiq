@@ -8,8 +8,8 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.tokens import TokenType
 
-from mnemiq.sql.authz_guard import _clause_of
-from mnemiq.sql.identifiers import engine_name, entry_name, resolve_identifier, resolve_name
+from mnemiq.sql.authz_guard import _clause_of, _table_refusal
+from mnemiq.sql.identifiers import columns_read, engine_name, entry_name, resolve_identifier, resolve_name
 from mnemiq.sql.marks import RefusedText, mark, parse, parse_one, placed, refusal_for, token_places
 from mnemiq.sql.qualify import object_key
 from mnemiq.sql.reading import as_duckdb_reads, dotted_map_keys, unprintable
@@ -320,11 +320,42 @@ _NILADIC_WORDS = ("current_date", "current_timestamp", "current_time", "localtim
 # (measured), and are not held to them. The value's repair is a comparison, which has no column.
 _LITERAL_WORDS: dict[str, tuple[str, ...]] = {"sqlite": ("true", "false"), "oracle": ("true", "false")}
 _LITERAL_ADVICE = {"true": "(1 = 1)", "false": "(1 = 0)"}
+# The other way round: the words an engine reads as its own function wherever they stand bare, in any case of letter,
+# a same-named column of a table read or not. PostgreSQL parses its SQL-standard niladic functions as keywords:
+# measured on PostgreSQL 16.13, a table holding a column named each, the bare word in lower, upper and mixed case
+# returned the session's role, schema or catalog or the clock, never the column (`true`, `false` and `null` read as
+# the literals the parse reads too). sqlglot reads `user`, `current_role` and `system_user` as columns, so the grant
+# check approved a column PostgreSQL never reads; the rest it reads as the functions, where a table read holding such
+# a column says the writer may mean it. Held where a table read has a column of the name, as each word above is, and
+# never accounted for by a column reference the checks read (`words_read_as_columns`).
+# The clock's among them, whose function the repair can name a call for (`_call_advice`).
+_CLOCK_WORDS = frozenset({"current_date", "current_time", "current_timestamp", "localtime", "localtimestamp"})
+_FUNCTION_WORDS: dict[str, tuple[str, ...]] = {
+    engine: ("current_catalog", "current_date", "current_role", "current_schema", "current_time", "current_timestamp",
+             "current_user", "localtime", "localtimestamp", "session_user", "system_user", "user")
+    for engine in ("postgres", "postgresql")}
 
 
 def _words_for(engine: str | None) -> tuple[str, ...]:
-    """The words `engine` reads as a same-named column where a table read has one."""
-    return _NILADIC_WORDS + _LITERAL_WORDS.get((engine or "").lower(), ())
+    """The words `engine` reads as a same-named column where a table read has one, and those it reads as its own
+    function where one has (`_FUNCTION_WORDS`)."""
+    key = (engine or "").lower()
+    return tuple(dict.fromkeys(_NILADIC_WORDS + _LITERAL_WORDS.get(key, ()) + _FUNCTION_WORDS.get(key, ())))
+
+
+def function_words(engine: str | None) -> frozenset[str]:
+    """The words `engine` reads as its own function wherever they stand bare (`_FUNCTION_WORDS`)."""
+    return frozenset(_FUNCTION_WORDS.get((engine or "").lower(), ()))
+
+
+def _granted_spelling(table: str, name: str, visible) -> str | None:
+    """The spelling of the column `name` (a word, in lower case) of `table` that a repair names: one the grant
+    (`visible`) lists on every table keyed in a spelling of `table`'s, the word's own first and else the first in
+    order, so the words name the same column every time and never one the grant leaves out; None where it lists
+    none."""
+    tables = [set(names) for key, names in (visible or {}).items() if key.lower() == table.lower()]
+    granted = set.intersection(*tables) if tables else set()
+    return min((n for n in granted if n.lower() == name), key=lambda n: (n != name, n), default=None)
 
 
 # A token of these types is a literal or a quoted name, never a bare word: what a regex over the
@@ -398,8 +429,11 @@ def words_read_as_columns(text: str, engine: str | None, taken, dialect: str | N
       nothing about them: written as DuckDB for SQLite, `localtimestamp` was a function to the
       checks and a column to SQLite, and excused by the target's parse it was approved (Codex's
       third review). So that many reads of each word are accounted for, and no more.
+    A word the engine reads as its own function wherever it stands bare (`_FUNCTION_WORDS`, PostgreSQL's `user`) is
+    accounted for by neither: a column the checks read there is one the engine never reads.
     A text that does not parse holds no names, so each bare word in it is a read."""
     read_as = dialect or engine
+    own = function_words(engine)
     names: set[int] = set()
     columns: set[int] = set()
     try:
@@ -416,9 +450,9 @@ def words_read_as_columns(text: str, engine: str | None, taken, dialect: str | N
         pass
     reads = collections.Counter(
         word for start, word in _bare_tokens(text, engine, dialect)
-        if start not in names and not (checked is None and start in columns))
+        if start not in names and not (checked is None and start in columns and word not in own))
     if checked is not None:
-        reads -= checked
+        reads -= collections.Counter({word: n for word, n in checked.items() if word not in own})
     return sorted(word for word, count in reads.items() if count > 0 and word in taken)
 
 
@@ -660,7 +694,8 @@ def live_columns_for_bare_words(ast: exp.Expression, policy, adapter, engine: st
 
 
 def niladic_names(ast: exp.Expression, columns, dialect: str | None = None,
-                  target: str | None = None, live: dict | None = None, printed: str | None = None) -> Refusal | None:
+                  target: str | None = None, live: dict | None = None, printed: str | None = None,
+                  visible: dict | None = None, registry: dict | None = None) -> Refusal | None:
     """A column named like a niladic SQL function is read through the function's node, which
     no grant, deny or mask check sees: DuckDB binds a bare `current_date` to a same-named
     column of the query's own FROM before the function, and sqlglot reads the name as
@@ -688,14 +723,22 @@ def niladic_names(ast: exp.Expression, columns, dialect: str | None = None,
     for the target (`_bare_niladic_words`), what the engine binds, or off `printed` where the caller holds the
     statement as printed for the target (the statement as rendered, decided again); a statement the target
     cannot print is read as printed for the dialect and the fall-back logged, and the
-    decider's own printing for the target fails the statement after this."""
+    decider's own printing for the target fails the statement after this. Where the repair spells the column as
+    stored, it names a spelling the grant (`visible`) lists (`_granted_spelling`); a word PostgreSQL reads as its
+    own function whose column the grant lists in no spelling is given no spelling for the column.
+
+    Only a table the grant holds is asked about, as the table check reads its name (`authz_guard._table_refusal`, with
+    the deployment's `registry`): a statement naming any other is refused by that check, in the words a table that
+    does not exist gets, and a refusal here would say instead that the table exists and has a column of the word's
+    name. Every table read where `visible` is not given."""
     from mnemiq.sql.scope import base_tables  # scope imports this module's checks
 
     engine = target or dialect
     aliased = a_table_named_by_a_word(ast, engine)  # M232: the same words naming a table
     if aliased is not None:
         return aliased
-    referenced = {object_key(table) for table in base_tables(ast, engine)}
+    referenced = {object_key(table) for table in base_tables(ast, engine)
+                  if visible is None or _table_refusal(table, visible, engine, registry) is None}
 
     def columns_of(table: str) -> set[str]:
         # Every inventory keyed by a spelling that folds onto the table's: a grant keyed `KW`
@@ -738,9 +781,11 @@ def niladic_names(ast: exp.Expression, columns, dialect: str | None = None,
     for name in words_read_as_columns(printed, engine, taken, checked=checked):
         owners = sorted(table for table in referenced if name in columns_of(table))
         if name in _LITERAL_ADVICE:
-            # Quoted: sqlglot reads `kw.true` as no column at all, so the repair would be refused.
-            stored = next((n for key, names in (columns or {}).items() if key.lower() == owners[0].lower()
-                           for n in names if n.lower() == name), name)
+            # Quoted: sqlglot reads `kw.true` as no column at all, so the repair would be refused. A spelling the
+            # grant lists where it lists one; else the word's own, which the grant check then refuses as hidden.
+            stored = _granted_spelling(owners[0], name, visible) or min(
+                (n for key, names in (columns or {}).items() if key.lower() == owners[0].lower()
+                 for n in names if n.lower() == name), key=lambda n: (n != name, n), default=name)
             column = exp.to_identifier(stored, quoted=True).sql(dialect=engine)
             return Refusal(
                 code=RefusalCode.AMBIGUOUS_NILADIC_NAME,
@@ -750,14 +795,36 @@ def niladic_names(ast: exp.Expression, columns, dialect: str | None = None,
                          f"{_LITERAL_ADVICE[name]}."),
                 subject=name,
             )
+        if name in function_words(engine):
+            # The engine reads the function, never the column (`_FUNCTION_WORDS`): the column is written qualified or
+            # quoted, as a spelling the grant lists, and a clock's function as a call, as below; a session's (`user`)
+            # has no other spelling.
+            reads = (f"{engine_name(engine)} reads the function wherever the word stands unquoted and unqualified, "
+                     "never the column")
+            stored = _granted_spelling(owners[0], name, visible)
+            quoted = None if stored is None else exp.to_identifier(stored, quoted=True).sql(dialect=engine)
+            # After the table's name the word is a name, bare where the engine reads it bare as the column (`user`),
+            # else quoted (`"USER"`, which PostgreSQL would read bare as user).
+            column = None if stored is None else (
+                f"{owners[0]}.{stored if columns_read(stored, quoted=False, stored=(stored,), dialect=engine) else quoted}"
+                f" or {quoted}")
+            if name not in _CLOCK_WORDS:
+                return Refusal(
+                    code=RefusalCode.AMBIGUOUS_NILADIC_NAME,
+                    message=(f"{name!r} names a column of {owners[0]!r} and a SQL function, and {reads}."
+                             + (f" Write {column} for the column." if column else "")),
+                    subject=name,
+                )
+        else:
+            reads, column = "the engine reads the column where that table is in the FROM", f"{owners[0]}.{name}"
         call = _call_advice(dialect, engine, taken)
         advice = f"such as {call}" if call else "with its own name and parentheses"
         return Refusal(
             code=RefusalCode.AMBIGUOUS_NILADIC_NAME,
-            message=(f"{name!r} names a column of {owners[0]!r} and a SQL function, and the "
-                     f"engine reads the column where that table is in the FROM. Write "
-                     f"{owners[0]}.{name} for the column, or for the function a call written "
-                     f"as one in this query's dialect, {advice}."),
+            message=(f"{name!r} names a column of {owners[0]!r} and a SQL function, and {reads}. "
+                     + (f"Write {column} for the column, or for the function a call written as one in this query's "
+                        f"dialect, {advice}." if column else
+                        f"For the function, write a call in this query's dialect, {advice}.")),
             subject=name,
         )
     return None

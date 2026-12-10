@@ -1,4 +1,5 @@
-"""The policy's derived table over a filtered table reads the table the statement names, its name as written.
+"""The policy's derived table over a filtered table reads the table the statement names, its name as written, and each
+column by the name the table stores it under.
 
 On PostgreSQL a quoted name keeps its case and a bare one is folded to lower case, so `"Claim"` and `claim` are two
 tables. The derived table a row filter puts in a table's place, and the filtered copy a keyed UPDATE or DELETE reads,
@@ -7,10 +8,16 @@ derived table over `"Claim"` read `Claim`, which PostgreSQL reads as claim, so a
 filter where one exists, and the statement failed where none does. DuckDB folds every name, quoted or not, and keeps
 the quotes as written too; Oracle's derived table already reads the table exactly as written.
 
+Columns likewise: the derived table and the filtered copy project each granted column, and name each masked one, as
+the table stores it, quoted where the engine reads the bare word as another name. On PostgreSQL a column stored as
+"Secret" was projected as the bare word, its case twin secret: where secret exists, the derived table read it,
+granted or not, and the statement's own "Secret" was no column of the derived table, so the read failed.
+
 The check of the text that runs (`as_sent.outside_the_rewrite`) holds a derived table to it: it is the policy's only
 where the engine reads its table as the narrowed one, so a derived table over `Claim` is not the rewrite of `"Claim"`
-on PostgreSQL. The cases that run their statements run them on the PostgreSQL server MNEMIQ_TEST_PG_KEYS_DSN names, in
-temporary tables; without it they skip, or fail where MNEMIQ_TEST_PG_KEYS_REQUIRED is 1 (`tests/pg_server.py`).
+on PostgreSQL, and only where each column it projects is read as one the grant lists for that table. The cases that
+run their statements run them on the PostgreSQL server MNEMIQ_TEST_PG_KEYS_DSN names, in temporary tables; without it
+they skip, or fail where MNEMIQ_TEST_PG_KEYS_REQUIRED is 1 (`tests/pg_server.py`).
 """
 
 from __future__ import annotations
@@ -527,6 +534,223 @@ def test_on_duckdb_a_table_named_with_a_dot_is_read_and_not_the_schema_qualified
     assert isinstance(write, ApprovedWrite), write
     con.execute(write.target_sql)
     assert con.execute("SELECT x FROM sink").fetchall() == [("the table named sales.2026",)], write.target_sql
+
+
+# --- each column by the name the table stores it under ----------------------------------------------------------------
+
+UPPER, LOWER = "Secret", "secret"
+# (the table's columns, the grant's) for a column stored "Secret", alone and beside its case twin, each granted or not.
+COLUMN_CASES = {
+    "Secret alone": ({"id", UPPER}, {"id", UPPER}),
+    "twin, Secret granted": ({"id", UPPER, LOWER}, {"id", UPPER}),
+    "twin, secret granted": ({"id", UPPER, LOWER}, {"id", LOWER}),
+    "twin, both granted": ({"id", UPPER, LOWER}, {"id", UPPER, LOWER}),
+}
+
+
+def _spelled(column):
+    return f'"{column}"' if column != column.lower() else column
+
+
+def _column_statements(granted):
+    """A read, a read with a condition, an INSERT ... SELECT, an UPDATE and a DELETE of claim's granted columns."""
+    named = [c for c in (UPPER, LOWER) if c in granted]
+    first = _spelled(named[0])
+    return {
+        "read": f"SELECT id, {', '.join(_spelled(c) for c in named)} FROM claim ORDER BY id",
+        "read by a condition": f"SELECT id FROM claim WHERE {first} = '{named[0]}-2' ORDER BY id",
+        "insert": f"INSERT INTO sink (id, x) SELECT id, {first} FROM claim",
+        "update": f"UPDATE claim SET {first} = 'u' WHERE id = 1 RETURNING id, {first}",
+        "delete": f"DELETE FROM claim WHERE {first} = '{named[0]}-2' RETURNING id",
+    }
+
+
+def _column_verdict(sql, case, filters=None, masked=frozenset()):
+    schema, granted = COLUMN_CASES[case]
+    visible = {"claim": set(granted), "sink": {"id", "x"}}
+    policy = AccessPolicy(row_filters=filters or {}, masked=set(masked),
+                          policy_schema={"claim": set(schema), "sink": {"id", "x"}})
+    if sql.startswith("SELECT"):
+        return decide(sql, {t: set(c) for t, c in visible.items()}, dialect="postgres", target="postgres", policy=policy)
+    return decide_write(sql, {t: set(c) for t, c in visible.items()}, GrantSet(frozenset(visible), writable=frozenset(
+        visible)), policy=policy, dialect="postgres", target="postgres", writes_enabled=True)
+
+
+def _projected(text, engine):
+    """Each identifier a derived table or WITH query of `text` projects from its table, by its pin."""
+    tree = sqlglot.parse_one(text, read=engine)
+    return [p.this for select in tree.find_all(exp.Select) if select.find_ancestor(exp.Subquery, exp.CTE) is not None
+            for p in select.expressions
+            if isinstance(p, exp.Column) and p.table.lower().startswith("mnemiq_source")]
+
+
+COLUMN_CELLS = [(case, label) for case, (_, granted) in COLUMN_CASES.items() for label in _column_statements(granted)]
+
+
+@pytest.mark.parametrize("case,label", COLUMN_CELLS)
+def test_the_rewrite_reads_each_granted_column_by_its_stored_name_and_no_other(case, label):
+    """On PostgreSQL each column the policy's derived table or filtered copy projects is read as a granted column: a
+    column stored as "Secret" is projected `"Secret"`, never the bare word, which is its case twin secret."""
+    from mnemiq.sql.identifiers import resolve
+
+    _, granted = COLUMN_CASES[case]
+    verdict = _column_verdict(_column_statements(granted)[label], case, {"claim": "id > 0"})
+    assert isinstance(verdict, (Approved, ApprovedWrite)), verdict
+    read = [resolve(i.name, quoted=bool(i.args.get("quoted")), dialect="postgres")
+            for i in _projected(verdict.target_sql, "postgres") if i.name not in ("tableoid", "ctid")]
+    assert read and set(read) <= set(granted), verdict.target_sql
+    assert all(i.args.get("quoted") for i in _projected(verdict.target_sql, "postgres") if i.name == UPPER)
+
+
+@pytest.mark.parametrize("engine,spelled", [("postgres", '"Secret"'), ("duckdb", "Secret"), ("oracle", '"Secret"')])
+def test_a_column_stored_with_upper_case_letters_is_projected_as_each_engine_reads_it(engine, spelled):
+    """Quoted on PostgreSQL; bare on DuckDB, which reads every spelling of a name alike; quoted on Oracle, as before."""
+    table, key = ("CLAIM", "ID") if engine == "oracle" else ("claim", "id")  # as each engine stores the bare word
+    schema = {table: {key, UPPER}}
+    verdict = decide(f'SELECT {key}, "Secret" FROM {table}', schema, dialect=engine, target=engine,
+                     policy=AccessPolicy(row_filters={table: f"{key} > 0"}, policy_schema=schema))
+    assert isinstance(verdict, Approved), verdict
+    secret = [i for i in _projected(verdict.target_sql, engine) if i.name == UPPER]
+    assert [i.sql(dialect=engine) for i in secret] == [spelled], verdict.target_sql
+
+
+@pytest.mark.parametrize("engine", ["postgres", "duckdb"])
+@pytest.mark.parametrize("name", ["*", "a b", 'A"B', "{{"])
+def test_a_column_whose_name_is_no_bare_word_is_projected_quoted_never_as_a_star(engine, name):
+    """A column named `*` is that column, never every column of the table; `a b` and `A"B` are one name each."""
+    from mnemiq.sql.rls import _derived_table
+
+    printed = _derived_table(exp.to_table("claim"), "claim", {"id", name}, set(), sqlglot.parse_one("id > 0"),
+                             engine=engine, pin=exp.to_identifier("mnemiq_source")).sql(dialect=engine)
+    try:
+        inner = sqlglot.parse_one(f"SELECT 1 FROM {printed}", read=engine).find(exp.Subquery).this
+    except sqlglot.errors.ParseError:
+        inner = None
+    assert inner is not None, printed  # the derived table reads back
+    assert not any(isinstance(p.this, exp.Star) for p in inner.expressions if isinstance(p, exp.Column)), printed
+    assert {p.alias_or_name for p in inner.expressions} == {"id", name}, printed
+
+
+@pytest.mark.parametrize("case", ["Secret alone", "twin, Secret granted"])
+def test_a_masked_column_stored_with_upper_case_letters_keeps_its_stored_name(case):
+    verdict = _column_verdict('SELECT id, "Secret" FROM claim', case, {"claim": "id > 0"}, {("claim", UPPER)})
+    assert isinstance(verdict, Approved), verdict
+    assert 'NULL AS "Secret"' in verdict.target_sql, verdict.target_sql
+
+
+def _column_derived(projection, engine="postgres"):
+    if engine == "oracle":
+        return (f'SELECT c.ID FROM (SELECT MNEMIQ_SOURCE.ID, {projection} FROM "claim" MNEMIQ_SOURCE WHERE '
+                f"{PLACEHOLDER} AND ROWNUM > 0) c")
+    return (f"SELECT c.id FROM (SELECT mnemiq_source.id, {projection} FROM claim AS mnemiq_source WHERE {PLACEHOLDER} "
+            "OFFSET 0) AS c")
+
+
+@pytest.mark.parametrize("engine,granted,projection,accepted", [
+    ("postgres", {"id", UPPER}, 'mnemiq_source."Secret"', True),
+    ("postgres", {"id", UPPER}, "mnemiq_source.Secret", False),  # the twin secret
+    ("postgres", {"id", UPPER}, "mnemiq_source.secret", False),
+    ("postgres", {"id", LOWER}, 'mnemiq_source."Secret"', False),
+    ("postgres", {"id", UPPER, LOWER}, "mnemiq_source.Secret", True),  # reads secret, which is granted
+    ("duckdb", {"id", UPPER}, "mnemiq_source.Secret", True),  # DuckDB reads every spelling alike
+    ("duckdb", {"id", UPPER}, "mnemiq_source.other", False),
+    ("oracle", {"ID", UPPER}, 'MNEMIQ_SOURCE."Secret"', True),
+    ("oracle", {"ID", UPPER}, "MNEMIQ_SOURCE.Secret", False),  # SECRET
+])
+def test_the_check_of_the_text_that_runs_reads_each_projected_column_against_the_grant(engine, granted, projection,
+                                                                                       accepted):
+    visible = {"claim": granted}
+    policy = AccessPolicy(row_filters={"claim": "1 = 1"}, policy_schema={"claim": {"id", "ID", UPPER, LOWER}})
+    refused = outside_the_rewrite(_column_derived(projection, engine), engine, policy,
+                                  [Narrowing("claim", rows=True, columns=False)], visible=visible)
+    assert (refused is None) is accepted, refused
+
+
+def test_a_keyed_write_s_copy_projecting_a_column_by_another_name_is_refused():
+    copy = ("WITH mnemiq_fence AS MATERIALIZED (SELECT mnemiq_source.tableoid AS mnemiq_row_oid, mnemiq_source.ctid AS "
+            "mnemiq_row_key, mnemiq_source.id, {} FROM claim AS mnemiq_source WHERE "
+            f"{PLACEHOLDER}), mnemiq_keys AS MATERIALIZED (SELECT claim.mnemiq_row_oid, claim.mnemiq_row_key FROM "
+            "mnemiq_fence AS claim WHERE id = 1) UPDATE claim SET x = 'u' WHERE (SELECT COUNT(*) FROM mnemiq_keys) >= 0 "
+            "AND (claim.tableoid, claim.ctid) IN (SELECT mnemiq_keys.mnemiq_row_oid, mnemiq_keys.mnemiq_row_key FROM "
+            "mnemiq_keys)")
+    policy = AccessPolicy(row_filters={"claim": "1 = 1"}, policy_schema={"claim": {"id", UPPER, LOWER}})
+    narrowed, visible = [Narrowing("claim", rows=True, columns=False)], {"claim": {"id", UPPER}}
+    assert outside_the_rewrite(copy.format('mnemiq_source."Secret"'), "postgres", policy, narrowed,
+                               visible=visible) is None
+    refused = outside_the_rewrite(copy.format("mnemiq_source.Secret"), "postgres", policy, narrowed, visible=visible)
+    assert isinstance(refused, Refusal), refused
+
+
+@pytest.mark.parametrize("label", ["read", "read by a condition", "insert", "update"])
+def test_a_rewrite_projecting_a_column_by_another_name_is_refused_by_the_check_of_the_text_that_runs(monkeypatch,
+                                                                                                    label):
+    """The deciders hand the check the grant: a rewrite naming "Secret" by the bare word, which PostgreSQL reads as
+    the ungranted twin secret, is refused, on the read path and the write path alike. (A DELETE whose condition names
+    "Secret" is refused before, its condition naming no column of such a copy.)"""
+    import mnemiq.sql.rls as rls
+
+    monkeypatch.setattr(rls, "_stored_column", lambda name, engine: exp.to_identifier(name, quoted=False))
+    sql = _column_statements(COLUMN_CASES["twin, Secret granted"][1])[label]
+    refused = _column_verdict(sql, "twin, Secret granted", {"claim": "id > 0"})
+    assert isinstance(refused, Refusal) and "access policy's rewrite" in refused.message, refused
+
+
+@pytest.fixture
+def columns_server():
+    import psycopg
+
+    con = psycopg.connect(server_dsn(), autocommit=True)
+
+    def fill(case):
+        schema, _ = COLUMN_CASES[case]
+        named = [c for c in (UPPER, LOWER) if c in schema]
+        con.execute("DROP TABLE IF EXISTS pg_temp.claim")
+        con.execute("DROP TABLE IF EXISTS pg_temp.sink")
+        con.execute(f"CREATE TEMPORARY TABLE claim (id INT PRIMARY KEY, "
+                    f"{', '.join(_spelled(c) + ' VARCHAR' for c in named)})")
+        con.execute("CREATE TEMPORARY TABLE sink (id INT, x VARCHAR)")
+        for i in (1, 2, 3):
+            con.execute(f"INSERT INTO claim VALUES ({i}, {', '.join(repr(f'{c}-{i}') for c in named)})")
+        return named
+
+    def run(case, text):
+        """The rows `text` returns (None for none) and the tables after it, over the case's tables made anew."""
+        named = fill(case)
+        cursor = con.execute(text)
+        got = cursor.fetchall() if cursor.description else None
+        listed = ", ".join(_spelled(c) for c in named)
+        return got, (con.execute(f"SELECT id, {listed} FROM pg_temp.claim ORDER BY id").fetchall(),
+                     con.execute("SELECT id, x FROM pg_temp.sink ORDER BY id").fetchall())
+
+    yield run
+    con.close()
+
+
+@pytest.mark.parametrize("case,label", COLUMN_CELLS)
+def test_a_filtered_statement_answers_as_the_unpoliced_one_and_reads_no_ungranted_twin(columns_server, case, label):
+    """Under a row filter that admits every row each statement returns and leaves what it does with no policy, and no
+    value of a column the grant leaves out appears in what it returns or copies."""
+    schema, granted = COLUMN_CASES[case]
+    sql = _column_statements(granted)[label]
+    unpoliced, governed = _column_verdict(sql, case), _column_verdict(sql, case, {"claim": "id > 0"})
+    assert isinstance(unpoliced, (Approved, ApprovedWrite)) and isinstance(governed, (Approved, ApprovedWrite)), (
+        unpoliced, governed)
+    expected, answered = columns_server(case, unpoliced.target_sql), columns_server(case, governed.target_sql)
+    assert answered == expected, governed.target_sql
+    left_out = [c for c in schema - granted if c != "id"]
+    assert not any(f"{c}-" in repr((answered[0], answered[1][1])) for c in left_out), answered
+
+
+@pytest.mark.parametrize("case", ["Secret alone", "twin, Secret granted", "twin, both granted"])
+def test_a_masked_column_reads_null_under_its_stored_name(columns_server, case):
+    _, granted = COLUMN_CASES[case]
+    named = [c for c in (UPPER, LOWER) if c in granted]
+    verdict = _column_verdict(f"SELECT id, {', '.join(_spelled(c) for c in named)} FROM claim ORDER BY id", case,
+                              {"claim": "id > 0"}, {("claim", UPPER)})
+    assert isinstance(verdict, Approved), verdict
+    rows, _ = columns_server(case, verdict.target_sql)
+    # A mask holds every spelling of its column's name, so both twins read NULL where both are read.
+    assert rows == [(i, *[None] * len(named)) for i in (1, 2, 3)], verdict.target_sql
 
 
 def test_the_ci_job_with_a_postgresql_server_runs_this_module():

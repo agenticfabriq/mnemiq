@@ -135,10 +135,13 @@ def test_the_mask_folds_the_snapshot_s_column_spelling_too(snapshot_column):
     column case, while the projection compares against the SNAPSHOT's. `masked_by_table` already
     lowercases what it stores, so only a differently-cased VISIBLE column exercises the fold in
     `_derived_table` -- which is why unfolding it left every test green."""
-    v = decide(f"SELECT id, {snapshot_column} FROM claim", {"claim": {"id", snapshot_column}},
+    # Named as the snapshot stores it, in the statement and in the mask's NULL: on PostgreSQL, where this runs, a name
+    # with an upper-case letter is quoted, since the bare word is read as its lower case.
+    spelled = snapshot_column if snapshot_column == snapshot_column.lower() else f'"{snapshot_column}"'
+    v = decide(f"SELECT id, {spelled} FROM claim", {"claim": {"id", snapshot_column}},
                policy=AccessPolicy(masked={("claim", "ssn")}))
     assert not isinstance(v, Refusal), v
-    assert f"NULL AS {snapshot_column}" in v.target_sql, v.target_sql
+    assert f"NULL AS {spelled}" in v.target_sql, v.target_sql
 
 
 

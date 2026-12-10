@@ -14,7 +14,7 @@ from sqlglot.tokens import TokenType
 
 from mnemiq.sql.authz_guard import OCCURRENCE, POLICYS, oracle_bound
 from mnemiq.sql.deadline import paused
-from mnemiq.sql.identifiers import reference_name, resolve_exactly, resolve_identifier
+from mnemiq.sql.identifiers import column_as_stored, engine_name, reference_name, resolve_exactly, resolve_identifier
 from mnemiq.sql.marks import carry, is_marked, mark, marked, parse_one, placed, token_places, unmark
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.qualify import expand_tables, names_one_object, object_key
@@ -362,7 +362,7 @@ def _a_word_read_as_a_column(filt: str, table: str, dialect: str, policy: Access
     name, and on SQLite and Oracle `true = 'x'` did (M230's words). M194's rule for a statement,
     with the filtered table's columns and the policy's columns of every table its subqueries read.
     The caller is told only that the policy is not valid; the words go to the operator's log."""
-    from mnemiq.sql.guard import words_read_as_columns  # guard imports scope, which imports this module's peers
+    from mnemiq.sql.guard import function_words, words_read_as_columns  # guard imports scope, which imports this module's peers
 
     engine = (executes_as or dialect).lower()
     try:
@@ -401,9 +401,19 @@ def _a_word_read_as_a_column(filt: str, table: str, dialect: str, policy: Access
         words = ["(the text could not be tokenized)"]  # it parsed, so this is not expected: refused
     if not words:
         return None
-    logger.warning("the row filter for %r names %s bare, which %s reads as a column of a table in its "
-                   "scope where the parse reads a function or a literal; quote the column, or write "
-                   "the function as a call", table, words, engine)
+    # PostgreSQL's `user`, `current_date` and the rest are the function wherever they stand bare, never a column of a
+    # table in scope (`guard._FUNCTION_WORDS`): the policy meant the column, which is written quoted.
+    functions = [word for word in words if word in function_words(engine)]
+    if functions:
+        logger.warning("the row filter for %r names %s bare, which %s reads as its own function wherever the word "
+                       "stands unquoted, never the column of that name a table in its scope has; to filter on the "
+                       "column, quote it in the policy as it is stored (%s for a column stored in lower case)",
+                       table, functions, engine_name(engine), ", ".join(f'"{word}"' for word in functions))
+    others = [word for word in words if word not in functions]
+    if others:
+        logger.warning("the row filter for %r names %s bare, which %s reads as a column of a table in its "
+                       "scope where the parse reads a function or a literal; quote the column, or write "
+                       "the function as a call", table, others, engine)
     return Refusal(
         code=RefusalCode.INVALID_ROW_FILTER,
         message=f"The row-access policy for {table!r} is not a valid predicate.",
@@ -2732,6 +2742,13 @@ def _stored_on_oracle(name: str) -> exp.Identifier:
     return exp.to_identifier(name, quoted=not plain)
 
 
+def _stored_column(name: str, engine: str | None) -> exp.Identifier:
+    """A column of the snapshot, named for `engine` (not Oracle, `_stored_on_oracle`) as stored
+    (`identifiers.column_as_stored`): on PostgreSQL a column stored as `Secret` is `"Secret"`, since the bare word is
+    the column secret, another one or none."""
+    return column_as_stored(name, engine)
+
+
 def _known_as(table: exp.Table) -> exp.Identifier | str:
     """The identifier a table reference is known by in its query, its alias or else its own name,
     as written, quoting kept."""
@@ -2770,7 +2787,8 @@ def _derived_table(
     """(SELECT <cols, masked->NULL AS c> FROM table [WHERE filt [AND ROWNUM > 0] [OFFSET 0]]) AS alias; on Oracle, with
     no column to project, a constant named `rows_only`, for a table read for its rows alone none of whose columns may be
     read. `table` is the statement's reference to the table, which the derived table reads as written
-    (`_spelled_table`).
+    (`_spelled_table`); each column, projected or masked, is named as the snapshot stores it (`_stored_column`, and on
+    Oracle `_stored_on_oracle` or as written), so the derived table reads that column and gives it that name.
 
     With `pin` (`_pin`), the table is read as `table AS pin` and each column projected as `pin.c`, as `filt`'s own
     names already are (`_pinned_filter`): no other source in reach goes by the pin, so a column the table does not
@@ -2785,13 +2803,15 @@ def _derived_table(
     # Folded on both sides: `cols` carries the snapshot's column spelling and `masked_cols` the
     # policy's, and a mask that matches the table but not the column name nulls nothing.
     folded_masked = {m.lower() for m in masked_cols}
+    oracle = (engine or "").lower() == "oracle"
     for c in sorted(cols):
         if c.lower() in folded_masked:
-            projections.append(exp.alias_(exp.null(), c))
-        elif pin is not None and (engine or "").lower() == "oracle":
+            projections.append(exp.alias_(exp.null(), c if oracle else _stored_column(c, engine)))
+        elif pin is not None and oracle:
             projections.append(exp.column(_stored_on_oracle(c), table=pin.copy()))
         else:
-            projections.append(exp.column(c, table=pin.copy() if pin is not None else None))
+            projections.append(exp.column(c if oracle else _stored_column(c, engine),
+                                          table=pin.copy() if pin is not None else None))
     source = _spelled_table(table, engine)
     if pin is not None:
         source.set("alias", exp.TableAlias(this=pin.copy()))

@@ -413,7 +413,7 @@ def _checked_write(shaped: exp.Expression, sql: str, visible: dict[str, set[str]
                        message="This engine could not confirm which column a name in the statement reads. Try "
                                "again, or name the column with its table.")
     named = niladic_names(shaped, known_columns(visible, policy), dialect, target, live=live,  # M194
-                          printed=sql if rendered else None)
+                          printed=sql if rendered else None, visible=visible, registry=registry)
     if named is not None:
         return named
     if ambiguous is not None:
@@ -707,7 +707,8 @@ def decide_write(
         target_sql = asked_sql if asked_plan == plan_sql else rendered_for(held, dialect, target)
         # Each table the policy narrowed is read through its derived table, the target aside, as on the read side
         # (`as_sent.outside_the_rewrite`).
-        outside = outside_the_rewrite(target_sql, target, policy, narrowed, registry, reads=reads)
+        outside = outside_the_rewrite(target_sql, target, policy, narrowed, registry, reads=reads,
+                                     visible=visible)
         # A lambda the printer writes for the target is held to the rules as on the read side (`lambdas.check_rendered`).
         rendered = outside or check_rendered(target_sql, target, known_columns(visible, policy))
         plan_sql, target_sql = as_written(plan_sql, written, dialect), as_written(target_sql, written, target)
