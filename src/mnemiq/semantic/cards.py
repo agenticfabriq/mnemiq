@@ -67,7 +67,9 @@ def build_cards(snapshot: Snapshot, policy: AccessPolicy | None = None,
 
     A column's business names (`business_names`) follow its type in brackets, before anything else
     on its line: `- CLAIM_AMOUNT (NUMBER) [청구액, Claim amount] Amount claimed`. They ride in the
-    unscoped card too, so the index finds a table by the words its business uses.
+    unscoped card too, the one `build_index` embeds, so a table's embedding carries the words its
+    business uses. It is the embedding that can match a question attaching a particle to a name
+    (`청구액은`): the full-text match reads that as a word other than `청구액`.
 
     Redaction lives here, in the renderer, rather than in a pass over rendered text: parsing this
     format back apart would be a second implementation of the card vocabulary, free to drift from
@@ -145,16 +147,17 @@ def build_cards(snapshot: Snapshot, policy: AccessPolicy | None = None,
 
             line = "".join(parts)
             names = business_names(column)
-            if names:
-                # What the business calls the column. A name, as the column's own is, and not read from its values,
-                # so a masked column keeps it too.
-                line += f" [{', '.join(names)}]"
+            # What the business calls the column. A name, as the column's own is, and not read from its values, so a
+            # masked column keeps it too.
+            bracketed = f"[{', '.join(names)}]" if names else ""
+            if bracketed:
+                line += f" {bracketed}"
             if masked:
                 # Nameable, not readable. Everything below this point is derived from the values.
                 mask = "MASKED for this identity: do not select or filter on it."
                 lines.append(f"{line} {mask}")
                 ddl.append((column.name, column.data_type or "text",
-                            f"[{', '.join(names)}] {mask}" if names else mask))
+                            f"{bracketed} {mask}" if bracketed else mask))
                 bare.append((column.name, column.data_type or "text", mask))  # what governs, never the names
                 continue
             if column.comment and comments_shown and (comment is None or comment(table, column.name)):

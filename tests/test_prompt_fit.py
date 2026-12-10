@@ -843,3 +843,14 @@ def test_an_ascii_business_name_names_its_column_only_as_a_word():
     korean = _named_pair(names=["청구액"])
     asked = _packet(korean, "청구액TOP10은?")
     assert rank_columns(asked, korean, build_access_policy(korean, _grants(korean)))[0] == ("claims", "CLM_AMT")
+
+
+def test_a_column_with_names_and_no_description_is_not_ranked_even_when_named():
+    """Its names are on its line whatever the window, so the fitter has nothing of it to choose; ranked, it would spend
+    its table's turn on a column with nothing to send."""
+    snap = _named_pair(names=["청구액"])
+    snap = snap.model_copy(update={"columns": [snap.columns[0],
+                                               snap.columns[1].model_copy(update={"description": None})]})
+    packet = _packet(snap, "청구액은 얼마인가?")
+    assert "- CLM_AMT (NUMBER) [청구액]" in packet.cards[0].card.splitlines()
+    assert rank_columns(packet, snap, build_access_policy(snap, _grants(snap))) == [("claims", "LOSS_DATE")]
