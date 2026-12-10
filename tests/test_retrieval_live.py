@@ -63,7 +63,7 @@ def test_a_business_question_retrieves_the_right_physical_tables(indexed):
         _identity(),
         authz,
         LLMEmbedder(Settings.from_env()),
-        k=5,
+        k=5, withheld=None
     )
     retrieved = {c.object_id for c in packet.cards}
     assert retrieved & {"claim", "fireclaim", "claim_amount", "loss_payment"}, retrieved
@@ -77,7 +77,7 @@ def test_grants_bound_what_can_ever_be_retrieved(indexed):
         _identity(),
         _StaticAuthz("claim", "policy"),
         LLMEmbedder(Settings.from_env()),
-        k=5,
+        k=5, withheld=None
     )
     retrieved = {c.object_id for c in packet.cards}
     assert retrieved <= {"claim", "policy"}

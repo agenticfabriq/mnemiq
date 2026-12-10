@@ -508,7 +508,7 @@ ASK_SNAPSHOT = Snapshot(version="v1", source_id="only", created_at="t", columns=
 def _ask(replies, dialect):
     generator = FakeGenerator(['{"sql": "%s"}' % reply for reply in replies])
     packet = ContextPacket(question="q", cards=[RetrievedCard(object_id="EVENTS", card="TABLE EVENTS", score=1.0)],
-                           grant_fingerprint="fp", enrichment_version="v1")
+                           grant_fingerprint="fp", enrichment_version="v1", withheld=None)
     outcome = plan_query(packet, ASK_SNAPSHOT, GrantSet(frozenset({"EVENTS"})), generator, dialect=dialect,
                          target="oracle")
     return outcome, generator
@@ -537,7 +537,7 @@ def test_the_ask_path_defers_on_a_column_the_caller_may_not_read_before_its_trun
     generator = FakeGenerator(['{"sql": "%s"}' % reply for reply in (
         "SELECT DATE_TRUNC('second', HIRED) AS B FROM EVENTS", "SELECT DATE_TRUNC('minute', CREATED) AS B FROM EVENTS")])
     packet = ContextPacket(question="q", cards=[RetrievedCard(object_id="EVENTS", card="TABLE EVENTS", score=1.0)],
-                           grant_fingerprint="fp", enrichment_version="v1")
+                           grant_fingerprint="fp", enrichment_version="v1", withheld=None)
     outcome = plan_query(packet, snapshot, GrantSet(frozenset({"EVENTS"})), generator, dialect=dialect,
                          target="oracle")
     assert isinstance(outcome, Deferred) and outcome.code is DeferralReason.AUTHORIZATION, outcome

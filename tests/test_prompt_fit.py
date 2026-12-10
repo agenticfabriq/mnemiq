@@ -63,7 +63,7 @@ def _packet(snap: Snapshot, question: str = "total body weight per lot") -> Cont
     return ContextPacket(question=question, grant_fingerprint="fp", enrichment_version=None,
                          cards=[RetrievedCard(object_id=c.object_id, card=c.text, score=1.0)
                                 for c in cards],
-                         definitions=list(snap.definitions))
+                         definitions=list(snap.definitions), withheld=None)
 
 
 def _fitter(window_tokens: int | None, count=None) -> PromptFitter:

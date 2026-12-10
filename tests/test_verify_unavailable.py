@@ -50,7 +50,7 @@ class _NoCounters:
 
 
 def _verify(judge, threshold=0.5, fail_closed=True):
-    packet = ContextPacket(question="q", cards=[], grant_fingerprint="", enrichment_version=None)
+    packet = ContextPacket(question="q", cards=[], grant_fingerprint="", enrichment_version=None, withheld=None)
     approved = Approved(plan_sql="SELECT 1", target_sql="SELECT 1")
     table = pa.table({"n": [1]})
     return Verifier(threshold=threshold, sanity=False, judge=judge,
@@ -248,7 +248,7 @@ def test_a_concurrent_request_failing_does_not_mislabel_one_that_was_judged():
     out = {}
 
     def run(q):
-        packet = ContextPacket(question=q, cards=[], grant_fingerprint="", enrichment_version=None)
+        packet = ContextPacket(question=q, cards=[], grant_fingerprint="", enrichment_version=None, withheld=None)
         out[q] = v.verify(packet, approved, table)
 
     slow = threading.Thread(target=run, args=("judged-but-slow",))
@@ -297,7 +297,7 @@ def test_the_engine_records_the_outage_as_a_failure():
         agent = Agent.__new__(Agent)
         agent.verifier = Verifier(threshold=0.5, sanity=False, judge=judge, fail_closed=True)
         packet = ContextPacket(question="q", cards=[], grant_fingerprint="",
-                               enrichment_version=None)
+                               enrichment_version=None, withheld=None)
         answer, _ = agent._verified(packet=packet,
                                     approved=Approved(plan_sql="SELECT 1", target_sql="SELECT 1"),
                                     table=pa.table({"n": [1]}))

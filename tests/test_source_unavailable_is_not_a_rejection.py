@@ -472,7 +472,7 @@ def test_through_the_agent_one_model_call_and_a_failure_that_says_the_source_did
                   cache=TwoTierCache(L1Cache()))
     packet = ContextPacket(question="which claims?", grant_fingerprint=grants.fingerprint,
                            enrichment_version="v1",
-                           cards=[RetrievedCard(object_id="CLAIM", card="TABLE CLAIM", score=1.0)])
+                           cards=[RetrievedCard(object_id="CLAIM", card="TABLE CLAIM", score=1.0)], withheld=None)
     answer = agent.answer(packet, _snapshot(), grants,
                           IdentityContext(tenant_id="t", principal_id="u", roles=["r"]))
     assert len(generator.calls) == 1, generator.calls

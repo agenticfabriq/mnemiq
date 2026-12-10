@@ -173,7 +173,7 @@ def test_retrieve_scopes_the_cards_it_puts_in_the_packet(tmp_path):
         _FixedAuthz(_NO_CLEARANCE),
         FakeEmbedder(),
         columns=snapshot.columns,
-        snapshot=snapshot,
+        snapshot=snapshot, withheld=None
     )
 
     assert packet.cards, "the granted table is still retrieved"

@@ -273,7 +273,7 @@ def run_question_set(workdir) -> dict[str, dict[str, str]]:
             packet = ContextPacket(question=case.question,
                                    cards=[RetrievedCard(object_id="customer", card=_CARD,
                                                         score=1.0)],
-                                   grant_fingerprint=_GRANTS.fingerprint, enrichment_version="v1")
+                                   grant_fingerprint=_GRANTS.fingerprint, enrichment_version="v1", withheld=None)
             ans = agent.answer(packet, snap, _GRANTS, _IDENTITY)
             assert not ans.failed, (engine, case.id, ans.answer)
             outcomes.setdefault(case.id, {})[engine] = D if ans.deferred else A

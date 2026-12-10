@@ -125,7 +125,7 @@ def test_the_judge_reads_a_bounded_preview_of_a_wide_result(protocol):
     _Judge = _Reader if protocol == "read" else _Scorer
     table = pa.table({f"c{i:03d}": [i] for i in range(965)})
     packet = ContextPacket(question="everything for lot 7", cards=[], grant_fingerprint="f",
-                           enrichment_version=None)
+                           enrichment_version=None, withheld=None)
     Verifier(sanity=False, judge=_Judge()).verify(
         packet, Approved(plan_sql="SELECT * FROM t", target_sql="SELECT * FROM t"), table)
     assert f"showing the first {MAX_COLS} of 965 columns" in seen["preview"]

@@ -735,7 +735,7 @@ def test_every_mode_answers_through_the_whole_day_and_says_it_moved_the_bound(so
                             selector=None, verifier=verifiers[name])
         packet = ContextPacket(question="How many claims were filed as of 2024-03-09?",
                                cards=[RetrievedCard(object_id="claim", card=_CARD, score=1.0)],
-                               grant_fingerprint=_GRANTS.fingerprint, enrichment_version="v1")
+                               grant_fingerprint=_GRANTS.fingerprint, enrichment_version="v1", withheld=None)
         ans = agent.answer(packet, snap, _GRANTS, _IDENTITY)
         assert ans.deferred is False and ans.failed is False, (name, ans.answer)
         payload = answer_payload(ans)

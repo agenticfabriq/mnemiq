@@ -100,7 +100,7 @@ def _packet(**kwargs) -> ContextPacket:
         cards=[RetrievedCard(object_id="payment_transaction", card="TABLE payment_transaction", score=1.0)],
         grant_fingerprint="fp",
         enrichment_version="v1",
-        **kwargs,
+        **{"withheld": None, **kwargs},
     )
 
 
@@ -148,7 +148,7 @@ def test_retrieve_fills_the_packet_from_the_snapshot(tmp_path):
         _StaticAuthz("claim", "policy"),
         FakeEmbedder(),
         metrics=[_claim_metric()],
-        dimensions=[_claim_dimension()],
+        dimensions=[_claim_dimension()], withheld=None
     )
 
     assert [c.object_id for c in packet.cards][:1] == ["claim"], "setup: the claim card is retrieved"
@@ -178,7 +178,7 @@ def test_retrieve_carries_which_metrics_are_certified(tmp_path):
 
     def asked(snapshot=None):
         return retrieve(_con(tmp_path), "claim_identifier", _identity(), _StaticAuthz("claim", "policy"),
-                        FakeEmbedder(), metrics=[_claim_metric()], snapshot=snapshot)
+                        FakeEmbedder(), metrics=[_claim_metric()], snapshot=snapshot, withheld=None)
 
     certified = Snapshot(version="v1", source_id="s", created_at="2026-12-04T00:00:00Z",
                          certified_refs=[CertifiedRef(object_type="metric", object_id="claim_volume", version_hash="a" * 64)])

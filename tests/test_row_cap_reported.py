@@ -69,7 +69,7 @@ def _ask(sql: str, rows: int):
                   adapter=_Rows(rows), cache=TwoTierCache(L1Cache()), budget=Budget())
     packet = ContextPacket(question="list the claims",
                            cards=[RetrievedCard(object_id="claim", card="TABLE claim", score=1.0)],
-                           grant_fingerprint=_GRANTS.fingerprint, enrichment_version="v1")
+                           grant_fingerprint=_GRANTS.fingerprint, enrichment_version="v1", withheld=None)
     snapshot = Snapshot(version="v1", source_id="acme", created_at="2026-07-13T00:00:00Z",
                         columns=[Column(id="claim.n", object_id="claim", name="n")])
     return agent.answer(packet, snapshot, _GRANTS, _IDENTITY), synth

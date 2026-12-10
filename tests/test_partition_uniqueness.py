@@ -231,7 +231,7 @@ def _plan(snapshot, sql, guard):
         question="revenue by customer tier",
         cards=[RetrievedCard(object_id="orders", card="TABLE orders", score=1.0),
                RetrievedCard(object_id="dim_customer", card="TABLE dim_customer", score=1.0)],
-        grant_fingerprint="fp", enrichment_version="v1")
+        grant_fingerprint="fp", enrichment_version="v1", withheld=None)
     return plan_query(packet, snapshot, GrantSet(frozenset({"orders", "dim_customer"})),
                       FakeGenerator([f'{{"sql": "{sql}"}}']), target="sqlite", dialect="sqlite",
                       max_attempts=1, guard_fanout=guard)

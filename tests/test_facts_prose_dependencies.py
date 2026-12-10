@@ -159,7 +159,7 @@ def test_retrieve_hands_the_snapshot_relationships_to_the_facts_block(tmp_path):
 
     def text(grants):
         packet = retrieve(con, "orders", identity, _Authz(grants), embedder, columns=COLUMNS,
-                          table_facts=[legacy], snapshot=snapshot)
+                          table_facts=[legacy], snapshot=snapshot, withheld=None)
         return "\n".join(c.card for c in packet.cards if c.object_id == "orders")
 
     assert "diagnosis" in text(EVERYTHING), "the control: the block must arrive at all"
@@ -201,7 +201,7 @@ def test_the_fit_re_render_withholds_as_retrieval_does():
         packet = ContextPacket(question="orders per plan", grant_fingerprint="fp",
                                enrichment_version=None,
                                cards=[RetrievedCard(object_id=c.object_id, card=c.text, score=1.0)
-                                      for c in cards])
+                                      for c in cards], withheld=None)
         fitter = PromptFitter(dialect="duckdb", card_style="cards", reply_tokens=4000, window=tiny,
                               count=lambda s, u: (len(s + u) // 4, tiny))
         out = fitter.fit(packet, snap, grants)

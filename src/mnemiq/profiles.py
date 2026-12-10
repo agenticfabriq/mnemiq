@@ -505,7 +505,7 @@ def _sample_packet() -> ContextPacket:
     the templates vary. Duck-typed, since `meaning_sections` reads attributes and a real record would add nothing."""
     return ContextPacket(
         question="Q", cards=[RetrievedCard(object_id="t", card="C", score=1.0)], grant_fingerprint="f",
-        enrichment_version=None,
+        enrichment_version=None, withheld=None,  # a sample of the prompt's text, for no request
         definitions=[_Sample(term="T", definition="D")],
         metrics=[_Sample(label="L", id="i", measure=_Sample(source="s", expr="e"))],
         certified_metrics=frozenset({"i"}),  # rendered as certified; the imported rendering is hashed where it can appear

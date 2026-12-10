@@ -6,7 +6,7 @@ from mnemiq.verify.verifier import Verifier
 
 
 def _packet(q="how many?"):
-    return ContextPacket(question=q, cards=[], grant_fingerprint="", enrichment_version=None)
+    return ContextPacket(question=q, cards=[], grant_fingerprint="", enrichment_version=None, withheld=None)
 
 
 def _approved(sql="SELECT COUNT(*) FROM t"):

@@ -57,7 +57,7 @@ def test_retrieves_the_lexically_matching_card(tmp_path):
         "claim_identifier",
         _identity(),
         _StaticAuthz("claim", "policy"),
-        FakeEmbedder(),
+        FakeEmbedder(), withheld=None
     )
     assert packet.cards[0].object_id == "claim"
     assert "claim_identifier" in packet.cards[0].card
@@ -70,7 +70,7 @@ def test_an_unauthorized_table_is_invisible_even_when_it_is_the_best_match(tmp_p
         "headcount_reduction layoff_plan",
         _identity(),
         _StaticAuthz("claim", "policy"),
-        FakeEmbedder(),
+        FakeEmbedder(), withheld=None
     )
     ids = {c.object_id for c in packet.cards}
     assert "layoff_plan" not in ids
@@ -91,20 +91,20 @@ def test_a_width_mismatch_on_the_read_path_is_named_not_a_raw_duckdb_crash(tmp_p
     with pytest.raises(RuntimeError) as exc_info:
         retrieve(
             con, "claim_identifier", _identity(), _StaticAuthz("claim", "policy"),
-            FakeEmbedder(dim=1024),
+            FakeEmbedder(dim=1024), withheld=None
         )
     message = str(exc_info.value)
     assert "1536" in message and "1024" in message
 
 
 def test_no_grants_means_an_empty_packet(tmp_path):
-    packet = retrieve(_con(tmp_path), "claim", _identity(), DenyAll(), FakeEmbedder())
+    packet = retrieve(_con(tmp_path), "claim", _identity(), DenyAll(), FakeEmbedder(), withheld=None)
     assert packet.cards == []
 
 
 def test_packet_carries_the_cache_key_material(tmp_path):
     authz = _StaticAuthz("claim", "policy")
-    packet = retrieve(_con(tmp_path), "claim", _identity(), authz, FakeEmbedder())
+    packet = retrieve(_con(tmp_path), "claim", _identity(), authz, FakeEmbedder(), withheld=None)
 
     assert packet.question == "claim"
     assert packet.grant_fingerprint == authz.grants_for(_identity()).fingerprint
@@ -119,7 +119,7 @@ def test_k_bounds_the_packet(tmp_path):
         _identity(),
         _StaticAuthz("claim", "policy", "layoff_plan"),
         FakeEmbedder(),
-        k=1,
+        k=1, withheld=None
     )
     assert len(packet.cards) == 1
 
@@ -133,13 +133,13 @@ def test_retrieve_fills_definitions_access_scoped(tmp_path):
 
     packet = retrieve(
         con, "how many claims?", _identity(), _StaticAuthz("claim", "policy"),
-        FakeEmbedder(), definitions=[definition],
+        FakeEmbedder(), definitions=[definition], withheld=None
     )
     assert packet.definitions == [definition]
 
     packet = retrieve(
         con, "how many claims?", _identity(), _StaticAuthz("policy"),
-        FakeEmbedder(), definitions=[definition],
+        FakeEmbedder(), definitions=[definition], withheld=None
     )
     assert packet.definitions == []  # binds an ungranted table: never shown
 
@@ -151,7 +151,7 @@ def test_no_grants_means_no_definitions_either(tmp_path):
     )
     packet = retrieve(
         _con(tmp_path), "how many claims?", _identity(), DenyAll(),
-        FakeEmbedder(), definitions=[definition],
+        FakeEmbedder(), definitions=[definition], withheld=None
     )
     assert packet.definitions == []
 
@@ -221,7 +221,7 @@ def test_retrieve_hands_attach_facts_the_style_it_rendered_with(tmp_path):
     def claim_card(**kwargs):
         packet = retrieve(con, "claim_identifier", _identity(),
                           _StaticAuthz("claim", "policy"), FakeEmbedder(),
-                          table_facts=facts, snapshot=snapshot, **kwargs)
+                          table_facts=facts, snapshot=snapshot, withheld=None, **kwargs)
         return next(c.card for c in packet.cards if c.object_id == "claim")
 
     ddl = claim_card(card_style="ddl")
@@ -374,7 +374,7 @@ def _tied_snapshot(order: list[str]) -> Snapshot:
 def _order(tmp_path, order, question, embedder, k=24):
     con = init_store(str(tmp_path / f"{'-'.join(order)}.duckdb"))
     build_index(con, _tied_snapshot(order), embedder)
-    packet = retrieve(con, question, _identity(), _StaticAuthz(*order), embedder, k=k)
+    packet = retrieve(con, question, _identity(), _StaticAuthz(*order), embedder, k=k, withheld=None)
     return [c.object_id for c in packet.cards]
 
 
@@ -443,7 +443,7 @@ def test_a_table_family_ranks_in_one_order_on_every_call_when_duckdb_runs_in_par
     con.execute("SET threads TO 8")
     question = "provider taxonomy code classification specialty group description"
     orders = {tuple(c.object_id for c in retrieve(con, question, _identity(), _StaticAuthz(*names), _Pointing(),
-                                                  k=24).cards)
+                                                  k=24, withheld=None).cards)
               for _ in range(30)}
     assert len(orders) == 1
     # And it is the tie-break's order, not a fixed accident: equal cards come back by id.

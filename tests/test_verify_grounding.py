@@ -4,7 +4,7 @@ from mnemiq.verify.grounding import grounding_check
 
 
 def _packet(q):
-    return ContextPacket(question=q, cards=[], grant_fingerprint="", enrichment_version=None)
+    return ContextPacket(question=q, cards=[], grant_fingerprint="", enrichment_version=None, withheld=None)
 
 
 def _approved(sql):

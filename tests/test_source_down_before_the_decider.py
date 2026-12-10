@@ -107,7 +107,7 @@ def test_through_the_agent_one_model_call_and_a_failure_that_says_the_source_did
                   cache=TwoTierCache(L1Cache()))
     packet = ContextPacket(question="which claims?", grant_fingerprint=grants.fingerprint,
                            enrichment_version="v1",
-                           cards=[RetrievedCard(object_id="CLAIM", card="TABLE CLAIM", score=1.0)])
+                           cards=[RetrievedCard(object_id="CLAIM", card="TABLE CLAIM", score=1.0)], withheld=None)
     snapshot = Snapshot(version="v1", source_id="s", created_at="2026-10-28T00:00:00Z",
                         columns=[Column(id=f"CLAIM.{c}", object_id="CLAIM", name=c) for c in ("id", "amount")])
     answer = agent.answer(packet, snapshot, grants, IdentityContext(tenant_id="t", principal_id="u", roles=["r"]))
@@ -160,7 +160,7 @@ def test_through_the_agent_one_model_call_on_either_path(tmp_path, candidates):
                   cache=TwoTierCache(L1Cache()), candidates=candidates)
     packet = ContextPacket(question="which claims?", grant_fingerprint=grants.fingerprint,
                            enrichment_version="v1",
-                           cards=[RetrievedCard(object_id="CLAIM", card="TABLE CLAIM", score=1.0)])
+                           cards=[RetrievedCard(object_id="CLAIM", card="TABLE CLAIM", score=1.0)], withheld=None)
     snapshot = Snapshot(version="v1", source_id="s", created_at="2026-10-28T00:00:00Z",
                         columns=[Column(id=f"CLAIM.{c}", object_id="CLAIM", name=c) for c in ("id", "amount")])
     answer = agent.answer(packet, snapshot, grants, IdentityContext(tenant_id="t", principal_id="u", roles=["r"]))

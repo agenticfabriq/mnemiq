@@ -278,7 +278,7 @@ def test_a_cut_reaches_the_user_as_a_configuration_failure_not_an_outage(monkeyp
                   budget=Budget(wall_clock_s=5.0, max_attempts=2))
     packet = ContextPacket(question="how many claims?",
                            cards=[RetrievedCard(object_id="claim", card=big_card, score=1.0)],
-                           grant_fingerprint="f", enrichment_version="v1")
+                           grant_fingerprint="f", enrichment_version="v1", withheld=None)
     snapshot = Snapshot(version="v1", source_id="acme", created_at="2026-07-13T00:00:00Z",
                         columns=[Column(id="claim.n", object_id="claim", name="n")])
     identity = IdentityContext(tenant_id="t", principal_id="u", roles=["analyst"])
@@ -307,7 +307,7 @@ def test_a_context_length_refusal_reaches_the_user_as_a_configuration_failure(mo
     packet = ContextPacket(question="how many claims?",
                            cards=[RetrievedCard(object_id="claim", card="TABLE claim (n INTEGER)",
                                                 score=1.0)],
-                           grant_fingerprint="f", enrichment_version="v1")
+                           grant_fingerprint="f", enrichment_version="v1", withheld=None)
     snapshot = Snapshot(version="v1", source_id="acme", created_at="2026-07-13T00:00:00Z",
                         columns=[Column(id="claim.n", object_id="claim", name="n")])
     identity = IdentityContext(tenant_id="t", principal_id="u", roles=["analyst"])

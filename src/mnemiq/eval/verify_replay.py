@@ -135,7 +135,9 @@ def layer_defers(records: list[dict], verifier: Verifier) -> list[bool]:
     `judge_scores` so the two can be combined."""
     out: list[bool] = []
     for r in _answerable(records):
-        packet = ContextPacket(question=r["question"], cards=[], grant_fingerprint="", enrichment_version=None)
+        # The judge replayed on recorded rows, under no request's grants: nothing to withhold.
+        packet = ContextPacket(question=r["question"], cards=[], grant_fingerprint="", enrichment_version=None,
+                               withheld=None)
         # No decider ran, so no value grounding is recorded (`value_grounding` None), and an empty
         # or null result defers as the no-rows rule did. Since M146 the product answers one whose
         # filter values are all grounded, which this replay -- holding no value index -- cannot

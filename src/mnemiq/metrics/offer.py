@@ -8,11 +8,13 @@ A metric's dimensions are not limited to the retrieved tables: a lineage filter 
 question never retrieved. Each is offered when its table is reached from the metric's base by `join_path`, the identity
 is granted every table on the way, and the dimension passes the checks `select_dimensions` makes (its personal-data
 level, every column it reads raw). Where the engine holds a dimension's values (one column the value index covers),
-they ride with it, so the step can pick a value that exists.
+they ride with it, so the step can pick a value that exists, unless the request may not be shown what enrichment read
+from that table's rows (`_known_values`).
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
@@ -54,7 +56,8 @@ class MetricUse:
 
 def build_offer(packet: ContextPacket, snapshot: Snapshot, grants: GrantSet, values) -> Offer | None:
     """The offer, or None when no metric is offered. `values` answers `values(object_id, column) -> list[str]`, as
-    the engine's value index does."""
+    the engine's value index does; a dimension's values ride with it only where the request may be shown what was
+    harvested from its table (`_known_values`), by the grants and, in direct mode, the packet's `withheld`."""
     relationships = known_relationships(snapshot) or ()
     dimensions = {d.id: d for d in snapshot.dimensions}
     offered = []
@@ -85,20 +88,26 @@ def build_offer(packet: ContextPacket, snapshot: Snapshot, grants: GrantSet, val
                 continue  # a join key this identity may not read raw would make the decider refuse the answer
             if not select_dimensions([dimension.source], [dimension], grants, columns=snapshot.columns):
                 continue
-            kept.append(OfferedDimension(dimension, path, _known_values(dimension, snapshot, values, grants)))
+            kept.append(OfferedDimension(dimension, path,
+                                         _known_values(dimension, snapshot, values, grants, packet.withheld)))
         offered.append(OfferedMetric(
             metric=metric, provenance="certified" if certified else "imported",
             dimensions=tuple(kept), time_dimension=metric.time_dimension))
     return Offer(tuple(offered)) if offered else None
 
 
-def _known_values(dimension: Dimension, snapshot: Snapshot, values, grants: GrantSet) -> tuple[str, ...]:
+def _known_values(dimension: Dimension, snapshot: Snapshot, values, grants: GrantSet,
+                  withheld: Callable[[str], bool] | None) -> tuple[str, ...]:
     """The value index's values when the dimension is one column of its table and the identity may be shown values
-    harvested from that table (`values_shown`: not withheld, and under no row filter, since the harvest read every
-    row), else none."""
+    harvested from that table, else none: `values_shown` (not withheld, and under no row filter, since the harvest read
+    every row), and in direct mode not `withheld` either, the packet's (`ContextPacket.withheld`), by which the cards
+    and the examples withhold a view whose lineage reaches a filtered table, a table whose lookup-grounded code list
+    carries such a table's labels, and every object where no view's lineage can be read."""
     if not values_shown(grants, dimension.source):
         return ()
     spelled = dimension.expression().strip().lower()
     column = next((c for c in snapshot.columns
                    if c.object_id.lower() == dimension.source.lower() and c.name.lower() == spelled), None)
-    return tuple(values.values(column.object_id, column.name)) if column is not None else ()
+    if column is None or (withheld is not None and withheld(column.object_id)):
+        return ()
+    return tuple(values.values(column.object_id, column.name))
