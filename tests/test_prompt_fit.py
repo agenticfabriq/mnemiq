@@ -772,3 +772,61 @@ def test_measure_without_a_window_cannot_say():
     snap = _snapshot()
     fit = _fitter(None, count=lambda s, u: None).measure(_packet(snap), snap, _grants(snap))
     assert fit.fits is None and fit.budget is None
+
+
+# -- business names: what a company's own data dictionary calls a column ---------------------------------------------
+
+_LOSS_DATE = ("The calendar day on which the insured loss happened, as the adjuster recorded it on the first notice of "
+              "loss and confirmed later from the police or fire report.")
+_CLM_AMT = ("The money the policyholder asked the insurer to pay, in the policy's currency, before any deductible, "
+            "recovery or reinsurance share is taken off, as first entered by the adjuster.")
+
+
+def _named_pair(**second) -> Snapshot:
+    """One table, two described columns, the second carrying the business names under test. Nothing else favours the
+    second: neither its name nor its description shares a word with the questions below, and Korean holds no word the
+    fitter's word pattern reads, so without its names the two tie and the snapshot's order puts the first ahead."""
+    return Snapshot(
+        version="v1", source_id="acme_insurance", created_at="2026-12-09T00:00:00Z",
+        source_bindings=[SourceBinding(id="sb:claims", source_id="acme_insurance", object_id="claims",
+                                       source_object="claims", binding_type="table")],
+        columns=[Column(id="claims.loss_date", object_id="claims", name="LOSS_DATE", data_type="DATE",
+                        description=_LOSS_DATE),
+                 Column(id="claims.clm_amt", object_id="claims", name="CLM_AMT", data_type="NUMBER",
+                        description=_CLM_AMT, **second)])
+
+
+def test_a_question_holding_a_business_name_names_its_column():
+    """Contained, not matched as a word: Korean attaches particles to words, so the question asks after `청구액은`."""
+    snap = _named_pair(names=["청구액"])
+    question = "청구액은 얼마인가?"
+    ranked = rank_columns(_packet(snap, question), snap, build_access_policy(snap, _grants(snap)))
+    assert ranked[0] == ("claims", "CLM_AMT")
+
+    # ...and a window with room for one description spends it on that column.
+    packet = _packet(snap, question)
+    bare = replace(packet, cards=[RetrievedCard(object_id=c.object_id, card=c.text, score=1.0)
+                                  for c in build_cards(snap, describe=lambda t, c: False)])
+    one = len(_CLM_AMT) // 4
+    window_tokens = _tokens(_fitter(None), bare) + one + one // 2 + REPLY + FEEDBACK_ALLOWANCE
+    fitted = _fitter(window_tokens, count=lambda s, u: (len(s + u) // 4, window_tokens)).fit(
+        packet, snap, _grants(snap))
+    assert fitted.descriptions == (1, 2)
+    assert _CLM_AMT in fitted.cards[0].card and _LOSS_DATE not in fitted.cards[0].card
+
+
+def test_a_question_sharing_words_with_a_business_name_ranks_its_column_by_them():
+    """A name the question does not hold whole still counts the words they share, as a description's do."""
+    snap = _named_pair(names=["Gross claim amount"])
+    question = "what is the total claim amount"
+    assert "gross claim amount" not in question, "the case: not named, only worded"
+    ranked = rank_columns(_packet(snap, question), snap, build_access_policy(snap, _grants(snap)))
+    assert ranked[0] == ("claims", "CLM_AMT")
+
+
+@pytest.mark.parametrize("blank", ["", " "])
+def test_a_blank_business_name_names_no_column(blank):
+    """The empty name is contained in every question, and a space in nearly every one."""
+    snap = _named_pair(names=[blank])
+    ranked = rank_columns(_packet(snap, "청구액은 얼마인가?"), snap, build_access_policy(snap, _grants(snap)))
+    assert ranked[0] == ("claims", "LOSS_DATE")

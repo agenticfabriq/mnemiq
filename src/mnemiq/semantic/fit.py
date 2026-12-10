@@ -7,9 +7,9 @@ described, nearly filled the window alone.
 
 So the cards keep every column's name and type -- a column the model cannot see, it cannot select
 -- and spend descriptions where the question is: first the columns the question, a definition or a
-measure names, then the join keys, then the columns whose name and description share the
-question's words. As many as the window has room for, after the reply budget and an allowance for
-the corrector's feedback.
+measure names (the question also by a column's business name), then the join keys, then the
+columns whose name, description and business names share the question's words. As many as the
+window has room for, after the reply budget and an allowance for the corrector's feedback.
 
 **With a server count, nothing that fits is changed.** The packet comes back as the same object,
 cards byte for byte as retrieval rendered them: without a request when the prompt's UTF-8 bytes
@@ -38,6 +38,7 @@ from dataclasses import dataclass, field, replace
 # Defined with the boot advisory, so the boot line and the question path agree on what fits.
 from mnemiq.config import DEFAULT_MAX_QUESTION_CHARS
 from mnemiq.llm.window import FEEDBACK_ALLOWANCE, byte_bound
+from mnemiq.semantic.cards import business_names
 from mnemiq.semantic.retrieval import (
     ContextPacket,
     RetrievedCard,
@@ -71,11 +72,14 @@ def _words(text: str) -> set[str]:
 def rank_columns(packet: ContextPacket, snapshot, policy) -> list[tuple[str, str]]:
     """The packet's described columns, the ones a description helps most first.
 
-    Named (the question, a definition or a measure spells the column), then join keys, then the
-    rest **in turns across tables**: each table's best remaining column, table by table, then each
-    table's next. Within a table the best is the one sharing most of the question's words (in its
-    name counting twice, in its description once), ties in the snapshot's column order. Denied and
-    masked columns are left out: their descriptions are never rendered.
+    Named (the question, a definition or a measure spells the column, or the question holds one of
+    its business names, case-folded), then join keys, then the rest **in turns across tables**:
+    each table's best remaining column, table by table, then each table's next. Within a table the
+    best is the one sharing most of the question's words (in its name counting twice, in its
+    description, comment and business names once), ties in the snapshot's column order. Denied and
+    masked columns are left out: their descriptions are never rendered. A column with no
+    description and no comment is left out too: its business names are on its card line whatever
+    the window, so the fitter has nothing of it to choose.
 
     In turns because one ranking over every column let a single wide table take the budget: on a
     design partner's shape, a 965-column table whose descriptions all mention "ingot" and "batch"
@@ -89,6 +93,7 @@ def rank_columns(packet: ContextPacket, snapshot, policy) -> list[tuple[str, str
         + [f"{m.label} {m.measure.expr}" for m in packet.metrics]
         + [f"{d.label} {d.expression()}" for d in packet.dimensions])
     question = _words(packet.question)
+    asked = packet.question.casefold()
     joins: set[tuple[str, str]] = set()
     for rel in snapshot.relationships:
         for key in rel.join_keys:
@@ -102,11 +107,15 @@ def rank_columns(packet: ContextPacket, snapshot, policy) -> list[tuple[str, str
         key = (table, column.name)
         if key in policy.denied or key in policy.masked:
             continue
-        named = re.search(rf"(?<![A-Za-z0-9_]){re.escape(column.name)}(?![A-Za-z0-9_])",
-                          named_text, re.IGNORECASE) is not None
+        names = business_names(column)
+        named = (re.search(rf"(?<![A-Za-z0-9_]){re.escape(column.name)}(?![A-Za-z0-9_])",
+                           named_text, re.IGNORECASE) is not None
+                 # Contained, not matched as a word: Korean attaches particles to words (`청구액은`), and the
+                 # word pattern reads no Korean at all.
+                 or any(name.casefold() in asked for name in names))
         tier = 0 if named else 1 if key in joins else 2
         score = (2 * len(question & _words(column.name.replace("_", " ")))
-                 + len(question & _words(f"{column.description or ''} {column.comment or ''}")))
+                 + len(question & _words(" ".join([column.description or "", column.comment or "", *names]))))
         ranked.append((tier, -score, order[table], index, key))
     ranked.sort()
     first = [entry[-1] for entry in ranked if entry[0] < 2]

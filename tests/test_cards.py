@@ -265,3 +265,68 @@ def test_build_index_embeds_the_cards_form(tmp_path):
     for card in stored:
         assert card.startswith("TABLE ")
         assert "CREATE TABLE" not in card
+
+
+# --- business names: what a company's own data dictionary calls a column -------------------------------------------
+
+def _named_snapshot(**amount) -> Snapshot:
+    """A claims table whose columns carry the names a company's dictionary gives them, here in Korean."""
+    return Snapshot(
+        version="v1", source_id="acme_insurance", created_at="2026-12-09T00:00:00Z",
+        source_bindings=[SourceBinding(id="sb:claims", source_id="acme_insurance", object_id="claims",
+                                       source_object="claims", binding_type="table")],
+        columns=[
+            Column(id="claims.claim_amount", object_id="claims", name="CLAIM_AMOUNT", data_type="NUMBER",
+                   description="Amount claimed", **({"names": ["청구액", "Claim amount"]} | amount)),
+            Column(id="claims.adjuster_code", object_id="claims", name="ADJUSTER_CODE", data_type="VARCHAR2",
+                   names=["손해사정인코드"], description="The adjuster assigned to the claim"),
+        ])
+
+
+def test_a_columns_business_names_follow_its_type_on_the_card():
+    text = build_cards(_named_snapshot())[0].text
+    assert "- CLAIM_AMOUNT (NUMBER) [청구액, Claim amount] Amount claimed" in text.splitlines()
+
+
+def test_a_masked_column_keeps_its_names_and_a_denied_one_shows_none():
+    from mnemiq.sql.policy import AccessPolicy
+
+    policy = AccessPolicy(masked={("claims", "CLAIM_AMOUNT")}, denied={("claims", "ADJUSTER_CODE")})
+    text = build_cards(_named_snapshot(), policy=policy)[0].text
+    line = next(line for line in text.splitlines() if "CLAIM_AMOUNT" in line)
+    assert line.startswith("- CLAIM_AMOUNT (NUMBER) [청구액, Claim amount] MASKED")
+    assert "Amount claimed" not in line  # a name, not anything read from the values
+    ddl = build_cards(_named_snapshot(), policy=policy, style="ddl")[0].text
+    assert "[청구액, Claim amount] MASKED" in ddl  # the same card, spelled as DDL
+    for style in ("cards", "ddl", "bare"):
+        withheld = build_cards(_named_snapshot(), policy=policy, style=style, dialect="duckdb")[0].text
+        assert "손해사정인코드" not in withheld and "ADJUSTER_CODE" not in withheld, style
+
+
+def test_the_ddl_form_carries_the_names_and_the_bare_form_does_not():
+    from mnemiq.sql.policy import AccessPolicy
+
+    assert "[청구액, Claim amount] Amount claimed" in build_cards(_named_snapshot(), style="ddl")[0].text
+    for policy in (None, AccessPolicy(masked={("claims", "CLAIM_AMOUNT")})):
+        bare = build_cards(_named_snapshot(), policy=policy, style="bare", dialect="duckdb")[0].text
+        assert "청구액" not in bare and "손해사정인코드" not in bare
+
+
+def test_a_blank_business_name_is_not_shown():
+    text = build_cards(_named_snapshot(names=["", "  "]))[0].text
+    assert "- CLAIM_AMOUNT (NUMBER) Amount claimed" in text.splitlines()
+    text = build_cards(_named_snapshot(names=["", " 청구액 ", "  "]))[0].text
+    assert "- CLAIM_AMOUNT (NUMBER) [청구액] Amount claimed" in text.splitlines()
+
+
+def test_build_index_embeds_a_columns_business_names(tmp_path):
+    """The indexed card is the identity-independent one (`build_cards` with no policy), so a question asked in the
+    business's own words can find the table. A caller is served the card rendered with its policy instead."""
+    from mnemiq.llm.embeddings import FakeEmbedder
+    from mnemiq.semantic.store import build_index
+    from mnemiq.store.bootstrap import init_store
+
+    con = init_store(str(tmp_path / "s.duckdb"))
+    assert build_index(con, _named_snapshot(), FakeEmbedder()) == 1
+    (stored,) = [r[0] for r in con.execute("SELECT card FROM semantic_object").fetchall()]
+    assert "[청구액, Claim amount]" in stored and "[손해사정인코드]" in stored

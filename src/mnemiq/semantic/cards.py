@@ -41,6 +41,12 @@ def render_facts_block(tf) -> str:
     return "\n".join(lines)
 
 
+def business_names(column: Column) -> list[str]:
+    """What a company's own data dictionary calls `column`, as its card shows them and the fitter reads them: each as
+    written, less the blanks around it, and a blank one left out, since the empty name is in every question."""
+    return [name.strip() for name in column.names if name.strip()]
+
+
 def build_cards(snapshot: Snapshot, policy: AccessPolicy | None = None,
                 style: str = "cards",
                 describe: Callable[[str, str], bool] | None = None,
@@ -53,10 +59,15 @@ def build_cards(snapshot: Snapshot, policy: AccessPolicy | None = None,
 
     `policy` scopes the card to one identity (M4). Without it the card is what it always was: the
     enrich-time, identity-independent unit that gets embedded and indexed. **A card served to a
-    caller must be rendered WITH a policy** -- a denied column is omitted outright, and a masked one
-    keeps its name and type while losing everything derived from the data (description, coded
-    values, code scheme, the entirely-null note). A relationship is shown only when the identity is
-    granted both of its tables and denied neither key column, since the line names all of them (M142).
+    caller must be rendered WITH a policy** -- a denied column is omitted outright, its business
+    names with it, and a masked one keeps its name, type and business names while losing everything
+    derived from the data (description, coded values, code scheme, the entirely-null note). A
+    relationship is shown only when the identity is granted both of its tables and denied neither
+    key column, since the line names all of them (M142).
+
+    A column's business names (`business_names`) follow its type in brackets, before anything else
+    on its line: `- CLAIM_AMOUNT (NUMBER) [청구액, Claim amount] Amount claimed`. They ride in the
+    unscoped card too, so the index finds a table by the words its business uses.
 
     Redaction lives here, in the renderer, rather than in a pass over rendered text: parsing this
     format back apart would be a second implementation of the card vocabulary, free to drift from
@@ -72,7 +83,8 @@ def build_cards(snapshot: Snapshot, policy: AccessPolicy | None = None,
     and used. `mnemiq.semantic.fit` is its caller.
 
     `style="bare"` is the smallest form a writer can use: `CREATE TABLE` with names, types and keys. It leaves out
-    everything enrichment wrote and keeps what governs, the mask note. `dialect` spells its names; see `_bare_name`.
+    everything enrichment wrote and a column's business names, and keeps what governs, the mask note. `dialect` spells
+    its names; see `_bare_name`.
     """
     columns: dict[str, list[Column]] = {}
     for column in snapshot.columns:
@@ -132,12 +144,18 @@ def build_cards(snapshot: Snapshot, policy: AccessPolicy | None = None,
             parts.append(")")
 
             line = "".join(parts)
+            names = business_names(column)
+            if names:
+                # What the business calls the column. A name, as the column's own is, and not read from its values,
+                # so a masked column keeps it too.
+                line += f" [{', '.join(names)}]"
             if masked:
                 # Nameable, not readable. Everything below this point is derived from the values.
-                lines.append(line + " MASKED for this identity: do not select or filter on it.")
+                mask = "MASKED for this identity: do not select or filter on it."
+                lines.append(f"{line} {mask}")
                 ddl.append((column.name, column.data_type or "text",
-                            "MASKED for this identity: do not select or filter on it."))
-                bare.append(ddl[-1])
+                            f"[{', '.join(names)}] {mask}" if names else mask))
+                bare.append((column.name, column.data_type or "text", mask))  # what governs, never the names
                 continue
             if column.comment and comments_shown and (comment is None or comment(table, column.name)):
                 # The database's own text, before the model's: a person wrote it.
