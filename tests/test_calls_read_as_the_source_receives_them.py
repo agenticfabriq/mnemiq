@@ -204,7 +204,6 @@ def test_a_rendering_that_reads_a_name_the_statement_does_not_is_refused(visible
 
 
 @pytest.mark.parametrize("sql", ["SELECT DATEDIFF(ID, ID, LEAKFN) AS D FROM ORDERS",
-                                 "SELECT TIMESTAMP_TRUNC(NOTE, LEAKFN) AS D FROM ORDERS",
                                  "SELECT TS_OR_DS_ADD(NOTE, 1, LEAKFN) AS D FROM ORDERS",
                                  "SELECT TRUNC(NOTE, LEAKFN) AS D FROM ORDERS"])
 def test_a_word_in_a_unit_argument_oracle_evaluates_is_refused_unless_a_column_has_it(sql):
@@ -213,6 +212,16 @@ def test_a_word_in_a_unit_argument_oracle_evaluates_is_refused_unless_a_column_h
         verdict = decide(sql, VISIBLE, adapter=adapter, dialect="oracle", target="oracle")
         assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.UNKNOWN_COLUMN, (sql, verdict)
         assert verdict.subject == "LEAKFN", (sql, verdict)
+
+
+def test_a_word_as_a_date_truncation_s_unit_is_refused_before_it_is_sent():
+    """A TIMESTAMP_TRUNC reaches Oracle as its TRUNC by the format of a unit it names, never with the word itself
+    (`date_trunc`): a word that is no unit is refused, naming it, before anything is sent."""
+    for adapter in (_ByName(), None):
+        verdict = decide("SELECT TIMESTAMP_TRUNC(NOTE, LEAKFN) AS D FROM ORDERS", VISIBLE, adapter=adapter,
+                         dialect="oracle", target="oracle")
+        assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.UNPRINTABLE_FOR_TARGET, verdict
+        assert verdict.subject == "LEAKFN", verdict
 
 
 def test_a_unit_is_a_name_only_where_the_rendering_writes_it_bare():

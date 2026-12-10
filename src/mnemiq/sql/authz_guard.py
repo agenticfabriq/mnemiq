@@ -514,6 +514,35 @@ def check_access(ast: exp.Expression, visible: dict[str, set[str]],
     return _check_access(ast, visible, dialect, columns, registry, received=False)
 
 
+def _table_refusal(table: exp.Table, visible: dict[str, set[str]], dialect: str | None,
+                   registry: dict[str, str] | None) -> Refusal | None:
+    """A table the statement reads held to the grant (`visible`), as the engine (`dialect`) reads its name: refused
+    where it is not the held name the engine reads (`not_read_as_written`), or where the grant does not hold it."""
+    misread = not_read_as_written(table, visible, dialect, registry)
+    if misread is not None:
+        return misread
+    name = object_key(table)
+    if name not in visible:
+        return Refusal(
+            code=RefusalCode.UNAUTHORIZED_TABLE,
+            message=f"You may not query {name!r}. Answer using only the tables provided.",
+            subject=name,
+        )
+    return None
+
+
+def check_tables(ast: exp.Expression, visible: dict[str, set[str]], dialect: str | None,
+                 registry: dict[str, str] | None = None) -> Refusal | None:
+    """The refusal of the first table `ast` reads (`base_tables`) that `check_access` refuses for its name
+    (`_table_refusal`), before any column or call is read; None where the grant holds each. For a refusal that would
+    otherwise come before `check_access`, so a table the caller may not read is still the refusal it gets."""
+    for table in base_tables(ast, dialect):
+        refused = _table_refusal(table, visible, dialect, registry)
+        if refused is not None:
+            return refused
+    return None
+
+
 def _check_access(ast: exp.Expression, visible: dict[str, set[str]], dialect: str | None,
                   columns: dict[str, set[str]] | None, registry: dict[str, str] | None, *,
                   received: bool) -> Refusal | None:
@@ -530,17 +559,10 @@ def _check_access(ast: exp.Expression, visible: dict[str, set[str]], dialect: st
     named: set[int] = set()
     resolved = column_tables(ast, dialect, columns if columns is not None else visible, named=named)
     for table in base_tables(ast, dialect):
-        name = object_key(table)
-        misread = not_read_as_written(table, visible, dialect, registry)
-        if misread is not None:
-            return misread
-        if name not in visible:
-            return Refusal(
-                code=RefusalCode.UNAUTHORIZED_TABLE,
-                message=f"You may not query {name!r}. Answer using only the tables provided.",
-                subject=name,
-            )
-        alias_to_table[table.alias_or_name] = name
+        refused = _table_refusal(table, visible, dialect, registry)
+        if refused is not None:
+            return refused
+        alias_to_table[table.alias_or_name] = object_key(table)
 
     pseudo = _pseudo_column(ast, dialect)
     if pseudo is not None:
@@ -1106,6 +1128,17 @@ ORACLE_ANSWERED = frozenset({"USER", "UID", "LEVEL", "ROWNUM", "ROWID", "SESSION
                              "CONNECT_BY_ISLEAF", "CONNECT_BY_ISCYCLE", "ORA_INVOKING_USER"})
 
 
+def not_read_back_by_oracle() -> Refusal:
+    """The refusal of a statement whose rendering for Oracle Oracle's parser cannot read back: what each name in it
+    reads cannot be confirmed. Repairable: another spelling may read back."""
+    return Refusal(
+        code=RefusalCode.UNRESOLVABLE_CALLS,
+        message=("This query could not be read back as Oracle would receive it, so this engine cannot confirm what "
+                 "each name in it reads. Answer using only the listed tables and columns and standard SQL."),
+        repairable_override=True,
+    )
+
+
 def _as_oracle_receives(ast: exp.Expression, visible: dict[str, set[str]], columns, registry) -> Refusal | None:
     """`check_access` on the statement as Oracle receives it (`as_oracle_receives`), for a caller that hands the
     statement as written (`decide` hands the statement as received itself), its fields read as `decide` reads the
@@ -1117,12 +1150,7 @@ def _as_oracle_receives(ast: exp.Expression, visible: dict[str, set[str]], colum
     except UnrenderedForOracle:
         return None  # never sent to Oracle: the decider refuses a statement it cannot print, saying why
     except UnreadableCalls:
-        return Refusal(
-            code=RefusalCode.UNRESOLVABLE_CALLS,
-            message=("This query could not be read back as Oracle would receive it, so this engine cannot confirm what "
-                     "each name in it reads. Answer using only the listed tables and columns and standard SQL."),
-            repairable_override=True,
-        )
+        return not_read_back_by_oracle()
     # On Oracle a name whose qualifier names no source the name can see is no column: it runs a function or a package
     # member of that name, with no parentheses (measured on Oracle Free 23: `SELECT APP.LEAK_FN`, `PKG.NOARG`, `OTHER.F`,
     # `OTHER.PKG.ID` beside a local table `PKG`, `OTHER.F` inside a derived table beside a source aliased `OTHER`, and
