@@ -830,3 +830,16 @@ def test_a_blank_business_name_names_no_column(blank):
     snap = _named_pair(names=[blank])
     ranked = rank_columns(_packet(snap, "청구액은 얼마인가?"), snap, build_access_policy(snap, _grants(snap)))
     assert ranked[0] == ("claims", "LOSS_DATE")
+
+
+def test_an_ascii_business_name_names_its_column_only_as_a_word():
+    """An English name is a word, and a short one sits inside many others: "ID" is in "paid". Contained text is kept for
+    a name holding any other character, whose language may attach particles to it."""
+    snap = _named_pair(names=["ID"])
+    policy = build_access_policy(snap, _grants(snap))
+    assert rank_columns(_packet(snap, "how many claims were paid last year"), snap, policy)[0] == ("claims", "LOSS_DATE")
+    assert rank_columns(_packet(snap, "which id was paid"), snap, policy)[0] == ("claims", "CLM_AMT")
+    # Beside ASCII letters, where a word boundary would not hold it, a Korean name is still held.
+    korean = _named_pair(names=["청구액"])
+    asked = _packet(korean, "청구액TOP10은?")
+    assert rank_columns(asked, korean, build_access_policy(korean, _grants(korean)))[0] == ("claims", "CLM_AMT")

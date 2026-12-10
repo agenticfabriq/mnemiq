@@ -69,12 +69,22 @@ def _words(text: str) -> set[str]:
     return {w for w in _WORD.findall(text.lower()) if len(w) > 2 and w not in _STOP}
 
 
+def _holds_name(asked: str, name: str) -> bool:
+    """Whether `asked`, a case-folded question, holds a column's business name. A name written all in ASCII is held only
+    as a word, as a column's own name is: a short one sits inside many others ("ID" is in "paid"). Any other name is held
+    as contained text: Korean attaches particles to words (`청구액은` holds `청구액`), and the word pattern reads no Korean."""
+    folded = name.casefold()
+    if name.isascii():
+        return re.search(rf"(?<![a-z0-9_]){re.escape(folded)}(?![a-z0-9_])", asked) is not None
+    return folded in asked
+
+
 def rank_columns(packet: ContextPacket, snapshot, policy) -> list[tuple[str, str]]:
     """The packet's described columns, the ones a description helps most first.
 
     Named (the question, a definition or a measure spells the column, or the question holds one of
-    its business names, case-folded), then join keys, then the rest **in turns across tables**:
-    each table's best remaining column, table by table, then each table's next. Within a table the
+    its business names: see `_holds_name`), then join keys, then the rest **in turns across
+    tables**: each table's best remaining column, table by table, then each table's next. Within a table the
     best is the one sharing most of the question's words (in its name counting twice, in its
     description, comment and business names once), ties in the snapshot's column order. Denied and
     masked columns are left out: their descriptions are never rendered. A column with no
@@ -110,9 +120,7 @@ def rank_columns(packet: ContextPacket, snapshot, policy) -> list[tuple[str, str
         names = business_names(column)
         named = (re.search(rf"(?<![A-Za-z0-9_]){re.escape(column.name)}(?![A-Za-z0-9_])",
                            named_text, re.IGNORECASE) is not None
-                 # Contained, not matched as a word: Korean attaches particles to words (`청구액은`), and the
-                 # word pattern reads no Korean at all.
-                 or any(name.casefold() in asked for name in names))
+                 or any(_holds_name(asked, name) for name in names))
         tier = 0 if named else 1 if key in joins else 2
         score = (2 * len(question & _words(column.name.replace("_", " ")))
                  + len(question & _words(" ".join([column.description or "", column.comment or "", *names]))))
