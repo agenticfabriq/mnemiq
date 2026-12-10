@@ -433,7 +433,7 @@ it from mnemiq's own frames. Configure such a tracker not to capture frame local
 | Setting | Default | What it does |
 |---|---|---|
 | `store_path` | `"mnemiq.duckdb"` | The DuckDB file holding the semantic store. |
-| `control_dsn` | unset | A Postgres database for the shared cache and the store's version pointer. |
+| `control_dsn` | unset | A Postgres database for the shared cache and the store's version pointer. Each request (an ask, the schema, the opening screen, a write) reads the pointer first. mnemiq waits at most 5 s to connect and gives up on a silent connection by TCP keepalives; the database's own waits are bounded by the control role's `statement_timeout` and `lock_timeout`, so set them (`ALTER ROLE <role> SET lock_timeout = '5s'`, and the same for `statement_timeout`). When the database does not answer, the request is refused: a 503, or a write refused before it is sent. |
 | `embed_model` | `"openai.text-embedding-3-small"` | The embedding model. It stays with the deployment, since the store's index was built with it. |
 | `embed_base_url` | unset | The embedding endpoint; unset uses the chat endpoint. |
 | `embed_api_key` | unset | The embedding endpoint's key; unset uses the chat key. |
