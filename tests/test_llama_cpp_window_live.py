@@ -58,7 +58,7 @@ def test_the_fit_counts_on_llama_cpp():
                                                    binding_type="table")],
                     columns=[Column(id="lots.lot_id", object_id="lots", name="lot_id", data_type="text")])
     packet = ContextPacket(question="how many lots?", cards=[RetrievedCard(object_id="lots", card="table lots", score=1.0)],
-                           grant_fingerprint="", enrichment_version=None)
+                           grant_fingerprint="", enrichment_version=None, withheld=None)
     settings = Settings(llm_base_url=URL, llm_model=_model(), llm_api_key="local")
     fit = fitter_for(settings, "duckdb").measure(packet, snap, everything(snap))
     assert fit.counted_by == "server" and fit.budget is not None

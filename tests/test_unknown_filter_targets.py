@@ -156,7 +156,7 @@ def test_the_question_is_deferred_before_any_model_call():
     generator = FakeGenerator(['{"sql": "SELECT id FROM CLAIM"}'])
     packet = ContextPacket(question="how many claims?",
                            cards=[RetrievedCard(object_id="CLAIM", card="TABLE CLAIM", score=1.0)],
-                           grant_fingerprint="fp", enrichment_version="v1")
+                           grant_fingerprint="fp", enrichment_version="v1", withheld=None)
     grants = GrantSet(frozenset({"CLAIM"}), row_filters={"claims": _FILTER})
     outcome = plan_query(packet, _snapshot(), grants, generator, target="duckdb")
     assert isinstance(outcome, Deferred), outcome

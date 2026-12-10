@@ -121,7 +121,7 @@ def _ask(adapter, snap, values, sqls, grants=_GRANTS, cards=_CARDS, **mode):
                         corrector=None, values=values, selector=None, verifier=verifiers["instant"])
     packet = ContextPacket(question="Which orders are in batch B-0017?",
                            cards=[RetrievedCard(object_id=t, card=f"TABLE {t}", score=1.0) for t in cards],
-                           grant_fingerprint=grants.fingerprint, enrichment_version="v1")
+                           grant_fingerprint=grants.fingerprint, enrichment_version="v1", withheld=None)
     return agent.answer(packet, snap, grants, _IDENTITY), generator
 
 

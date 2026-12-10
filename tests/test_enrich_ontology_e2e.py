@@ -77,7 +77,7 @@ def test_ttl_to_question_time_candidates(tmp_path):
     assert concepts[0].notation == "E11"
 
     packet = ContextPacket(question=question, cards=[], grant_fingerprint="f",
-                           enrichment_version="v")
+                           enrichment_version="v", withheld=None)
     packet.concepts = concepts
     text = user_prompt(packet)
     assert "CODE VOCABULARY" in text

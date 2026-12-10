@@ -45,7 +45,7 @@ def _ask(agent: Agent):
         question="how many claims?",
         cards=[RetrievedCard(object_id="claim", card="TABLE claim", score=1.0)],
         grant_fingerprint="f",
-        enrichment_version="v1",
+        enrichment_version="v1", withheld=None
     )
     snapshot = Snapshot(version="v1", source_id="acme", created_at="2026-07-13T00:00:00Z",
                         columns=[Column(id="claim.n", object_id="claim", name="n")])

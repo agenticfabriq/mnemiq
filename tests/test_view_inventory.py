@@ -230,7 +230,7 @@ def test_an_unreadable_inventory_defers_before_the_first_model_call():
     result = plan_query(
         packet=ContextPacket(question="how many claims?",
                              cards=[RetrievedCard(object_id="claim_v", card="claim_v", score=1.0)],
-                             grant_fingerprint="f", enrichment_version=None),
+                             grant_fingerprint="f", enrichment_version=None, withheld=None),
         snapshot=snapshot, grants=VIEW_ONLY_GRANT, generator=ExplodingGenerator(),
     )
     assert result.code is DeferralReason.POLICY_UNAVAILABLE, result

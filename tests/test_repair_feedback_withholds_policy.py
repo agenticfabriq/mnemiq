@@ -88,7 +88,7 @@ def _ask(adapter, *, sql=None, row_filter=None, replies=None, stale=False):
                   cache=TwoTierCache(L1Cache()))
     packet = ContextPacket(question="which claims?", grant_fingerprint=grants.fingerprint,
                            enrichment_version="v1",
-                           cards=[RetrievedCard(object_id="claim", card="TABLE claim", score=1.0)])
+                           cards=[RetrievedCard(object_id="claim", card="TABLE claim", score=1.0)], withheld=None)
     answer = agent.answer(packet, _snapshot(stale), grants,
                           IdentityContext(tenant_id="t", principal_id="u", roles=["r"]))
     return answer, generator.calls

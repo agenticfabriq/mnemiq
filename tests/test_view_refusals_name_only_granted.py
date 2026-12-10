@@ -94,7 +94,7 @@ def test_the_caller_is_not_told_once_the_retries_run_out():
                         views=list(_views(v="SELECT id FROM customer").values()))
     packet = ContextPacket(question="ids?", cards=[RetrievedCard(object_id="v", card="TABLE v",
                                                                  score=1.0)],
-                           grant_fingerprint="fp", enrichment_version="v1")
+                           grant_fingerprint="fp", enrichment_version="v1", withheld=None)
     generator = FakeGenerator(['{"sql": "SELECT id FROM v"}'] * 3)
     grants = GrantSet(frozenset({"v"}), row_filters={"customer": "store_id = 1"})
     outcome = plan_query(packet, snapshot, grants, generator, target=D)

@@ -9,7 +9,7 @@ def _packet(definitions=()) -> ContextPacket:
         cards=[RetrievedCard(object_id="premium", card="TABLE premium ...", score=1.0)],
         grant_fingerprint="abc",
         enrichment_version="v1",
-        definitions=list(definitions),
+        definitions=list(definitions), withheld=None
     )
 
 
@@ -76,7 +76,7 @@ def test_user_prompt_renders_examples_when_present():
         cards=[RetrievedCard(object_id="claim", card="TABLE claim", score=1.0)],
         grant_fingerprint="fp", enrichment_version="v1",
         examples=[Example(question="total?", sql="SELECT count(*) FROM claim",
-                          tables=["claim"], object_id="claim")],
+                          tables=["claim"], object_id="claim")], withheld=None
     )
     text = user_prompt(packet)
     assert "WORKED EXAMPLES" in text and "SELECT count(*) FROM claim" in text
@@ -87,5 +87,5 @@ def test_user_prompt_without_examples_is_unchanged():
     from mnemiq.semantic.retrieval import ContextPacket, RetrievedCard
 
     packet = ContextPacket(question="q", cards=[RetrievedCard(object_id="c", card="TABLE c",
-                            score=1.0)], grant_fingerprint="fp", enrichment_version="v1")
+                            score=1.0)], grant_fingerprint="fp", enrichment_version="v1", withheld=None)
     assert "WORKED EXAMPLES" not in user_prompt(packet)

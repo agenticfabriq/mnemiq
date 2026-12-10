@@ -39,7 +39,7 @@ def _snapshot():
 
 def _packet(grants):
     return ContextPacket(question="how many claims?", grant_fingerprint=grants.fingerprint, enrichment_version="v1",
-                         cards=[RetrievedCard(object_id="claim", card="TABLE claim", score=1.0)])
+                         cards=[RetrievedCard(object_id="claim", card="TABLE claim", score=1.0)], withheld=None)
 
 
 class _Adapter:

@@ -14,6 +14,7 @@ from mnemiq.llm.embeddings import LLMEmbedder
 from mnemiq.semantic.retrieval import retrieve
 from mnemiq.semantic.store import build_example_index, build_index
 from mnemiq.semantic.values import build_value_index
+from mnemiq.semantic.withheld import filtered_scoped, withheld_from
 from mnemiq.store.bootstrap import init_store
 from mnemiq.verify.judge import SemanticJudge
 from mnemiq.verify.verifier import Verifier
@@ -231,6 +232,9 @@ def build_engine(
         # The gap has now appeared in BOTH directions -- the ontology index and glossary once
         # reached this door and not the product's -- which is why the test that guards it compares
         # the two call sites rather than either one alone.
+        # The snapshot as the product door hands it (`Runtime._served`): a scope whose row filters keep rows from
+        # it is shown, and decides with, none of what enrichment read from those rows.
+        shown = filtered_scoped(snapshot, scope, shown=True)
         packet = retrieve(con, question, IDENTITY, _GrantAll(scope), embedder, k=k,
                           # Same Settings field the product door reads, not a second env
                           # lookup: MNEMIQ_CARD_STYLE resolves through Settings, which
@@ -238,12 +242,14 @@ def build_engine(
                           # the other form.
                           card_style=settings.card_style,
                           dialect=getattr(adapter, "dialect", None),
-                          definitions=definitions, table_facts=snapshot.table_facts,
-                          metrics=snapshot.metrics, dimensions=snapshot.dimensions,
-                          columns=snapshot.columns, ontology_index=ontology_index,
-                          snapshot=snapshot, grants=scope)
+                          definitions=definitions, table_facts=shown.table_facts,
+                          metrics=shown.metrics, dimensions=shown.dimensions,
+                          columns=shown.columns, ontology_index=ontology_index,
+                          snapshot=shown, grants=scope,
+                          # Judged against the whole snapshot, as `Runtime._retrieve` judges them.
+                          withheld=withheld_from(snapshot, scope))
         # The product door's fit, from the same kit: an eval must measure the prompt `ask` sends.
-        packet = kit.fitter.fit(packet, snapshot, scope)
-        return agent.answer(packet, snapshot, scope, IDENTITY)
+        packet = kit.fitter.fit(packet, shown, scope)
+        return agent.answer(packet, filtered_scoped(snapshot, scope), scope, IDENTITY)
 
     return ask, client

@@ -52,7 +52,7 @@ def _packet(question: str) -> ContextPacket:
         question=question,
         cards=[RetrievedCard(object_id="claim", card="TABLE claim\n- n integer", score=1.0)],
         grant_fingerprint=_GRANTS.fingerprint,
-        enrichment_version="v1",
+        enrichment_version="v1", withheld=None
     )
 
 

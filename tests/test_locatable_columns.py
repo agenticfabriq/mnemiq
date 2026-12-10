@@ -141,7 +141,7 @@ def test_plan_query_names_only_what_the_callers_grants_allow():
                     ("orders", "card_hint"): {"west"}, ("returns", "state"): {"west"}})
     packet = ContextPacket(question="which orders?", cards=[RetrievedCard(object_id="orders", card="TABLE orders",
                                                                           score=1.0)],
-                           grant_fingerprint="fp", enrichment_version="v1")
+                           grant_fingerprint="fp", enrichment_version="v1", withheld=None)
     replies = [json.dumps({"sql": "SELECT id FROM orders WHERE status = 'west'"}),
                json.dumps({"sql": "SELECT id FROM orders WHERE region = 'west'"})]
     on = FakeGenerator(list(replies))
@@ -186,7 +186,7 @@ def test_a_bound_tables_computed_column_is_never_named_before_the_run():
                                                        source_object="physical", binding_type="table")])
     index = _Index({("logical", "status"): {"open"}, ("logical", "region"): {"west"}, ("logical", "lane"): {"west"}})
     packet = ContextPacket(question="q", cards=[RetrievedCard(object_id="logical", card="TABLE logical", score=1.0)],
-                           grant_fingerprint="fp", enrichment_version="v1")
+                           grant_fingerprint="fp", enrichment_version="v1", withheld=None)
     gen = FakeGenerator([json.dumps({"sql": "SELECT id FROM logical WHERE status = 'west'"}),
                          json.dumps({"sql": "SELECT id FROM logical WHERE lane = 'west'"})])
     plan_query(packet, snapshot, GrantSet(frozenset({"logical"})), gen,

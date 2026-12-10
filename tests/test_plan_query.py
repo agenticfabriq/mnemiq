@@ -28,7 +28,7 @@ def _packet() -> ContextPacket:
         question="how many claims?",
         cards=[RetrievedCard(object_id="CLAIM", card="TABLE CLAIM", score=1.0)],
         grant_fingerprint="fp",
-        enrichment_version="v1",
+        enrichment_version="v1", withheld=None
     )
 
 
@@ -97,7 +97,7 @@ def test_a_model_deferral_is_passed_through():
 
 def test_an_empty_packet_defers_without_calling_the_model():
     empty = ContextPacket(
-        question="anything?", cards=[], grant_fingerprint="fp", enrichment_version="v1"
+        question="anything?", cards=[], grant_fingerprint="fp", enrichment_version="v1", withheld=None
     )
     generator = FakeGenerator(['{"sql": "SELECT 1"}'])
     outcome = plan_query(empty, _snapshot(), GrantSet(frozenset()), generator, target="duckdb")
@@ -124,7 +124,7 @@ def test_logic_lint_is_corrected_once_and_approved():
     )
     packet = ContextPacket(
         question="q", cards=[RetrievedCard(object_id="CLAIM", card="TABLE CLAIM", score=1.0)],
-        grant_fingerprint="fp", enrichment_version="v1",
+        grant_fingerprint="fp", enrichment_version="v1", withheld=None
     )
     grants = GrantSet(frozenset({"CLAIM"}))
     # Oracle puts NULLs first descending, so this top-1 can return a NULL (M161).
@@ -170,7 +170,7 @@ def test_value_grounding_is_corrected_once_and_approved():
     packet = ContextPacket(
         question="q",
         cards=[RetrievedCard(object_id="gasstations", card="TABLE gasstations", score=1.0)],
-        grant_fingerprint="fp", enrichment_version="v1",
+        grant_fingerprint="fp", enrichment_version="v1", withheld=None
     )
     grants = GrantSet(frozenset({"gasstations"}))
     idx = _FakeIndex({("gasstations", "Country"): {"Czech Republic", "Slovakia"}})
@@ -199,7 +199,7 @@ def test_without_a_corrector_a_lint_falls_back_to_regenerate_then_defers():
                  Column(id="CLAIM.NAME", object_id="CLAIM", name="NAME")],
     )
     packet = ContextPacket(question="q", cards=[RetrievedCard(object_id="CLAIM", card="c", score=1.0)],
-                           grant_fingerprint="fp", enrichment_version="v1")
+                           grant_fingerprint="fp", enrichment_version="v1", withheld=None)
     grants = GrantSet(frozenset({"CLAIM"}))
     # Oracle puts NULLs first descending, so this top-1 can return a NULL (M161).
     gen = FakeGenerator([

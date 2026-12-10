@@ -323,7 +323,7 @@ def test_the_planner_defers_on_an_ungrounded_term_before_deciding_the_sql():
         cards=[object()],  # non-empty: the NO_TABLES guard is not what is under test
         grant_fingerprint="gf",
         enrichment_version="v1",
-        definitions=list(_defs()),
+        definitions=list(_defs()), withheld=None
     )
 
     out = plan_query(packet, snapshot, GrantSet(frozenset({"payment"})), _Gen(),
@@ -434,7 +434,7 @@ def test_deep_mode_does_not_outvote_the_guard():
         cards=[RetrievedCard(object_id="claim", card="TABLE claim", score=1.0)],
         grant_fingerprint="f",
         enrichment_version="v1",
-        definitions=_defs(),
+        definitions=_defs(), withheld=None
     )
     snapshot = Snapshot(version="v1", source_id="fs_payments", created_at="t",
                         columns=[Column(id="claim.n", object_id="claim", name="n")])
@@ -545,7 +545,7 @@ def test_the_guard_is_off_unless_asked_for():
     packet = ContextPacket(
         question="What is the lifetime value of our average customer?",
         cards=[RetrievedCard(object_id="payment", card="TABLE payment", score=1.0)],
-        grant_fingerprint="f", enrichment_version="v1", definitions=_defs(),
+        grant_fingerprint="f", enrichment_version="v1", definitions=_defs(), withheld=None
     )
     snapshot = Snapshot(version="v1", source_id="fs", created_at="t",
                         columns=[Column(id="payment.n", object_id="payment", name="n")])
@@ -878,7 +878,7 @@ def _ask_reasking(replies):
                   min_agreement=0.6, guard_undefined_terms=True, short_vote="reask")
     packet = ContextPacket(question="What is the lifetime value of our average customer?",
                            cards=[RetrievedCard(object_id="claim", card="TABLE claim", score=1.0)],
-                           grant_fingerprint="f", enrichment_version="v1", definitions=_defs())
+                           grant_fingerprint="f", enrichment_version="v1", definitions=_defs(), withheld=None)
     snapshot = Snapshot(version="v1", source_id="fs_payments", created_at="t",
                         columns=[Column(id="claim.n", object_id="claim", name="n")])
     answer = agent.answer(packet, snapshot, GrantSet(frozenset({"claim"})),

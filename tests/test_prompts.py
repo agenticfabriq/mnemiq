@@ -87,7 +87,7 @@ def test_user_prompt_renders_code_vocabulary_block():
     from mnemiq.semantic.retrieval import ContextPacket, ResolvedConcept
 
     packet = ContextPacket(question="how many with type 2 diabetes", cards=[],
-                           grant_fingerprint="f", enrichment_version="v")
+                           grant_fingerprint="f", enrichment_version="v", withheld=None)
     packet.concepts = [
         ResolvedConcept("patient.icd10_cd", "ICD-10-CM", "E11", "Type 2 diabetes mellitus")]
     text = user_prompt(packet)

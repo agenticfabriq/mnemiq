@@ -157,7 +157,7 @@ def _real_prompt(snap: Snapshot, ids: list[str]) -> str:
     # The question as largest_prompt renders it: empty, its 500 tokens added beside the count.
     return user_prompt(ContextPacket(
         question="", cards=cards, grant_fingerprint="", enrichment_version=None,
-        definitions=select_definitions("", snap.definitions, everything, ids)))
+        definitions=select_definitions("", snap.definitions, everything, ids), withheld=None))
 
 
 def test_shared_definitions_cannot_hide_a_longer_real_packet():
@@ -505,7 +505,7 @@ def test_the_fit_counts_on_llama_cpp(monkeypatch):
     monkeypatch.setattr(httpx, "Client", lambda *a, **kw: real_client(transport=behind._transport))
     snap = _snapshot()
     packet = ContextPacket(question="q", cards=[RetrievedCard(object_id="main.a", card="table a", score=1.0)],
-                           grant_fingerprint="", enrichment_version=None)
+                           grant_fingerprint="", enrichment_version=None, withheld=None)
     fit = fitter_for(_settings(), "duckdb").measure(packet, snap, window.everything(snap))
     assert fit.counted_by == "server" and fit.tokens == 39  # the mock's count of the chat it rendered
     assert fit.budget == 32_768 - fit.reserve and fit.fits is True

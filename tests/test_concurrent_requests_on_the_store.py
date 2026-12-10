@@ -112,7 +112,8 @@ def _retrieved(served, part: int) -> list[str]:
     _adapter, snapshot, store, embedder = served
     authz = _OwnTableOnly()
     who = _who(part)
-    packet = retrieve(store, QUESTION, who, authz, embedder, k=8, snapshot=snapshot, grants=authz.grants_for(who))
+    packet = retrieve(store, QUESTION, who, authz, embedder, k=8, snapshot=snapshot, grants=authz.grants_for(who),
+                      withheld=None)
     return [card.object_id for card in packet.cards]
 
 
@@ -192,7 +193,7 @@ def test_every_read_of_the_store_a_request_makes_answers_while_the_stores_own_co
 
     calls = {
         "retrieve": lambda: [c.object_id for c in retrieve(store, QUESTION, _who(1), _OnePart(), embedder, k=8,
-                                                             snapshot=snapshot, grants=grants).cards],
+                                                             snapshot=snapshot, grants=grants, withheld=None).cards],
         "values": lambda: (values.has("claim", "part"), values.contains("claim", "part", "part1")),
         "ontology": lambda: ontology.nearest("scheme", "anything"),
         "ask": lambda: _answer(runtime, 1),

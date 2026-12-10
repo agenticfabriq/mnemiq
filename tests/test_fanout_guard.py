@@ -62,7 +62,7 @@ def _packet() -> ContextPacket:
         question="what is the loss ratio?",
         cards=[RetrievedCard(object_id="fact_claim", card="TABLE fact_claim", score=1.0),
                RetrievedCard(object_id="fact_premium", card="TABLE fact_premium", score=1.0)],
-        grant_fingerprint="fp", enrichment_version="v1",
+        grant_fingerprint="fp", enrichment_version="v1", withheld=None
     )
 
 
@@ -259,7 +259,7 @@ def test_with_the_guard_on_an_as_of_dimension_join_is_answered():
         question="revenue by customer segment",
         cards=[RetrievedCard(object_id="orders", card="TABLE orders", score=1.0),
                RetrievedCard(object_id="dim_customer", card="TABLE dim_customer", score=1.0)],
-        grant_fingerprint="fp", enrichment_version="v1",
+        grant_fingerprint="fp", enrichment_version="v1", withheld=None
     )
     sql = ("SELECT d.segment, SUM(o.amount) AS revenue FROM orders o JOIN dim_customer d "
            "ON d.customer_id = o.customer_id AND o.order_date BETWEEN d.valid_from AND d.valid_to "

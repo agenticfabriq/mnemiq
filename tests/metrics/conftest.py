@@ -73,7 +73,7 @@ def packet(snap: Snapshot, metrics=None, question: str = "q") -> ContextPacket:
 
     return ContextPacket(question=question, cards=[], grant_fingerprint="g", enrichment_version=None,
                          metrics=list(snap.metrics if metrics is None else metrics),
-                         certified_metrics=certified_metric_ids(snap))
+                         certified_metrics=certified_metric_ids(snap), withheld=None)
 
 
 EVERYONE = GrantSet(frozenset(TABLES), pii_clearance=frozenset({"phi"}))
