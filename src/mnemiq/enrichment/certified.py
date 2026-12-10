@@ -654,7 +654,7 @@ def _classify_dimension_columns(columns: list, dimensions: list) -> tuple[list, 
 
 # The overlaid fields copied as the record states them. `pii_level` and `coded_values` are
 # overlaid too, through the M1/M41 checks and the coded-value rebuild in `apply_certified`.
-_MEANING_AS_STATED = ("description", "semantic_type", "code_scheme")
+_MEANING_AS_STATED = ("description", "semantic_type", "names", "code_scheme")
 
 
 def _relationship_key_complaint(relationship: Relationship, columns_by_table: dict[str, set[str]]) -> str | None:
@@ -672,7 +672,7 @@ def _relationship_key_complaint(relationship: Relationship, columns_by_table: di
 def apply_certified(snapshot: Snapshot, records: list[CertifiedRecord]) -> Snapshot:
     """Overlay certified MEANING onto locally-profiled STRUCTURE.
 
-    A column's meaning (description, semantic_type, pii_level, coded_values, code_scheme) comes
+    A column's meaning (description, semantic_type, names, pii_level, coded_values, code_scheme) comes
     from the certified record, for each field the record STATES; a field it omits keeps its local
     value, and so does a null `pii_level` (M42 -- silence is not an assertion, and None reads as
     "not sensitive" to every consumer). Its structure (data_type, row/distinct/null counts) stays
@@ -681,7 +681,7 @@ def apply_certified(snapshot: Snapshot, records: list[CertifiedRecord]) -> Snaps
     with no local counterpart is dropped -- mnemiq grounds what is physically in the DB.
 
     **`pii_level` is trusted only from an attested record (M1).** An unattested one may still supply
-    description, semantic_type, coded_values and code_scheme, and may still *raise* sensitivity --
+    description, semantic_type, names, coded_values and code_scheme, and may still *raise* sensitivity --
     it simply cannot move a column OUT of `SENSITIVE_PII`, because that is the set
     `semantic.values._qualifies` gates value harvesting on. The rule is set membership against that
     same set rather than an ordering over the level strings, so the check and the gate cannot drift.
