@@ -7,7 +7,7 @@ from urllib.parse import unquote, unquote_plus, urlsplit
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, field_validator, Field, model_validator
+from pydantic import BaseModel, ConfigDict, field_validator, Field, model_validator, PrivateAttr
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 # The Verity endpoint the certified pull needs, as a VALUE. It is the one that accepts `since`
@@ -750,9 +750,31 @@ class Settings(BaseSettings):
         fills a structured reply poorly."""
         return (self.metric_base_url or self.llm_base_url, self.metric_api_key or self.llm_api_key)
 
+    # The sources a running server was built with (`pin_sources`), with what named them (`_sources_named`). While that
+    # is unchanged, `source_specs` returns the pinned list and never reads the manifest again, and a copy keeps it; a
+    # copy that names other sources (another manifest, or with none another source id or connection string) reads its own.
+    _pinned_specs: tuple[tuple, list] | None = PrivateAttr(default=None)
+
+    def _sources_named(self) -> tuple:
+        """What names the sources: the manifest's path when there is one (it alone names them), else the legacy single
+        source's id and connection string."""
+        return ("manifest", self.sources_path) if self.sources_path else ("legacy", self.source_id, self.pg_dsn)
+
+    def pin_sources(self) -> "Settings":
+        """A copy whose sources are read once, now, and never again while the settings naming them stay the same: what
+        a server is built from. Its adapter is built once, so its reloads read the same list, and a manifest edited
+        under it takes effect on a restart, never as another source's snapshot read for the adapter it started with."""
+        pinned = self.model_copy()
+        pinned._pinned_specs = None  # read for these settings, never inherited from the ones copied
+        pinned._pinned_specs = (pinned._sources_named(), pinned.source_specs())
+        return pinned
+
     def source_specs(self) -> list["SourceSpec"]:
         """Resolved source list. A manifest wins; otherwise synthesize the single legacy source from
-        source_id + pg_dsn (today's behavior -> exactly one spec)."""
+        source_id + pg_dsn (today's behavior -> exactly one spec). Pinned settings (`pin_sources`) return the list
+        they were pinned with."""
+        if self._pinned_specs is not None and self._pinned_specs[0] == self._sources_named():
+            return list(self._pinned_specs[1])
         if self.sources_path:
             with open(self.sources_path) as fh:
                 raw = json.load(fh)

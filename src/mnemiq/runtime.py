@@ -4,8 +4,12 @@ import json
 import logging
 
 import time
+import typing
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
+
+import duckdb
+from pydantic import BaseModel, ValidationError
 
 from mnemiq.agent.history import scope_history
 from mnemiq.agent.loop import Agent, AgentAnswer
@@ -41,7 +45,7 @@ from mnemiq.sql.schema import column_types, visible_schema
 from mnemiq.sql.verdict import ApprovedWrite
 from mnemiq.enrichment.pipeline import VERSION_SCHEME
 from mnemiq.store.bootstrap import init_store, store_cursor
-from mnemiq.store.control import resolve
+from mnemiq.store.control import ControlUnavailable, resolve
 from mnemiq.store.snapshot_store import load_snapshot
 from mnemiq.superset.binding import NOT_ORACLE, UNREADABLE, BindingUnread, ConnectionNotBound
 from mnemiq.superset.client import SupersetDenied, SupersetToolError
@@ -98,6 +102,19 @@ _NO_DELEGATION = ("Superset mode answers each request as the person whose verifi
 
 class SnapshotMissing(RuntimeError):
     """No enriched snapshot in the store -- the source has not been indexed yet."""
+
+
+class SnapshotUnavailable(RuntimeError):
+    """No snapshot can be served now: the control database did not answer, or the store no longer holds the snapshot to
+    serve (`SnapshotMissing` at a reload). A request is refused rather than answered from a snapshot nothing vouches
+    for; on /v1 it is a 503, never an empty schema that would read as no access. `MESSAGE` is the whole of what the
+    caller is told; the reason, which can name the store's path, goes to the server's log."""
+
+    MESSAGE = "mnemiq cannot serve a snapshot right now; try again later."
+
+    def __init__(self) -> None:
+        super().__init__(self.MESSAGE)
+
 
 
 @dataclass
@@ -244,9 +261,20 @@ class Runtime:
 
         In Superset mode a snapshot Superset mode will not serve raises `SupersetSnapshotRefused`, on every
         request until a snapshot it will serve is published: `ask`, `schema` and `scope` all call this there first."""
-        if not self.settings or not self.settings.control_dsn:
+        # Read as a runtime built for one door holds them, settings or a control database left out: nothing swaps.
+        if not getattr(getattr(self, "settings", None), "control_dsn", None):
             return self.snapshot
-        snapshot, versions = load_current_snapshot(self.settings, self.con)
+        try:
+            snapshot, versions = load_current_snapshot(self.settings, self.con)
+        except ControlUnavailable:
+            logger.warning("the control database did not answer, so this request is refused as unavailable")
+            raise SnapshotUnavailable() from None
+        except duckdb.Error as exc:
+            # The store itself failing to read (a broken table, memory exhausted) is no snapshot to serve either. Its
+            # class only: DuckDB's text can quote the store's paths and its SQL.
+            logger.warning("the store could not be read at a reload (%s), so this request is refused as unavailable",
+                           type(exc).__name__)
+            raise SnapshotUnavailable() from None
         served, served_versions = self._installed
         moved = versions != served_versions
         before = _withheld(served_versions)
@@ -595,11 +623,14 @@ class Runtime:
                     delegation: DelegatedToken | None) -> tuple[GrantSet, Snapshot | None]:
         """`identity`'s grants under the access policy, or in Superset mode what Superset says the person whose token
         `delegation` is may read, asked through an adapter built for this request; and the snapshot they were decided
-        for, the one the request reads. Superset mode refuses a request with no token before asking anything, and
-        reloads the snapshot first, as `ask` does there, so that the schema and the answers are read from one snapshot,
-        and a newer one it will not serve refuses both."""
+        for, the one the request reads. Both modes reload the snapshot first, as `ask` does, so that the schema, the
+        opening screen and the answers are read from the snapshot the shared pointer publishes; in Superset mode a newer
+        one it will not serve refuses them all. Superset mode refuses a request with no token before asking anything."""
         if not self._superset_mode:
-            return self.authz.grants_for(identity), self.snapshot
+            # The snapshot first, then the grants: an operator revokes, then publishes, so a request never pairs grants
+            # from before a revocation with a snapshot from after it.
+            served = self._reloaded()
+            return self.authz.grants_for(identity), served
         if delegation is None:
             raise SupersetCredentialMissing(_NO_DELEGATION)
         served = self._reloaded()
@@ -718,8 +749,22 @@ class Runtime:
         Superset mode is read-only and refuses every write before reading it."""
         if self._superset_mode:
             raise SupersetReadOnly()
+        writes_enabled = bool(self.settings and self.settings.write_enabled)
+        if not writes_enabled:
+            # The decider's own first refusal, before the snapshot is read: a deployment that takes no writes pays no
+            # reload to say so.
+            verdict = decide_write(sql, {}, self.authz.grants_for(identity), policy=AccessPolicy(), writes_enabled=False)
+            return WriteResult(approved=False, refusal=verdict.message, target=verdict.subject)
+        # The snapshot the reload resolves, as every read door reads it, then the grants (as `_grants_for` orders
+        # them): a write is decided against its views and column types. A control database that does not answer, or a
+        # store that no longer holds the snapshot, refuses the write before anything is sent.
+        try:
+            served = self._reloaded()
+        except (SnapshotUnavailable, SnapshotMissing) as exc:
+            logger.warning("a write was refused before it was sent: no snapshot can be served (%s)", type(exc).__name__)
+            return WriteResult(approved=False, refusal=SnapshotUnavailable.MESSAGE, target=None)
         grants = self.authz.grants_for(identity)
-        snapshot = self._served(grants, self.snapshot)
+        snapshot = self._served(grants, served)
         visible = visible_schema(snapshot, grants) if snapshot else {}
         policy = build_access_policy(snapshot, grants) if snapshot else AccessPolicy()
         dialect = getattr(self.adapter, "dialect", "duckdb")
@@ -735,8 +780,7 @@ class Runtime:
                                # M3: the deployment switch reaches the decider, so a disabled
                                # deployment refuses in our vocabulary instead of letting the
                                # read-only attachment raise and calling that a refusal.
-                               writes_enabled=bool(
-                                   self.settings and self.settings.write_enabled),
+                               writes_enabled=writes_enabled,
                                types=column_types(snapshot) if snapshot else None)
         if not isinstance(verdict, ApprovedWrite):
             return WriteResult(approved=False, refusal=verdict.message, target=verdict.subject)
@@ -1576,6 +1620,42 @@ def _say_withheld(now: dict[str, str], before: dict[str, str]) -> None:
         logger.info("Metrics served again for source %r.", source_id)
 
 
+def _schema_path(loc: tuple) -> str:
+    """A validation error's location as the schema names it: the model fields along it (`columns.unique_within`),
+    list positions dropped, and stopping at the first part that is not a field of the model it reaches. A mapping's key
+    (`unique_within` is keyed by observed values) is data, never logged."""
+    parts: list[str] = []
+    model: type[BaseModel] | None = Snapshot
+    for part in loc:
+        if isinstance(part, int):
+            continue  # a position in a list
+        if model is None or not isinstance(part, str) or part not in model.model_fields:
+            break
+        parts.append(part)
+        annotation = model.model_fields[part].annotation
+        found = [annotation, *typing.get_args(annotation)]
+        found += [inner for each in list(found) for inner in typing.get_args(each)]
+        model = next((t for t in found if isinstance(t, type) and issubclass(t, BaseModel)), None)
+    return ".".join(parts) or "the document"
+
+
+def _load(con, version: str, source_id: str) -> Snapshot:
+    """`load_snapshot`, where a row `resolve` saw may be gone by the time it is read (another writer replaced it): a
+    snapshot gone from the store, as `SnapshotMissing` says one is; or held in a shape this engine cannot read, which
+    is no snapshot to serve either (`SnapshotUnavailable`)."""
+    try:
+        return load_snapshot(con, version)
+    except KeyError:
+        raise SnapshotMissing(f"the snapshot {version!r} for source {source_id!r} left the store as it was read") from None
+    except ValidationError as exc:
+        # A row this engine cannot read (a document of another engine's shape): no snapshot to serve. Its version and
+        # the fields that failed go to the log, never the document's values.
+        fields = sorted({_schema_path(error["loc"]) for error in exc.errors()})
+        logger.warning("the snapshot %r for source %r cannot be read by this engine (fields: %s), so this request is "
+                       "refused as unavailable", version, source_id, ", ".join(fields))
+        raise SnapshotUnavailable() from None
+
+
 def _current_snapshot(settings: Settings, con) -> tuple[Snapshot, dict[str, str]]:
     specs = settings.source_specs()
     versions = ResolvedVersions()
@@ -1591,7 +1671,7 @@ def _current_snapshot(settings: Settings, con) -> tuple[Snapshot, dict[str, str]
                     "`mnemiq build` first"
                 )
             versions[spec.id] = v
-            pairs.append((spec, _vouched(settings, spec.id, load_snapshot(con, v), v, published, versions)))
+            pairs.append((spec, _vouched(settings, spec.id, _load(con, v, spec.id), v, published, versions)))
         return merge_snapshots(pairs), versions
     # specs[0].id, not settings.source_id. Every multi-source branch above already keys on
     # spec.id; the single-source ones keyed on settings.source_id, which defaults to "acme" and is
@@ -1607,7 +1687,7 @@ def _current_snapshot(settings: Settings, con) -> tuple[Snapshot, dict[str, str]
             "run `mnemiq enrich` then `mnemiq build` first"
         )
     versions[sid] = v
-    return _vouched(settings, sid, load_snapshot(con, v), v, published, versions), versions
+    return _vouched(settings, sid, _load(con, v, sid), v, published, versions), versions
 
 
 def source_adapter(settings: Settings, *, read_only: bool):
@@ -1652,6 +1732,8 @@ def source_adapter(settings: Settings, *, read_only: bool):
 
 
 def build_runtime(settings: Settings) -> Runtime:
+    # The sources read once, before the adapter is built from them: every reload reads this same list.
+    settings = settings.pin_sources()
     default_mode = settings.default_mode or DEFAULT_MODE
     if default_mode not in MODES:
         raise UnknownMode(
