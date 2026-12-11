@@ -467,6 +467,8 @@ def served(live, model, enriched, store_dsn) -> Iterator[Served]:
     try:
         yield Served(TestClient(built["app"]), built["runtime"], built["store"], store_dsn)
     finally:
+        # Its snapshot watcher polls the build store's database, which the module drops after this.
+        assert built["runtime"].stop_watcher(), "the snapshot watcher did not stop"
         built["store"].close()
 
 

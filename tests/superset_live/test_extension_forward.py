@@ -88,6 +88,8 @@ def mnemiq(live, model, enriched, store_dsn):
     try:
         yield built["runtime"]
     finally:
+        # Its snapshot watcher polls the build store's database, which the module drops after this.
+        assert built["runtime"].stop_watcher(), "the snapshot watcher did not stop"
         server.should_exit = True
         thread.join(timeout=10)
 

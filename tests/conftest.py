@@ -49,7 +49,7 @@ def _watchers_stopped(monkeypatch):
     monkeypatch.setattr(Runtime, "start_watcher", recorded)
     yield
     for runtime in started:
-        runtime.stop_watcher()
+        assert runtime.stop_watcher(), "a snapshot watcher a test started did not stop"
 
 
 @pytest.fixture(autouse=True)

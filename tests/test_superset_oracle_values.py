@@ -1324,9 +1324,10 @@ def test_the_hand_off_finder_finds_every_way_a_snapshot_is_handed_on(source, fou
 # screen and write included, takes one reference and hands it to its grants, its value index and its scoping: the one
 # its reload returns (`_reloaded`), which compares and hands out the installed pair (`_installed`, set from the snapshot
 # as the runtime is built, `__post_init__`) and reads the snapshot itself only with no control database, where nothing
-# swaps. The rest is bookkeeping read by no person: the source id answers are recorded under, the certified versions a
-# trace names, and the binding check's own record when it is asked with no snapshot of a request (`bound`).
-SNAPSHOT_READS = {"__post_init__": 1, "reload_if_stale": 1, "bound": 1, "_source_id": 3, "_record": 2}
+# swaps. The rest is bookkeeping read by no person: the source id answers are recorded under, and the binding check's own
+# record when it is asked with no snapshot of a request (`bound`). The certified versions a trace names are the request's
+# own (`_record`'s `served`), since a watcher can install another snapshot while the model writes.
+SNAPSHOT_READS = {"__post_init__": 1, "reload_if_stale": 1, "bound": 1, "_source_id": 3}
 
 
 def test_the_runtime_reads_its_served_snapshot_only_where_known():

@@ -40,8 +40,10 @@ def refused(exc: Exception, doors) -> HTTPException | None:
         # Direct mode and Superset mode alike: the control database did not answer, or the store no longer holds the
         # snapshot to serve. 503 says this server cannot serve now; the workbench shows it as unavailable, never as a
         # schema with nothing in it. The caller gets the one fixed sentence; a missing snapshot's message names the
-        # store's path, which is the log's alone.
-        logger.warning("/v1 answered 503 (%s): %s", type(exc).__name__, exc)
+        # store's path, which is the log's alone. An unavailable snapshot was logged with its reason by the reload that
+        # raised it, so only a missing one is logged here.
+        if isinstance(exc, SnapshotMissing):
+            logger.warning("/v1 answered 503 (%s): %s", type(exc).__name__, exc)
         return HTTPException(status_code=503, detail=SnapshotUnavailable.MESSAGE)
     found = superset_refusal(exc)
     if found is None:

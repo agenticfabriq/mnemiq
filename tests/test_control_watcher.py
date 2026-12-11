@@ -16,11 +16,32 @@ import pytest
 
 import mnemiq.runtime as runtime_module
 import mnemiq.store.control as control
+from mnemiq.authz.grants import GrantSet
 from mnemiq.runtime import WATCH_STALE_S, SnapshotUnavailable
 from tests.test_direct_doors_reload import REAL_POINTER, STARTER, WHO, _pointer, published  # noqa: F401 (fixture)
 
 WRITE = "UPDATE claim SET status = 'open' WHERE id = 1"
 REFUSAL = "its superset:source job names another schema"
+
+
+class _WritesClaims:
+    def grants_for(self, identity):
+        return GrantSet(frozenset({"claim"}), writable=frozenset({"claim"}))
+
+
+def _may_write(rt, monkeypatch) -> list[str]:
+    """Writes on, `claim` writable, and what the adapter is sent recorded rather than run: the statements a write sends
+    (`_dispatched` leaves out the decider's EXPLAIN)."""
+    sent: list[str] = []
+    rt.settings = rt.settings.model_copy(update={"write_enabled": True})
+    rt.authz = _WritesClaims()
+    monkeypatch.setattr(rt.adapter, "execute", lambda sql, *a, **k: sent.append(sql) or [], raising=False)
+    monkeypatch.setattr(rt.adapter, "execute_write", lambda sql, *a, **k: sent.append(sql) or [], raising=False)
+    return sent
+
+
+def _dispatched(sent: list[str]) -> list[str]:
+    return [sql for sql in sent if not sql.lstrip().upper().startswith("EXPLAIN")]
 
 
 def _superset_refuses(monkeypatch):
@@ -30,11 +51,13 @@ def _superset_refuses(monkeypatch):
 
 
 @pytest.fixture
-def watched(published):  # noqa: F811
-    """`published`'s runtime with writes on and a watcher that polls only when a test says so."""
+def watched(published, monkeypatch):  # noqa: F811
+    """`published`'s runtime, writes on and `claim` writable (what a write sends is recorded on `rt.sent`), with a
+    watcher that polls only when a test says so."""
     rt, first, newer = published
-    rt.settings = rt.settings.model_copy(update={"write_enabled": True})
+    rt.sent = _may_write(rt, monkeypatch)
     rt.start_watcher(interval_s=3600)
+    rt._poll()  # its first poll: a runtime built here, not by build_runtime, has no confirmation of its own
     yield rt, first, newer
     rt.stop_watcher()
 
@@ -48,7 +71,7 @@ def test_with_the_watcher_on_a_request_reads_nothing_from_the_control_database(w
     monkeypatch.setattr(runtime_module, "load_current_snapshot", read)
     assert STARTER in rt.scope(WHO)["starters"]
     rt.schema(WHO)
-    assert rt.write(WRITE, WHO).refusal != SnapshotUnavailable.MESSAGE  # decided, never refused as unavailable
+    assert rt.write(WRITE, WHO).approved is True and _dispatched(rt.sent) == [WRITE]
 
 
 def test_a_poll_installs_the_newly_published_snapshot(watched, monkeypatch):
@@ -74,15 +97,16 @@ def test_an_outage_keeps_reads_serving_and_refuses_a_write_until_the_watcher_hea
     assert STARTER in rt.scope(WHO)["starters"]  # reads serve the installed snapshot
     refused = rt.write(WRITE, WHO)
     assert refused.approved is False and refused.refusal == SnapshotUnavailable.MESSAGE
+    assert _dispatched(rt.sent) == []
     _pointer(monkeypatch, first.version)
     rt._poll()  # heard again
-    assert rt.write(WRITE, WHO).refusal != SnapshotUnavailable.MESSAGE
+    assert rt.write(WRITE, WHO).approved is True and _dispatched(rt.sent) == [WRITE]
 
 
 def test_a_poll_that_hangs_refuses_a_write_once_the_bound_has_passed(watched, monkeypatch):
     """A paused server never makes the poll fail: its last success only grows old."""
     rt, first, newer = watched
-    assert rt.write(WRITE, WHO).refusal != SnapshotUnavailable.MESSAGE
+    assert rt.write(WRITE, WHO).approved is True
     rt._heard = time.monotonic() - WATCH_STALE_S - 1
     refused = rt.write(WRITE, WHO)
     assert refused.approved is False and refused.refusal == SnapshotUnavailable.MESSAGE
@@ -281,3 +305,182 @@ def test_mcp_over_stdio_starts_the_watcher(tmp_path, monkeypatch):
     settings = _boot(tmp_path, []).model_copy(update={"control_dsn": "postgresql://pointer-unused"})
     mcp_server.serve(settings)
     assert len(built) == 1 and started == built
+
+
+def test_a_write_is_checked_again_as_it_is_sent(watched, monkeypatch):
+    """The decision can take a while (it may ask the source); a poll that fails meanwhile stops the write at dispatch."""
+    import psycopg
+
+    rt, first, newer = watched
+    decided = runtime_module.decide_write
+
+    def deciding(*args, **kwargs):
+        verdict = decided(*args, **kwargs)
+        monkeypatch.setattr(control, "current_pointer", REAL_POINTER)
+
+        def down(*a, **k):
+            raise psycopg.OperationalError("connection refused")
+
+        monkeypatch.setattr(psycopg, "connect", down)
+        rt._poll()  # fails while the write is being decided
+        return verdict
+
+    monkeypatch.setattr(runtime_module, "decide_write", deciding)
+    result = rt.write(WRITE, WHO)
+    assert result.approved is False and result.refusal == SnapshotUnavailable.MESSAGE
+    assert _dispatched(rt.sent) == []
+
+
+def test_a_write_decided_against_a_snapshot_since_replaced_is_not_sent(watched, monkeypatch):
+    rt, first, newer = watched
+    decided = runtime_module.decide_write
+
+    def deciding(*args, **kwargs):
+        verdict = decided(*args, **kwargs)
+        _pointer(monkeypatch, newer.version)
+        rt._poll()  # a newer snapshot is installed while the write is being decided
+        return verdict
+
+    monkeypatch.setattr(runtime_module, "decide_write", deciding)
+    result = rt.write(WRITE, WHO)
+    assert result.approved is False and result.refusal == SnapshotUnavailable.MESSAGE
+    assert _dispatched(rt.sent) == []
+
+
+def test_the_confirmation_is_as_old_as_the_pointer_read_not_the_load_after_it(watched, monkeypatch):
+    rt, first, newer = watched
+    loaded = runtime_module.load_current_snapshot
+    called = []
+
+    def slow(settings, con):
+        called.append(time.monotonic())
+        result = loaded(settings, con)
+        time.sleep(0.3)  # a large snapshot read and checked, or a federation merged
+        return result
+
+    monkeypatch.setattr(runtime_module, "load_current_snapshot", slow)
+    rt._poll()
+    assert rt._heard <= called[0]
+
+
+def test_starting_the_watcher_confirms_nothing_by_itself(published, monkeypatch):  # noqa: F811
+    """Its age counts from the boot read, however long boot took after it; a runtime with no read of its own refuses
+    writes until its first poll."""
+    rt, first, newer = published
+    sent = _may_write(rt, monkeypatch)
+    rt._heard = time.monotonic() - WATCH_STALE_S - 1  # boot read long ago
+    rt.start_watcher(interval_s=3600)
+    try:
+        refused = rt.write(WRITE, WHO)
+        assert refused.approved is False and refused.refusal == SnapshotUnavailable.MESSAGE
+        assert _dispatched(sent) == []
+        rt._poll()
+        assert rt.write(WRITE, WHO).approved is True and _dispatched(sent) == [WRITE]
+    finally:
+        rt.stop_watcher()
+
+
+def test_build_runtime_dates_its_confirmation_from_the_boot_read(tmp_path, monkeypatch):
+    from mnemiq.runtime import build_runtime
+    from tests.test_definition_codes import _boot
+
+    loaded = runtime_module.load_current_snapshot
+    called = []
+
+    def recorded(settings, con):
+        called.append(time.monotonic())
+        return loaded(settings, con)
+
+    monkeypatch.setattr(runtime_module, "load_current_snapshot", recorded)
+    _pointer(monkeypatch, "v1")
+    settings = _boot(tmp_path, []).model_copy(update={"control_dsn": "postgresql://pointer-unused"})
+    rt = build_runtime(settings)
+    assert called and called[0] - 1 <= rt._heard <= called[0]
+
+
+def test_a_poll_publishes_its_confirmation_only_with_its_decision(watched, monkeypatch):
+    """Recovering from a failed poll, the confirmation is not published while the snapshot it confirms is still being
+    checked; and a refusal shows on /healthz."""
+    import psycopg
+
+    rt, first, newer = watched
+    monkeypatch.setattr(control, "current_pointer", REAL_POINTER)
+
+    def down(*args, **kwargs):
+        raise psycopg.OperationalError("connection refused")
+
+    monkeypatch.setattr(psycopg, "connect", down)
+    rt._poll()
+    seen = []
+    monkeypatch.setattr(runtime_module.Runtime, "_superset_mode", property(lambda self: True))
+
+    def checking(snapshot, settings):
+        seen.append(rt._last_poll_ok)
+        return REFUSAL
+
+    monkeypatch.setattr(runtime_module, "_superset_swap_refusal", checking)
+    _pointer(monkeypatch, newer.version)
+    rt._poll()
+    assert seen == [False]
+    assert rt.control_status()["refused"] is True
+
+
+def test_a_refused_write_is_logged_once(published, monkeypatch, caplog):  # noqa: F811
+    """On a runtime with no watcher (a one-shot command), the reload that refuses it logs it; the write does not again."""
+    import psycopg
+
+    rt, first, newer = published
+    _may_write(rt, monkeypatch)
+    monkeypatch.setattr(control, "current_pointer", REAL_POINTER)
+
+    def down(*args, **kwargs):
+        raise psycopg.OperationalError("connection refused")
+
+    monkeypatch.setattr(psycopg, "connect", down)
+    with caplog.at_level(logging.WARNING, logger="mnemiq"):
+        assert rt.write(WRITE, WHO).refusal == SnapshotUnavailable.MESSAGE
+    warned = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warned) == 1 and "OperationalError" in warned[0], warned
+
+
+def test_a_503_for_an_unavailable_snapshot_is_logged_once(published, monkeypatch, caplog):  # noqa: F811
+    import psycopg
+    from fastapi.testclient import TestClient
+
+    from mnemiq.server.app import build_app
+
+    rt, first, newer = published
+    monkeypatch.setattr(control, "current_pointer", REAL_POINTER)
+
+    def down(*args, **kwargs):
+        raise psycopg.OperationalError("connection refused")
+
+    monkeypatch.setattr(psycopg, "connect", down)
+    with caplog.at_level(logging.WARNING, logger="mnemiq"):
+        assert TestClient(build_app(rt, WHO)).get("/v1/schema").status_code == 503
+    warned = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warned) == 1 and "OperationalError" in warned[0], warned
+
+
+def test_an_answer_is_recorded_against_the_snapshot_it_was_answered_from(published, monkeypatch):  # noqa: F811
+    """The watcher can install a newer snapshot while the model writes; the trace names the one the answer read."""
+    rt, first, newer = published
+    events = []
+
+    class _Sink:
+        def record_answer(self, event):
+            events.append(event)
+
+    rt.trace_sink = _Sink()
+    from mnemiq.agent.loop import AgentAnswer
+    from mnemiq.contract.semantic import CertifiedRef
+
+    def certified(snapshot, version_hash):
+        return snapshot.model_copy(update={"certified_refs": [
+            CertifiedRef(object_type="metric", object_id="claim_count", version_hash=version_hash)]})
+
+    read, installed = certified(first, "hash-the-answer-read"), certified(newer, "hash-installed-since")
+    rt.snapshot, rt._installed = installed, (installed, rt._installed[1])  # installed while the model wrote
+    rt._record(AgentAnswer(answer="2.", mode="instant"), "instant", rt.authz.grants_for(WHO), WHO, "q", None,
+               time.perf_counter(), None, served=read)
+    assert [ref.version_hash for ref in events[0].certified_refs] == ["hash-the-answer-read"]
