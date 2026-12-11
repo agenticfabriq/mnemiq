@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import copy
 import logging
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 from sqlglot import exp
@@ -18,6 +20,11 @@ from mnemiq.sql.verdict import Refusal, RefusalCode
 MAX_DEPTH = 8
 
 logger = logging.getLogger(__name__)
+
+# Whether `_refuse` writes a refusal to the operator's log: yes for a statement being decided. `views_read_around` asks the
+# guard about every object of a snapshot, for each request whose grants filter rows, to work out what that request is
+# shown; those answers refuse no statement, and logging them would bury the refusals that do.
+_REFUSALS_LOGGED: ContextVar[bool] = ContextVar("view_refusals_logged", default=True)
 
 
 def body_of(view: ViewDefinition) -> exp.Expression | None:
@@ -291,6 +298,8 @@ def check_views(
     known: set[str] | None = None,
     granted: set[str] | None = None,
     dialect: str | None = None,
+    *,
+    indexed: _Request | None = None,
 ) -> Refusal | None:
     """Refuse a granted view that reads a row-filtered table, and one this engine cannot read.
 
@@ -335,6 +344,13 @@ def check_views(
     view's own columns independently -- `customer_list.phone` carries its own `pii_level` -- so
     CLS already governs them at the view. Including them was measured on Pagila: all seven
     views refuse for all three roles, including one with no row filters at all.
+
+    `indexed` is a request built over these same `views`, `known` and `filtered` (the very
+    objects, unchanged since), whose indexes of them this call reads instead of building its own: a caller asking
+    the guard of many statements under one inventory (`views_read_around`) indexes it once, where
+    each call indexing the whole inventory again made asking of every object quadratic. The walk
+    still starts from nothing, so the answer is the one this call gives without it. Built over any
+    other objects, it is not read.
     """
     if not filtered:
         # No row filters: there is nothing a view could carry the caller around, so an unknown
@@ -352,9 +368,10 @@ def check_views(
     # Exact names -- never `spellings`, whose bare last segment would let a grant on
     # `sales.customer` name a filtered `public.customer` the caller does not hold, nor folded,
     # which let a grant on `ä` name a filtered `Ä`.
+    request = (indexed.unwalked() if indexed is not None and indexed.indexes(views, known, filtered)
+               else _Request(views, known, filtered))
     return _walk(ast, views, filtered, known, (), 0, "", "",
-                 set(granted) if granted else set(), _Request(views, known, filtered),
-                 cte_binder(ast, dialect))
+                 set(granted) if granted else set(), request, cte_binder(ast, dialect))
 
 
 def _refuse(code: RefusalCode, view: str, message: str, detail: str) -> Refusal:
@@ -362,8 +379,51 @@ def _refuse(code: RefusalCode, view: str, message: str, detail: str) -> Refusal:
     operator's log, never to the model or the caller (M53)."""
     # WARNING, as `plan_query` logs the names it withholds: what cannot be said to the caller still
     # has to be said somewhere, and INFO is dropped under default logging.
-    logger.warning("view %r refused (%s): %s", view, code.value, detail)
+    if _REFUSALS_LOGGED.get():
+        logger.warning("view %r refused (%s): %s", view, code.value, detail)
     return Refusal(code=code, message=message, subject=view)
+
+
+def views_read_around(snapshot, filtered: set[str], views: ViewInventory | None = None) -> frozenset[str]:
+    """The objects of `snapshot` that a statement reading that object alone would be refused for by `check_views`, the
+    deciders' view guard, for a request whose row filters name `filtered`: each view of the inventory whose body reaches
+    one of them, through the views it reads too, or that the guard cannot read (a body it cannot parse, a source it
+    cannot name, an object the snapshot does not hold, a cycle, too deep a nesting); and every object, where the
+    inventory is unavailable, as where the snapshot's views could not be discovered. Asked of the guard itself, as the
+    deciders ask it, with the objects the snapshot holds as the known ones, so a view is withheld by the deciders' own
+    reading of it. `views` is the inventory the guard is asked with: the snapshot's own (`inventory_for`) unless given.
+    Nothing goes to the log. Empty where `filtered` is."""
+    if not filtered:
+        return frozenset()
+    views = inventory_for(snapshot) if views is None else views
+    known = {column.object_id for column in snapshot.columns}
+    filtered = set(filtered)
+    objects = known | set(views) | {binding.object_id for binding in snapshot.source_bindings}
+    federated = bool(getattr(snapshot, "registry", None))
+    # The inventory, the known objects and the filters indexed once for every object asked of, as one call of the guard
+    # indexes them (`indexed`): each object's walk still starts from nothing, so each answer is the guard's own.
+    index = _Request(views, known, filtered)
+    if views.available:
+        # The guard walks a reference only where one of its fold's buckets holds a view (`_walk`), so an object whose
+        # buckets hold none is never refused for one: left unasked, which leaves the answer as it is.
+        objects = {name for name in objects
+                   if any(b in index.by_coarse for b in _buckets(_reference(name, federated), ""))}
+    asked = _REFUSALS_LOGGED.set(False)
+    try:
+        return frozenset(name for name in objects
+                         if check_views(exp.select("*").from_(_reference(name, federated)), views, filtered,
+                                        known=known, granted={name}, indexed=index) is not None)
+    finally:
+        _REFUSALS_LOGGED.reset(asked)
+
+
+def _reference(name: str, federated: bool) -> exp.Table:
+    """A statement's reference to the snapshot's object `name`, keyed as `object_key` keys it: in a merged snapshot a
+    catalog and its table, as the model is shown them, else the name whole."""
+    catalog, dot, table = name.partition(".")
+    if federated and dot:
+        return exp.Table(this=exp.to_identifier(table, quoted=True), db=exp.to_identifier(catalog, quoted=True))
+    return exp.Table(this=exp.to_identifier(name, quoted=True))
 
 
 def _buckets(node: exp.Table, catalog: str) -> set[str]:
@@ -451,6 +511,18 @@ class _Request:
         # segment, so a body saying `customer` still matches a filter keyed `public.customer`.
         # Both directions, because a miss here means not refusing.
         self.wanted = _restricting(set(self.filtered))
+
+    def indexes(self, views, known, filtered) -> bool:
+        """Whether this request was built over these very objects, whose indexes it holds while they are unchanged."""
+        return self.views is views and self.known is known and self.filtered is filtered
+
+    def unwalked(self) -> _Request:
+        """A request reading this one's indexes, which its inventory, known objects and filters alone decide, with
+        nothing walked yet: what `check_views` builds for another statement under them, without indexing them again.
+        Every view and bucket is walked again from nothing, as it is for a request built afresh."""
+        fresh = copy.copy(self)
+        fresh.clean, fresh.clean_buckets = {}, {}
+        return fresh
 
     def recognised(self, dialect: str | None) -> set[str]:
         """Every spelling of a known object or a view, folded as `dialect` folds."""

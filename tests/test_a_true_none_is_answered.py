@@ -108,7 +108,7 @@ def _agents(adapter, values, sql: str, judge_client, settings: Settings | None =
 def _packet(question: str, grants: GrantSet = _GRANTS) -> ContextPacket:
     return ContextPacket(question=question,
                          cards=[RetrievedCard(object_id="claim", card=_CARD, score=1.0)],
-                         grant_fingerprint=grants.fingerprint, enrichment_version="v1")
+                         grant_fingerprint=grants.fingerprint, enrichment_version="v1", withheld=None)
 
 
 def test_a_true_none_is_answered_in_every_mode_and_the_judge_reads_it_where_one_is_wired(source):

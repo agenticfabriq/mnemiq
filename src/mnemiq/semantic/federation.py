@@ -4,6 +4,7 @@ import hashlib
 
 from mnemiq.config import SourceSpec
 from mnemiq.contract import Snapshot
+from mnemiq.semantic.withheld import lookup_sources
 
 
 def qualify_object_id(catalog: str, object_id: str) -> str:
@@ -15,6 +16,11 @@ class FederatedSnapshot(Snapshot):
     registry the decider needs. Internal to the engine -- NEVER serialized to mnemiq-contract."""
 
     registry: dict[str, str] = {}
+    # For each table holding a code list grounded from a lookup table, the tables its source's own snapshot joins those
+    # columns to (None where it records no join), qualified (`lookup_sources` of each source's snapshot). What a
+    # request whose grants filter a table's rows reads by (`semantic.withheld.filtered_scoped`): a code list carries
+    # the labels of the table it joins, read from that table's rows.
+    lookups: dict[str, list[str | None]] = {}
 
 
 def _composite_version(pairs: list[tuple[SourceSpec, Snapshot]]) -> str:
@@ -29,8 +35,13 @@ def merge_snapshots(pairs: list[tuple[SourceSpec, Snapshot]]) -> FederatedSnapsh
     a single shared index."""
     columns, table_facts, examples, bindings, definitions = [], [], [], [], []
     views, jobs = [], []
+    lookups: dict[str, list[str | None]] = {}
     for spec, snap in pairs:
         cat = spec.catalog
+        for table, joined in lookup_sources(snap).items():
+            lookups[qualify_object_id(cat, table)] = sorted(
+                (None if source is None else qualify_object_id(cat, source) for source in joined),
+                key=lambda source: (source is None, source or ""))
         for c in snap.columns:
             columns.append(c.model_copy(update={"object_id": qualify_object_id(cat, c.object_id)}))
         for tf in snap.table_facts:
@@ -74,5 +85,5 @@ def merge_snapshots(pairs: list[tuple[SourceSpec, Snapshot]]) -> FederatedSnapsh
         created_at=max((snap.created_at for _, snap in pairs), default="t"),
         columns=columns, table_facts=table_facts, examples=examples,
         source_bindings=bindings, definitions=definitions, views=views, jobs=jobs,
-        registry={spec.catalog: spec.schema for spec, _ in pairs},
+        registry={spec.catalog: spec.schema for spec, _ in pairs}, lookups=lookups,
     )

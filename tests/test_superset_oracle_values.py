@@ -1144,19 +1144,31 @@ def test_a_ruled_tables_profile_reaches_no_card_starter_or_prompt_and_still_deci
     assert "What is the total AMOUNT in ORDERS?" in _scope(runtime)["starters"]
 
 
-def test_only_superset_mode_reads_a_scoped_snapshot():
-    """Direct mode's snapshot is returned as it is; Superset mode reads the scoped one."""
+def test_each_mode_reads_the_snapshot_scoped_by_its_own_rule():
+    """Superset mode reads the snapshot scoped by what Superset withholds; direct mode by the grants' row filters
+    (`filtered_scoped`), and with no filter, as it is. Where the two rules part, each mode reads its own: grants that
+    give one table and filter no row leave Superset mode none of the other table's values (`values_shown` asks the
+    grant), and direct mode the snapshot itself."""
     from types import SimpleNamespace
 
+    from mnemiq.contract.semantic import Job
     from mnemiq.runtime import Runtime
 
-    snapshot = _harvested_snapshot()
+    # Its view discovery recorded, as every enrichment records it: where none is, direct mode reads every object as one
+    # a view over the filtered table may be.
+    snapshot = _harvested_snapshot(jobs=[_oracle_job(), Job(id="discover:views", source_id=SOURCE_ID, kind="discover",
+                                                             status="done")])
     grants = GrantSet(frozenset({ORDERS, ITEMS}), row_filters={ORDERS: "1 = 1"}, values_withheld=frozenset({ORDERS}))
     fields = {"con": None, "snapshot": snapshot, "adapter": None, "agent": None, "embedder": None, "authz": None}
-    assert Runtime(**fields, settings=None)._served(grants, snapshot) is snapshot
-    assert Runtime(**fields, settings=SimpleNamespace(superset_mode=False))._served(grants, snapshot) is snapshot
-    scoped = Runtime(**fields, settings=SimpleNamespace(superset_mode=True))._served(grants, snapshot)
-    assert _column(scoped, ORDERS).coded_values == [] and _column(scoped, ITEMS).coded_values
+    for settings in (None, SimpleNamespace(superset_mode=False), SimpleNamespace(superset_mode=True)):
+        scoped = Runtime(**fields, settings=settings)._served(grants, snapshot)
+        assert _column(scoped, ORDERS).coded_values == [] and _column(scoped, ITEMS).coded_values
+    one_table = GrantSet(frozenset({ORDERS}))
+    superset = Runtime(**fields, settings=SimpleNamespace(superset_mode=True))._served(one_table, snapshot)
+    assert _column(superset, ITEMS).coded_values == [] and _column(superset, ORDERS).coded_values
+    for settings in (None, SimpleNamespace(superset_mode=False)):
+        assert Runtime(**fields, settings=settings)._served(GrantSet(frozenset({ORDERS, ITEMS})), snapshot) is snapshot
+        assert Runtime(**fields, settings=settings)._served(one_table, snapshot) is snapshot
 
 
 # --- every reader ----------------------------------------------------------------------------------------------------
@@ -1170,26 +1182,27 @@ def _modules_reading(attribute: str) -> set[str]:
             if isinstance(node, ast.Attribute) and node.attr == attribute and isinstance(node.ctx, ast.Load)}
 
 
-# The modules that read each field `values_scoped` takes out of a withheld table, by its attribute's name. A new reader
-# fails `test_every_reader_of_a_stripped_field_is_known` until it is shown to read the snapshot a request reads (or to
-# read the field of something else: `description` is also a measure's, a setting's and a cursor's), and is added here.
+# The modules that read each field `withhold` takes out of a withheld table (for `values_scoped` and `filtered_scoped`),
+# by its attribute's name. A new reader fails `test_every_reader_of_a_stripped_field_is_known` until it is shown to read
+# the snapshot a request reads (or to read the field of something else: `description` is also a measure's, a setting's
+# and a cursor's), and is added here.
 FIELD_READERS = {
     "coded_values": {
         # enrichment and the ontology binder, offline, over the source
         "enrichment/accumulate.py", "enrichment/certified.py", "enrichment/grounding.py", "enrichment/semantic.py",
         "enrichment/statistics.py", "ontology/binder.py",
         # at answer time: the renderers the runtime hands the request's snapshot, and the scoping that makes it
-        "semantic/cards.py", "semantic/starters.py", "superset/harvested.py",
+        "semantic/cards.py", "semantic/starters.py", "semantic/withheld.py",
     },
     "code_scheme": {
         "enrichment/grounding.py", "ontology/binder.py", "semantic/ontology_index.py",  # offline
         "semantic/cards.py", "semantic/retrieval.py",  # handed the request's snapshot (and its columns)
-        "superset/harvested.py",  # the scoping
+        "semantic/withheld.py",  # the scoping
     },
     "description": {
         "enrichment/facts.py", "enrichment/grounding.py", "enrichment/semantic.py", "ontology/digest.py",  # offline
         "semantic/cards.py", "semantic/fit.py",  # a column's, from the request's snapshot
-        "superset/harvested.py",  # the scoping
+        "semantic/withheld.py",  # the scoping
         # another object's: a cursor's (`adapters`), a setting's (`config.py`), a Superset measure's
         "adapters/oracle.py", "adapters/pg.py", "adapters/sqlite.py", "config.py", "server/superset_build.py",
         "superset/build_store.py", "superset/measure_actions.py", "superset/measures.py", "superset/planner.py",
@@ -1198,12 +1211,12 @@ FIELD_READERS = {
     "table_facts": {
         "eval/engine.py", "semantic/federation.py",  # eval and the federated merge, never a Superset-mode request
         "llm/window.py",  # the prompt-window advisory, an operator's log
-        "runtime.py", "semantic/fit.py", "superset/harvested.py",  # the request's snapshot
+        "runtime.py", "semantic/fit.py", "semantic/withheld.py", "superset/harvested.py",  # the request's snapshot
     },
     "examples": {
         "cli.py", "enrichment/accumulate.py", "semantic/federation.py", "semantic/store.py", "store/federated_build.py",
-        "generate/prompts.py",  # a packet's, which Superset mode empties
-        "semantic/starters.py", "superset/harvested.py",  # the request's snapshot
+        "generate/prompts.py",  # a packet's, which Superset mode empties and direct mode retrieves from tables shown
+        "semantic/starters.py", "semantic/withheld.py", "superset/harvested.py",  # the request's snapshot
     },
     # A column's counts and estimates: profiling and enrichment offline; the fan-out guard, which decides and never
     # shows; the card and the starters, handed the snapshot a request shows. `row_count` is also a result's (an answer's
@@ -1307,15 +1320,13 @@ def test_the_hand_off_finder_finds_every_way_a_snapshot_is_handed_on(source, fou
     assert _snapshot_hand_offs(source) == found
 
 
-# Where `runtime.py` reads the snapshot it serves, and how often. Each request's door takes one reference and hands it
-# to its grants, its value index and its scoping: the one its reload returns (`_reloaded`), which compares and hands
-# out the installed pair (`_installed`, set from the snapshot as the runtime is built, `__post_init__`) and reads the
-# snapshot itself only with no control database, where nothing swaps; and in direct mode `_grants_for` and `write`,
-# which do not reload. The rest is bookkeeping read by no person: the source id answers are recorded under, the
-# certified versions a trace names, and the binding check's own record when it is asked with no snapshot of a request
-# (`bound`).
-SNAPSHOT_READS = {"__post_init__": 1, "reload_if_stale": 1, "_grants_for": 1, "write": 1, "bound": 1,
-                  "_source_id": 3, "_record": 2}
+# Where `runtime.py` reads the snapshot it serves, and how often. Every request's door, direct mode's schema, opening
+# screen and write included, takes one reference and hands it to its grants, its value index and its scoping: the one
+# its reload returns (`_reloaded`), which compares and hands out the installed pair (`_installed`, set from the snapshot
+# as the runtime is built, `__post_init__`) and reads the snapshot itself only with no control database, where nothing
+# swaps. The rest is bookkeeping read by no person: the source id answers are recorded under, the certified versions a
+# trace names, and the binding check's own record when it is asked with no snapshot of a request (`bound`).
+SNAPSHOT_READS = {"__post_init__": 1, "reload_if_stale": 1, "bound": 1, "_source_id": 3, "_record": 2}
 
 
 def test_the_runtime_reads_its_served_snapshot_only_where_known():

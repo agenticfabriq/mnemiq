@@ -103,6 +103,7 @@ def oracle_lower(text: str) -> str:
 
 _RULES: dict[str, IdentifierRules] = {
     "postgres": IdentifierRules(ascii_lower, True),
+    "postgresql": IdentifierRules(ascii_lower, True),
     "oracle": IdentifierRules(_oracle_upper, True, _oracle_unmeasured),
     "duckdb": IdentifierRules(ascii_lower, False),
     "sqlite": IdentifierRules(ascii_lower, False),
@@ -134,6 +135,50 @@ def resolve_exactly(text: str, *, quoted: bool, dialect: str | None) -> str | No
     if not (quoted and rules.quoting_preserves_case) and any(map(rules.unmeasured, text)):
         return None
     return resolve(text, quoted=quoted, dialect=dialect)
+
+
+def reads_column_names(dialect: str | None) -> bool:
+    """Whether this module holds the engine's rules, so a column's name is read as the engine reads it
+    (`columns_read`) rather than as written."""
+    return (dialect or "").lower() in _RULES
+
+
+def columns_read(name: str, *, quoted: bool, stored, dialect: str | None) -> tuple[str, ...]:
+    """The columns of `stored`, one table's column names as stored, that the engine (`dialect`) reads the column name
+    `name`, written quoted or not, as: the one reading of a column's name that the shared binding
+    (`scope.column_tables`) and the grant check (`authz_guard.check_access`) both make.
+
+    The name as the engine reads it (`resolve_exactly`) against each stored name as the engine reads that, the reading
+    `qualify.stored_key` gives a table's name. Where quoting keeps case, at most one column answers: on PostgreSQL an
+    unquoted `Ssn` is the column ssn, never a column created as `"Ssn"`, and on Oracle an unquoted `ssn` is SSN. On
+    DuckDB and SQLite, which read every spelling of a name alike, every stored name differing from it in case alone
+    answers, so two of them mean the engine's choice cannot be told here. A catalog DuckDB reads never holds two: it
+    names the second of such a pair in an attached PostgreSQL table `ssn_1` (measured on DuckDB 1.5.4). Empty where
+    the engine's reading of the name is not known (`resolve_exactly`).
+
+    On an engine this module has no rules for (`reads_column_names`), MySQL among them, the name is read as written,
+    as every check read a column's name there before: the strict reading `rules_for` gives such an engine's tables
+    folds an unquoted name, and MySQL reads a column's name in any case, so that reading would refuse every column a
+    catalog stores in upper case."""
+    if not reads_column_names(dialect):
+        return tuple(column for column in stored if column == name)
+    read = resolve_exactly(name, quoted=quoted, dialect=dialect)
+    if read is None:
+        return ()
+    return tuple(column for column in stored if resolve(column, quoted=True, dialect=dialect) == read)
+
+
+def column_as_stored(name: str, dialect: str | None) -> exp.Identifier:
+    """A column's stored name as an identifier the engine reads as that column (`columns_read`): bare where the bare
+    word is read as it and is no word the engine reserves (`reserved_words.reserved`), else quoted, and a name that
+    is no bare word at all (`*`, `a b`) quoted as sqlglot quotes one. On PostgreSQL a column stored as `Secret` is
+    `"Secret"`, since the bare word is the column secret, and one stored as `select` or `user` is `"select"` and
+    `"user"`: the parser reads neither as a name after a qualifier, and PostgreSQL reads a bare `user` as its own
+    function. DuckDB reads every spelling of a name alike, so there a word stays bare unless DuckDB reserves it."""
+    from mnemiq.sql.reserved_words import reserved  # a leaf module, imported where used as the rest of this package does
+
+    bare = columns_read(name, quoted=False, stored=(name,), dialect=dialect) == (name,) and not reserved(name, dialect)
+    return exp.to_identifier(name, quoted=None if bare else True)
 
 
 def resolve_identifier(node: exp.Expression | None, dialect: str | None) -> str | None:
@@ -196,9 +241,10 @@ def resolve_stored(name: str, dialect: str | None) -> str:
     decides a table reference only there and otherwise says how to write it
     (`authz_guard.not_read_as_written`, M223). This paragraph once said the as-typed comparison
     could only refuse; on Oracle, with a quoted `sales` granted beside SALES, it approved the
-    unquoted spelling, which reads SALES. Column names on Postgres are still compared
-    as typed, which refuses `id` for a stored `ID` (the register's M170 remainder).
-    On Oracle each name of a SELECT is bound as Oracle binds it, by its fold to the stored name
+    unquoted spelling, which reads SALES. A column's name is read as the engine reads it
+    (`columns_read`), against the stored names as they are where quoting keeps case: on Postgres
+    an unquoted `Ssn` is the column ssn, never the column created as `"Ssn"`. On Oracle each name
+    of a SELECT is also bound as Oracle binds it, by its fold to the stored name
     (`scope.oracle_bindings`), and the grant, the deny, the mask and the computed-column check
     are asked about the column it binds to.
     """

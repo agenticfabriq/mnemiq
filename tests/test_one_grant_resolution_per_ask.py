@@ -73,5 +73,5 @@ def test_retrieve_still_resolves_grants_itself_when_none_are_handed_to_it(tmp_pa
     embedder = FakeEmbedder()
     build_index(con, SNAPSHOT, embedder)
     authz = _EditedMidRequest()
-    packet = retrieve(con, "how many orders", IDENTITY, authz, embedder, snapshot=SNAPSHOT)
+    packet = retrieve(con, "how many orders", IDENTITY, authz, embedder, snapshot=SNAPSHOT, withheld=None)
     assert authz.calls == 1 and packet.grant_fingerprint == GrantSet(frozenset({"orders"})).fingerprint

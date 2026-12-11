@@ -59,7 +59,7 @@ def _ask(engine, question, cache):
     identity = IdentityContext(tenant_id="t1", principal_id="u1", roles=["analyst"])
     authz = _StaticAuthz(tables)
 
-    packet = retrieve(con, question, identity, authz, LLMEmbedder(settings), k=5)
+    packet = retrieve(con, question, identity, authz, LLMEmbedder(settings), k=5, withheld=None)
     agent = Agent(
         generator=LLMGenerator(LLMClient(settings)),
         synthesizer=LLMSynthesizer(LLMClient(settings)),

@@ -34,6 +34,15 @@ def refused(exc: Exception, doors) -> HTTPException | None:
     """The response a Superset refusal, or a failure Superset mode answers itself, becomes on /v1, or None for any
     other exception. A 401 asks for the Bearer again, as the door's own does, and a 403 carries where Sign out ends, as
     every /v1 403 does."""
+    from mnemiq.runtime import SnapshotMissing, SnapshotUnavailable
+
+    if isinstance(exc, (SnapshotUnavailable, SnapshotMissing)):
+        # Direct mode and Superset mode alike: the control database did not answer, or the store no longer holds the
+        # snapshot to serve. 503 says this server cannot serve now; the workbench shows it as unavailable, never as a
+        # schema with nothing in it. The caller gets the one fixed sentence; a missing snapshot's message names the
+        # store's path, which is the log's alone.
+        logger.warning("/v1 answered 503 (%s): %s", type(exc).__name__, exc)
+        return HTTPException(status_code=503, detail=SnapshotUnavailable.MESSAGE)
     found = superset_refusal(exc)
     if found is None:
         return None

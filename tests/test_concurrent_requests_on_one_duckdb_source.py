@@ -669,7 +669,8 @@ def test_eight_identities_asking_at_once_are_answered_as_each_is_alone(tmp_path,
     def _packet(self, question, identity, authz, grants, *args, **kwargs):
         return ContextPacket(question=question, grant_fingerprint=grants.fingerprint, enrichment_version="v1",
                              cards=[RetrievedCard(object_id="claim", score=1.0,
-                                                  card="TABLE claim: id INTEGER, part VARCHAR, label VARCHAR")])
+                                                  card="TABLE claim: id INTEGER, part VARCHAR, label VARCHAR")],
+                             withheld=None)
 
     monkeypatch.setattr(Runtime, "_retrieve", _packet)
     reply = json.dumps({"sql": "SELECT id, part, label FROM claim ORDER BY id"})

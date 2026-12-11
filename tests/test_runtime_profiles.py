@@ -97,7 +97,7 @@ def retrieved(monkeypatch) -> list[dict]:
     def fake(con, question, identity, authz, embedder, **kwargs):
         seen.append(kwargs)
         return ContextPacket(question=question, cards=[RetrievedCard(object_id="wide", card="C", score=1.0)],
-                             grant_fingerprint="fp", enrichment_version=None)
+                             grant_fingerprint="fp", enrichment_version=None, withheld=None)
 
     monkeypatch.setattr(rt_mod, "retrieve", fake)
     return seen

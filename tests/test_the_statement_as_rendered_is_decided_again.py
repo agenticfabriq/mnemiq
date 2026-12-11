@@ -655,11 +655,10 @@ def test_a_bind_placeholder_the_rendering_names_is_refused_as_one(dialect, sql):
 
 
 @pytest.mark.parametrize("dialect,sql", [
-    ("duckdb", "SELECT date_trunc('month', o.PLACED) AS m FROM ORDERS o"),
+    # A date_trunc is sent to Oracle as its TRUNC by the unit's format (`test_a_daily_grouping_on_oracle_stays_daily`).
     ("duckdb", "SELECT date_diff('day', o.PLACED, o.SHIPPED) AS d FROM ORDERS o"),
     ("duckdb", "SELECT datediff('day', o.PLACED, o.SHIPPED) AS d FROM ORDERS o"),
     ("duckdb", "SELECT date_add(o.PLACED, INTERVAL 1 MONTH) AS d FROM ORDERS o"),
-    ("postgres", "SELECT date_trunc('month', o.PLACED) AS m FROM ORDERS o"),
     ("postgres", "SELECT date_add(o.PLACED, INTERVAL 1 MONTH) AS d FROM ORDERS o"),
 ])
 def test_a_unit_oracle_is_not_handed_as_one_is_refused_naming_the_call(dialect, sql):

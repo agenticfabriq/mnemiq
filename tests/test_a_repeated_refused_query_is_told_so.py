@@ -33,7 +33,7 @@ def _snapshot() -> Snapshot:
 def _packet() -> ContextPacket:
     return ContextPacket(question="which orders?", cards=[RetrievedCard(object_id="orders", card="TABLE orders",
                                                                         score=1.0)],
-                         grant_fingerprint="fp", enrichment_version="v1")
+                         grant_fingerprint="fp", enrichment_version="v1", withheld=None)
 
 
 def _plan(sqls, **kw):

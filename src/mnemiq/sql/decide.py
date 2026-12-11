@@ -25,9 +25,11 @@ from mnemiq.sql.authz_guard import (
     check_opaque_columns,
     check_oracle_received,
     check_oracle_sent,
+    check_tables,
     check_unmodelled_calls,
     check_unmodelled_source,
     mark_decided,
+    not_read_back_by_oracle,
     oracle_called_names,
     unsent_calls,
 )
@@ -49,6 +51,7 @@ from mnemiq.sql.reading import UNSUPPORTED_RAISES, _types_as_written, rendered_f
 from mnemiq.sql.rls import (apply_row_and_mask, as_written, check_filter_targets, unplaceable_policy,
                             with_filters_held)
 from mnemiq.sql.values_check import check_values, ground_values
+from mnemiq.sql.date_trunc import oracle_truncations
 from mnemiq.sql.date_units import date_unit_refusal
 from mnemiq.sql.views import check_views
 from mnemiq.sql.verdict import Approved, Refusal, RefusalCode, Verdict
@@ -72,13 +75,32 @@ def _render_target(tree: exp.Expression, dialect: str, target: str, *, policys: 
 _SHAPE_MARKS = (ROW_CAP, WROTE_LIMIT, NULL_ORDER_WRITTEN)
 
 
-def _as_oracle_receives(shaped: exp.Expression, columns, sql: str, dialect: str) -> exp.Expression | Refusal:
+def _refused_access(tree: exp.Expression, visible: dict[str, set[str]], policy: AccessPolicy,
+                    registry: dict[str, str] | None) -> Refusal | None:
+    """`tree`, a statement as written for Oracle, refused for what it may not read, in the order `_checked` reaches
+    each: a table the grant does not hold (`check_tables`), then a column the policy denies, or masks where it is not
+    a bare projection (`check_cls`). For a refusal reached before those checks, so a table or column the request may
+    not read is still the refusal returned."""
+    return (check_tables(tree, visible, "oracle", registry)
+            or check_cls(tree, policy, "oracle", columns=known_columns(visible, policy)))
+
+
+def _as_oracle_receives(shaped: exp.Expression, columns, sql: str, dialect: str, *, visible: dict[str, set[str]],
+                        policy: AccessPolicy, registry: dict[str, str] | None) -> exp.Expression | Refusal:
     """The statement Oracle will be sent, as the tree every check and rewrite runs on: `shaped` rendered for Oracle by
     Oracle's printer alone (no comments, a construct Oracle's printer lacks raising; read in another dialect, each data
-    type first read as that dialect writes it, as `reading.rendered_for` renders a statement for another engine) and
+    type first read as that dialect writes it, as `reading.rendered_for` renders a statement for another engine; each
+    date truncation another dialect writes made Oracle's TRUNC by the format meaning its unit, `date_trunc`) and
     read back by Oracle's parser, refused where it does not render or read back, and where, read back, it fails
-    `check_oracle_received` against `sql`, the text as written in `dialect`. Carries `shaped`'s marks."""
-    rendering = shaped if (dialect or "").lower() == "oracle" else _types_as_written(shaped.copy(), dialect)
+    `check_oracle_received` against `sql`, the text as written in `dialect`. Carries `shaped`'s marks.
+
+    A date truncation Oracle is not sent is refused only after `shaped` is held to the grant (`visible`) and the
+    policy (`_refused_access`): a table or column the caller may not read is refused as such, which no rewrite of the
+    statement repairs, where the truncation's refusal is one the writer is asked to repair."""
+    rendering = shaped.copy() if (dialect or "").lower() == "oracle" else _types_as_written(shaped.copy(), dialect)
+    untruncatable = oracle_truncations(rendering, sql, dialect)
+    if untruncatable is not None:
+        return _refused_access(shaped, visible, policy, registry) or untruncatable
     try:
         text = rendering.sql(dialect="oracle", comments=False, **UNSUPPORTED_RAISES)
     except (ValueError, sqlglot.errors.SqlglotError) as exc:
@@ -86,12 +108,7 @@ def _as_oracle_receives(shaped: exp.Expression, columns, sql: str, dialect: str)
     try:
         received = parse_one(text, read="oracle")
     except Exception:  # noqa: BLE001 -- what cannot be read back cannot be decided
-        return Refusal(
-            code=RefusalCode.UNRESOLVABLE_CALLS,
-            message=("This query could not be read back as Oracle would receive it, so this engine cannot confirm what "
-                     "each name in it reads. Answer using only the listed tables and columns and standard SQL."),
-            repairable_override=True,
-        )
+        return not_read_back_by_oracle()
     refused = check_oracle_received(received, shaped, columns, sent=text, sql=sql, dialect=dialect)
     if refused is not None:
         return as_rendered(refused, "oracle")  # the statement as rendered for Oracle, decided against the one written
@@ -206,7 +223,7 @@ def _checked(shaped: exp.Expression, sql: str, visible: dict[str, set[str]], ada
                        message="This engine could not confirm which column a name in the query reads. Try again, "
                                "or name the column with its table.")
     named = niladic_names(shaped, known_columns(visible, policy), dialect, target, live=live,  # advice in the model's dialect
-                          printed=sql if rendered else None)
+                          printed=sql if rendered else None, visible=visible, registry=registry)
     if named is not None:
         return named
     # M150: before any policy is applied, refuse an engine whose CTE binding the rewrite misreads.
@@ -382,7 +399,8 @@ def decide(
         lambdas = check_lambdas(shaped, target, known_columns(visible, policy))
         if lambdas is not None:
             return lambdas
-        shaped = _as_oracle_receives(shaped, known_columns(visible, policy), sql, dialect)
+        shaped = _as_oracle_receives(shaped, known_columns(visible, policy), sql, dialect, visible=visible,
+                                     policy=policy, registry=registry)
         if isinstance(shaped, Refusal):
             return shaped
     checked = _checked(shaped, sql, visible, adapter, dialect, target, policy, registry, views, repair_hints,
@@ -555,7 +573,7 @@ def decide(
         return target_sql
     # The text that runs reads each table the policy narrowed through the policy's own derived table over it, every
     # such read (`as_sent.outside_the_rewrite`).
-    outside = outside_the_rewrite(target_sql, target, policy, narrowed, registry, reads=reads)
+    outside = outside_the_rewrite(target_sql, target, policy, narrowed, registry, reads=reads, visible=visible)
     if outside is not None:
         return outside
     # The printer writes some calls for the target with a lambda the statement did not hold: the statement that runs

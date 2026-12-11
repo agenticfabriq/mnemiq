@@ -161,7 +161,11 @@ def test_the_repair_names_a_call_the_decider_approves_in_that_dialect(dialect, c
     policy = AccessPolicy(policy_schema=schema)
     verdict = decide("SELECT current_date FROM kw", {"kw": {"id"}, "sink": {"i", "s"}}, dialect=dialect, target=dialect, policy=policy)
     assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.AMBIGUOUS_NILADIC_NAME, verdict
-    assert f"{stored('kw', dialect)}.current_date" in verdict.message and call in verdict.message, verdict.message
+    # PostgreSQL reads the word as the function wherever it stands bare, and its repair spells the column only as the
+    # grant lists it, which here it does not.
+    column = f"{stored('kw', dialect)}.current_date"
+    assert (column not in verdict.message if dialect == "postgres" else column in verdict.message), verdict.message
+    assert call in verdict.message, verdict.message
     assert "current_date()" not in verdict.message and "get_current_timestamp" not in verdict.message
     assert "clock_timestamp" not in verdict.message
     retry = decide(f"SELECT {call} FROM kw", {"kw": {"id"}, "sink": {"i", "s"}}, dialect=dialect, target=dialect, policy=policy)
@@ -312,16 +316,24 @@ def test_current_user_prints_with_its_parentheses_and_reads_the_function():
 
 
 def test_the_tables_read_are_found_as_the_engine_binds_them():
-    # A quoted CTE named like the table with the column, referenced unquoted in the same
-    # spelling, which sqlglot matches: Postgres keeps the quoted name's case and folds the
-    # reference, so the two differ and the base table is read, and the rule fires as the
-    # engine would read the column; DuckDB folds both to one name and reads the CTE, whose
-    # column list names no such column. The grant spells the table as written (its key is
-    # read as written, a rule of its own).
+    # A quoted CTE named like the table with the column, referenced unquoted: Postgres keeps
+    # the quoted name's case and folds the reference, so the two differ and the base table kw
+    # is read, and the rule fires as the engine would read the column; DuckDB folds both to one
+    # name and reads the CTE, whose column list names no such column.
+    schema = {"kw": {"id", "current_date"}, "sink": {"i", "s"}}
+    sql = 'WITH "Kw" AS (SELECT id FROM sink) SELECT current_date FROM kw'
+    on_postgres = decide(sql, {"kw": {"id"}, "sink": {"i", "s"}}, dialect="duckdb", target="postgres", policy=AccessPolicy(policy_schema=schema))
+    assert isinstance(on_postgres, Refusal) and on_postgres.code is RefusalCode.AMBIGUOUS_NILADIC_NAME, on_postgres
+    on_duckdb = decide(sql, {"kw": {"id"}, "sink": {"i", "s"}}, dialect="duckdb", target="duckdb", policy=AccessPolicy(policy_schema=schema))
+    assert not (isinstance(on_duckdb, Refusal) and on_duckdb.code is RefusalCode.AMBIGUOUS_NILADIC_NAME), on_duckdb
+    # The same spelling unquoted, which sqlglot matches to the CTE: Postgres reads `Kw` as kw,
+    # which is not the table the grant lists as "Kw", so the table check refuses it, saying how
+    # to write it, before the rule asks about that table's columns.
     schema = {"Kw": {"id", "current_date"}, "sink": {"i", "s"}}
     sql = 'WITH "Kw" AS (SELECT id FROM sink) SELECT current_date FROM Kw'
     on_postgres = decide(sql, {"Kw": {"id"}, "sink": {"i", "s"}}, dialect="duckdb", target="postgres", policy=AccessPolicy(policy_schema=schema))
-    assert isinstance(on_postgres, Refusal) and on_postgres.code is RefusalCode.AMBIGUOUS_NILADIC_NAME, on_postgres
+    assert isinstance(on_postgres, Refusal) and on_postgres.code is RefusalCode.UNKNOWN_TABLE, on_postgres
+    assert 'Write it as listed: "Kw"' in on_postgres.message, on_postgres.message
     on_duckdb = decide(sql, {"Kw": {"id"}, "sink": {"i", "s"}}, dialect="duckdb", target="duckdb", policy=AccessPolicy(policy_schema=schema))
     assert not (isinstance(on_duckdb, Refusal) and on_duckdb.code is RefusalCode.AMBIGUOUS_NILADIC_NAME), on_duckdb
 

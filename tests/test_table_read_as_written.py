@@ -175,11 +175,13 @@ def test_on_oracle_the_quoted_target_is_approved(sql):
 def test_the_advised_spelling_is_approved_as_the_retry(engine, held, written):
     import re
 
-    verdict = decide(written, {held: {"ID"}}, dialect=engine, target=engine)
+    # The column as the engine stores the bare word ID: PostgreSQL folds it to id, and reads ID as that column.
+    grant = {held: {"id" if engine == "postgres" else "ID"}}
+    verdict = decide(written, grant, dialect=engine, target=engine)
     assert verdict.code is RefusalCode.UNKNOWN_TABLE, verdict
     advised = re.search(r"Write it as listed: (.+)\.$", verdict.message)
     assert advised, verdict.message
-    retry = decide(f"SELECT ID FROM {advised.group(1)}", {held: {"ID"}}, dialect=engine, target=engine)
+    retry = decide(f"SELECT ID FROM {advised.group(1)}", grant, dialect=engine, target=engine)
     assert isinstance(retry, Approved), (advised.group(1), retry)
 
 

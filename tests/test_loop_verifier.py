@@ -31,7 +31,7 @@ def _snapshot() -> Snapshot:
 def _packet() -> ContextPacket:
     return ContextPacket(question="how many claims?",
                          cards=[RetrievedCard(object_id="claim", card="TABLE claim", score=1.0)],
-                         grant_fingerprint=_GRANTS.fingerprint, enrichment_version="v1")
+                         grant_fingerprint=_GRANTS.fingerprint, enrichment_version="v1", withheld=None)
 
 
 def _agent(verifier=None) -> Agent:

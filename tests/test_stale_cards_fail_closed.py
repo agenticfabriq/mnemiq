@@ -46,7 +46,7 @@ def test_retrieval_omits_a_card_the_current_snapshot_does_not_hold(tmp_path):
     con = _store(tmp_path)
     grants = _Authz().grants_for(IDENTITY)
     packet = retrieve(con, "payroll salary band", IDENTITY, _Authz(), FakeEmbedder(), k=12,
-                      snapshot=CURRENT, grants=grants)
+                      snapshot=CURRENT, grants=grants, withheld=None)
     served = {c.object_id for c in packet.cards}
     assert "payroll" not in served, "the old card was served unscoped"
     assert not any("salary_band" in c.card for c in packet.cards)
@@ -56,7 +56,7 @@ def test_retrieval_omits_a_card_the_current_snapshot_does_not_hold(tmp_path):
 def test_retrieval_still_serves_the_tables_the_snapshot_holds(tmp_path):
     con = _store(tmp_path)
     packet = retrieve(con, "orders amount", IDENTITY, _Authz(), FakeEmbedder(), k=12,
-                      snapshot=CURRENT, grants=_Authz().grants_for(IDENTITY))
+                      snapshot=CURRENT, grants=_Authz().grants_for(IDENTITY), withheld=None)
     assert [c.object_id for c in packet.cards] == ["orders"]
 
 
@@ -92,7 +92,7 @@ def test_an_example_on_a_table_the_current_snapshot_does_not_hold_is_withheld(tm
     # current snapshot holds no columns of the dropped table to deny, so its stored example SQL reached the prompt.
     con = _store_with_examples(tmp_path)
     packet = retrieve(con, "payroll salary band", IDENTITY, _Authz(), FakeEmbedder(), k=12,
-                      snapshot=CURRENT, grants=_Authz().grants_for(IDENTITY))
+                      snapshot=CURRENT, grants=_Authz().grants_for(IDENTITY), withheld=None)
     assert not any("payroll" in e.tables or "salary_band" in e.sql for e in packet.examples)
     assert any(e.tables == ["orders"] for e in packet.examples), "an example on a held table is still served"
 
@@ -108,6 +108,6 @@ def test_no_eligible_table_means_no_example_and_no_failure(tmp_path, caplog):
     con = _store_with_examples(tmp_path)
     with caplog.at_level(logging.WARNING):
         packet = retrieve(con, "payroll salary band", IDENTITY, OnlyPayroll(), FakeEmbedder(), k=12,
-                          snapshot=CURRENT, grants=OnlyPayroll().grants_for(IDENTITY))
+                          snapshot=CURRENT, grants=OnlyPayroll().grants_for(IDENTITY), withheld=None)
     assert packet.examples == [] and packet.cards == []
     assert "example retrieval failed" not in caplog.text

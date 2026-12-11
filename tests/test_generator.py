@@ -16,7 +16,7 @@ def _packet(question="how many claims were opened in 2020?") -> ContextPacket:
         question=question,
         cards=[RetrievedCard(object_id="claim", card=CARD, score=1.0)],
         grant_fingerprint="abc123",
-        enrichment_version="v1",
+        enrichment_version="v1", withheld=None
     )
 
 

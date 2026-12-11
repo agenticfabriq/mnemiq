@@ -58,7 +58,7 @@ def _packet(cards=True) -> ContextPacket:
         question="how many claims?",
         cards=([RetrievedCard(object_id="claim", card="TABLE claim", score=1.0)] if cards else []),
         grant_fingerprint=_GRANTS.fingerprint,
-        enrichment_version="v1",
+        enrichment_version="v1", withheld=None
     )
 
 

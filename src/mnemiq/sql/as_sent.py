@@ -19,7 +19,7 @@ from typing import NamedTuple
 import sqlglot
 from sqlglot import exp
 
-from mnemiq.sql.identifiers import engine_name, resolve_identifier
+from mnemiq.sql.identifiers import columns_read, engine_name, resolve_identifier
 from mnemiq.sql.marks import parse_one, placed, token_places
 from mnemiq.sql.qualify import engine_parts, expand_tables, names_one_object, object_key, stored_key, stored_parts
 from mnemiq.sql.reading import rendered_for
@@ -153,7 +153,8 @@ def sent_as_decided(decided: frozenset, sent: frozenset, engine: str | None, pol
 
 
 def outside_the_rewrite(text: str, engine: str | None, policy, narrowed,
-                        registry: dict[str, str] | None = None, reads: list | None = None) -> Refusal | None:
+                        registry: dict[str, str] | None = None, reads: list | None = None,
+                        visible: dict[str, set[str]] | None = None) -> Refusal | None:
     """The refusal of `text`, the policy's rewrite of a statement rendered for `engine` (the text that runs, a row
     filter held as its placeholder), where it reads a table the rewrite narrowed (`narrowed`) other than through the
     rewrite's own derived table over it: one whose query reads that table alone, projects its columns by name with
@@ -169,7 +170,11 @@ def outside_the_rewrite(text: str, engine: str | None, policy, narrowed,
 
     Without `reads`, each read whose name is a narrowed table's in any case is asked about, and the derived table
     over it is the rewrite's only where the engine reads its table as that one, part by part (`qualify.engine_parts`
-    against `qualify.stored_parts`): on PostgreSQL the bare word `Claim` is the table claim, never `"Claim"`."""
+    against `qualify.stored_parts`): on PostgreSQL the bare word `Claim` is the table claim, never `"Claim"`.
+
+    With `visible`, the grant (each table's columns as stored), each column a derived table or filtered copy projects
+    from its table must be read by the engine as one the grant lists for that table (`identifiers.columns_read`): on
+    PostgreSQL the bare word `Secret` is the column secret, never the column `"Secret"`."""
     names: dict[str, list[tuple[str, tuple[str, ...]]]] = {}
     for one in narrowed:
         names.setdefault(one.object.lower(), []).append((one.object, stored_parts(one.object, registry, engine)))
@@ -188,14 +193,15 @@ def outside_the_rewrite(text: str, engine: str | None, policy, narrowed,
     # Each token of the text, by its place: an OFFSET fence is read from the text as written (`_an_offset_fence`).
     tokens = sorted(token_places(text, engine).items())
     if reads is not None:
-        return _pinned_reads_refusal(tree, written, tokens, engine, policy, names, reads, registry)
+        return _pinned_reads_refusal(tree, written, tokens, engine, policy, names, reads, registry, visible)
     for table in base_tables(tree, engine):
         held = names.get(object_key(table).lower())
         if held is None or table is written:
             continue
         read = engine_parts(table, engine)
         governed = next((name for name, parts in held if read is not None and parts == read), None)
-        if governed is not None and _the_rewrites(table, governed, policy, engine, tokens):
+        if governed is not None and _the_rewrites(table, governed, policy, engine, tokens,
+                                                  _granted(visible, governed)):
             continue
         return _read_outside(governed or held[0][0], engine)
     return None
@@ -209,7 +215,8 @@ def _read_outside(governed: str, engine: str | None) -> Refusal:
                    subject=governed)
 
 
-def _pinned_reads_refusal(tree, written, tokens, engine, policy, names, reads, registry) -> Refusal | None:
+def _pinned_reads_refusal(tree, written, tokens, engine, policy, names, reads, registry,
+                          visible=None) -> Refusal | None:
     """`outside_the_rewrite` with the rewrite's own reads: each pin once, over its own table, in the rewrite's shape."""
     expected = {}
     for one in reads:
@@ -233,10 +240,15 @@ def _pinned_reads_refusal(tree, written, tokens, engine, policy, names, reads, r
         seen.add(pin)
         one, parts, only = expected[pin]
         if (parts is None or engine_parts(table, engine) != parts or bool(table.args.get("only")) != only
-                or not _the_rewrites(table, one.object, policy, engine, tokens)):
+                or not _the_rewrites(table, one.object, policy, engine, tokens, _granted(visible, one.object))):
             return _read_outside(one.object, engine)
     missing = [one for pin, (one, _, _) in expected.items() if pin not in seen]
     return _read_outside(missing[0].object, engine) if missing else None
+
+
+def _granted(visible: dict[str, set[str]] | None, governed: str) -> set[str] | None:
+    """The columns the grant lists for the narrowed table `governed`, or None where the caller passed no grant."""
+    return None if visible is None else set(visible.get(governed, ()))
 
 
 def _pin_of(table: exp.Table) -> str | None:
@@ -256,7 +268,7 @@ def _write_target(tree: exp.Expression) -> exp.Table | None:
 
 
 def _the_rewrites(table: exp.Table, governed: str, policy, engine: str | None = None,
-                  tokens: list | None = None) -> bool:
+                  tokens: list | None = None, columns: set[str] | None = None) -> bool:
     """Whether `table` is read by the policy's derived table over it (`rls._derived_table`, as printed), or by the
     filtered copy a keyed UPDATE or DELETE reads (`rls._keyed_to_the_filtered_rows`): the same query, as the first of
     the write's two MATERIALIZED WITH queries (`_the_filtered_copy`), projecting the engine's row identity first. On
@@ -308,6 +320,8 @@ def _the_rewrites(table: exp.Table, governed: str, policy, engine: str | None = 
         if not (isinstance(projection, exp.Column) and isinstance(projection.this, exp.Identifier)
                 and _read_by(projection, pin)) or policy.masks(governed, projection.name):
             return False
+        if columns is not None and not _a_listed_column(projection.this, columns, engine):
+            return False
     where = select.args.get("where")
     conjuncts = _conjuncts(where.this) if isinstance(where, exp.Where) else []
     held = [c for c in conjuncts if isinstance(c, exp.Column) and not c.table and _PLACEHOLDER.fullmatch(c.name)]
@@ -318,6 +332,12 @@ def _the_rewrites(table: exp.Table, governed: str, policy, engine: str | None = 
     if oracle and policy.row_filter_for(governed) is not None and sum(map(_a_fence, conjuncts)) != 1:
         return False
     return bool(held) or policy.row_filter_for(governed) is None
+
+
+def _a_listed_column(identifier: exp.Identifier, columns: set[str], engine: str | None) -> bool:
+    """Whether the engine reads `identifier` as exactly one column of `columns`, each as stored (`columns_read`)."""
+    return len(columns_read(identifier.name, quoted=bool(identifier.args.get("quoted")), stored=columns,
+                            dialect=engine)) == 1
 
 
 def _read_by(column: exp.Column, pin: exp.Identifier | None) -> bool:

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
 import duckdb
@@ -70,6 +70,12 @@ class ContextPacket:
     # (sent, described) when `mnemiq.semantic.fit` withheld column descriptions to fit the window
     # (M127); None when every card is as retrieval rendered it.
     descriptions: tuple[int, int] | None = None
+    # In direct mode, whether the request is shown nothing enrichment read from a table's rows, as `retrieve` was handed
+    # it (`semantic.withheld.withheld_from`, worked out from the request's whole snapshot); None where nothing is. Not
+    # prompt text: read where harvested values reach the model from outside the snapshot, the examples retrieved here
+    # and the values the metric step is offered (`metrics.offer.build_offer`), so both read the one predicate. Required,
+    # with no default: None reads as nothing withheld, so every packet built says so itself, never by leaving it out.
+    withheld: Callable[[str], bool] | None = field(kw_only=True, repr=False, compare=False)
 
 
 def _rank(rows: list[tuple[str, float]]) -> dict[str, int]:
@@ -225,12 +231,16 @@ def _retrieve_examples(con, embedding, allowed: set[str], k: int = 5, *,
     try:
         # Ties broken on every selected column but the score: `example` has no key, and DuckDB returns tied rows in no fixed
         # order, so tied examples would otherwise change order, or which ones make the k * 3 cut, per call (M149).
+        # Every table an example reads, not its own alone, is checked against `allowed` before the cut: checked only
+        # after it, examples reading a table outside it could fill the cut and leave none that may be shown. Checked
+        # again below, as stored, so the store's reading of `tables` can only leave an example out.
         rows = con.execute(
             "SELECT question, sql, tables, object_id, "
             f"array_cosine_similarity(embedding, ?::FLOAT[{len(embedding)}]) AS s "
             f"FROM example WHERE object_id IN ({placeholders}) "
+            "AND list_has_all(?::VARCHAR[], from_json(tables, '[\"VARCHAR\"]')) "
             "ORDER BY s DESC, object_id, question, sql, tables LIMIT ?",
-            [embedding, *allowed, k * 3],
+            [embedding, *allowed, sorted(allowed), k * 3],
         ).fetchall()
     except Exception as exc:
         # The table exists but the query still failed. The case this branch is FOR is an
@@ -373,6 +383,8 @@ def retrieve(
     card_style: str = "cards",
     grants: GrantSet | None = None,
     dialect: str | None = None,
+    *,
+    withheld: Callable[[str], bool] | None,
 ) -> ContextPacket:
     """Hybrid retrieval, scoped to the identity's grants *before* anything is ranked.
 
@@ -393,6 +405,12 @@ def retrieve(
     call could otherwise scope these cards against one version of it and the agent's decision
     against another.
 
+    `withheld`, in direct mode, says which tables the request is shown nothing enrichment read from
+    (`semantic.withheld.withheld_from`, worked out from the request's whole snapshot): no example reading one is
+    retrieved, and they are left out before the examples are cut to `k`, so none takes the place of one that may be shown.
+    The packet carries it on (`ContextPacket.withheld`), for the metric step's offer of values. Required: a caller says
+    None itself, where no request's grants apply or, in Superset mode, where its own rule withholds instead.
+
     Every read of the store here runs on one store cursor of its own (`on_a_store_cursor`): requests retrieve from
     worker threads that share the store's connection.
     """
@@ -403,6 +421,7 @@ def retrieve(
         cards=[],
         grant_fingerprint=grants.fingerprint,
         enrichment_version=None,
+        withheld=withheld,
     )
     if not grants.objects:
         return packet  # nothing is visible: do not even touch the index
@@ -515,6 +534,8 @@ def retrieve(
     # longer holds would pass the column check, which has no columns of that table to deny, and show its SQL. Every
     # table the example reads is checked against this set, its own included.
     eligible = set(grants.objects) & set(scoped) if snapshot is not None else set(grants.objects)
+    if withheld is not None:
+        eligible = {table for table in eligible if not withheld(table)}
     packet.examples = _retrieve_examples(con, embedding, eligible, k=k, not_raw=not_raw)
     if ontology_index is not None and packet.cards:
         packet.concepts = _resolve_concepts(

@@ -86,9 +86,17 @@ def values_shown(grants: GrantSet, object_id: str) -> bool:
 
     The one predicate the readers of harvested values decide by: in Superset mode, the snapshot a request reads and the
     value index it reads (`superset.harvested`). Requiring the grant makes what is shown an object the grants were
-    decided for, never one they know nothing of."""
-    return grants.allows(object_id) and not (names_one_object(object_id, grants.values_withheld)
-                                             or names_one_object(object_id, grants.row_filters))
+    decided for, never one they know nothing of. What a row filter keeps from a direct-mode request's snapshot is
+    decided by its second half (`rows_filtered`, `semantic.withheld.filtered_scoped`)."""
+    return grants.allows(object_id) and not rows_filtered(grants, object_id)
+
+
+def rows_filtered(grants: GrantSet, object_id: str) -> bool:
+    """Whether `grants` keep some of `object_id`'s rows, or its values, from a request: a row filter of theirs names it,
+    or `values_withheld` does. Names match ignoring case (`names_one_object`): matching more withholds more, never
+    less. What a direct-mode request is shown of a table's harvested content is decided by it
+    (`semantic.withheld.filtered_scoped`), and what a Superset-mode one is by `values_shown`, which asks it too."""
+    return names_one_object(object_id, grants.values_withheld) or names_one_object(object_id, grants.row_filters)
 
 
 EMPTY = GrantSet(frozenset())

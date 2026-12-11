@@ -167,7 +167,11 @@ def test_the_runtime_s_write_passes_the_federation_s_registry(monkeypatch):
         def grants_for(self, identity):
             return GrantSet(frozenset({"pg.claim"}), writable=frozenset({"pg.claim"}))
 
+    from types import SimpleNamespace
+
     rt = runtime.Runtime.__new__(runtime.Runtime)
-    rt.adapter, rt.snapshot, rt.settings, rt.authz = _Federated(), None, None, _Grants()
+    # Writes on: with them off the write is refused before the decider is given the snapshot or the registry.
+    rt.adapter, rt.snapshot, rt.authz = _Federated(), None, _Grants()
+    rt.settings = SimpleNamespace(write_enabled=True)
     rt.write("DELETE FROM pg.claim WHERE id = 1", identity=None)
     assert seen.get("registry") == {"pg": "public"}, seen
