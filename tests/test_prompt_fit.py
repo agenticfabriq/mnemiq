@@ -893,3 +893,30 @@ def test_an_ascii_business_name_is_held_only_where_no_latin_letter_touches_it(na
     snap = _named_beside_a_join_key([name])
     ranked = rank_columns(_packet(snap, question), snap, build_access_policy(snap, _grants(snap)))
     assert ranked[0] == (("claims", "CLM_AMT") if held else ("claims", "LOSS_DATE"))
+
+
+def test_a_korean_word_a_business_name_shares_with_the_question_ranks_its_column():
+    """The question holds one word of the name, `보험금`, and not the name: no column is named, and the shared word
+    is the only thing favouring the second column. It counts as a shared word, particle and all (`보험금은` would hold
+    it too), so the one description the window has room for goes to that column."""
+    snap = _named_pair(names=["보험금 청구액"])
+    question = "보험금 지급 현황은?"
+    ranked = rank_columns(_packet(snap, question), snap, build_access_policy(snap, _grants(snap)))
+    assert ranked[0] == ("claims", "CLM_AMT")
+
+    packet = _packet(snap, question)
+    bare = replace(packet, cards=[RetrievedCard(object_id=c.object_id, card=c.text, score=1.0)
+                                  for c in build_cards(snap, describe=lambda t, c: False)])
+    one = len(_CLM_AMT) // 4
+    window_tokens = _tokens(_fitter(None), bare) + one + one // 2 + REPLY + FEEDBACK_ALLOWANCE
+    fitted = _fitter(window_tokens, count=lambda s, u: (len(s + u) // 4, window_tokens)).fit(
+        packet, snap, _grants(snap))
+    assert fitted.descriptions == (1, 2)
+    assert _CLM_AMT in fitted.cards[0].card and _LOSS_DATE not in fitted.cards[0].card
+
+
+def test_a_one_character_word_of_a_business_name_is_never_shared():
+    """One Korean character sits inside a great many words (`총` in `총액`, `총계`), so it is no evidence."""
+    snap = _named_pair(names=["총 지급액"])
+    ranked = rank_columns(_packet(snap, "총 보험금 현황은?"), snap, build_access_policy(snap, _grants(snap)))
+    assert ranked[0] == ("claims", "LOSS_DATE")

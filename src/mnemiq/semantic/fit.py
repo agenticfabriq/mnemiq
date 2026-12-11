@@ -94,7 +94,8 @@ def rank_columns(packet: ContextPacket, snapshot, policy) -> list[tuple[str, str
     its business names: see `_holds_name`), then join keys, then the rest **in turns across
     tables**: each table's best remaining column, table by table, then each table's next. Within a table the
     best is the one sharing most of the question's words (in its name counting twice, in its
-    description, comment and business names once), ties in the snapshot's column order. Denied and
+    description, comment and business names once; a business name's word holding a character
+    outside ASCII is shared where the question contains it), ties in the snapshot's column order. Denied and
     masked columns are left out: their descriptions are never rendered. A column with no
     description and no comment is left out too: its business names are on its card line whatever
     the window, so the fitter has nothing of it to choose.
@@ -130,8 +131,16 @@ def rank_columns(packet: ContextPacket, snapshot, policy) -> list[tuple[str, str
                            named_text, re.IGNORECASE) is not None
                  or any(_holds_name(asked, name) for name in names))
         tier = 0 if named else 1 if key in joins else 2
+        words = [word for name in names for word in name.split()]
+        # A word of a business name in another script (Korean, say) is shared where the question contains it, particles
+        # attached (`보험금은` holds `보험금`): the word pattern reads none of it. One character is no evidence: it sits
+        # inside a great many words.
+        held = {word.casefold() for word in words
+                if not word.isascii() and len(word) >= 2 and word.casefold() in asked}
         score = (2 * len(question & _words(column.name.replace("_", " ")))
-                 + len(question & _words(" ".join([column.description or "", column.comment or "", *names]))))
+                 + len(question & _words(" ".join([column.description or "", column.comment or "",
+                                                   *(word for word in words if word.isascii())])))
+                 + len(held))
         ranked.append((tier, -score, order[table], index, key))
     ranked.sort()
     first = [entry[-1] for entry in ranked if entry[0] < 2]
