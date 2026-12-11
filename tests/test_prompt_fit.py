@@ -993,3 +993,45 @@ def test_a_word_of_a_business_name_is_shared_only_with_two_letters():
     snap = _named_pair(names=["총! 지급액"])
     asked = _packet(snap, "총! 보험금 현황은?")
     assert rank_columns(asked, snap, build_access_policy(snap, _grants(snap)))[0] == ("claims", "LOSS_DATE")
+
+
+def _first(snap: Snapshot, question: str) -> tuple[str, str]:
+    return rank_columns(_packet(snap, question), snap, build_access_policy(snap, _grants(snap)))[0]
+
+
+@pytest.mark.parametrize(("name", "question"), [("보험사", "보험상품 현황은?"), ("비자", "비장 검사 결과는?")])
+def test_a_korean_name_is_matched_by_its_syllables_not_their_jamo(name, question):
+    """`보험사` is not in `보험상품`: `사` and `상` are two syllables. Decomposed into jamo, `사` is the start of `상`, so a
+    name matched decomposed would be held by a word it is not in. Matched composed, it names nothing and shares
+    nothing here."""
+    assert _first(_named_beside_a_join_key([name]), question) == ("claims", "LOSS_DATE")
+    assert _first(_named_pair(names=[f"{name} 지급액"]), question) == ("claims", "LOSS_DATE")
+
+
+@pytest.mark.parametrize(("name", "question"), [("Résumé", "sum of the adjuster notes"),
+                                                ("Numéro", "claim num by region")])
+def test_an_accented_name_shares_no_piece_of_itself_as_an_ascii_word(name, question):
+    """Letters with accents belong to the word: `Résumé` holds no word `sum`, nor `Numéro` a word `num`."""
+    assert _first(_named_pair(names=[name]), question) == ("claims", "LOSS_DATE")
+
+
+def test_a_one_letter_name_counts_its_letters_as_written_not_as_case_folded():
+    """`ß` is one letter, though it case-folds to two (`ss`)."""
+    assert _first(_named_beside_a_join_key(["ß"]), "ß of claims") == ("claims", "LOSS_DATE")
+
+
+def test_a_description_and_the_question_are_compared_in_their_composed_form():
+    """A description stored decomposed shares the question's words as the same description stored composed does."""
+    composed = "Café and bistro sales."
+    for description in (composed, _nfd(composed)):
+        snap = _named_pair()
+        snap = snap.model_copy(update={"columns": [snap.columns[0],
+                                                   snap.columns[1].model_copy(update={"description": description})]})
+        assert _first(snap, "café revenue last year") == ("claims", "CLM_AMT"), ascii(description)
+
+
+@pytest.mark.parametrize(("name", "question"), [("No", "claims with no adjuster"), ("IS", "which claim is open"),
+                                                ("OR", "paid or open claims"), ("AS", "open claims as of today")])
+def test_a_business_name_that_is_a_stop_word_names_no_column(name, question):
+    """A word the fitter reads past in every question (`_STOP`) names nothing as a business name either."""
+    assert _first(_named_beside_a_join_key([name]), question) == ("claims", "LOSS_DATE")
