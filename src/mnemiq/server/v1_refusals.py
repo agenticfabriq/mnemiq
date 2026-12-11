@@ -35,6 +35,7 @@ def refused(exc: Exception, doors) -> HTTPException | None:
     other exception. A 401 asks for the Bearer again, as the door's own does, and a 403 carries where Sign out ends, as
     every /v1 403 does."""
     from mnemiq.runtime import SnapshotMissing, SnapshotUnavailable
+    from mnemiq.superset.settings import SupersetSnapshotRefused
 
     if isinstance(exc, (SnapshotUnavailable, SnapshotMissing)):
         # Direct mode and Superset mode alike: the control database did not answer, or the store no longer holds the
@@ -48,8 +49,11 @@ def refused(exc: Exception, doors) -> HTTPException | None:
     found = superset_refusal(exc)
     if found is None:
         return None
-    log = logger.warning if found.status >= 500 else logger.info
-    log("/v1 answered %d for %s: %s", found.status, type(exc).__name__, found.detail)
+    # A snapshot Superset mode will not serve was logged with why by the reload that refused it, or once by the
+    # watcher that recorded it: not again on every request it refuses.
+    if not isinstance(exc, SupersetSnapshotRefused):
+        log = logger.warning if found.status >= 500 else logger.info
+        log("/v1 answered %d for %s: %s", found.status, type(exc).__name__, found.detail)
     if found.status == 401:
         return HTTPException(status_code=401, detail=found.detail, headers={"WWW-Authenticate": "Bearer"})
     if found.status == 403:

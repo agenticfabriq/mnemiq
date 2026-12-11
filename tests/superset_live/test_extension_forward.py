@@ -88,10 +88,12 @@ def mnemiq(live, model, enriched, store_dsn):
     try:
         yield built["runtime"]
     finally:
-        # Its snapshot watcher polls the build store's database, which the module drops after this.
-        assert built["runtime"].stop_watcher(), "the snapshot watcher did not stop"
+        # Its snapshot watcher polls the build store's database, which the module drops after this. The server is
+        # stopped whether or not the watcher did, and a watcher that did not is the teardown's failure.
+        stopped = built["runtime"].stop_watcher()
         server.should_exit = True
         thread.join(timeout=10)
+        assert stopped, "the snapshot watcher did not stop"
 
 
 def _one_kpi(policy_id: int) -> BuildPlan:

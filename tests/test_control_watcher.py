@@ -484,3 +484,96 @@ def test_an_answer_is_recorded_against_the_snapshot_it_was_answered_from(publish
     rt._record(AgentAnswer(answer="2.", mode="instant"), "instant", rt.authz.grants_for(WHO), WHO, "q", None,
                time.perf_counter(), None, served=read)
     assert [ref.version_hash for ref in events[0].certified_refs] == ["hash-the-answer-read"]
+
+
+def test_a_write_whose_watcher_stopped_during_its_decision_is_not_sent(watched, monkeypatch):
+    """Its snapshot came from the watcher; with the watcher gone at dispatch, nothing vouches for it, and the request
+    made no pointer read of its own."""
+    import psycopg
+
+    rt, first, newer = watched
+    decided = runtime_module.decide_write
+
+    def deciding(*args, **kwargs):
+        verdict = decided(*args, **kwargs)
+        monkeypatch.setattr(control, "current_pointer", REAL_POINTER)
+
+        def down(*a, **k):
+            raise psycopg.OperationalError("connection refused")
+
+        monkeypatch.setattr(psycopg, "connect", down)
+        rt._poll()
+        rt.stop_watcher()
+        return verdict
+
+    monkeypatch.setattr(runtime_module, "decide_write", deciding)
+    result = rt.write(WRITE, WHO)
+    assert result.approved is False and result.refusal == SnapshotUnavailable.MESSAGE
+    assert _dispatched(rt.sent) == []
+
+
+def test_restarting_the_watcher_keeps_a_recorded_refusal(watched, monkeypatch):
+    from mnemiq.superset.settings import SupersetSnapshotRefused
+
+    rt, first, newer = watched
+    _superset_refuses(monkeypatch)
+    _pointer(monkeypatch, newer.version)
+    rt._poll()
+    rt.stop_watcher()
+    rt.start_watcher(interval_s=3600)
+    with pytest.raises(SupersetSnapshotRefused):
+        rt.reload_if_stale()
+    assert rt.control_status()["refused"] is True
+
+
+def test_a_runtime_never_confirmed_reports_no_age_and_refuses_writes(published, monkeypatch):  # noqa: F811
+    """Built by hand, it holds no confirmation: not one dated at the clock's zero."""
+    rt, first, newer = published
+    sent = _may_write(rt, monkeypatch)
+    rt.start_watcher(interval_s=3600)
+    try:
+        status = rt.control_status()
+        assert status["heard_s_ago"] is None and status["stale"] is True and status["last_poll_ok"] is False
+        refused = rt.write(WRITE, WHO)
+        assert refused.approved is False and refused.refusal == SnapshotUnavailable.MESSAGE
+        assert _dispatched(sent) == []
+    finally:
+        rt.stop_watcher()
+
+
+def test_a_superset_refusal_answered_503_is_not_logged_again_at_the_door(caplog):
+    """The reload logged it (or the watcher, once): the door answers its sentence and adds no warning per request."""
+    from mnemiq.server.v1_refusals import refused
+    from mnemiq.superset.settings import SupersetSnapshotRefused
+
+    with caplog.at_level(logging.INFO, logger="mnemiq"):
+        answered = refused(SupersetSnapshotRefused(REFUSAL), None)
+    assert answered.status_code == 503
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+def test_a_write_is_refused_while_this_replica_serves_a_version_not_published(published, monkeypatch):  # noqa: F811
+    """A replica that does not hold the published version serves its own newest snapshot to reads; a write decided
+    against it could pass a check the published one would fail, so none is decided until the published one arrives."""
+    rt, first, newer = published
+    sent = _may_write(rt, monkeypatch)
+    _pointer(monkeypatch, "a-version-this-replica-lacks")
+    refused = rt.write(WRITE, WHO)
+    assert refused.approved is False and refused.refusal == SnapshotUnavailable.MESSAGE
+    rt.scope(WHO)  # reads still serve
+    assert _dispatched(sent) == []
+
+
+def test_a_watched_replica_serving_a_version_not_published_refuses_writes_and_says_so(watched, monkeypatch):
+    rt, first, newer = watched
+    _pointer(monkeypatch, "a-version-this-replica-lacks")
+    rt._poll()
+    refused = rt.write(WRITE, WHO)
+    assert refused.approved is False and refused.refusal == SnapshotUnavailable.MESSAGE
+    status = rt.control_status()
+    assert status["serves_published"] is False and status["stale"] is True
+    assert _dispatched(rt.sent) == []
+    _pointer(monkeypatch, first.version)
+    rt._poll()
+    assert rt.control_status()["serves_published"] is True
+    assert rt.write(WRITE, WHO).approved is True

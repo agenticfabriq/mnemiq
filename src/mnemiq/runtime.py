@@ -223,8 +223,8 @@ class Runtime:
     # ends rather than on every poll.
     _watcher: threading.Thread | None = field(default=None, init=False, repr=False, compare=False)
     _stop_watching: threading.Event | None = field(default=None, init=False, repr=False, compare=False)
-    _heard: float = field(default=0.0, init=False, repr=False, compare=False)
-    _last_poll_ok: bool = field(default=True, init=False, repr=False, compare=False)
+    _heard: float | None = field(default=None, init=False, repr=False, compare=False)  # None: never confirmed
+    _last_poll_ok: bool = field(default=False, init=False, repr=False, compare=False)
     _refused: str | None = field(default=None, init=False, repr=False, compare=False)  # the refusal's detail
     _outage: str | None = field(default=None, init=False, repr=False, compare=False)  # what the watcher last logged
 
@@ -324,7 +324,7 @@ class Runtime:
         served, served_versions = self._installed
         moved = versions != served_versions
         before = _withheld(served_versions)
-        if not moved and _withheld(versions) == before:
+        if not moved and _withheld(versions) == before and _unpublished(versions) == _unpublished(served_versions):
             # Unchanged: every request shares the snapshot installed for this state, checked when it was installed,
             # rather than a copy each, and a row replaced under its version without changing either is not served.
             self._confirmed(read_at)
@@ -387,6 +387,8 @@ class Runtime:
         failed or its last confirmation is older than `WATCH_STALE_S` (a poll that hangs only grows old)."""
         if not self._watching():
             return None
+        if self._heard is None:
+            return "the watcher has not yet confirmed the published snapshot"
         age = time.monotonic() - self._heard
         if not self._last_poll_ok:
             return f"the watcher's latest poll failed, and it last confirmed the published snapshot {age:.0f} s ago"
@@ -406,8 +408,9 @@ class Runtime:
         if not getattr(getattr(self, "settings", None), "control_dsn", None) or self._watching():
             return self
         # Its confirmation is the one it holds: the boot read's (`build_runtime`), or none for a runtime built some other
-        # way, whose writes wait for its first poll. Starting confirms nothing.
-        self._refused, self._outage = None, None
+        # way, whose writes wait for its first poll. Starting confirms nothing, and clears no refusal a poll recorded:
+        # only a poll that serves a snapshot does.
+        self._outage = None
         self._stop_watching = threading.Event()
         interval = WATCH_POLL_S if interval_s is None else interval_s
         self._watcher = threading.Thread(target=self._watch, args=(interval, self._stop_watching),
@@ -468,16 +471,19 @@ class Runtime:
     def control_status(self) -> dict | None:
         """What `/healthz` reports once a watcher was started: whether it is still running (one that stopped unasked
         leaves requests reading the pointer themselves), how long since it last confirmed the published snapshot,
-        whether writes are refused for it (`stale`), whether its latest poll succeeded, and whether it holds a refusal
-        (Superset mode will not serve the snapshot published, so every request is refused). None with no watcher."""
+        whether writes are refused for it (`stale`), whether its latest poll succeeded, whether it holds a refusal
+        (Superset mode will not serve the snapshot published, so every request is refused), and whether this replica
+        serves the published version (it may not hold it yet; reads go on, writes wait). None with no watcher."""
         watcher = self._watcher
         if watcher is None:
             return None
-        heard = time.monotonic() - self._heard
+        heard = None if self._heard is None else time.monotonic() - self._heard
         watching = watcher.is_alive()
-        return {"watching": watching, "heard_s_ago": round(heard, 1),
-                "stale": watching and (heard > WATCH_STALE_S or not self._last_poll_ok),
-                "last_poll_ok": self._last_poll_ok, "refused": self._refused is not None}
+        unpublished = bool(_unpublished(self._installed[1]))
+        return {"watching": watching, "heard_s_ago": None if heard is None else round(heard, 1),
+                "stale": watching and (heard is None or heard > WATCH_STALE_S or not self._last_poll_ok or unpublished),
+                "last_poll_ok": self._last_poll_ok, "refused": self._refused is not None,
+                "serves_published": not unpublished}
 
     def _warn_prompt_windows(self, snapshot: Snapshot) -> None:
         """The prompt-window advisory for `snapshot`, under each profile's settings, or the deployment's."""
@@ -892,6 +898,7 @@ class Runtime:
         # The snapshot the reload resolves, as every read door reads it, then the grants (as `_grants_for` orders
         # them): a write is decided against its views and column types. A control database that does not answer, or a
         # store that no longer holds the snapshot, refuses the write before anything is sent.
+        watched = self._watching()  # whether this write's snapshot is the watcher's, rather than its own reload's
         if (why := self._unconfirmed()) is not None:
             # Reads keep serving the installed snapshot through an outage; a write is decided only against one the
             # watcher confirms: its latest poll succeeded, within the bound (a poll that hangs only grows old).
@@ -903,6 +910,12 @@ class Runtime:
             return WriteResult(approved=False, refusal=SnapshotUnavailable.MESSAGE, target=None)
         except SnapshotMissing as exc:
             logger.warning("a write was refused before it was sent: %s", _why(exc))
+            return WriteResult(approved=False, refusal=SnapshotUnavailable.MESSAGE, target=None)
+        if getattr(self.settings, "control_dsn", None) and (unpublished := _unpublished(self._installed[1])):
+            # Reads are served from a snapshot this replica holds in place of the published one; a write decided
+            # against it could pass a check the published one would fail (its views, its column types).
+            logger.warning("a write was refused before it was decided: %s",
+                           "; ".join(f"{source}: {why}" for source, why in sorted(unpublished.items())))
             return WriteResult(approved=False, refusal=SnapshotUnavailable.MESSAGE, target=None)
         grants = self.authz.grants_for(identity)
         snapshot = self._served(grants, served)
@@ -927,8 +940,11 @@ class Runtime:
             return WriteResult(approved=False, refusal=verdict.message, target=verdict.subject)
         # Checked again as it is sent: the decision can take a while (it may ask the source), and the watcher may have
         # stopped vouching for the snapshot meanwhile, or installed another, which this write was not decided against.
-        why = self._unconfirmed()
-        if why is None and self._watching() and self._installed[0] is not served:
+        if watched and not self._watching():
+            why = "the watcher that supplied its snapshot stopped while it was being decided"
+        else:
+            why = self._unconfirmed()
+        if why is None and watched and self._installed[0] is not served:
             why = "the watcher installed a newer snapshot while it was being decided"
         if why is not None:
             logger.warning("an approved write was not sent: %s", why)
@@ -1713,12 +1729,20 @@ def load_current_snapshot(settings: Settings, con) -> tuple[Snapshot, dict[str, 
 
 
 class ResolvedVersions(dict):
-    """The version served per source, as a plain dict compares, and `withheld`: each source whose metrics the snapshot
-    served leaves out, with why (`_metrics_withheld`). A swap reads the two apart (`reload_if_stale`)."""
+    """The version served per source, as a plain dict compares; `withheld`: each source whose metrics the snapshot
+    served leaves out, with why (`_metrics_withheld`); and `unpublished`: each source this replica serves a version of
+    other than the one the shared pointer publishes (it does not hold that one, or none is published), with why. Reads
+    are served from such a snapshot; no write is decided against one. A swap reads them apart (`reload_if_stale`)."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.withheld: dict[str, str] = {}
+        self.unpublished: dict[str, str] = {}
+
+
+def _unpublished(versions) -> dict[str, str]:
+    """`versions.unpublished`, or none for versions resolved some other way."""
+    return getattr(versions, "unpublished", {})
 
 
 def _withheld(versions) -> dict[str, str]:
@@ -1752,6 +1776,10 @@ def _vouched(settings: Settings, source_id: str, snapshot: Snapshot, served: str
     """`snapshot`, as this replica may serve it: without its metrics when `_metrics_withheld` says why, noted in
     `versions.withheld`. A request reads its snapshot once, so the step, the writer's prompt and the verifier read
     the same."""
+    if settings.control_dsn and published != served:
+        versions.unpublished[source_id] = (
+            "no snapshot is published for it" if published is None
+            else f"the published snapshot {published} has not reached this replica, which serves {served}")
     if (why := _metrics_withheld(settings, snapshot, served, published)) is None:
         return snapshot
     versions.withheld[source_id] = why
@@ -2054,5 +2082,5 @@ def build_runtime(settings: Settings) -> Runtime:
         value_index=(ValueIndex(con, source_id=snapshot.source_id) if superset and superset_dialect() == "oracle"
                      else None),
     )
-    runtime._heard = read_at
+    runtime._confirmed(read_at)
     return runtime
