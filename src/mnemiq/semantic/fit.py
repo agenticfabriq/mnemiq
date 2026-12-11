@@ -72,7 +72,7 @@ def _words(text: str) -> set[str]:
 # What a word written in Latin letters is spelled with, beside ASCII letters, digits and the underscore: the letters of
 # Latin-1 Supplement (less × and ÷), Latin Extended-A and -B and Latin Extended Additional, and the combining marks an
 # accent is written with when it follows its letter.
-_LATIN_WORD = r"a-z0-9_À-ÖØ-öø-ɏ̀-ͯḀ-ỿ"
+_LATIN_WORD = r"a-z0-9_\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f\u0300-\u036f\u1e00-\u1eff"
 
 
 def _holds_name(asked: str, name: str) -> bool:

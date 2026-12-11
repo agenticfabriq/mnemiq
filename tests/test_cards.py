@@ -338,7 +338,7 @@ def test_build_index_embeds_a_columns_business_names(tmp_path):
 
 # A name as a dictionary may hold it: broken across lines, or spaced with a tab, a carriage return or a Unicode line or
 # paragraph separator. Each run of such space is one space wherever the name is shown.
-_BROKEN_NAMES = ["Claim\namount", "청구 금액", "Gross\r\n\tclaim amount"]
+_BROKEN_NAMES = ["Claim\namount", "청구\u2028금액", "Gross\r\n\tclaim\u2029amount"]
 _ONE_LINE = "[Claim amount, 청구 금액, Gross claim amount]"
 # One line of `CREATE TABLE`: its opening, a column (its name and type, then any note as a comment), its close, or a
 # comment line.
@@ -372,7 +372,7 @@ def test_a_business_name_broken_across_lines_keeps_the_ddl_a_comment_after_each_
             assert amount.endswith(f"-- {_ONE_LINE} MASKED for this identity: do not select or filter on it.")
 
 
-@pytest.mark.parametrize("brk", ["\n", "\r", "\r\n", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", " ", " ",
+@pytest.mark.parametrize("brk", ["\n", "\r", "\r\n", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029",
                                  "\t", " \n  "])
 def test_no_line_boundary_survives_in_a_shown_business_name(brk):
     """Every character `str.splitlines` breaks a line at, and a tab, is one space in the name as shown."""

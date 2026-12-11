@@ -881,7 +881,7 @@ def _named_beside_a_join_key(names: list[str]) -> Snapshot:
     ("SUM", "résumé of the adjuster's notes", False),   # inside a word with accents
     ("SUM", "RÉSUMÉ of the adjuster's notes", False),
     ("NG", "người khai báo", False),                     # Latin Extended-B and Extended Additional letters
-    ("CAFE", "café claims by region", False),     # an accent written as a combining mark
+    ("CAFE", "cafe\u0301 claims by region", False),     # an accent written as a combining mark
     ("SUM", "sum of claims last year", True),
     ("QTY", "qty×price per claim", True),               # a multiplication sign is no letter
     ("ID", "고객ID는 무엇인가?", True),                    # Korean attaches particles and nouns to an abbreviation
