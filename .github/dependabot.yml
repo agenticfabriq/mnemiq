@@ -1,0 +1,57 @@
+# Automated weekly dependency updates across workflows, Python (uv), both pnpm frontends,
+# and the root Dockerfile. Updates are grouped per ecosystem so digest/SHA pins and lockfiles
+# stay current without flooding the pull request queue.
+#
+# `integrations/superset/backend/pyproject.toml` is omitted because it holds extension build
+# metadata only and declares no dependencies or lockfile.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      python:
+        patterns:
+          - "*"
+
+  - package-ecosystem: npm
+    directory: /workbench
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      workbench:
+        patterns:
+          - "*"
+
+  - package-ecosystem: npm
+    directory: /integrations/superset/frontend
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      superset-panel:
+        patterns:
+          - "*"
+
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      docker:
+        patterns:
+          - "*"
