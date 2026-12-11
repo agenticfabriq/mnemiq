@@ -25,10 +25,12 @@ def test_an_approved_query_carries_both_dialects_and_its_references():
 def test_a_value_grounding_miss_is_refused_when_an_index_is_supplied():
     from tests.test_values_check import IDX  # reuse the fake index
 
+    # The BIRD world this comes from runs on SQLite, which reads an unquoted Country as the column stored `Country`;
+    # PostgreSQL, the default target, reads it as country.
     v = decide(
         "SELECT Country FROM gasstations WHERE Country = 'CZE'",
         {"gasstations": {"Country"}},
-        values=IDX,
+        values=IDX, dialect="sqlite", target="sqlite",
     )
     assert isinstance(v, Refusal) and v.code == RefusalCode.VALUE_GROUNDING
 
@@ -36,7 +38,7 @@ def test_a_value_grounding_miss_is_refused_when_an_index_is_supplied():
 def test_without_an_index_the_value_check_is_skipped():
     v = decide(
         "SELECT Country FROM gasstations WHERE Country = 'CZE'",
-        {"gasstations": {"Country"}},
+        {"gasstations": {"Country"}}, dialect="sqlite", target="sqlite",  # as above
     )
     assert isinstance(v, Approved)  # values=None -> today's behavior, no value check
 
