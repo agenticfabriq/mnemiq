@@ -577,3 +577,73 @@ def test_a_watched_replica_serving_a_version_not_published_refuses_writes_and_sa
     rt._poll()
     assert rt.control_status()["serves_published"] is True
     assert rt.write(WRITE, WHO).approved is True
+
+
+def test_a_write_is_checked_against_the_publication_its_own_reload_found(published, monkeypatch):  # noqa: F811
+    """Without a watcher, another request's reload can install a published snapshot while this write's install (of an
+    unpublished fallback) runs its advisories: the write is decided against the fallback it got, so it is refused."""
+    rt, first, newer = published
+    sent = _may_write(rt, monkeypatch)
+    _pointer(monkeypatch, "a-version-this-replica-lacks")
+    nested = []
+
+    def advise(snapshot):
+        if not nested:  # once: another request's reload, while this write's install advises
+            nested.append(snapshot.version)
+            _pointer(monkeypatch, snapshot.version)  # the fallback this write got is published now
+            rt.reload_if_stale()
+
+    monkeypatch.setattr(rt, "_warn_prompt_windows", advise)
+    refused = rt.write(WRITE, WHO)
+    assert nested, "the interleaving did not happen"
+    assert refused.approved is False and refused.refusal == SnapshotUnavailable.MESSAGE
+    assert _dispatched(sent) == []
+
+
+def test_a_write_is_not_sent_on_a_replacement_watchers_word(watched, monkeypatch):
+    """The watcher that supplied the snapshot stopped, and a new one that has never polled took its place."""
+    rt, first, newer = watched
+    decided = runtime_module.decide_write
+
+    def deciding(*args, **kwargs):
+        verdict = decided(*args, **kwargs)
+        rt.stop_watcher()
+        rt.start_watcher(interval_s=3600)
+        return verdict
+
+    monkeypatch.setattr(runtime_module, "decide_write", deciding)
+    result = rt.write(WRITE, WHO)
+    assert result.approved is False and result.refusal == SnapshotUnavailable.MESSAGE
+    assert _dispatched(rt.sent) == []
+
+
+def test_a_refusal_is_cleared_by_any_read_that_serves_a_snapshot_not_only_a_poll(watched, monkeypatch):
+    rt, first, newer = watched
+    _superset_refuses(monkeypatch)
+    _pointer(monkeypatch, newer.version)
+    rt._poll()
+    rt.stop_watcher()
+    _pointer(monkeypatch, first.version)  # the snapshot installed is published again
+    assert rt.reload_if_stale() is rt._installed[0]  # a request reads the pointer itself and is served
+    rt.start_watcher(interval_s=3600)
+    assert rt.reload_if_stale() is rt._installed[0]  # not refused for a snapshot a read has since served
+
+
+def test_health_says_a_replica_serves_the_published_snapshot_only_when_it_does(watched, monkeypatch):
+    rt, first, newer = watched
+    _superset_refuses(monkeypatch)
+    _pointer(monkeypatch, newer.version)
+    rt._poll()
+    assert rt.control_status()["serves_published"] is False  # its installed snapshot is not the one published
+    _pointer(monkeypatch, first.version)
+    rt._poll()
+    assert rt.control_status()["serves_published"] is True
+
+
+def test_health_does_not_say_a_never_confirmed_replica_serves_the_published_snapshot(published, monkeypatch):  # noqa: F811
+    rt, first, newer = published
+    rt.start_watcher(interval_s=3600)
+    try:
+        assert rt.control_status()["serves_published"] is None
+    finally:
+        rt.stop_watcher()
