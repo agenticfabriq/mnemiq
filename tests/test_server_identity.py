@@ -33,6 +33,9 @@ class _RT:
         tables = sorted(self._authz.grants_for(identity).objects) if self._authz else []
         return {"tables": tables, "starters": []}
 
+    def start_watcher(self):  # serve_http starts it; this runtime has no control database to watch
+        return self
+
 
 def _doors(tmp_path=None, rules=None, **over):
     from mnemiq.auth.config import auth_config_from_settings

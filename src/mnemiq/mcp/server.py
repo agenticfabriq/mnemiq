@@ -383,4 +383,5 @@ def serve(settings: Settings) -> None:
     # never does.
     refuse_superset_mode(settings, "MCP over stdio")
     identity = _identity_from_settings(settings)
-    build_mcp(lambda: build_runtime(settings), identity).run()  # stdio
+    # A long-running server: it watches the published snapshot, as `serve --http` does.
+    build_mcp(lambda: build_runtime(settings).start_watcher(), identity).run()  # stdio

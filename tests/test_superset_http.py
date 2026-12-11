@@ -908,8 +908,12 @@ def test_direct_mode_serves_as_before(tmp_path, monkeypatch):
     """With no Superset URL, `serve_http` builds the runtime and the app as it always has, a policy file and all."""
     from tests.scripted_deployment import deployment
 
+    class _Built:  # serve_http starts the runtime's watcher and serves what that returns
+        def start_watcher(self):
+            return self
+
     built: dict = {}
-    monkeypatch.setattr(runtime_module, "build_runtime", lambda s: built.setdefault("runtime", object()))
+    monkeypatch.setattr(runtime_module, "build_runtime", lambda s: built.setdefault("runtime", _Built()))
     monkeypatch.setattr(app_module, "build_app", lambda rt, ident, **kw: ("APP", rt, kw))
     monkeypatch.setattr(app_module, "_run_uvicorn", lambda app, host, port: built.update(app=app))
     settings = deployment(tmp_path, "http://127.0.0.1:1")

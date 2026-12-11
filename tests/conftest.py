@@ -34,6 +34,25 @@ def _seed_acme(request):
 
 
 @pytest.fixture(autouse=True)
+def _watchers_stopped(monkeypatch):
+    """A test that starts a runtime's snapshot watcher (serving over HTTP with a control database does) leaves no thread
+    polling after it: each one started is stopped as the test ends."""
+    from mnemiq.runtime import Runtime
+
+    started: list = []
+    start = Runtime.start_watcher
+
+    def recorded(self, *args, **kwargs):
+        started.append(self)
+        return start(self, *args, **kwargs)
+
+    monkeypatch.setattr(Runtime, "start_watcher", recorded)
+    yield
+    for runtime in started:
+        runtime.stop_watcher()
+
+
+@pytest.fixture(autouse=True)
 def _superset_dialect_kept(monkeypatch):
     """Superset mode's SQL dialect put back after each test as it was before: boot sets it once in a process
     (`use_superset_dialect`) and refuses another, so a test that boots a runtime would otherwise decide the dialect of
