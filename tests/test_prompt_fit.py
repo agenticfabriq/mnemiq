@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import math
+import unicodedata
 from dataclasses import replace
 
 import duckdb
@@ -920,3 +921,75 @@ def test_a_one_character_word_of_a_business_name_is_never_shared():
     snap = _named_pair(names=["총 지급액"])
     ranked = rank_columns(_packet(snap, "총 보험금 현황은?"), snap, build_access_policy(snap, _grants(snap)))
     assert ranked[0] == ("claims", "LOSS_DATE")
+
+
+_MARKS = chr(0x301) * 2  # two combining acute accents, with no letter under them
+
+
+def _nfd(text: str) -> str:
+    """`text` decomposed: a Korean syllable as its jamo, an accented letter as its letter and its accent."""
+    return unicodedata.normalize("NFD", text)
+
+
+@pytest.mark.parametrize(("name", "question"), [
+    ("A", "rank a claim by its amount"),
+    ("%", "loss ratio % by month"),
+    ("액", "청구액은 얼마인가?"),
+    ("※", "※ 참고: 청구 현황"),
+    ("A%", "what a% of claims closed"),      # two characters, one letter
+    ("액!", "청구액! 얼마인가?"),
+    (_MARKS, f"x{_MARKS} values"),
+])
+def test_a_business_name_of_fewer_than_two_letters_names_no_column(name, question):
+    """One letter, or none, sits inside a great many questions, so a name holding fewer than two letters names no
+    column, though the question holds it."""
+    snap = _named_beside_a_join_key([name])
+    assert rank_columns(_packet(snap, question), snap, build_access_policy(snap, _grants(snap)))[0] == (
+        "claims", "LOSS_DATE")
+
+
+@pytest.mark.parametrize(("name", "question"), [("ID", "claims by id"), ("보험", "보험 청구 현황은?")])
+def test_a_business_name_of_two_letters_names_its_column(name, question):
+    snap = _named_beside_a_join_key([name])
+    assert rank_columns(_packet(snap, question), snap, build_access_policy(snap, _grants(snap)))[0] == (
+        "claims", "CLM_AMT")
+
+
+def test_the_ascii_letters_of_a_mixed_business_name_word_are_shared_words_too():
+    """`KRW환산금액` is one word holding Korean, matched whole where the question contains it, and its ASCII letters
+    are a word the word pattern reads, as in a description: a question about `krw` shares it."""
+    snap = _named_pair(names=["KRW환산금액"])
+    assert rank_columns(_packet(snap, "total krw by month"), snap, build_access_policy(snap, _grants(snap)))[0] == (
+        "claims", "CLM_AMT")
+
+
+def test_a_business_name_and_the_question_are_matched_in_their_composed_form():
+    """A syllable can be written as one character or as its jamo (NFC or NFD), and a name and a question need not agree
+    on which: each is read composed before it is matched, as a whole name and word by word."""
+    assert _nfd("청구액") != "청구액"
+    for name, question in ((_nfd("청구액"), "청구액은 얼마인가?"), ("청구액", _nfd("청구액은 얼마인가?"))):
+        snap = _named_beside_a_join_key([name])
+        assert rank_columns(_packet(snap, question), snap, build_access_policy(snap, _grants(snap)))[0] == (
+            "claims", "CLM_AMT")
+    shared = _named_pair(names=[_nfd("보험금 청구액")])
+    assert rank_columns(_packet(shared, "보험금 지급 현황은?"), shared, build_access_policy(shared, _grants(shared)))[
+        0] == ("claims", "CLM_AMT")
+
+
+def test_a_decomposed_syllable_is_one_letter():
+    """Three jamo are one syllable: a one-syllable name or word decomposed counts one letter, and so names nothing and
+    shares nothing, as it would composed."""
+    assert len(_nfd("액")) == 3
+    snap = _named_beside_a_join_key([_nfd("액")])
+    asked = _packet(snap, _nfd("청구액은 얼마인가?"))
+    assert rank_columns(asked, snap, build_access_policy(snap, _grants(snap)))[0] == ("claims", "LOSS_DATE")
+    pair = _named_pair(names=[_nfd("총 지급액")])
+    asked = _packet(pair, _nfd("총 보험금 현황은?"))
+    assert rank_columns(asked, pair, build_access_policy(pair, _grants(pair)))[0] == ("claims", "LOSS_DATE")
+
+
+def test_a_word_of_a_business_name_is_shared_only_with_two_letters():
+    """The floor counts letters, not characters: `총!` is two characters and one letter, and shares nothing."""
+    snap = _named_pair(names=["총! 지급액"])
+    asked = _packet(snap, "총! 보험금 현황은?")
+    assert rank_columns(asked, snap, build_access_policy(snap, _grants(snap)))[0] == ("claims", "LOSS_DATE")
