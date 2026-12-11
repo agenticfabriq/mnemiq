@@ -43,8 +43,14 @@ def render_facts_block(tf) -> str:
 
 def business_names(column: Column) -> list[str]:
     """What a company's own data dictionary calls `column`, as its card shows them and the fitter reads them: each as
-    written, less the blanks around it, and a blank one left out, since the empty name is in every question."""
-    return [name.strip() for name in column.names if name.strip()]
+    written, less the blanks around it, each run of space inside it one space, and a blank one left out, since the
+    empty name is in every question.
+
+    One space for any run of space (`str.split` reads every Unicode space as one, line and paragraph separators
+    among them), because a name sits inside one line: the card's line for its column, and in the DDL form a comment
+    that ends at the line's end, so a line break inside a name would set its tail, and a masked column's mask note,
+    outside the comment, inside `CREATE TABLE`. The column's own `names` keep the record's text as written."""
+    return [shown for shown in (" ".join(name.split()) for name in column.names) if shown]
 
 
 def build_cards(snapshot: Snapshot, policy: AccessPolicy | None = None,

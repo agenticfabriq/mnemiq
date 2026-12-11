@@ -854,3 +854,15 @@ def test_a_column_with_names_and_no_description_is_not_ranked_even_when_named():
     packet = _packet(snap, "청구액은 얼마인가?")
     assert "- CLM_AMT (NUMBER) [청구액]" in packet.cards[0].card.splitlines()
     assert rank_columns(packet, snap, build_access_policy(snap, _grants(snap))) == [("claims", "LOSS_DATE")]
+
+
+def test_a_business_name_broken_across_lines_names_its_column_as_its_card_shows_it():
+    """The fitter reads a name as the card line shows it, each run of space one space, so a name a dictionary broke
+    across lines still names its column. The loss date shares more of this question's words, and leads unless named."""
+    question = "what claim amount was paid on each loss date"
+    plain = _named_pair()
+    assert rank_columns(_packet(plain, question), plain, build_access_policy(plain, _grants(plain)))[0] == (
+        "claims", "LOSS_DATE")
+    snap = _named_pair(names=["Claim\namount"])
+    ranked = rank_columns(_packet(snap, question), snap, build_access_policy(snap, _grants(snap)))
+    assert ranked[0] == ("claims", "CLM_AMT")

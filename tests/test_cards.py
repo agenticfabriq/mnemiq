@@ -1,3 +1,7 @@
+import re
+
+import pytest
+
 from mnemiq.contract import CodedValue, Column, Relationship, Snapshot, SourceBinding
 from mnemiq.semantic.cards import build_cards
 
@@ -330,3 +334,49 @@ def test_build_index_embeds_a_columns_business_names(tmp_path):
     assert build_index(con, _named_snapshot(), FakeEmbedder()) == 1
     (stored,) = [r[0] for r in con.execute("SELECT card FROM semantic_object").fetchall()]
     assert "[청구액, Claim amount]" in stored and "[손해사정인코드]" in stored
+
+
+# A name as a dictionary may hold it: broken across lines, or spaced with a tab, a carriage return or a Unicode line or
+# paragraph separator. Each run of such space is one space wherever the name is shown.
+_BROKEN_NAMES = ["Claim\namount", "청구 금액", "Gross\r\n\tclaim amount"]
+_ONE_LINE = "[Claim amount, 청구 금액, Gross claim amount]"
+# One line of `CREATE TABLE`: its opening, a column (its name and type, then any note as a comment), its close, or a
+# comment line.
+_DDL_LINE = re.compile(r'CREATE TABLE \w+ \(|    "?\w+"? \w+,?(  -- .*)?|\);|-- .*')
+
+
+def test_a_business_name_broken_across_lines_is_shown_on_its_columns_line():
+    from mnemiq.sql.policy import AccessPolicy
+
+    for policy in (None, AccessPolicy(masked={("claims", "CLAIM_AMOUNT")})):
+        snapshot = _named_snapshot(names=_BROKEN_NAMES)
+        lines = build_cards(snapshot, policy=policy)[0].text.splitlines()
+        assert lines[:2] == ["TABLE claims", "COLUMNS:"] and len(lines) == 4, lines
+        amount = lines[2]
+        assert amount.startswith(f"- CLAIM_AMOUNT (NUMBER) {_ONE_LINE} "), amount
+        if policy is not None:
+            assert amount.endswith("MASKED for this identity: do not select or filter on it.")
+        assert snapshot.columns[0].names == _BROKEN_NAMES, "the certified names themselves are left as written"
+
+
+def test_a_business_name_broken_across_lines_keeps_the_ddl_a_comment_after_each_column():
+    from mnemiq.sql.policy import AccessPolicy
+
+    for policy in (None, AccessPolicy(masked={("claims", "CLAIM_AMOUNT")})):
+        ddl = build_cards(_named_snapshot(names=_BROKEN_NAMES), policy=policy, style="ddl")[0].text
+        lines = ddl.splitlines()
+        assert [line for line in lines if not _DDL_LINE.fullmatch(line)] == [], ddl
+        amount = next(line for line in lines if line.startswith('    "CLAIM_AMOUNT" '))
+        assert f"  -- {_ONE_LINE}" in amount or f"; {_ONE_LINE}" in amount, amount
+        if policy is not None:
+            assert amount.endswith(f"-- {_ONE_LINE} MASKED for this identity: do not select or filter on it.")
+
+
+@pytest.mark.parametrize("brk", ["\n", "\r", "\r\n", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", " ", " ",
+                                 "\t", " \n  "])
+def test_no_line_boundary_survives_in_a_shown_business_name(brk):
+    """Every character `str.splitlines` breaks a line at, and a tab, is one space in the name as shown."""
+    from mnemiq.semantic.cards import business_names
+
+    column = Column(id="claims.claim_amount", object_id="claims", name="CLAIM_AMOUNT", names=[f" Claim{brk}amount "])
+    assert business_names(column) == ["Claim amount"]
