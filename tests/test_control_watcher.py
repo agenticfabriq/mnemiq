@@ -239,7 +239,7 @@ def test_the_watcher_thread_polls_on_its_own(published, monkeypatch):  # noqa: F
         assert rt.snapshot.version == newer.version
     finally:
         rt.stop_watcher()
-    assert rt.control_status() is None  # stopped: no watcher to report
+    assert rt.control_status()["watching"] is False and rt.control_status()["stale"] is True
 
 
 def test_without_a_control_database_no_watcher_starts(published):  # noqa: F811
@@ -617,16 +617,29 @@ def test_a_write_is_not_sent_on_a_replacement_watchers_word(watched, monkeypatch
     assert _dispatched(rt.sent) == []
 
 
-def test_a_refusal_is_cleared_by_any_read_that_serves_a_snapshot_not_only_a_poll(watched, monkeypatch):
+def test_once_watched_a_runtime_never_reads_the_pointer_per_request(watched, monkeypatch):
+    """A stopped watcher leaves reads serving the snapshot installed and its refusal standing, never per-request reads
+    racing a watcher started again; only a poll that serves a snapshot clears the refusal."""
+    from mnemiq.superset.settings import SupersetSnapshotRefused
+
     rt, first, newer = watched
     _superset_refuses(monkeypatch)
     _pointer(monkeypatch, newer.version)
     rt._poll()
     rt.stop_watcher()
-    _pointer(monkeypatch, first.version)  # the snapshot installed is published again
-    assert rt.reload_if_stale() is rt._installed[0]  # a request reads the pointer itself and is served
+
+    def read(settings, con):
+        raise AssertionError("a request read the pointer after the runtime was watched")
+
+    loaded = runtime_module.load_current_snapshot
+    monkeypatch.setattr(runtime_module, "load_current_snapshot", read)
+    with pytest.raises(SupersetSnapshotRefused):
+        rt.reload_if_stale()
+    monkeypatch.setattr(runtime_module, "load_current_snapshot", loaded)
     rt.start_watcher(interval_s=3600)
-    assert rt.reload_if_stale() is rt._installed[0]  # not refused for a snapshot a read has since served
+    _pointer(monkeypatch, first.version)  # the snapshot installed is published again
+    rt._poll()
+    assert rt.reload_if_stale() is rt._installed[0]
 
 
 def test_health_says_a_replica_serves_the_published_snapshot_only_when_it_does(watched, monkeypatch):
@@ -645,5 +658,54 @@ def test_health_does_not_say_a_never_confirmed_replica_serves_the_published_snap
     rt.start_watcher(interval_s=3600)
     try:
         assert rt.control_status()["serves_published"] is None
+    finally:
+        rt.stop_watcher()
+
+
+def test_a_stopped_watcher_vouches_for_no_write(watched, monkeypatch):
+    """Its last poll failed; with the watcher stopped there is still nothing that confirms the snapshot, so no check
+    reads its absence as leave to write."""
+    import psycopg
+
+    rt, first, newer = watched
+    monkeypatch.setattr(control, "current_pointer", REAL_POINTER)
+
+    def down(*args, **kwargs):
+        raise psycopg.OperationalError("connection refused")
+
+    monkeypatch.setattr(psycopg, "connect", down)
+    rt._poll()
+    rt.stop_watcher()
+    assert rt._unconfirmed() is not None
+    refused = rt.write(WRITE, WHO)
+    assert refused.approved is False and refused.refusal == SnapshotUnavailable.MESSAGE
+    assert _dispatched(rt.sent) == []
+
+
+def test_a_read_still_in_flight_when_the_watcher_starts_changes_nothing_shared(published, monkeypatch):  # noqa: F811
+    """A request reading the pointer itself (A) while a watcher starts and refuses a newer publication (B): when it
+    finishes, the watcher's decision stands."""
+    from mnemiq.superset.settings import SupersetSnapshotRefused
+
+    rt, first, newer = published
+    loaded = runtime_module.load_current_snapshot
+    started = []
+
+    def slow(settings, con):
+        result = loaded(settings, con)  # A, read
+        if not started:
+            started.append(True)
+            rt.start_watcher(interval_s=3600)  # meanwhile the watcher starts...
+            _superset_refuses(monkeypatch)
+            _pointer(monkeypatch, newer.version)
+            rt._poll()  # ...and refuses B
+        return result
+
+    monkeypatch.setattr(runtime_module, "load_current_snapshot", slow)
+    try:
+        rt.reload_if_stale()  # A finishes
+        with pytest.raises(SupersetSnapshotRefused):
+            rt.reload_if_stale()
+        assert rt.control_status()["refused"] is True and rt.control_status()["serves_published"] is False
     finally:
         rt.stop_watcher()
