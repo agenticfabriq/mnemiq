@@ -113,8 +113,8 @@ jobs:
           --health-retries 10
 
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
       - run: uv sync --extra dev --extra ontology
 
       # ITS OWN STEP, and named, because the whole defect this job carries is that "the gate could
@@ -164,7 +164,7 @@ jobs:
           echo "armed: model endpoint configured; database provisioned by this job"
 
       # The corpus, at the pinned commit. `path:` keeps it out of the checkout the tests import.
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: ${{ env.ACME_DATASET_REPO }}
           ref: ${{ env.ACME_DATASET_REF }}
