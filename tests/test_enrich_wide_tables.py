@@ -329,8 +329,8 @@ def test_columns_the_model_skips_are_counted_as_not_described():
 
 
 def test_a_certified_column_is_not_counted_as_described_or_missing():
-    snap = enrich_semantic(_snapshot(30), LLMEnricher(_Model()), protected=frozenset({"wide.c0"}))
-    assert _job(snap).detail is None, "29 of 29 unprotected columns landed"
+    snap = enrich_semantic(_snapshot(30), LLMEnricher(_Model()), protected={"wide.c0": frozenset({"description"})})
+    assert _job(snap).detail is None, "29 of 29 columns no record describes landed"
 
 
 def test_a_fully_described_table_carries_no_detail():

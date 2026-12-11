@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from mnemiq.contract import CodedValue, Column, Job, Snapshot
+from collections.abc import Collection, Mapping
+
+from mnemiq.contract import Column, Job, Snapshot
 from mnemiq.enrichment.enricher import Enricher
 from mnemiq.enrichment.pipeline import content_version
 from mnemiq.enrichment.prompts import ColumnFacts
@@ -36,39 +38,36 @@ def _facts(
     ]
 
 
-def _annotated(column: Column, annotation: ColumnAnnotation) -> Column:
+def _annotated(column: Column, annotation: ColumnAnnotation, kept: Collection[str] = frozenset()) -> Column:
     """A new Column carrying the annotation. Grounded coded_values win; the LLM only adds
     description/semantic_type/pii_level -- it no longer proposes code meanings (those are
-    grounded from data or the operator dictionary in ground_codes, or left bare)."""
-    if annotation.pii_level in _SENSITIVE or annotation.semantic_type in _MEASURES:
-        # pii/phi: the model recognized personal data in a column whose name did not give it
-        #   away. Its observed values ARE that personal data -- drop them rather than carry
-        #   real people in the snapshot. Profiling is the first line of defense (catalog.py).
+    grounded from data or the operator dictionary in ground_codes, or left bare).
+
+    A field in `kept`, one a certified record states, stays as the column holds it, and the model writes only the
+    others."""
+    written: dict[str, object] = {field: getattr(annotation, field)
+                                  for field in ("description", "semantic_type", "pii_level") if field not in kept}
+    # The level and type the column is left with, whoever wrote them, decide whether its observed values stay.
+    level = written.get("pii_level", column.pii_level)
+    kind = written.get("semantic_type", column.semantic_type)
+    if "coded_values" not in kept and (level in _SENSITIVE or kind in _MEASURES):
+        # pii/phi: the column holds personal data, which its name may not have given away. Its
+        #   observed values ARE that personal data -- drop them rather than carry real people in
+        #   the snapshot. Profiling is the first line of defense (catalog.py).
         # measures: the observed values are samples, not a vocabulary.
-        coded_values: list[CodedValue] = []
-    else:
-        # Preserve grounded meanings + provenance; annotation.code_meanings is ignored.
-        coded_values = column.coded_values
+        # Codes a certified record states are a person's vocabulary, not observed values, and stay.
+        written["coded_values"] = []
+    # Otherwise grounded meanings and their provenance are preserved; annotation.code_meanings is ignored.
 
     # The fields a certified record stated (`certified_fields`) name what the column holds: every one written here is
     # the model's now, so it is no longer named.
-    written = {"description", "semantic_type", "pii_level"} | (
-        {"coded_values"} if coded_values is not column.coded_values else set())
     certified = (None if column.certified_fields is None
                  else [field for field in column.certified_fields if field not in written])
-    return column.model_copy(
-        update={
-            "description": annotation.description,
-            "semantic_type": annotation.semantic_type,
-            "pii_level": annotation.pii_level,
-            "coded_values": coded_values,
-            "certified_fields": certified,
-        }
-    )
+    return column.model_copy(update={**written, "certified_fields": certified})
 
 
 def enrich_semantic(
-    snapshot: Snapshot, enricher: Enricher, protected: frozenset[str] = frozenset(),
+    snapshot: Snapshot, enricher: Enricher, protected: Mapping[str, Collection[str]] | None = None,
     retriever=None, concurrency: int = 1,
 ) -> Snapshot:
     """The only LLM phase: give the structural facts their business meaning.
@@ -77,9 +76,19 @@ def enrich_semantic(
     snapshot -- structural facts (types, codes, relationships) are annotated, never
     overwritten -- and the result is re-versioned.
 
+    `protected` maps a column's id to the meaning fields a certified record states for it, as
+    `apply_certified_set` returns them. Those fields are the record's and the model never writes
+    them; every other field of the column is the model's, as on a column with no record.
+
     `concurrency` above 1 asks an enricher that can (`annotate_tables`) for every table's chunks at
     once, that many at a time (`enrich_concurrency`); the merge below is the same, in table order.
     """
+    if protected is None:
+        protected = {}
+    elif not isinstance(protected, Mapping):
+        # A set of column ids once meant "leave each column whole"; read as fields it would keep nothing.
+        raise TypeError("protected maps a column id to the meaning fields its certified record states "
+                        "(apply_certified_set returns it), not a set of column ids")
     by_table: dict[str, list[Column]] = {}
     for column in snapshot.columns:
         by_table.setdefault(column.object_id, []).append(column)
@@ -122,15 +131,16 @@ def enrich_semantic(
 
         by_name = {a.name: a for a in annotation.columns}
         for column in columns:
-            if column.id in protected:
-                continue  # certified meaning is authoritative; the LLM never clobbers it
             if column.name in by_name:
-                annotated[column.id] = _annotated(column, by_name[column.name])
+                # Certified meaning is authoritative for each field a record states; the model writes the rest.
+                annotated[column.id] = _annotated(column, by_name[column.name], protected.get(column.id, ()))
         # Done, but possibly only partly: a chunk can fail, or the model can skip columns it was
-        # asked about. Counted from what LANDED -- a description on an unprotected column -- so a
-        # proposal with a blank description, or one for a certified column, is not counted. The
-        # job says how much and why, as `detail` on a done job.
-        askable = [c for c in columns if c.id not in protected]
+        # asked about. Counted from what LANDED -- the model's description on a column no
+        # certified record describes -- so a proposal with a blank description, or one for a
+        # column a record describes, is not counted. A column whose record states other fields
+        # only (its business names, say) is asked for its description as any other. The job
+        # says how much and why, as `detail` on a done job.
+        askable = [c for c in columns if "description" not in protected.get(c.id, ())]
         landed = sum(1 for c in askable if c.id in annotated and annotated[c.id].description)
         partial = None
         if landed < len(askable):
