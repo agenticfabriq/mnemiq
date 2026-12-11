@@ -69,13 +69,21 @@ def _words(text: str) -> set[str]:
     return {w for w in _WORD.findall(text.lower()) if len(w) > 2 and w not in _STOP}
 
 
+# What a word written in Latin letters is spelled with, beside ASCII letters, digits and the underscore: the letters of
+# Latin-1 Supplement (less × and ÷), Latin Extended-A and -B and Latin Extended Additional, and the combining marks an
+# accent is written with when it follows its letter.
+_LATIN_WORD = r"a-z0-9_À-ÖØ-öø-ɏ̀-ͯḀ-ỿ"
+
+
 def _holds_name(asked: str, name: str) -> bool:
     """Whether `asked`, a case-folded question, holds a column's business name. A name written all in ASCII is held only
-    as a word, as a column's own name is: a short one sits inside many others ("ID" is in "paid"). Any other name is held
-    as contained text: Korean attaches particles to words (`청구액은` holds `청구액`), and the word pattern reads no Korean."""
+    as a word, as a column's own name is: a short one sits inside many others ("ID" is in "paid", "SUM" in "résumé").
+    Its word ends at any character but a Latin one (`_LATIN_WORD`), so it is held beside Korean, which writes an
+    abbreviation into a word (`고객ID는` holds `ID`). Any other name is held as contained text: Korean attaches particles
+    to words (`청구액은` holds `청구액`), and the word pattern reads no Korean."""
     folded = name.casefold()
     if name.isascii():
-        return re.search(rf"(?<![a-z0-9_]){re.escape(folded)}(?![a-z0-9_])", asked) is not None
+        return re.search(rf"(?<![{_LATIN_WORD}]){re.escape(folded)}(?![{_LATIN_WORD}])", asked) is not None
     return folded in asked
 
 

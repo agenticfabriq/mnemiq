@@ -866,3 +866,30 @@ def test_a_business_name_broken_across_lines_names_its_column_as_its_card_shows_
     snap = _named_pair(names=["Claim\namount"])
     ranked = rank_columns(_packet(snap, question), snap, build_access_policy(snap, _grants(snap)))
     assert ranked[0] == ("claims", "CLM_AMT")
+
+
+def _named_beside_a_join_key(names: list[str]) -> Snapshot:
+    """`_named_pair` with the loss date a join key. A join key ranks ahead of a column sharing the question's words, and
+    a column the question names ranks ahead of both, so the first column says whether the question held the name."""
+    snap = _named_pair(names=names)
+    return snap.model_copy(update={"relationships": [Relationship(**{
+        "id": "r1", "from": "claims", "to": "catastrophes", "cardinality": "many_to_one",
+        "join_keys": [JoinKey(left="LOSS_DATE", right="EVENT_DATE")]})]})
+
+
+@pytest.mark.parametrize(("name", "question", "held"), [
+    ("SUM", "résumé of the adjuster's notes", False),   # inside a word with accents
+    ("SUM", "RÉSUMÉ of the adjuster's notes", False),
+    ("NG", "người khai báo", False),                     # Latin Extended-B and Extended Additional letters
+    ("CAFE", "café claims by region", False),     # an accent written as a combining mark
+    ("SUM", "sum of claims last year", True),
+    ("QTY", "qty×price per claim", True),               # a multiplication sign is no letter
+    ("ID", "고객ID는 무엇인가?", True),                    # Korean attaches particles and nouns to an abbreviation
+    ("ID", "how many claims were paid", False),         # inside an ASCII word
+])
+def test_an_ascii_business_name_is_held_only_where_no_latin_letter_touches_it(name, question, held):
+    """An ASCII name is a word, and a word of a Latin-script language runs on through its accented letters: "SUM" is not
+    in "résumé". Any other character ends it, Korean's included, since Korean writes an abbreviation into a word."""
+    snap = _named_beside_a_join_key([name])
+    ranked = rank_columns(_packet(snap, question), snap, build_access_policy(snap, _grants(snap)))
+    assert ranked[0] == (("claims", "CLM_AMT") if held else ("claims", "LOSS_DATE"))
