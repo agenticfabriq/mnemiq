@@ -122,6 +122,9 @@ export type AnswerPayload = {
   /** The snapshot the answer came from, which a follow-up's history echoes. Optional, so an older engine reads as
    *  not reported. */
   snapshot_version?: string | null;
+  /** Every metric the answer's SQL may depend on: those it was computed from, and those its prompt or history
+   *  carried (a writer can copy any of them). Optional, so an older engine reads as its `metrics`. */
+  metric_dependencies?: string[];
 };
 
 /**

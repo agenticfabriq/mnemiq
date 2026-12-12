@@ -779,7 +779,14 @@ class Runtime:
         answer.mode = name
         answer.grant_fingerprint = grants.fingerprint
         answer.engine_commit = self.engine_commit
-        answer.snapshot_version = served.version if served is not None else None
+        # What a follow-up replaying this answer is vouched by: the snapshot's version, where its key covers the
+        # metrics' definitions, and every metric the SQL may depend on.
+        answer.snapshot_version = (served.version if served is not None and served.version_scheme >= VERSION_SCHEME
+                                   else None)
+        answer.metric_dependencies = tuple(sorted(
+            {use.id for use in answer.metrics}
+            | {metric.id for metric in (getattr(packet, "metrics", None) or ())}
+            | {metric for turn in (getattr(packet, "history", None) or ()) for metric in turn.metrics}))
         if picked is not None:
             answer.profile = picked.profile.name
             answer.profile_version = picked.version

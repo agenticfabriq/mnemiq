@@ -93,3 +93,53 @@ def test_mcp_answers_carry_the_snapshot_version_too():
     answer.snapshot_version = "v-7"
     asked = SimpleNamespace(ask=lambda question, identity, mode=None, profile=None: answer)
     assert _db_read(asked, WHO, "how many claims?")["snapshot_version"] == "v-7"
+
+
+def test_an_answer_depends_on_every_metric_its_prompt_and_history_carried(published):  # noqa: F811
+    """A writer answer credits no metric, but its prompt showed the request's metrics and its history named some: its
+    SQL may copy any of them, so a later follow-up is vouched by all of them."""
+    import time
+
+    from mnemiq.metrics.offer import MetricUse
+    from mnemiq.semantic.retrieval import ContextPacket
+
+    rt, first, newer = published
+    packet = ContextPacket(question="and by week?", cards=[], grant_fingerprint="g", enrichment_version=None,
+                           withheld=None, metrics=[SimpleNamespace(id="shown_rate")],
+                           history=[_metric_turn(metrics=("earlier_rate",))])
+    answer = AgentAnswer(answer="A", metrics=(MetricUse(id="credited_rate", provenance="certified"),))
+    rt._record(answer, "instant", rt.authz.grants_for(WHO), WHO, "and by week?", packet, time.perf_counter(), None,
+               served=rt._installed[0])
+    assert answer.metric_dependencies == ("credited_rate", "earlier_rate", "shown_rate")
+    assert answer_payload(answer)["metric_dependencies"] == ["credited_rate", "earlier_rate", "shown_rate"]
+
+
+def test_a_snapshot_keyed_before_metrics_joined_its_version_vouches_for_no_metric_turn(published):  # noqa: F811
+    """Its key does not cover metric definitions: a restored row under the same key may define a metric otherwise."""
+    import time
+
+    rt, first, newer = published
+    legacy = rt._installed[0].model_copy(update={"version_scheme": 1})
+    answer = AgentAnswer(answer="A")
+    rt._record(answer, "instant", rt.authz.grants_for(WHO), WHO, "q", None, time.perf_counter(), None, served=legacy)
+    assert answer.snapshot_version is None
+
+
+def test_a_client_turn_that_does_not_say_whether_it_came_from_a_metric_is_not_replayed():
+    """An older workbench sends no `metrics`: its turn cannot be told from a writer's, so it is not vouched for."""
+    from fastapi.testclient import TestClient
+
+    from mnemiq.server.app import build_app
+
+    seen: list = []
+
+    class _Asked:
+        def ask(self, question, identity, **kwargs):
+            seen.append(kwargs.get("history"))
+            return AgentAnswer(answer="A")
+
+    turn = {"question": "how many claims?", "sql": "SELECT count(*) FROM claim", "grant_fingerprint": "g"}
+    r = TestClient(build_app(_Asked(), WHO)).post("/v1/ask", json={
+        "question": "and last month?", "history": [turn, {**turn, "question": "and open ones?", "metrics": []}]})
+    assert r.status_code == 200, r.text
+    assert [t.question for t in seen[0]] == ["and open ones?"]

@@ -14,7 +14,7 @@ from pathlib import Path
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 from mnemiq.agent.route import UnknownMode, offered_modes
 from mnemiq.profiles import UnknownProfile
@@ -50,6 +50,15 @@ class AskBody(BaseModel):
     # replays only those whose grant_fingerprint matches the CURRENT identity's
     # boundary, so echoing another identity's turn buys nothing (agent/history.py).
     history: list[HistoryTurn] | None = None
+
+    @field_validator("history")
+    @classmethod
+    def _declared(cls, turns: list[HistoryTurn] | None) -> list[HistoryTurn] | None:
+        """Only turns that say which metrics they depend on, none included: one that does not (a workbench from
+        before the field) cannot be told from a writer's, so it is not replayed (`vouched_history`)."""
+        if turns is None:
+            return None
+        return [turn for turn in turns if "metrics" in turn.model_fields_set]
 
 
 class _Workbench(StaticFiles):

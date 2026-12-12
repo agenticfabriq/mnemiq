@@ -33,6 +33,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr
 
 from mnemiq.agent.loop import result_preview
+from mnemiq.agent.history import vouched_history
 from mnemiq.contract import HistoryTurn
 from mnemiq.execute.cut import sent_of
 from mnemiq.execute.runner import ExecutionError
@@ -189,10 +190,17 @@ def _history(conversation: Conversation) -> list[HistoryTurn]:
             turns.append(HistoryTurn(question=question, sql=answer["sql"],
                                      tables_used=list(answer.get("tables_used") or []),
                                      grant_fingerprint=answer.get("grant_fingerprint") or "",
-                                     metrics=[str(use["id"]) for use in answer.get("metrics") or []
-                                              if isinstance(use, dict) and use.get("id")],
+                                     metrics=_depends_on(answer),
                                      snapshot_version=answer.get("snapshot_version")))
     return turns[-HISTORY_TURNS:]
+
+
+def _depends_on(answer: dict) -> list[str]:
+    """The metrics a kept answer's SQL may depend on: those it was kept with, or for an answer kept with only the
+    metrics it was computed from, those."""
+    if depends := answer.get("metric_dependencies"):
+        return [str(metric) for metric in depends]
+    return [str(use["id"]) for use in answer.get("metrics") or [] if isinstance(use, dict) and use.get("id")]
 
 
 def _withheld(answer: dict) -> bool:
@@ -525,8 +533,11 @@ def mount_superset_conversations(app: FastAPI, runtime, doors, asker, build: Bui
             if used := [{"id": str(use.get("id")), "provenance": use.get("provenance")}
                         for use in value.get("metrics") or [] if isinstance(use, dict)]:
                 kept["metrics"] = used  # only where a metric was used, so every other answer is kept as before
+            if depends := [str(metric) for metric in value.get("metric_dependencies") or []]:
+                # Only where the SQL may depend on a metric (a writer's follow-up included): what a later turn, and a
+                # rerun of these results, is vouched by (`agent.history.vouched_history`).
+                kept["metric_dependencies"] = depends
                 if value.get("snapshot_version"):
-                    # What a follow-up naming these metrics is vouched by (`agent.history.vouched_history`).
                     kept["snapshot_version"] = str(value["snapshot_version"])
             if _withheld(value):
                 # Declined or not given: kept as that, with its reason's code, so the reopened message reads as the
@@ -694,6 +705,13 @@ def mount_superset_conversations(app: FastAPI, runtime, doors, asker, build: Bui
             _, delegation = _builder(asking_, building=False)
             adapter = superset_executor(deployment, delegation)
             grants, served = runtime.builder_grants(adapter)
+            # An answer whose SQL may depend on a metric runs again only while this snapshot vouches for it, as a
+            # follow-up replays it (`vouched_history`): a metric withdrawn, withheld or redefined since is refused.
+            kept = HistoryTurn(question="", sql=answer["sql"], metrics=_depends_on(answer),
+                               snapshot_version=answer.get("snapshot_version"))
+            if not vouched_history([kept], served):
+                logger.info("a reopened answer's metrics are no longer vouched for, so it was not run again")
+                return {"refused": RERUN_REFUSED}
             settings = runtime.build_profile(None, who).settings
             try:
                 # Read as an answer is (`execute_answer`): larger than one response, its first rows, said so.

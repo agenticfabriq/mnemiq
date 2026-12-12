@@ -53,6 +53,18 @@ describe("historyFrom", () => {
     expect(historyFrom(turns)[0]!.snapshot_version).toBe("v-7");
   });
 
+  it("carries every metric a writer's follow-up depended on, though it credits none", () => {
+    const followUp: AnswerPayload = {
+      ...stamped(SCALAR_ANSWER),
+      metrics: [],
+      metric_dependencies: ["defect_rate"],
+      snapshot_version: "v-7",
+    };
+    const turns = [userTurn("and by week?"), answered("a", followUp)];
+
+    expect(historyFrom(turns)[0]!.metrics).toEqual(["defect_rate"]);
+  });
+
   it("names no metric for an answer the writer wrote", () => {
     const turns = [userTurn("q"), answered("a", stamped(SCALAR_ANSWER))];
 

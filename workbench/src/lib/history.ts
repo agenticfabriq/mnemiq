@@ -38,7 +38,7 @@ export function historyFrom(turns: Turn[]): HistoryTurn[] {
       rows: (preview?.rows ?? []).slice(0, MAX_ROWS),
       grant_fingerprint: answer.grant_fingerprint ?? "",
       // Echoed so the engine can vouch for a turn computed from a metric; it drops one it no longer can.
-      metrics: (answer.metrics ?? []).map((use) => use.id),
+      metrics: answer.metric_dependencies ?? (answer.metrics ?? []).map((use) => use.id),
       snapshot_version: answer.snapshot_version ?? null,
     });
   }

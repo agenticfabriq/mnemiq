@@ -61,6 +61,7 @@ def _db_read(
         "metrics": metric_uses(ans),
         "metric_fallback": ans.metric_fallback,
         "snapshot_version": ans.snapshot_version,
+        "metric_dependencies": list(ans.metric_dependencies),
         "preview": (
             {"columns": ans.preview.columns, "rows": ans.preview.rows,
              "row_count": ans.preview.row_count, "truncated": ans.preview.truncated}
