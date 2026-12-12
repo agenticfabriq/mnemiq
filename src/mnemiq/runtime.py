@@ -337,15 +337,18 @@ class Runtime:
             # class only: DuckDB's text can quote the store's paths and its SQL.
             raise SnapshotUnavailable(f"the store could not be read ({type(exc).__name__})") from None
         # Shared state (the installed pair, the confirmation, a refusal) is the watcher's alone once one was started: a
-        # request's own read still in flight then serves that request and changes nothing shared.
-        shared = by_watcher or not self._watcher_started
+        # request's own read still in flight then serves that request and changes nothing shared. Asked at each change,
+        # not once before the checks between (a server starts its watcher before it serves, so this is belt and braces).
+        def shared() -> bool:
+            return by_watcher or not self._watcher_started
+
         served, served_versions = self._installed
         moved = versions != served_versions
         before = _withheld(served_versions)
         if not moved and _withheld(versions) == before and _unpublished(versions) == _unpublished(served_versions):
             # Unchanged: every request shares the snapshot installed for this state, checked when it was installed,
             # rather than a copy each, and a row replaced under its version without changing either is not served.
-            if shared:
+            if shared():
                 self._confirmed(read_at)
                 self._refused = None
             return served, served_versions
@@ -362,7 +365,7 @@ class Runtime:
             refused.reason = (f"Superset mode will not serve the snapshot published for source {snapshot.source_id!r}: "
                               f"{refusal}")
             raise refused
-        if not shared:
+        if not shared():
             return snapshot, versions
         self._installed = (snapshot, versions)
         self.snapshot = snapshot
@@ -428,11 +431,14 @@ class Runtime:
 
     def start_watcher(self, interval_s: float | None = None) -> "Runtime":
         """Watch the published snapshot from a thread of this runtime's own, polling the control database every
-        `interval_s` (`WATCH_POLL_S`), so that no request reads it: what a long-running server does after it is built.
-        No-op without a control database, or with a watcher already running. The thread is a daemon: a poll stuck in a
-        connect or a query never keeps the process from exiting. Returns the runtime."""
-        if not getattr(getattr(self, "settings", None), "control_dsn", None) or self._watching():
+        `interval_s` (`WATCH_POLL_S`), so that no request reads it: what a long-running server does after it is built,
+        before it serves a request. Once per runtime: a second start, running or stopped, raises, so no watcher is ever
+        replaced while requests are in flight. No-op without a control database. The thread is a daemon: a poll stuck
+        in a connect or a query never keeps the process from exiting. Returns the runtime."""
+        if not getattr(getattr(self, "settings", None), "control_dsn", None):
             return self
+        if self._watcher_started:
+            raise RuntimeError("this runtime's snapshot watcher was already started; a runtime starts one, once")
         # Its confirmation is the one it holds: the boot read's (`build_runtime`), or none for a runtime built some other
         # way, whose writes wait for its first poll. Starting confirms nothing, and clears no refusal a poll recorded:
         # only a poll that serves a snapshot does.
@@ -446,9 +452,10 @@ class Runtime:
         return self
 
     def stop_watcher(self, timeout_s: float = 10.0) -> bool:
-        """Stop the watcher and wait for its current poll, at most `timeout_s`; whether it has ended. Reads keep serving
-        the snapshot installed and writes are refused, since nothing confirms it, until a watcher started again does;
-        no request reads the pointer itself. A poll still running past the timeout keeps it watching until it returns."""
+        """Stop the watcher, for good, and wait for its current poll, at most `timeout_s`; whether it has ended. Reads
+        keep serving the snapshot installed and writes are refused, since nothing confirms it; no request reads the
+        pointer itself, and no watcher is started again (`start_watcher`). For shutdown and tests. A poll still running
+        past the timeout keeps it watching until it returns."""
         watcher, stop = self._watcher, self._stop_watching
         if watcher is None or stop is None:
             return True
@@ -975,6 +982,8 @@ class Runtime:
         # Checked again as it is sent: the decision can take a while (it may ask the source), and the watcher may have
         # stopped vouching for the snapshot meanwhile, or installed another, which this write was not decided against.
         why = self._unconfirmed()
+        if why is None and supplier is None and self._watcher_started:
+            why = "the watcher started while it was being decided, and it confirmed no snapshot this write read"
         if why is None and supplier is not None and (self._watcher is not supplier or not supplier.is_alive()):
             why = "the watcher that supplied its snapshot stopped while it was being decided"
         if why is None and supplier is not None and self._installed[0] is not served:

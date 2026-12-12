@@ -512,15 +512,19 @@ def test_a_write_whose_watcher_stopped_during_its_decision_is_not_sent(watched, 
     assert _dispatched(rt.sent) == []
 
 
-def test_restarting_the_watcher_keeps_a_recorded_refusal(watched, monkeypatch):
+def test_a_watcher_starts_once_and_its_refusal_outlives_its_stop(watched, monkeypatch):
+    """No restart to race: a second start is refused, running or stopped, and a stopped watcher's refusal stands."""
     from mnemiq.superset.settings import SupersetSnapshotRefused
 
     rt, first, newer = watched
     _superset_refuses(monkeypatch)
     _pointer(monkeypatch, newer.version)
     rt._poll()
+    with pytest.raises(RuntimeError):
+        rt.start_watcher(interval_s=3600)  # while running
     rt.stop_watcher()
-    rt.start_watcher(interval_s=3600)
+    with pytest.raises(RuntimeError):
+        rt.start_watcher(interval_s=3600)  # once stopped
     with pytest.raises(SupersetSnapshotRefused):
         rt.reload_if_stale()
     assert rt.control_status()["refused"] is True
@@ -600,26 +604,31 @@ def test_a_write_is_checked_against_the_publication_its_own_reload_found(publish
     assert _dispatched(sent) == []
 
 
-def test_a_write_is_not_sent_on_a_replacement_watchers_word(watched, monkeypatch):
-    """The watcher that supplied the snapshot stopped, and a new one that has never polled took its place."""
-    rt, first, newer = watched
+def test_a_write_begun_before_the_watcher_started_is_not_sent_on_its_word(published, monkeypatch):  # noqa: F811
+    """The write read the pointer itself; while it was decided the watcher started and confirmed. Nothing confirms the
+    snapshot the write was decided against, so it is not sent."""
+    rt, first, newer = published
+    sent = _may_write(rt, monkeypatch)
     decided = runtime_module.decide_write
 
     def deciding(*args, **kwargs):
         verdict = decided(*args, **kwargs)
-        rt.stop_watcher()
         rt.start_watcher(interval_s=3600)
+        rt._poll()
         return verdict
 
     monkeypatch.setattr(runtime_module, "decide_write", deciding)
-    result = rt.write(WRITE, WHO)
-    assert result.approved is False and result.refusal == SnapshotUnavailable.MESSAGE
-    assert _dispatched(rt.sent) == []
+    try:
+        result = rt.write(WRITE, WHO)
+        assert result.approved is False and result.refusal == SnapshotUnavailable.MESSAGE
+        assert _dispatched(sent) == []
+    finally:
+        rt.stop_watcher()
 
 
 def test_once_watched_a_runtime_never_reads_the_pointer_per_request(watched, monkeypatch):
-    """A stopped watcher leaves reads serving the snapshot installed and its refusal standing, never per-request reads
-    racing a watcher started again; only a poll that serves a snapshot clears the refusal."""
+    """A stopped watcher leaves reads serving the snapshot installed and its refusal standing: no request reads the
+    pointer itself afterwards."""
     from mnemiq.superset.settings import SupersetSnapshotRefused
 
     rt, first, newer = watched
@@ -631,15 +640,9 @@ def test_once_watched_a_runtime_never_reads_the_pointer_per_request(watched, mon
     def read(settings, con):
         raise AssertionError("a request read the pointer after the runtime was watched")
 
-    loaded = runtime_module.load_current_snapshot
     monkeypatch.setattr(runtime_module, "load_current_snapshot", read)
     with pytest.raises(SupersetSnapshotRefused):
-        rt.reload_if_stale()
-    monkeypatch.setattr(runtime_module, "load_current_snapshot", loaded)
-    rt.start_watcher(interval_s=3600)
-    _pointer(monkeypatch, first.version)  # the snapshot installed is published again
-    rt._poll()
-    assert rt.reload_if_stale() is rt._installed[0]
+        rt.reload_if_stale()  # the recorded refusal, never a read of the pointer
 
 
 def test_health_says_a_replica_serves_the_published_snapshot_only_when_it_does(watched, monkeypatch):
