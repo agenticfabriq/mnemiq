@@ -133,3 +133,33 @@ def test_the_job_asks_for_a_description_on_every_column_no_record_describes():
     job = next(j for j in enrich_semantic(laid, FakeEnricher({"claims": reply}), protected=protected).jobs
                if j.id == "semantic:claims")
     assert job.status == "done" and job.detail == "1 of 2 columns described"
+
+
+def _job(snapshot: Snapshot):
+    return next(job for job in snapshot.jobs if job.id == "semantic:claims")
+
+
+def test_a_column_whose_record_states_its_description_is_still_owed_its_level():
+    """The record states the claimant's description and nothing else, and the model answers for the amount only: the
+    claimant's level was the model's to give and did not come. The job is partial and names the column, and `enrich`
+    says so, as it does for a column with no record the model skipped."""
+    from mnemiq.enrichment.semantic import semantic_warnings
+
+    reply = json.dumps({"columns": [{"name": "claim_amount", "description": "The amount claimed.",
+                                     "semantic_type": "amount", "pii_level": "none"}]})
+    out = _enriched(_record(description="The claimant's full legal name."), reply=reply)
+    assert _claimant(out).pii_level is None
+    job = _job(out)
+    assert job.status == "done" and job.detail and "claimant_name" in job.detail, job.detail
+    (line,) = semantic_warnings(out)
+    assert "claimant_name" in line
+
+
+def test_a_column_whose_record_states_every_field_the_model_writes_is_owed_nothing():
+    from mnemiq.enrichment.semantic import semantic_warnings
+
+    reply = json.dumps({"columns": [{"name": "claim_amount", "description": "The amount claimed.",
+                                     "semantic_type": "amount", "pii_level": "none"}]})
+    out = _enriched(_record(description="The claimant's full legal name.", semantic_type="name", pii_level="pii"),
+                    reply=reply)
+    assert _job(out).detail is None and semantic_warnings(out) == []

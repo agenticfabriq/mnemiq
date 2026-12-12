@@ -9,6 +9,10 @@ from mnemiq.enrichment.prompts import ColumnFacts
 from mnemiq.enrichment.proposals import ColumnAnnotation
 
 _SENSITIVE = {"pii", "phi"}
+# What the model writes on a column (`_annotated`): a column whose certified record states all three is owed nothing.
+_MODEL_WRITES = frozenset({"description", "semantic_type", "pii_level"})
+# How many of the columns a table's job names, after which it counts the rest.
+_NAMED_AT_MOST = 20
 # A measurement is not a controlled vocabulary. A small sample makes one look like the other,
 # and "0.7 means the value 0.7" is noise that would compete with real signal in the index.
 _MEASURES = {"ratio", "amount", "count"}
@@ -135,17 +139,28 @@ def enrich_semantic(
                 # Certified meaning is authoritative for each field a record states; the model writes the rest.
                 annotated[column.id] = _annotated(column, by_name[column.name], protected.get(column.id, ()))
         # Done, but possibly only partly: a chunk can fail, or the model can skip columns it was
-        # asked about. Counted from what LANDED -- the model's description on a column no
-        # certified record describes -- so a proposal with a blank description, or one for a
-        # column a record describes, is not counted. A column whose record states other fields
-        # only (its business names, say) is asked for its description as any other. The job
-        # says how much and why, as `detail` on a done job.
-        askable = [c for c in columns if "description" not in protected.get(c.id, ())]
+        # asked about. A column is owed what the model writes and no certified record states
+        # (`_MODEL_WRITES`); one whose record states all of it is owed nothing. Descriptions are
+        # counted from what LANDED -- the model's description on a column no certified record
+        # describes -- so a proposal with a blank description is not counted; a column whose
+        # record states other fields only (its business names, say) is asked for its description
+        # as any other. A column whose record states its description still owes the rest, its
+        # pii_level above all, which `build_access_policy` reads: one the model gave no answer for
+        # is named. The job says how much and why, as `detail` on a done job.
+        owed = [c for c in columns if not _MODEL_WRITES <= set(protected.get(c.id, ()))]
+        askable = [c for c in owed if "description" not in protected.get(c.id, ())]
         landed = sum(1 for c in askable if c.id in annotated and annotated[c.id].description)
-        partial = None
+        unanswered = [c.name for c in owed if "description" in protected.get(c.id, ()) and c.id not in annotated]
+        shortfall = []
         if landed < len(askable):
-            partial = "; ".join([f"{landed} of {len(askable)} columns described",
-                                 *annotation.failures])
+            shortfall.append(f"{landed} of {len(askable)} columns described")
+        if unanswered:
+            named = ", ".join(unanswered[:_NAMED_AT_MOST])
+            more = f" and {len(unanswered) - _NAMED_AT_MOST} more" if len(unanswered) > _NAMED_AT_MOST else ""
+            shortfall.append(f"the model gave no answer for {len(unanswered)} column(s) whose description a "
+                             f"certified record states, leaving what the record does not state (a pii_level or "
+                             f"semantic_type) unset: {named}{more}")
+        partial = "; ".join([*shortfall, *annotation.failures]) if shortfall else None
         jobs.append(
             Job(
                 id=f"semantic:{table}",
