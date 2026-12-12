@@ -712,3 +712,76 @@ def test_a_read_still_in_flight_when_the_watcher_starts_changes_nothing_shared(p
         assert rt.control_status()["refused"] is True and rt.control_status()["serves_published"] is False
     finally:
         rt.stop_watcher()
+
+
+def test_two_first_starts_at_once_start_one_watcher(published, monkeypatch):  # noqa: F811
+    """Both calls reach the start together: one starts the watcher, the other is refused, and a stop leaves none."""
+    rt, first, newer = published
+    barrier = threading.Barrier(2)
+
+    def marking(self, name, value):
+        if name == "_watcher_started" and value is True:
+            try:
+                barrier.wait(timeout=1)  # each caller, between its check and its mark, waits for the other if it can
+            except threading.BrokenBarrierError:
+                pass
+        object.__setattr__(self, name, value)
+
+    monkeypatch.setattr(runtime_module.Runtime, "__setattr__", marking)
+    outcomes = []
+
+    def start():
+        try:
+            rt.start_watcher(interval_s=3600)
+            outcomes.append("started")
+        except RuntimeError:
+            outcomes.append("refused")
+
+    callers = [threading.Thread(target=start) for _ in range(2)]
+    for caller in callers:
+        caller.start()
+    for caller in callers:
+        caller.join(10)
+    try:
+        assert sorted(outcomes) == ["refused", "started"]
+    finally:
+        assert rt.stop_watcher()
+    assert not [t for t in threading.enumerate() if t.name == "mnemiq-snapshot-watcher" and t.is_alive()]
+
+
+def test_a_reload_in_flight_as_the_watcher_starts_never_overwrites_its_failed_poll(published, monkeypatch):  # noqa: F811
+    """The request's reload decides it may still publish, then the watcher starts and its poll fails: the request's
+    confirmation lands before the start, or not at all, never after the failed poll."""
+    import psycopg
+
+    rt, first, newer = published
+    sent = _may_write(rt, monkeypatch)
+    confirmed = rt._confirmed
+    other: list[threading.Thread] = []
+
+    def watcher_starts_and_fails():
+        monkeypatch.setattr(control, "current_pointer", REAL_POINTER)
+
+        def down(*args, **kwargs):
+            raise psycopg.OperationalError("connection refused")
+
+        monkeypatch.setattr(psycopg, "connect", down)
+        rt.start_watcher(interval_s=3600)
+        rt._poll()
+
+    def confirming(read_at):
+        if not other:  # the request's own reload, about to publish its confirmation
+            other.append(threading.Thread(target=watcher_starts_and_fails))
+            other[0].start()
+            other[0].join(0.5)  # meanwhile, on another thread, the watcher starts and its poll fails
+        confirmed(read_at)
+
+    monkeypatch.setattr(rt, "_confirmed", confirming)
+    try:
+        rt.reload_if_stale()  # unchanged: the request confirms the snapshot installed
+        other[0].join(10)
+        assert rt._last_poll_ok is False
+        refused = rt.write(WRITE, WHO)
+        assert refused.approved is False and _dispatched(sent) == []
+    finally:
+        rt.stop_watcher()

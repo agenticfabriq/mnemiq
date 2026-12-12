@@ -225,6 +225,11 @@ class Runtime:
     # Whether a watcher was ever started: from then on no request reads the pointer itself, whether or not the watcher
     # is still running, so no request's reload races a watcher's decisions (`_selected`).
     _watcher_started: bool = field(default=False, init=False, repr=False, compare=False)
+    # Held while the watcher is started or its handles taken to stop it, and while a request's own reload decides it
+    # may still change shared state and changes it: so the start and that change never interleave. Never held across a
+    # database read, the Superset check or the advisories.
+    # Made in `__post_init__`, which a runtime built without its constructor also runs.
+    _lifecycle: threading.Lock | None = field(default=None, init=False, repr=False, compare=False)
     _stop_watching: threading.Event | None = field(default=None, init=False, repr=False, compare=False)
     _heard: float | None = field(default=None, init=False, repr=False, compare=False)  # None: never confirmed
     _last_poll_ok: bool = field(default=False, init=False, repr=False, compare=False)
@@ -233,6 +238,7 @@ class Runtime:
 
     def __post_init__(self) -> None:
         self._installed = (self.snapshot, self.loaded_versions)
+        self._lifecycle = threading.Lock()
     sink: Any = None  # observability sink; None = NullSink (no record written)
     # A SECOND seam beside `sink`, not a widening of it. The metrics sink is a counter that wants
     # six scalars fast; this one batches, crosses a network to another product and may retry.
@@ -337,10 +343,18 @@ class Runtime:
             # class only: DuckDB's text can quote the store's paths and its SQL.
             raise SnapshotUnavailable(f"the store could not be read ({type(exc).__name__})") from None
         # Shared state (the installed pair, the confirmation, a refusal) is the watcher's alone once one was started: a
-        # request's own read still in flight then serves that request and changes nothing shared. Asked at each change,
-        # not once before the checks between (a server starts its watcher before it serves, so this is belt and braces).
-        def shared() -> bool:
-            return by_watcher or not self._watcher_started
+        # request's own read still in flight then serves that request and changes nothing shared. A request decides that
+        # and makes its change under the lifecycle lock, so the watcher's start never falls between the two; once it
+        # has started only the watcher changes shared state, and its polls need no lock.
+        def publish(change) -> bool:
+            if by_watcher:
+                change()
+                return True
+            with self._lifecycle:
+                if self._watcher_started:
+                    return False
+                change()
+                return True
 
         served, served_versions = self._installed
         moved = versions != served_versions
@@ -348,9 +362,11 @@ class Runtime:
         if not moved and _withheld(versions) == before and _unpublished(versions) == _unpublished(served_versions):
             # Unchanged: every request shares the snapshot installed for this state, checked when it was installed,
             # rather than a copy each, and a row replaced under its version without changing either is not served.
-            if shared():
+            def confirm() -> None:
                 self._confirmed(read_at)
                 self._refused = None
+
+            publish(confirm)
             return served, served_versions
         # Every install is checked, one for its metrics alone included: a row replaced under its version can differ
         # in what the check reads.
@@ -365,15 +381,17 @@ class Runtime:
             refused.reason = (f"Superset mode will not serve the snapshot published for source {snapshot.source_id!r}: "
                               f"{refusal}")
             raise refused
-        if not shared():
+        def install() -> None:
+            self._installed = (snapshot, versions)
+            self.snapshot = snapshot
+            self.loaded_versions = versions
+            # Confirmed with the snapshot it confirms installed, and before the advisories below, which can take
+            # seconds; a refusal recorded earlier is cleared only now, with a snapshot served in its place.
+            self._confirmed(read_at)
+            self._refused = None
+
+        if not publish(install):
             return snapshot, versions
-        self._installed = (snapshot, versions)
-        self.snapshot = snapshot
-        self.loaded_versions = versions
-        # Confirmed with the snapshot it confirms installed, and before the advisories below, which can take seconds; a
-        # refusal recorded earlier is cleared only now, with a snapshot served in its place.
-        self._confirmed(read_at)
-        self._refused = None
         _say_withheld(_withheld(versions), before)
         # Every install re-runs the advisories below, not only one with a new version: metrics withheld or served again
         # change what the prompt-window and cut-meaning advisories read, and a row an earlier engine keyed can be
@@ -437,6 +455,11 @@ class Runtime:
         in a connect or a query never keeps the process from exiting. Returns the runtime."""
         if not getattr(getattr(self, "settings", None), "control_dsn", None):
             return self
+        with self._lifecycle:
+            return self._start_watcher(interval_s)
+
+    def _start_watcher(self, interval_s: float | None) -> "Runtime":
+        """`start_watcher`, under the lifecycle lock: the check, the mark and the launch are one step."""
         if self._watcher_started:
             raise RuntimeError("this runtime's snapshot watcher was already started; a runtime starts one, once")
         # Its confirmation is the one it holds: the boot read's (`build_runtime`), or none for a runtime built some other
@@ -456,7 +479,8 @@ class Runtime:
         keep serving the snapshot installed and writes are refused, since nothing confirms it; no request reads the
         pointer itself, and no watcher is started again (`start_watcher`). For shutdown and tests. A poll still running
         past the timeout keeps it watching until it returns."""
-        watcher, stop = self._watcher, self._stop_watching
+        with self._lifecycle:
+            watcher, stop = self._watcher, self._stop_watching
         if watcher is None or stop is None:
             return True
         stop.set()
