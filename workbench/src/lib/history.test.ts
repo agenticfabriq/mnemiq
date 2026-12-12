@@ -45,6 +45,7 @@ describe("historyFrom", () => {
     const metricAnswer: AnswerPayload = {
       ...stamped(SCALAR_ANSWER),
       metrics: [{ id: "claim_count", provenance: "certified" }],
+      metric_dependencies: ["claim_count"],
       snapshot_version: "v-7",
     };
     const turns = [userTurn("q"), answered("a", metricAnswer)];
@@ -65,10 +66,17 @@ describe("historyFrom", () => {
     expect(historyFrom(turns)[0]!.metrics).toEqual(["defect_rate"]);
   });
 
-  it("names no metric for an answer the writer wrote", () => {
-    const turns = [userTurn("q"), answered("a", stamped(SCALAR_ANSWER))];
+  it("names no metric for an answer that depends on none", () => {
+    const turns = [userTurn("q"), answered("a", { ...stamped(SCALAR_ANSWER), metric_dependencies: [] })];
 
     expect(historyFrom(turns)[0]!.metrics).toEqual([]);
+  });
+
+  it("says nothing of metrics for an answer kept before answers said, so the engine does not replay it", () => {
+    const older: AnswerPayload = { ...stamped(SCALAR_ANSWER), metrics: [] };
+    const turns = [userTurn("q"), answered("a", older)];
+
+    expect("metrics" in historyFrom(turns)[0]!).toBe(false);
   });
 
   it("echoes the boundary the engine stamped, so the engine can re-check it", () => {

@@ -23,8 +23,8 @@ def _metric_turn(version: str | None = "v2", metrics=("claim_count",)) -> Histor
                        metrics=list(metrics), snapshot_version=version, grant_fingerprint="g")
 
 
-def _snapshot(version: str = "v2", metrics=("claim_count",)):
-    return SimpleNamespace(version=version, metrics=[SimpleNamespace(id=m) for m in metrics])
+def _snapshot(version: str = "v2", metrics=("claim_count",), scheme: int = 2):
+    return SimpleNamespace(version=version, version_scheme=scheme, metrics=[SimpleNamespace(id=m) for m in metrics])
 
 
 def test_a_turn_the_writer_answered_is_kept_whatever_the_snapshot():
@@ -143,3 +143,10 @@ def test_a_client_turn_that_does_not_say_whether_it_came_from_a_metric_is_not_re
         "question": "and last month?", "history": [turn, {**turn, "question": "and open ones?", "metrics": []}]})
     assert r.status_code == 200, r.text
     assert [t.question for t in seen[0]] == ["and open ones?"]
+
+
+def test_a_snapshot_keyed_before_metrics_joined_vouches_for_no_metric_turn_under_the_same_version():
+    """A row replaced under its key by one keyed the old way may define a metric otherwise: its version string vouches
+    for nothing a metric turn compiled."""
+    assert vouched_history([_metric_turn()], _snapshot(scheme=1)) == []
+    assert vouched_history([WRITER], _snapshot(scheme=1)) == [WRITER]

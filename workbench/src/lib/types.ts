@@ -54,9 +54,10 @@ export type HistoryTurn = {
   rows: Cell[][];
   /** The authorization boundary the engine answered under; it re-checks this. */
   grant_fingerprint: string;
-  /** The governed metrics the turn's SQL came from (none when the writer wrote it), and the snapshot that produced
-   *  it: the engine replays a turn naming a metric only while its snapshot still vouches for it. */
-  metrics: string[];
+  /** Every governed metric the turn's SQL may depend on, and the snapshot that produced it: the engine replays a
+   *  turn naming a metric only while its snapshot still vouches for it, and one that does not say at all (an answer
+   *  from before answers said) not at all. */
+  metrics?: string[];
   snapshot_version: string | null;
 };
 
@@ -123,7 +124,7 @@ export type AnswerPayload = {
    *  not reported. */
   snapshot_version?: string | null;
   /** Every metric the answer's SQL may depend on: those it was computed from, and those its prompt or history
-   *  carried (a writer can copy any of them). Optional, so an older engine reads as its `metrics`. */
+   *  carried (a writer can copy any of them). Optional: an older engine's answer does not say. */
   metric_dependencies?: string[];
 };
 

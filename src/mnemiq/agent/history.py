@@ -48,14 +48,18 @@ def vouched_history(history: list[HistoryTurn] | None, snapshot) -> list[History
     """The turns this request's `snapshot` can vouch for, in order: every turn the writer answered, and a turn computed
     from governed metrics only while the snapshot is the version that compiled it and still serves each metric it
     names. A metric withdrawn or redefined moves the version (it keys everything a snapshot holds); one withheld from
-    this replica is not served under the same version; a turn kept without its version cannot be vouched for. Dropped
+    this replica is not served under the same version; a turn kept without its version cannot be vouched for, and nor
+    can any by a snapshot keyed before metrics joined the version, whose key does not cover their definitions. Dropped
     whole, its question and SQL with it, as a turn of another boundary is (`scope_history`)."""
     if not history:
         return []
+    from mnemiq.enrichment.pipeline import VERSION_SCHEME  # here: the pipeline imports far more than this module
+
+    covered = (getattr(snapshot, "version_scheme", 0) or 0) >= VERSION_SCHEME
     served = {metric.id for metric in getattr(snapshot, "metrics", None) or ()}
     version = getattr(snapshot, "version", None)
     return [turn for turn in history
-            if not turn.metrics or (turn.snapshot_version is not None and turn.snapshot_version == version
+            if not turn.metrics or (covered and turn.snapshot_version is not None and turn.snapshot_version == version
                                     and all(metric in served for metric in turn.metrics))]
 
 

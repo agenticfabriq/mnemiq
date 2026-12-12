@@ -184,7 +184,7 @@ def _history(conversation: Conversation) -> list[HistoryTurn]:
         replied = asked.get(doc["replies_to"]) if isinstance(doc.get("replies_to"), int) else question
         # An answer mnemiq withheld or could not give is no history, as the workbench's own history leaves it out.
         if doc.get("kind") == "answer" and replied and (doc.get("answer") or {}).get("sql") \
-                and not _withheld(doc["answer"]):
+                and not _withheld(doc["answer"]) and _depends_on(doc["answer"]) is not None:
             question = replied
             answer = doc["answer"]
             turns.append(HistoryTurn(question=question, sql=answer["sql"],
@@ -195,12 +195,12 @@ def _history(conversation: Conversation) -> list[HistoryTurn]:
     return turns[-HISTORY_TURNS:]
 
 
-def _depends_on(answer: dict) -> list[str]:
-    """The metrics a kept answer's SQL may depend on: those it was kept with, or for an answer kept with only the
-    metrics it was computed from, those."""
-    if depends := answer.get("metric_dependencies"):
-        return [str(metric) for metric in depends]
-    return [str(use["id"]) for use in answer.get("metrics") or [] if isinstance(use, dict) and use.get("id")]
+def _depends_on(answer: dict) -> list[str] | None:
+    """The metrics a kept answer's SQL may depend on, none included; None for an answer kept before answers said,
+    which may have copied a metric's formula and so is neither a follow-up's history nor run again."""
+    if "metric_dependencies" not in answer:
+        return None
+    return [str(metric) for metric in answer.get("metric_dependencies") or []]
 
 
 def _withheld(answer: dict) -> bool:
@@ -533,11 +533,11 @@ def mount_superset_conversations(app: FastAPI, runtime, doors, asker, build: Bui
             if used := [{"id": str(use.get("id")), "provenance": use.get("provenance")}
                         for use in value.get("metrics") or [] if isinstance(use, dict)]:
                 kept["metrics"] = used  # only where a metric was used, so every other answer is kept as before
-            if depends := [str(metric) for metric in value.get("metric_dependencies") or []]:
-                # Only where the SQL may depend on a metric (a writer's follow-up included): what a later turn, and a
-                # rerun of these results, is vouched by (`agent.history.vouched_history`).
-                kept["metric_dependencies"] = depends
-                if value.get("snapshot_version"):
+            if "metric_dependencies" in value and not _withheld(value):
+                # Every metric the SQL may depend on, kept even when none, so an answer kept before answers said is told
+                # apart: what a later turn, and a rerun of these results, is vouched by (`vouched_history`).
+                kept["metric_dependencies"] = [str(metric) for metric in value.get("metric_dependencies") or []]
+                if kept["metric_dependencies"] and value.get("snapshot_version"):
                     kept["snapshot_version"] = str(value["snapshot_version"])
             if _withheld(value):
                 # Declined or not given: kept as that, with its reason's code, so the reopened message reads as the
@@ -707,9 +707,10 @@ def mount_superset_conversations(app: FastAPI, runtime, doors, asker, build: Bui
             grants, served = runtime.builder_grants(adapter)
             # An answer whose SQL may depend on a metric runs again only while this snapshot vouches for it, as a
             # follow-up replays it (`vouched_history`): a metric withdrawn, withheld or redefined since is refused.
-            kept = HistoryTurn(question="", sql=answer["sql"], metrics=_depends_on(answer),
+            depends = _depends_on(answer)
+            kept = HistoryTurn(question="", sql=answer["sql"], metrics=depends or [],
                                snapshot_version=answer.get("snapshot_version"))
-            if not vouched_history([kept], served):
+            if depends is None or not vouched_history([kept], served):
                 logger.info("a reopened answer's metrics are no longer vouched for, so it was not run again")
                 return {"refused": RERUN_REFUSED}
             settings = runtime.build_profile(None, who).settings

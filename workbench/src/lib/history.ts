@@ -37,9 +37,11 @@ export function historyFrom(turns: Turn[]): HistoryTurn[] {
       columns: preview?.columns ?? [],
       rows: (preview?.rows ?? []).slice(0, MAX_ROWS),
       grant_fingerprint: answer.grant_fingerprint ?? "",
-      // Echoed so the engine can vouch for a turn computed from a metric; it drops one it no longer can.
-      metrics: answer.metric_dependencies ?? (answer.metrics ?? []).map((use) => use.id),
       snapshot_version: answer.snapshot_version ?? null,
+      // Echoed so the engine can vouch for a turn whose SQL may depend on a metric; it drops one it no longer can.
+      // Only an answer that says what it depends on says it: one kept before answers did (an older engine's, or a
+      // thread stored before) may have copied a formula, and the engine does not replay a turn that says nothing.
+      ...(answer.metric_dependencies !== undefined ? { metrics: answer.metric_dependencies } : {}),
     });
   }
   return out.slice(-MAX_TURNS);
