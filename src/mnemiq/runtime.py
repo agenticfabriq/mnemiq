@@ -111,6 +111,12 @@ WATCH_POLL_S = 2.0
 WATCH_STALE_S = 30.0
 
 
+class WriteNotVouched(RuntimeError):
+    """Raised by the check a watched write hands its adapter (`before_send`), when the watcher stopped vouching for
+    the write's snapshot while the write waited for a connection: the statement is not sent, and `Runtime.write`
+    answers it as unavailable. Its message says why, for the log."""
+
+
 class SnapshotUnavailable(RuntimeError):
     """No snapshot can be read now: the control database did not answer, or the store failed to read or holds one this
     engine cannot read. Raised where a snapshot is read: at boot, by a command, and by a request's own reload, which is
@@ -442,6 +448,20 @@ class Runtime:
         if age > WATCH_STALE_S:
             return f"the watcher last confirmed the published snapshot {age:.0f} s ago"
         return None
+
+    def _unvouched(self, served: Snapshot | None, supplier: threading.Thread | None) -> str | None:
+        """Why a write decided against `served`, the snapshot `supplier` handed it (None: its own reload), may not be
+        sent now, for the log, or None: the watcher does not confirm the published snapshot (`_unconfirmed`); it started
+        after this write read its own; the watcher that supplied it is gone; or it has installed another since. Run
+        before the adapter is called, and by the adapter right before the statement is sent (`before_send`)."""
+        why = self._unconfirmed()
+        if why is None and supplier is None and self._watcher_started:
+            why = "the watcher started while it was being decided, and it confirmed no snapshot this write read"
+        if why is None and supplier is not None and (self._watcher is not supplier or not supplier.is_alive()):
+            why = "the watcher that supplied its snapshot stopped while it was being decided"
+        if why is None and supplier is not None and self._installed[0] is not served:
+            why = "the watcher installed a newer snapshot while it was being decided"
+        return why
 
     def _watching(self) -> bool:
         watcher = getattr(self, "_watcher", None)
@@ -1005,22 +1025,28 @@ class Runtime:
             return WriteResult(approved=False, refusal=verdict.message, target=verdict.subject)
         # Checked again as it is sent: the decision can take a while (it may ask the source), and the watcher may have
         # stopped vouching for the snapshot meanwhile, or installed another, which this write was not decided against.
-        why = self._unconfirmed()
-        if why is None and supplier is None and self._watcher_started:
-            why = "the watcher started while it was being decided, and it confirmed no snapshot this write read"
-        if why is None and supplier is not None and (self._watcher is not supplier or not supplier.is_alive()):
-            why = "the watcher that supplied its snapshot stopped while it was being decided"
-        if why is None and supplier is not None and self._installed[0] is not served:
-            why = "the watcher installed a newer snapshot while it was being decided"
-        if why is not None:
+        if (why := self._unvouched(served, supplier)) is not None:
             logger.warning("an approved write was not sent: %s", why)
             return WriteResult(approved=False, refusal=SnapshotUnavailable.MESSAGE, target=None)
+        # And once more inside the adapter, after its wait for a connection and its setup, right before the statement
+        # (`before_send`): the wait can be long, and the watcher can stop vouching during it. Only a watched write
+        # passes it; a runtime never watched calls its adapter as it always has.
+        sending: dict = {}
+        if supplier is not None:
+            def vouched() -> None:
+                if (why := self._unvouched(served, supplier)) is not None:
+                    raise WriteNotVouched(why)
+
+            sending["before_send"] = vouched
         # An adapter that takes a write's connections before sending it (a federation) is given the catalogs the write
         # reads and writes as it is sent.
         write = getattr(self.adapter, "execute_write", None)
         try:
-            result = (write(verdict.target_sql, verdict.catalogs) if write is not None
-                      else self.adapter.execute(verdict.target_sql))
+            result = (write(verdict.target_sql, verdict.catalogs, **sending) if write is not None
+                      else self.adapter.execute(verdict.target_sql, **sending))
+        except WriteNotVouched as exc:
+            logger.warning("an approved write was not sent, checked as it was about to be: %s", exc)
+            return WriteResult(approved=False, refusal=SnapshotUnavailable.MESSAGE, target=None)
         except SourceStoppedAnswering:
             # The source stopped answering while the write ran: its transaction was rolled back, so it is not the
             # source's refusal; but it had been sent, so what it set off outside the transaction may have happened.

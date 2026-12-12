@@ -6,7 +6,7 @@ import os
 import re
 import threading
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 
 import duckdb
@@ -497,12 +497,13 @@ def execute_bounded(con, sql: str, timeout_s: float | None, setup: Sequence[str]
 
 
 def execute_rows_bounded(con, sql: str, timeout_s: float | None, setup: Sequence[str] = (),
-                         admission=UNBOUNDED) -> list[tuple]:
+                         admission=UNBOUNDED, before_send: Callable[[], None] | None = None) -> list[tuple]:
     """`execute`'s rows under the bound `execute_bounded` applies, its end raised as `QueryTimedOut`: the adapters'
     word for a timeout on `execute`, which enrich reads (the interrupt stays `execute_arrow`'s, which the runner
-    reads)."""
+    reads). `before_send`, which a watched runtime passes with a write, runs once the call is let in and set up, right
+    before the statement is sent: what it raises stops the call, its transaction rolled back (`_bounded`)."""
     try:
-        return _bounded(con, setup, sql, timeout_s, lambda result: result.fetchall(), admission)
+        return _bounded(con, setup, sql, timeout_s, lambda result: result.fetchall(), admission, before_send)
     except duckdb.InterruptException as exc:
         if timeout_s is None:
             raise
@@ -546,7 +547,8 @@ def admitted_cursor(con, setup: Sequence[str], admission, timeout_s: float | Non
         yield cursor
 
 
-def _bounded(con, setup: Sequence[str], sql: str, timeout_s: float | None, fetch, admission):
+def _bounded(con, setup: Sequence[str], sql: str, timeout_s: float | None, fetch, admission,
+             before_send: Callable[[], None] | None = None):
     """The call: let in by `admission`, then on a cursor of its own, the statement interrupted when what is left of
     `timeout_s` runs out -- one limit for the wait to be let in, the setup and the run, so a call that waited most of it
     has the rest to run, not its whole limit again. One that has no time left when its statement would start is
@@ -566,6 +568,10 @@ def _bounded(con, setup: Sequence[str], sql: str, timeout_s: float | None, fetch
                 timer = threading.Timer(left, _interrupt, args=(cursor,))
                 timer.start()
             try:
+                if before_send is not None:
+                    # After the wait to be let in and the setup, the last thing before the statement is sent: raising
+                    # here sends nothing, and closing the cursor rolls back a transaction the call began.
+                    before_send()
                 return fetch(cursor.execute(sql))
             except duckdb.IOException as exc:
                 # A connection a statement's scan asked for, refused: the statement failed whole and the call's
@@ -1031,8 +1037,9 @@ class DuckDBAdapter:
         with self._cursor() as cur:
             return postgres_target_facts(cur, self._catalog, self._table_schema, names)
 
-    def execute(self, sql: str, timeout_s: float | None = None) -> list[tuple]:
-        return execute_rows_bounded(self._con, sql, timeout_s, self._connection_state, self._admission)
+    def execute(self, sql: str, timeout_s: float | None = None, *,
+                before_send: Callable[[], None] | None = None) -> list[tuple]:
+        return execute_rows_bounded(self._con, sql, timeout_s, self._connection_state, self._admission, before_send)
 
     def execute_arrow(self, sql: str, timeout_s: float | None = None) -> pa.Table:
         """Run a query and return Arrow, cancelling it if it overruns. A LIMIT bounds rows;
