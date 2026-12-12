@@ -194,7 +194,7 @@ def test_enrich_semantic_does_not_overwrite_a_protected_column():
     # the fake LLM would describe both columns
     replies = {"orders": '{"columns":[{"name":"status","description":"LLM status"},'
                          '{"name":"note","description":"LLM note"}]}'}
-    out = enrich_semantic(snap, FakeEnricher(replies), protected=frozenset({"orders.status"}))
+    out = enrich_semantic(snap, FakeEnricher(replies), protected={"orders.status": frozenset({"description"})})
 
     by_id = {c.id: c for c in out.columns}
     assert by_id["orders.status"].description == "CERTIFIED status."  # protected -> unchanged

@@ -7,9 +7,9 @@ described, nearly filled the window alone.
 
 So the cards keep every column's name and type -- a column the model cannot see, it cannot select
 -- and spend descriptions where the question is: first the columns the question, a definition or a
-measure names, then the join keys, then the columns whose name and description share the
-question's words. As many as the window has room for, after the reply budget and an allowance for
-the corrector's feedback.
+measure names (the question also by a column's business name), then the join keys, then the
+columns whose name, description and business names share the question's words. As many as the
+window has room for, after the reply budget and an allowance for the corrector's feedback.
 
 **With a server count, nothing that fits is changed.** The packet comes back as the same object,
 cards byte for byte as retrieval rendered them: without a request when the prompt's UTF-8 bytes
@@ -32,12 +32,14 @@ import logging
 import math
 import re
 import time
+import unicodedata
 from itertools import zip_longest
 from dataclasses import dataclass, field, replace
 
 # Defined with the boot advisory, so the boot line and the question path agree on what fits.
 from mnemiq.config import DEFAULT_MAX_QUESTION_CHARS
 from mnemiq.llm.window import FEEDBACK_ALLOWANCE, byte_bound
+from mnemiq.semantic.cards import business_names
 from mnemiq.semantic.retrieval import (
     ContextPacket,
     RetrievedCard,
@@ -61,21 +63,83 @@ RECOUNTS = 3
 MARGIN = 1.03
 _WORD = re.compile(r"[a-z0-9]+")
 _STOP = frozenset("""a an and are as at be by for from in into is it its of on or per show the
-this that to was were what which who with all any each list me our your how many much""".split())
+this that to was were what which who with all any each list me our your how many much no""".split())
 
 
 def _words(text: str) -> set[str]:
     return {w for w in _WORD.findall(text.lower()) if len(w) > 2 and w not in _STOP}
 
 
+# The letters a word written in Latin letters holds beside ASCII's: those of Latin-1 Supplement (less × and ÷), Latin
+# Extended-A and -B and Latin Extended Additional, and the combining marks an accent is written with when it follows its
+# letter. `_LATIN_WORD` adds ASCII letters, digits and the underscore.
+_LATIN_ACCENTED = r"\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u024f\u0300-\u036f\u1e00-\u1eff"
+_LATIN_WORD = rf"a-z0-9_{_LATIN_ACCENTED}"
+# A run of ASCII letters and digits that is a whole word: no accented Latin letter touches it, so `résumé` holds none.
+_ASCII_RUN = re.compile(rf"(?<![a-z0-9{_LATIN_ACCENTED}])[a-z0-9]+(?![a-z0-9{_LATIN_ACCENTED}])")
+
+
+def _composed(text: str) -> str:
+    """`text` in its composed normal form (NFC): a Korean syllable written as its jamo, or an accented letter as its
+    letter and its accent, reads as the one character, so a name and a question match whichever form each was typed
+    in."""
+    return unicodedata.normalize("NFC", text)
+
+
+def _folded(text: str) -> str:
+    """`text` as a name and a question are matched: case-folded and composed (`_composed`)."""
+    return _composed(unicodedata.normalize("NFD", text).casefold())
+
+
+def _letters(text: str) -> int:
+    """How many letters `text` holds composed: characters of a Unicode letter category, so a decomposed syllable is
+    one, and punctuation, symbols and accents alone are none."""
+    return sum(1 for char in _composed(text) if unicodedata.category(char).startswith("L"))
+
+
+def _ascii_words(text: str) -> set[str]:
+    """The ASCII words a business name shares with the question, read alike from both: each run of ASCII letters and
+    digits no accented Latin letter touches (`_ASCII_RUN`), so `KRW환산금액` gives `krw` and `Résumé` (or `résumé` in
+    the question) gives nothing, of two letters or more, so `2024` and `A12` give nothing either, under `_words`'s own
+    length and stop-word rules."""
+    return {word for word in _ASCII_RUN.findall(text.lower())
+            if len(word) > 2 and word not in _STOP and sum(char.isalpha() for char in word) >= 2}
+
+
+def _holds_name(asked: str, name: str) -> bool:
+    """Whether `asked`, a question as `_folded` reads it, holds a column's business name. A name of fewer than two
+    letters (`_letters`, counted as written, before case-folding turns `ß` into `ss`) is held by none: one letter, or
+    a mark alone, sits inside a great many questions. A name written all in ASCII is held only as a word, as a column's
+    own name is: a short one sits inside many others ("ID" is in "paid", "SUM" in "résumé"), and one the fitter reads
+    past in every question (`_STOP`: "No", "IS", "OR") is held by none. Its word ends at any character but a Latin one
+    (`_LATIN_WORD`), so it is held beside Korean, which writes an abbreviation into a word (`고객ID는` holds `ID`). Any
+    other name, one written with any character outside ASCII before it is case-folded, is held as contained text:
+    Korean attaches particles to words (`청구액은` holds `청구액`), and the word pattern reads no Korean. Both are compared composed (`_folded`), syllable by syllable: decomposed, `사` would be held
+    by `상`, whose jamo start with its own."""
+    if _letters(name) < 2:
+        return False
+    folded = _folded(name)
+    # Which rule, by the name as written: `Straße` is held as contained text, though it folds to ASCII `strasse`.
+    if _composed(name).isascii():
+        if folded in _STOP:
+            return False
+        return re.search(rf"(?<![{_LATIN_WORD}]){re.escape(folded)}(?![{_LATIN_WORD}])", asked) is not None
+    return folded in asked
+
+
 def rank_columns(packet: ContextPacket, snapshot, policy) -> list[tuple[str, str]]:
     """The packet's described columns, the ones a description helps most first.
 
-    Named (the question, a definition or a measure spells the column), then join keys, then the
-    rest **in turns across tables**: each table's best remaining column, table by table, then each
-    table's next. Within a table the best is the one sharing most of the question's words (in its
-    name counting twice, in its description once), ties in the snapshot's column order. Denied and
-    masked columns are left out: their descriptions are never rendered.
+    Named (the question, a definition or a measure spells the column, or the question holds one of
+    its business names: see `_holds_name`), then join keys, then the rest **in turns across
+    tables**: each table's best remaining column, table by table, then each table's next. Within a table the
+    best is the one sharing most of the question's words (in its name counting twice, in its
+    description, comment and business names once; a business name's word of two letters or more
+    holding a character outside ASCII is shared where the question contains it, each read composed),
+    ties in the snapshot's column order. Denied and
+    masked columns are left out: their descriptions are never rendered. A column with no
+    description and no comment is left out too: its business names are on its card line whatever
+    the window, so the fitter has nothing of it to choose.
 
     In turns because one ranking over every column let a single wide table take the budget: on a
     design partner's shape, a 965-column table whose descriptions all mention "ingot" and "batch"
@@ -88,7 +152,10 @@ def rank_columns(packet: ContextPacket, snapshot, policy) -> list[tuple[str, str
         + [f"{d.term} {d.definition}" for d in packet.definitions]
         + [f"{m.label} {m.measure.expr}" for m in packet.metrics]
         + [f"{d.label} {d.expression()}" for d in packet.dimensions])
-    question = _words(packet.question)
+    # The question, as every name is, read composed (`_composed`) before anything is matched.
+    question = _words(_composed(packet.question))
+    asked_words = _ascii_words(_composed(packet.question))
+    asked = _folded(packet.question)
     joins: set[tuple[str, str]] = set()
     for rel in snapshot.relationships:
         for key in rel.join_keys:
@@ -102,11 +169,22 @@ def rank_columns(packet: ContextPacket, snapshot, policy) -> list[tuple[str, str
         key = (table, column.name)
         if key in policy.denied or key in policy.masked:
             continue
-        named = re.search(rf"(?<![A-Za-z0-9_]){re.escape(column.name)}(?![A-Za-z0-9_])",
-                          named_text, re.IGNORECASE) is not None
+        names = [_composed(name) for name in business_names(column)]
+        named = (re.search(rf"(?<![A-Za-z0-9_]){re.escape(column.name)}(?![A-Za-z0-9_])",
+                           named_text, re.IGNORECASE) is not None
+                 or any(_holds_name(asked, name) for name in names))
         tier = 0 if named else 1 if key in joins else 2
-        score = (2 * len(question & _words(column.name.replace("_", " ")))
-                 + len(question & _words(f"{column.description or ''} {column.comment or ''}")))
+        # A word of a business name holding a character outside ASCII (Korean, say) is shared where the question
+        # contains it, particles attached (`보험금은` holds `보험금`): the word pattern reads none of its Korean. Its ASCII
+        # letters are read as every name's are (`_ascii_words`: `KRW환산금액` shares `krw`). One letter is no evidence:
+        # it sits inside a great many words.
+        held = {_folded(word) for name in names for word in name.split()
+                if not word.isascii() and _letters(word) >= 2 and _folded(word) in asked}
+        # Every text is read composed, as the question is.
+        # A business name's ASCII words are compared with the question's read the same way (`_ascii_words`).
+        shared = ((question & _words(_composed(f"{column.description or ''} {column.comment or ''}")))
+                  | (asked_words & _ascii_words(" ".join(names))))
+        score = 2 * len(question & _words(_composed(column.name.replace("_", " ")))) + len(shared) + len(held)
         ranked.append((tier, -score, order[table], index, key))
     ranked.sort()
     first = [entry[-1] for entry in ranked if entry[0] < 2]

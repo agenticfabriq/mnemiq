@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import math
+import unicodedata
 from dataclasses import replace
 
 import duckdb
@@ -772,3 +773,295 @@ def test_measure_without_a_window_cannot_say():
     snap = _snapshot()
     fit = _fitter(None, count=lambda s, u: None).measure(_packet(snap), snap, _grants(snap))
     assert fit.fits is None and fit.budget is None
+
+
+# -- business names: what a company's own data dictionary calls a column ---------------------------------------------
+
+_LOSS_DATE = ("The calendar day on which the insured loss happened, as the adjuster recorded it on the first notice of "
+              "loss and confirmed later from the police or fire report.")
+_CLM_AMT = ("The money the policyholder asked the insurer to pay, in the policy's currency, before any deductible, "
+            "recovery or reinsurance share is taken off, as first entered by the adjuster.")
+
+
+def _named_pair(**second) -> Snapshot:
+    """One table, two described columns, the second carrying the business names under test. Nothing else favours the
+    second: neither its name nor its description shares a word with the questions below, and Korean holds no word the
+    fitter's word pattern reads, so without its names the two tie and the snapshot's order puts the first ahead."""
+    return Snapshot(
+        version="v1", source_id="acme_insurance", created_at="2026-12-09T00:00:00Z",
+        source_bindings=[SourceBinding(id="sb:claims", source_id="acme_insurance", object_id="claims",
+                                       source_object="claims", binding_type="table")],
+        columns=[Column(id="claims.loss_date", object_id="claims", name="LOSS_DATE", data_type="DATE",
+                        description=_LOSS_DATE),
+                 Column(id="claims.clm_amt", object_id="claims", name="CLM_AMT", data_type="NUMBER",
+                        description=_CLM_AMT, **second)])
+
+
+def test_a_question_holding_a_business_name_names_its_column():
+    """Contained, not matched as a word: Korean attaches particles to words, so the question asks after `청구액은`."""
+    snap = _named_pair(names=["청구액"])
+    question = "청구액은 얼마인가?"
+    ranked = rank_columns(_packet(snap, question), snap, build_access_policy(snap, _grants(snap)))
+    assert ranked[0] == ("claims", "CLM_AMT")
+
+    # ...and a window with room for one description spends it on that column.
+    packet = _packet(snap, question)
+    bare = replace(packet, cards=[RetrievedCard(object_id=c.object_id, card=c.text, score=1.0)
+                                  for c in build_cards(snap, describe=lambda t, c: False)])
+    one = len(_CLM_AMT) // 4
+    window_tokens = _tokens(_fitter(None), bare) + one + one // 2 + REPLY + FEEDBACK_ALLOWANCE
+    fitted = _fitter(window_tokens, count=lambda s, u: (len(s + u) // 4, window_tokens)).fit(
+        packet, snap, _grants(snap))
+    assert fitted.descriptions == (1, 2)
+    assert _CLM_AMT in fitted.cards[0].card and _LOSS_DATE not in fitted.cards[0].card
+
+
+def test_a_question_sharing_words_with_a_business_name_ranks_its_column_by_them():
+    """A name the question does not hold whole still counts the words they share, as a description's do."""
+    snap = _named_pair(names=["Gross claim amount"])
+    question = "what is the total claim amount"
+    assert "gross claim amount" not in question, "the case: not named, only worded"
+    ranked = rank_columns(_packet(snap, question), snap, build_access_policy(snap, _grants(snap)))
+    assert ranked[0] == ("claims", "CLM_AMT")
+
+
+@pytest.mark.parametrize("blank", ["", " "])
+def test_a_blank_business_name_names_no_column(blank):
+    """The empty name is contained in every question, and a space in nearly every one."""
+    snap = _named_pair(names=[blank])
+    ranked = rank_columns(_packet(snap, "청구액은 얼마인가?"), snap, build_access_policy(snap, _grants(snap)))
+    assert ranked[0] == ("claims", "LOSS_DATE")
+
+
+def test_an_ascii_business_name_names_its_column_only_as_a_word():
+    """An English name is a word, and a short one sits inside many others: "ID" is in "paid". Contained text is kept for
+    a name holding any other character, whose language may attach particles to it."""
+    snap = _named_pair(names=["ID"])
+    policy = build_access_policy(snap, _grants(snap))
+    assert rank_columns(_packet(snap, "how many claims were paid last year"), snap, policy)[0] == ("claims", "LOSS_DATE")
+    assert rank_columns(_packet(snap, "which id was paid"), snap, policy)[0] == ("claims", "CLM_AMT")
+    # Beside ASCII letters, where a word boundary would not hold it, a Korean name is still held.
+    korean = _named_pair(names=["청구액"])
+    asked = _packet(korean, "청구액TOP10은?")
+    assert rank_columns(asked, korean, build_access_policy(korean, _grants(korean)))[0] == ("claims", "CLM_AMT")
+
+
+def test_a_column_with_names_and_no_description_is_not_ranked_even_when_named():
+    """Its names are on its line whatever the window, so the fitter has nothing of it to choose; ranked, it would spend
+    its table's turn on a column with nothing to send."""
+    snap = _named_pair(names=["청구액"])
+    snap = snap.model_copy(update={"columns": [snap.columns[0],
+                                               snap.columns[1].model_copy(update={"description": None})]})
+    packet = _packet(snap, "청구액은 얼마인가?")
+    assert "- CLM_AMT (NUMBER) [청구액]" in packet.cards[0].card.splitlines()
+    assert rank_columns(packet, snap, build_access_policy(snap, _grants(snap))) == [("claims", "LOSS_DATE")]
+
+
+def test_a_business_name_broken_across_lines_names_its_column_as_its_card_shows_it():
+    """The fitter reads a name as the card line shows it, each run of space one space, so a name a dictionary broke
+    across lines still names its column. The loss date shares more of this question's words, and leads unless named."""
+    question = "what claim amount was paid on each loss date"
+    plain = _named_pair()
+    assert rank_columns(_packet(plain, question), plain, build_access_policy(plain, _grants(plain)))[0] == (
+        "claims", "LOSS_DATE")
+    snap = _named_pair(names=["Claim\namount"])
+    ranked = rank_columns(_packet(snap, question), snap, build_access_policy(snap, _grants(snap)))
+    assert ranked[0] == ("claims", "CLM_AMT")
+
+
+def _named_beside_a_join_key(names: list[str]) -> Snapshot:
+    """`_named_pair` with the loss date a join key. A join key ranks ahead of a column sharing the question's words, and
+    a column the question names ranks ahead of both, so the first column says whether the question held the name."""
+    snap = _named_pair(names=names)
+    return snap.model_copy(update={"relationships": [Relationship(**{
+        "id": "r1", "from": "claims", "to": "catastrophes", "cardinality": "many_to_one",
+        "join_keys": [JoinKey(left="LOSS_DATE", right="EVENT_DATE")]})]})
+
+
+@pytest.mark.parametrize(("name", "question", "held"), [
+    ("SUM", "résumé of the adjuster's notes", False),   # inside a word with accents
+    ("SUM", "RÉSUMÉ of the adjuster's notes", False),
+    ("NG", "người khai báo", False),                     # Latin Extended-B and Extended Additional letters
+    ("CAFE", "cafe\u0301 claims by region", False),     # an accent written as a combining mark
+    ("SUM", "sum of claims last year", True),
+    ("QTY", "qty×price per claim", True),               # a multiplication sign is no letter
+    ("ID", "고객ID는 무엇인가?", True),                    # Korean attaches particles and nouns to an abbreviation
+    ("ID", "how many claims were paid", False),         # inside an ASCII word
+])
+def test_an_ascii_business_name_is_held_only_where_no_latin_letter_touches_it(name, question, held):
+    """An ASCII name is a word, and a word of a Latin-script language runs on through its accented letters: "SUM" is not
+    in "résumé". Any other character ends it, Korean's included, since Korean writes an abbreviation into a word."""
+    snap = _named_beside_a_join_key([name])
+    ranked = rank_columns(_packet(snap, question), snap, build_access_policy(snap, _grants(snap)))
+    assert ranked[0] == (("claims", "CLM_AMT") if held else ("claims", "LOSS_DATE"))
+
+
+def test_a_korean_word_a_business_name_shares_with_the_question_ranks_its_column():
+    """The question holds one word of the name, `보험금`, and not the name: no column is named, and the shared word
+    is the only thing favouring the second column. It counts as a shared word, particle and all (`보험금은` would hold
+    it too), so the one description the window has room for goes to that column."""
+    snap = _named_pair(names=["보험금 청구액"])
+    question = "보험금 지급 현황은?"
+    ranked = rank_columns(_packet(snap, question), snap, build_access_policy(snap, _grants(snap)))
+    assert ranked[0] == ("claims", "CLM_AMT")
+
+    packet = _packet(snap, question)
+    bare = replace(packet, cards=[RetrievedCard(object_id=c.object_id, card=c.text, score=1.0)
+                                  for c in build_cards(snap, describe=lambda t, c: False)])
+    one = len(_CLM_AMT) // 4
+    window_tokens = _tokens(_fitter(None), bare) + one + one // 2 + REPLY + FEEDBACK_ALLOWANCE
+    fitted = _fitter(window_tokens, count=lambda s, u: (len(s + u) // 4, window_tokens)).fit(
+        packet, snap, _grants(snap))
+    assert fitted.descriptions == (1, 2)
+    assert _CLM_AMT in fitted.cards[0].card and _LOSS_DATE not in fitted.cards[0].card
+
+
+def test_a_one_character_word_of_a_business_name_is_never_shared():
+    """One Korean character sits inside a great many words (`총` in `총액`, `총계`), so it is no evidence."""
+    snap = _named_pair(names=["총 지급액"])
+    ranked = rank_columns(_packet(snap, "총 보험금 현황은?"), snap, build_access_policy(snap, _grants(snap)))
+    assert ranked[0] == ("claims", "LOSS_DATE")
+
+
+_MARKS = chr(0x301) * 2  # two combining acute accents, with no letter under them
+
+
+def _nfd(text: str) -> str:
+    """`text` decomposed: a Korean syllable as its jamo, an accented letter as its letter and its accent."""
+    return unicodedata.normalize("NFD", text)
+
+
+@pytest.mark.parametrize(("name", "question"), [
+    ("A", "rank a claim by its amount"),
+    ("%", "loss ratio % by month"),
+    ("액", "청구액은 얼마인가?"),
+    ("※", "※ 참고: 청구 현황"),
+    ("A%", "what a% of claims closed"),      # two characters, one letter
+    ("액!", "청구액! 얼마인가?"),
+    (_MARKS, f"x{_MARKS} values"),
+])
+def test_a_business_name_of_fewer_than_two_letters_names_no_column(name, question):
+    """One letter, or none, sits inside a great many questions, so a name holding fewer than two letters names no
+    column, though the question holds it."""
+    snap = _named_beside_a_join_key([name])
+    assert rank_columns(_packet(snap, question), snap, build_access_policy(snap, _grants(snap)))[0] == (
+        "claims", "LOSS_DATE")
+
+
+@pytest.mark.parametrize(("name", "question"), [("ID", "claims by id"), ("보험", "보험 청구 현황은?")])
+def test_a_business_name_of_two_letters_names_its_column(name, question):
+    snap = _named_beside_a_join_key([name])
+    assert rank_columns(_packet(snap, question), snap, build_access_policy(snap, _grants(snap)))[0] == (
+        "claims", "CLM_AMT")
+
+
+def test_the_ascii_letters_of_a_mixed_business_name_word_are_shared_words_too():
+    """`KRW환산금액` is one word holding Korean, matched whole where the question contains it, and its ASCII letters
+    are a word the word pattern reads, as in a description: a question about `krw` shares it."""
+    snap = _named_pair(names=["KRW환산금액"])
+    assert rank_columns(_packet(snap, "total krw by month"), snap, build_access_policy(snap, _grants(snap)))[0] == (
+        "claims", "CLM_AMT")
+
+
+def test_a_business_name_and_the_question_are_matched_in_their_composed_form():
+    """A syllable can be written as one character or as its jamo (NFC or NFD), and a name and a question need not agree
+    on which: each is read composed before it is matched, as a whole name and word by word."""
+    assert _nfd("청구액") != "청구액"
+    for name, question in ((_nfd("청구액"), "청구액은 얼마인가?"), ("청구액", _nfd("청구액은 얼마인가?"))):
+        snap = _named_beside_a_join_key([name])
+        assert rank_columns(_packet(snap, question), snap, build_access_policy(snap, _grants(snap)))[0] == (
+            "claims", "CLM_AMT")
+    shared = _named_pair(names=[_nfd("보험금 청구액")])
+    assert rank_columns(_packet(shared, "보험금 지급 현황은?"), shared, build_access_policy(shared, _grants(shared)))[
+        0] == ("claims", "CLM_AMT")
+
+
+def test_a_decomposed_syllable_is_one_letter():
+    """Three jamo are one syllable: a one-syllable name or word decomposed counts one letter, and so names nothing and
+    shares nothing, as it would composed."""
+    assert len(_nfd("액")) == 3
+    snap = _named_beside_a_join_key([_nfd("액")])
+    asked = _packet(snap, _nfd("청구액은 얼마인가?"))
+    assert rank_columns(asked, snap, build_access_policy(snap, _grants(snap)))[0] == ("claims", "LOSS_DATE")
+    pair = _named_pair(names=[_nfd("총 지급액")])
+    asked = _packet(pair, _nfd("총 보험금 현황은?"))
+    assert rank_columns(asked, pair, build_access_policy(pair, _grants(pair)))[0] == ("claims", "LOSS_DATE")
+
+
+def test_a_word_of_a_business_name_is_shared_only_with_two_letters():
+    """The floor counts letters, not characters: `총!` is two characters and one letter, and shares nothing."""
+    snap = _named_pair(names=["총! 지급액"])
+    asked = _packet(snap, "총! 보험금 현황은?")
+    assert rank_columns(asked, snap, build_access_policy(snap, _grants(snap)))[0] == ("claims", "LOSS_DATE")
+
+
+def _first(snap: Snapshot, question: str) -> tuple[str, str]:
+    return rank_columns(_packet(snap, question), snap, build_access_policy(snap, _grants(snap)))[0]
+
+
+@pytest.mark.parametrize(("name", "question"), [("보험사", "보험상품 현황은?"), ("비자", "비장 검사 결과는?")])
+def test_a_korean_name_is_matched_by_its_syllables_not_their_jamo(name, question):
+    """`보험사` is not in `보험상품`: `사` and `상` are two syllables. Decomposed into jamo, `사` is the start of `상`, so a
+    name matched decomposed would be held by a word it is not in. Matched composed, it names nothing and shares
+    nothing here."""
+    assert _first(_named_beside_a_join_key([name]), question) == ("claims", "LOSS_DATE")
+    assert _first(_named_pair(names=[f"{name} 지급액"]), question) == ("claims", "LOSS_DATE")
+
+
+@pytest.mark.parametrize(("name", "question"), [("Résumé", "sum of the adjuster notes"),
+                                                ("Numéro", "claim num by region")])
+def test_an_accented_name_shares_no_piece_of_itself_as_an_ascii_word(name, question):
+    """Letters with accents belong to the word: `Résumé` holds no word `sum`, nor `Numéro` a word `num`."""
+    assert _first(_named_pair(names=[name]), question) == ("claims", "LOSS_DATE")
+
+
+def test_a_one_letter_name_counts_its_letters_as_written_not_as_case_folded():
+    """`ß` is one letter, though it case-folds to two (`ss`)."""
+    assert _first(_named_beside_a_join_key(["ß"]), "ß of claims") == ("claims", "LOSS_DATE")
+
+
+def test_a_description_and_the_question_are_compared_in_their_composed_form():
+    """A description stored decomposed shares the question's words as the same description stored composed does."""
+    composed = "Café and bistro sales."
+    for description in (composed, _nfd(composed)):
+        snap = _named_pair()
+        snap = snap.model_copy(update={"columns": [snap.columns[0],
+                                                   snap.columns[1].model_copy(update={"description": description})]})
+        assert _first(snap, "café revenue last year") == ("claims", "CLM_AMT"), ascii(description)
+
+
+@pytest.mark.parametrize(("name", "question"), [("No", "claims with no adjuster"), ("IS", "which claim is open"),
+                                                ("OR", "paid or open claims"), ("AS", "open claims as of today")])
+def test_a_business_name_that_is_a_stop_word_names_no_column(name, question):
+    """A word the fitter reads past in every question (`_STOP`) names nothing as a business name either."""
+    assert _first(_named_beside_a_join_key([name]), question) == ("claims", "LOSS_DATE")
+
+
+def _beside_a_key_and_a_peer(names: list[str]) -> Snapshot:
+    """`_named_pair` with a described join key ahead of both columns: the key leads, and then the two columns, which
+    nothing else tells apart, follow in the snapshot's order unless a shared word moves the named one up."""
+    snap = _named_pair(names=names)
+    key = Column(id="claims.claim_id", object_id="claims", name="CLAIM_ID", data_type="NUMBER",
+                 description="Identifies the record.")
+    return snap.model_copy(update={
+        "columns": [key, *snap.columns],
+        "relationships": [Relationship(**{"id": "r1", "from": "claims", "to": "payments",
+                                          "cardinality": "one_to_many",
+                                          "join_keys": [JoinKey(left="CLAIM_ID", right="CLAIM_ID")]})]})
+
+
+@pytest.mark.parametrize(("name", "question"), [("SUM", "résumé please"), ("2024", "claims in 2024"),
+                                                ("A12", "status of a12 claims")])
+def test_a_business_name_shares_only_whole_words_of_two_letters(name, question):
+    """`sum` is a piece of `résumé`, not a word of it, on the question's side as on the name's; `2024` and `A12` hold
+    fewer than two letters. None of them moves the column ahead of an ordinary peer, beside a join key or not."""
+    assert _first(_named_pair(names=[name]), question) == ("claims", "LOSS_DATE")
+    snap = _beside_a_key_and_a_peer([name])
+    assert rank_columns(_packet(snap, question), snap, build_access_policy(snap, _grants(snap))) == [
+        ("claims", "CLAIM_ID"), ("claims", "LOSS_DATE"), ("claims", "CLM_AMT")]
+
+
+def test_a_name_written_with_a_letter_outside_ascii_is_held_as_contained_text_though_it_folds_to_ascii():
+    """`Straße` folds to `strasse`, all ASCII, but is written with `ß`: it is held as contained text, as `청구액` is, so
+    `Straßenbahn` names its column."""
+    assert _first(_named_beside_a_join_key(["Straße"]), "Straßenbahn claims by line") == ("claims", "CLM_AMT")

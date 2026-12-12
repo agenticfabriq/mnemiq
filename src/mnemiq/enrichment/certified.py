@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 
 
 from mnemiq.config import CERTIFIED_RECORDS_PATH, shown_url_setting, verity_url_problem
-from mnemiq.contract import PII_LEVELS, CertifiedRecord, CodedValue, Job, Snapshot
+from mnemiq.contract import PII_LEVELS, CertifiedRecord, CodedValue, Column, Job, Snapshot
 from mnemiq.contract.semantic import CertifiedRef, Relationship
 from mnemiq import verity_http
 from mnemiq.enrichment.verity_auth import access_token
@@ -131,7 +131,7 @@ def fetch_certified_records(settings) -> CertifiedSet:
 
     The pull is incremental (`since` watermark) and `enrich` is a from-scratch rebuild, so before
     M18 a second run overlaid an empty delta onto a fresh profile and silently lost every certified
-    record -- and with it `_protected`, which is what stops the LLM re-guessing the columns a human
+    record -- and with it `_protected`, which is what stops the LLM re-guessing the meaning a human
     certified. Measured live: pull 1 returned 38 records, pull 2 returned 0.
 
     So a delta is now merged into a locally persisted set rather than being mistaken for one. Two
@@ -247,8 +247,14 @@ def fetch_certified_records(settings) -> CertifiedSet:
 
 
 def apply_certified_set(snapshot: Snapshot, certified: CertifiedSet
-                        ) -> tuple[Snapshot, frozenset[str]]:
+                        ) -> tuple[Snapshot, dict[str, frozenset[str]]]:
     """A pull result, laid onto a snapshot: the overlay, what the corpus PINS, and what it lost.
+
+    What it pins is per field: each column a record was laid on, by id, maps to the meaning fields
+    that record states (`stated_meaning`), the ones `enrich_semantic` then leaves as the overlay
+    laid them. A field the record is silent on is the model's to write, as on a column with no
+    record: a record of a column's business names alone leaves its `pii_level`, which
+    `build_access_policy` masks and denies by, to the model.
 
     Every product caller wrote these three steps out itself -- apply the records, derive
     `_protected` from the same list, and ignore the rest of the set -- so `cli`, `eval/run` and
@@ -279,8 +285,9 @@ def apply_certified_set(snapshot: Snapshot, certified: CertifiedSet
             status="refused",
             checkpoints=list(certified.skipped),
         )]}, deep=True)
-    protected = frozenset(r.envelope.object_id for r in certified.records
-                          if r.envelope.object_type == "column")
+    # Keyed as `apply_certified` lays a column record, on its payload's id, the last record for a column winning.
+    protected = {r.payload.id: stated_meaning(r.payload) for r in certified.records
+                 if r.envelope.object_type == "column"}
     return snapshot, protected
 
 
@@ -654,7 +661,18 @@ def _classify_dimension_columns(columns: list, dimensions: list) -> tuple[list, 
 
 # The overlaid fields copied as the record states them. `pii_level` and `coded_values` are
 # overlaid too, through the M1/M41 checks and the coded-value rebuild in `apply_certified`.
-_MEANING_AS_STATED = ("description", "semantic_type", "code_scheme")
+_MEANING_AS_STATED = ("description", "semantic_type", "names", "code_scheme")
+
+
+def stated_meaning(record: Column) -> frozenset[str]:
+    """The meaning fields a certified column record STATES: each its payload carried (`model_fields_set`), a
+    `pii_level` only when not null (M42: null is no statement of a level). `apply_certified` lays these, and
+    `enrich_semantic` leaves them as laid. A stated level is kept from the model even where the overlay did not lay it as
+    stated: a downgrade refused (M1) keeps the column's own, and an unrecognised level reads as the most sensitive
+    (M41)."""
+    carried = record.model_fields_set
+    return frozenset(field for field in (*_MEANING_AS_STATED, "coded_values", "pii_level")
+                     if field in carried and (field != "pii_level" or record.pii_level is not None))
 
 
 def _relationship_key_complaint(relationship: Relationship, columns_by_table: dict[str, set[str]]) -> str | None:
@@ -672,7 +690,7 @@ def _relationship_key_complaint(relationship: Relationship, columns_by_table: di
 def apply_certified(snapshot: Snapshot, records: list[CertifiedRecord]) -> Snapshot:
     """Overlay certified MEANING onto locally-profiled STRUCTURE.
 
-    A column's meaning (description, semantic_type, pii_level, coded_values, code_scheme) comes
+    A column's meaning (description, semantic_type, names, pii_level, coded_values, code_scheme) comes
     from the certified record, for each field the record STATES; a field it omits keeps its local
     value, and so does a null `pii_level` (M42 -- silence is not an assertion, and None reads as
     "not sensitive" to every consumer). Its structure (data_type, row/distinct/null counts) stays
@@ -681,7 +699,7 @@ def apply_certified(snapshot: Snapshot, records: list[CertifiedRecord]) -> Snaps
     with no local counterpart is dropped -- mnemiq grounds what is physically in the DB.
 
     **`pii_level` is trusted only from an attested record (M1).** An unattested one may still supply
-    description, semantic_type, coded_values and code_scheme, and may still *raise* sensitivity --
+    description, semantic_type, names, coded_values and code_scheme, and may still *raise* sensitivity --
     it simply cannot move a column OUT of `SENSITIVE_PII`, because that is the set
     `semantic.values._qualifies` gates value harvesting on. The rule is set membership against that
     same set rather than an ordering over the level strings, so the check and the gate cannot drift.
@@ -784,8 +802,7 @@ def apply_certified(snapshot: Snapshot, records: list[CertifiedRecord]) -> Snaps
         # which it leaves. A level is named only where the record's was laid: not where a downgrade
         # was refused, nor where an unrecognised level was read as the most sensitive.
         update["certified_fields"] = sorted(
-            field for field in (*_MEANING_AS_STATED, "coded_values", "pii_level")
-            if field in stated and (field != "pii_level" or (states_level and pii_level == cert.pii_level)))
+            field for field in stated_meaning(cert) if field != "pii_level" or pii_level == cert.pii_level)
         new_cols.append(col.model_copy(update=update))
 
     # M135. A certified dimension's `pii_level`, read as a column's (M41): an unrecognised level

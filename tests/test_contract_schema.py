@@ -59,6 +59,16 @@ def test_schema_describes_the_whole_pinned_format():
     assert {"RecordEnvelope", "Provenance", "Column", "ConceptScheme"} <= rec_defs
 
 
+def test_a_certified_column_carries_its_business_names():
+    """`Column.names`, the names a company's own data dictionary gives a column, is in the certified record's shape,
+    and arrived as an additive change to the format."""
+    from mnemiq.contract.schema import FORMAT_VERSION
+
+    names = export_json_schema()["certified_record"]["$defs"]["Column"]["properties"]["names"]
+    assert names["type"] == "array" and names["items"] == {"type": "string"}
+    assert tuple(int(part) for part in FORMAT_VERSION.split(".")) >= (1, 11, 0)
+
+
 def test_trust_marker_is_present_but_no_governance_leaks():
     import json
 

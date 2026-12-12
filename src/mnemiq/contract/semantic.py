@@ -53,6 +53,9 @@ class Column(BaseModel):
     # The source's own comment on the column (Oracle's `ALL_COL_COMMENTS`), screened and cut: a person's text, kept apart
     # from `description`, the model's.
     comment: str | None = None
+    # Business names: what a company's own data dictionary calls the column, in any language, written as the dictionary
+    # writes them. Laid only by a certified record that states them (`apply_certified`); no model writes them.
+    names: list[str] = Field(default_factory=list)
     pii_level: str | None = None
     # M135. The levels certified personal dimensions over this column give it, beside its own --
     # added, never substituted: `pii` and `phi` are separate clearances, so one level cannot stand
@@ -81,7 +84,7 @@ class Column(BaseModel):
     # unique constraint, or a valid unique index). None: not read, as on every exactly profiled column.
     declared_unique: bool | None = None
     # The meaning fields a certified record of this column stated and laid, sorted, as
-    # `apply_certified` laid them (`description`, `semantic_type`, `pii_level`, `coded_values`,
+    # `apply_certified` laid them (`description`, `semantic_type`, `names`, `pii_level`, `coded_values`,
     # `code_scheme`): which of the column's meaning a person wrote. A field the model writes after is
     # no longer named. None: no record was laid on it since the field existed, which tells of no field.
     certified_fields: list[str] | None = None

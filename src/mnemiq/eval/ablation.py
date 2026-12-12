@@ -340,8 +340,9 @@ def run_arm(name: str, settings: Settings, cases: Sequence[EvaluationCase]) -> A
     """Enrich, build and answer -- through the same three doors the product uses.
 
     The CLI's own `_cmd_enrich` and `_cmd_build` are imported despite the underscore, deliberately.
-    They ARE the enrichment: the certified fetch, the grounding precedence, the protected-column
-    set and the snapshot digest all live inside them. Re-assembling that here would be a second
+    They ARE the enrichment: the certified fetch, the grounding precedence, the fields each
+    certified column record states (the `protected` mapping enrichment keeps them by) and the
+    snapshot digest all live inside them. Re-assembling that here would be a second
     spelling of the pipeline whose whole purpose is to be the thing being measured, and the two
     would drift on the first change to either -- with the experiment quietly measuring the older
     one. If this needs a public seam, the fix is to give the CLI one, not to copy it.
