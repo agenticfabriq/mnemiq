@@ -104,3 +104,24 @@ def test_a_snapshot_without_a_digest_keeps_its_version():
     snap = Snapshot(version="v1", source_id="depot", created_at="2026-12-12T00:00:00Z")
     assert content_version(snap) == content_version(snap.model_copy(update={"value_index_digest": None}))
     assert content_version(snap) != content_version(snap.model_copy(update={"value_index_digest": "a1b2c3"}))
+
+
+def test_a_snapshot_and_its_values_are_saved_together_or_not_at_all(depot, monkeypatch):
+    """Enrichment stopping between the two leaves the store as it was: never a snapshot keyed by values the index does
+    not hold."""
+    import mnemiq.semantic.values as values_module
+
+    path, settings = depot
+    assert _cmd_enrich(settings) == 0
+    before, rows_before = _latest(settings)
+    _replace(path, "city-03", "city-99")
+
+    def failing(con, source_id, rows):
+        con.execute("DELETE FROM value_index WHERE source_id = ?", [source_id])
+        raise RuntimeError("the store stopped while the values were written")
+
+    monkeypatch.setattr(values_module, "write_value_index", failing)
+    with pytest.raises(RuntimeError):
+        _cmd_enrich(settings)
+    after, rows_after = _latest(settings)
+    assert after.version == before.version and sorted(rows_after) == sorted(rows_before)

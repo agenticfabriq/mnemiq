@@ -773,14 +773,21 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
         snap = snap.model_copy(update={"value_index_digest": digest})
         snap = snap.model_copy(update={"version": content_version(snap)})
     con = init_store(settings.store_path, local_only=settings.local_only)
-    save_snapshot(con, snap)
-    if superset:
-        clear_value_index(con, snap.source_id)  # none harvested, and none left from a direct run
-        # Nor any few-shot example a direct build left, whose SQL can carry the literals it read.
-        clear_example_index(con, snap.source_id)
-        n_values = 0
-    else:
-        n_values = write_value_index(con, snap.source_id, harvested)  # the rows the version was keyed by
+    # One transaction: a run that stops between the two never leaves a snapshot keyed by values the index does not hold.
+    con.execute("BEGIN TRANSACTION")
+    try:
+        save_snapshot(con, snap)
+        if superset:
+            clear_value_index(con, snap.source_id)  # none harvested, and none left from a direct run
+            # Nor any few-shot example a direct build left, whose SQL can carry the literals it read.
+            clear_example_index(con, snap.source_id)
+            n_values = 0
+        else:
+            n_values = write_value_index(con, snap.source_id, harvested)  # the rows the version was keyed by
+        con.execute("COMMIT")
+    except BaseException:
+        con.execute("ROLLBACK")
+        raise
     n_concepts = 0
     if _onto is not None:
         from mnemiq.semantic.ontology_index import build_ontology_index
