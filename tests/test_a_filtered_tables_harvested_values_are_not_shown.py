@@ -432,7 +432,7 @@ def test_what_one_identity_was_shown_is_never_served_to_the_other(runtime, model
     assert free_grants.objects == ruled_grants.objects and free_grants.fingerprint != ruled_grants.fingerprint
 
     first = runtime.ask("how many items?", _identity(FREE))
-    turn = HistoryTurn(question="which orders await the desk?", sql=f"SELECT id FROM {ORDERS} WHERE status = "
+    turn = HistoryTurn(metrics=[], question="which orders await the desk?", sql=f"SELECT id FROM {ORDERS} WHERE status = "
                        f"'{HARVESTED[ORDERS]['code']}'", grant_fingerprint=first.grant_fingerprint)
     since = len(model.requests)
     ruled = runtime.ask("how many items?", _identity(RULED), history=[turn])

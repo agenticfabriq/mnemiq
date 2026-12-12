@@ -49,6 +49,8 @@ class AskBody(BaseModel):
     # Prior turns the caller wants this question read against. Untrusted: the engine
     # replays only those whose grant_fingerprint matches the CURRENT identity's
     # boundary, so echoing another identity's turn buys nothing (agent/history.py).
+    # A turn that does not say which metrics it depends on (a workbench from before the field) is read as unknown and
+    # not replayed (`vouched_history`).
     history: list[HistoryTurn] | None = None
 
 

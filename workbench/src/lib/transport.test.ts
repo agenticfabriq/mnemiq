@@ -35,6 +35,8 @@ const TURN: HistoryTurn = {
   columns: ["region"],
   rows: [["west"]],
   grant_fingerprint: "fp-analyst",
+  metrics: [],
+  snapshot_version: null,
 };
 
 afterEach(() => {

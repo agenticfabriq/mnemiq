@@ -8,7 +8,9 @@
  *
  * Each turn carries the `grant_fingerprint` the engine stamped on the answer. The engine
  * replays a turn only to that same authorization boundary and re-checks it every time;
- * this is a faithful echo, never a claim about what the caller may see.
+ * this is a faithful echo, never a claim about what the caller may see. A turn computed
+ * from governed metrics also echoes their ids and the snapshot version that produced it,
+ * which the engine replays it under only while that snapshot still serves them.
  */
 
 import type { Turn } from "./store";
@@ -26,6 +28,10 @@ export function historyFrom(turns: Turn[]): HistoryTurn[] {
     // A deferral or a failure has no result to resolve a pronoun against, and its
     // question was never answered -- carrying it forward would only add noise.
     if (turn.role !== "assistant" || !answer || answer.deferred || answer.failed) continue;
+    // An answer that does not say which metrics its SQL depends on (an older engine's, or a thread stored before)
+    // may have copied a metric's formula: the engine would not replay it, so it is not sent, and takes no place a
+    // turn the engine can vouch for would have.
+    if (answer.metric_dependencies === undefined) continue;
 
     const preview = answer.preview;
     out.push({
@@ -35,6 +41,9 @@ export function historyFrom(turns: Turn[]): HistoryTurn[] {
       columns: preview?.columns ?? [],
       rows: (preview?.rows ?? []).slice(0, MAX_ROWS),
       grant_fingerprint: answer.grant_fingerprint ?? "",
+      snapshot_version: answer.snapshot_version ?? null,
+      // Echoed so the engine can vouch for a turn whose SQL may depend on a metric; it drops one it no longer can.
+      metrics: answer.metric_dependencies,
     });
   }
   return out.slice(-MAX_TURNS);

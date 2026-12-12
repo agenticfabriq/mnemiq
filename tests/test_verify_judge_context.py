@@ -50,7 +50,7 @@ def _meaning() -> dict:
     }
 
 
-_TURN = HistoryTurn(question="What is the net payment volume?", sql=_SQL,
+_TURN = HistoryTurn(metrics=[], question="What is the net payment volume?", sql=_SQL,
                     columns=["net_payment_volume"], rows=[[1808030.48]], grant_fingerprint="f")
 
 

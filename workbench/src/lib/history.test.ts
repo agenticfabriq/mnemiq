@@ -13,9 +13,11 @@ const answered = (text: string, answer: AnswerPayload): Turn => ({
   status: "complete",
 });
 
+// A current engine's answer: stamped with its boundary, and saying which metrics it depends on (none here).
 const stamped = (answer: AnswerPayload, fp = "fp-analyst"): AnswerPayload => ({
   ...answer,
   grant_fingerprint: fp,
+  metric_dependencies: answer.metric_dependencies ?? [],
 });
 
 describe("historyFrom", () => {
@@ -39,6 +41,63 @@ describe("historyFrom", () => {
 
     expect(history[0]!.columns).toEqual(TABLE_ANSWER.preview!.columns);
     expect(history[0]!.rows.length).toBeGreaterThan(0);
+  });
+
+  it("carries the metrics an answer came from and the snapshot that produced it, so the engine can vouch for it", () => {
+    const metricAnswer: AnswerPayload = {
+      ...stamped(SCALAR_ANSWER),
+      metrics: [{ id: "claim_count", provenance: "certified" }],
+      metric_dependencies: ["claim_count"],
+      snapshot_version: "v-7",
+    };
+    const turns = [userTurn("q"), answered("a", metricAnswer)];
+
+    expect(historyFrom(turns)[0]!.metrics).toEqual(["claim_count"]);
+    expect(historyFrom(turns)[0]!.snapshot_version).toBe("v-7");
+  });
+
+  it("carries every metric a writer's follow-up depended on, though it credits none", () => {
+    const followUp: AnswerPayload = {
+      ...stamped(SCALAR_ANSWER),
+      metrics: [],
+      metric_dependencies: ["defect_rate"],
+      snapshot_version: "v-7",
+    };
+    const turns = [userTurn("and by week?"), answered("a", followUp)];
+
+    expect(historyFrom(turns)[0]!.metrics).toEqual(["defect_rate"]);
+  });
+
+  it("names no metric for an answer that depends on none", () => {
+    const turns = [userTurn("q"), answered("a", { ...stamped(SCALAR_ANSWER), metric_dependencies: [] })];
+
+    expect(historyFrom(turns)[0]!.metrics).toEqual([]);
+  });
+
+  it("leaves out an answer kept before answers said what they depend on, which may have copied a formula", () => {
+    const older: AnswerPayload = { ...SCALAR_ANSWER, grant_fingerprint: "fp-analyst", metrics: [] };
+    const turns = [userTurn("q"), answered("a", older)];
+
+    expect(historyFrom(turns)).toEqual([]);
+  });
+
+  it("keeps a turn it may send ahead of older answers that would have taken its place", () => {
+    const older: AnswerPayload = { ...TABLE_ANSWER, grant_fingerprint: "fp-analyst" };
+    const turns = [
+      userTurn("which region has the most?"),
+      answered("The west region.", stamped(TABLE_ANSWER)),
+      userTurn("o1"),
+      answered("1", older),
+      userTurn("o2"),
+      answered("2", older),
+      userTurn("o3"),
+      answered("3", older),
+    ];
+
+    const history = historyFrom(turns);
+
+    expect(history.map((turn) => turn.question)).toEqual(["which region has the most?"]);
+    expect(history.every((turn) => Array.isArray(turn.metrics))).toBe(true);
   });
 
   it("echoes the boundary the engine stamped, so the engine can re-check it", () => {

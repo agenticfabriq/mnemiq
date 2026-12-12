@@ -259,6 +259,13 @@ class AgentAnswer:
     metrics: tuple = ()
     # Why a question with a metric in context took the writer path: the step's, the check's or the decider's reason.
     metric_fallback: str | None = None
+    # The version of the snapshot the request was answered from, stamped by the Runtime: what a later turn naming this
+    # answer's metrics is vouched by (`agent.history.vouched_history`). None for a snapshot keyed before metrics joined
+    # the version, whose key does not cover their definitions.
+    snapshot_version: str | None = None
+    # Every metric the answer's SQL may depend on, stamped by the Runtime: those it was computed from, those its prompt
+    # showed and those its history named (a writer can copy any of them). A later turn carries these.
+    metric_dependencies: tuple[str, ...] = ()
 
 
 # Where a model failure after a run carries the access decision that run was made under, read by

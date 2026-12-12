@@ -74,12 +74,19 @@ def _routing(runtime, *routed) -> FakeIntentReader:
 
 
 def _answering(monkeypatch, seen: list | None = None, *, fingerprint: str = "g1", sentence: str = SENTENCE,
-               deferred: bool = False, failed: bool = False, reason_code: str | None = None, metrics=()):
+               deferred: bool = False, failed: bool = False, reason_code: str | None = None, metrics=(),
+               snapshot_version: str | None = None, metric_dependencies=None, legacy: bool = False):
     """The Ask path, standing in at the name the conversation routes call: what `chat_stream` yields for one answer,
     its rows ahead of the prose, and each call recorded."""
 
     async def chat_stream(runtime, identity, question, mode, heartbeat_s=15.0, history=None, profile=None,
                           delegation=None):
+        value = {"answer": sentence, "sql": SQL, "grant_fingerprint": fingerprint, "tables_used": ["policy"],
+                 "deferred": deferred, "failed": failed, "reason_code": reason_code, "metrics": list(metrics)}
+        if not legacy:  # an engine from before an answer said what it depends on sends neither field
+            value |= {"snapshot_version": snapshot_version,
+                      "metric_dependencies": [use["id"] for use in metrics] if metric_dependencies is None
+                      else list(metric_dependencies)}
         if seen is not None:
             seen.append({"question": question, "history": history, "mode": mode, "profile": profile})
         yield frame({"type": "RUN_STARTED", "runId": "r1"})
@@ -89,9 +96,7 @@ def _answering(monkeypatch, seen: list | None = None, *, fingerprint: str = "g1"
         yield frame({"type": "TEXT_MESSAGE_START", "messageId": "m1", "role": "assistant"})
         yield frame({"type": "TEXT_MESSAGE_CONTENT", "messageId": "m1", "delta": sentence})
         yield frame({"type": "TEXT_MESSAGE_END", "messageId": "m1"})
-        yield frame({"type": "CUSTOM", "name": "mnemiq.answer", "value": {
-            "answer": sentence, "sql": SQL, "grant_fingerprint": fingerprint, "tables_used": ["policy"],
-            "deferred": deferred, "failed": failed, "reason_code": reason_code, "metrics": list(metrics)}})
+        yield frame({"type": "CUSTOM", "name": "mnemiq.answer", "value": value})
         yield frame({"type": "RUN_FINISHED", "runId": "r1"})
 
     monkeypatch.setattr(_module(), "chat_stream", chat_stream)
@@ -207,7 +212,8 @@ def test_an_ask_streams_as_chat_does_and_records_the_sentence_and_sql_not_the_ro
     question, answer = _read(client, talk)["messages"]
     assert (question["role"], question["kind"], question["text"], question["dashboard"]) == (
         "person", "ask", "how many policies by region?", {"id": 7, "title": "Sales"})
-    assert answer["answer"] == {"sentence": SENTENCE, "sql": SQL, "grant_fingerprint": "g1", "tables_used": ["policy"]}
+    assert answer["answer"] == {"sentence": SENTENCE, "sql": SQL, "grant_fingerprint": "g1", "tables_used": ["policy"],
+                                "metric_dependencies": []}
     assert "West" not in _kept(talks).replace(SENTENCE, "")
 
 
@@ -224,6 +230,81 @@ def test_an_ask_carries_the_earlier_answers_as_history_with_their_fingerprints_a
     [turn] = seen[1]["history"]
     assert (turn.question, turn.sql, turn.grant_fingerprint, turn.rows, turn.columns) == (
         "how many policies by region?", SQL, "g1", [], [])
+
+
+def test_a_metric_answer_keeps_its_snapshot_and_a_follow_up_carries_its_metrics_and_version(served, monkeypatch):
+    """What the Ask path vouches a follow-up by: the metrics the earlier answer came from and the snapshot version
+    that produced it, kept with the answer and carried into the next ask's history."""
+    client, runtime = served
+    seen: list = []
+    _routing(runtime, Routed(Intent.ASK, "x"))
+    _answering(monkeypatch, seen, metrics=[{"id": "defect_rate", "provenance": "certified"}], snapshot_version="v-7")
+    talk = _new(client)
+    _send(client, talk, "defect rate by region?")
+    _send(client, talk, "and last month?")
+    [turn] = seen[1]["history"]
+    assert (turn.metrics, turn.snapshot_version) == (["defect_rate"], "v-7")
+    _, answer, *_ = _read(client, talk)["messages"]
+    assert answer["answer"]["snapshot_version"] == "v-7"
+
+
+def test_a_writer_follow_up_keeps_the_metrics_it_depended_on(served, monkeypatch):
+    """"and by week?" after a metric answer goes to the writer, which reads the earlier SQL: no metric is credited, but
+    the answer depends on it, and a later follow-up is vouched by that."""
+    client, runtime = served
+    seen: list = []
+    _routing(runtime, Routed(Intent.ASK, "x"))
+    _answering(monkeypatch, seen, metric_dependencies=["defect_rate"], snapshot_version="v-7")
+    talk = _new(client)
+    _send(client, talk, "and by week?")
+    _send(client, talk, "and for the west?")
+    [turn] = seen[1]["history"]
+    assert (turn.metrics, turn.snapshot_version) == (["defect_rate"], "v-7")
+
+
+def test_a_metric_answers_results_are_not_run_again_once_its_snapshot_no_longer_vouches(served, fake, monkeypatch):
+    """"Show results" runs a kept answer's SQL again; computed from a metric the snapshot no longer serves as it did,
+    it is refused, and the person asks again."""
+    client, runtime = served
+    _routing(runtime, Routed(Intent.ASK, "x"))
+    _answering(monkeypatch, metrics=[{"id": "defect_rate", "provenance": "certified"}],
+               snapshot_version="an-earlier-version")
+    talk = _new(client)
+    _send(client, talk, "defect rate by region?")
+    before = len(fake.calls)
+    r = client.post(f"{PREFIX}/{talk}/messages/1/results", headers=_bearer(_token()))
+    assert r.status_code == 200, r.text
+    assert r.json() == {"refused": _module().RERUN_REFUSED}
+    assert not any(call.tool == "execute_sql" and "GROUP BY region" in call.request.get("sql", "")
+                   for call in fake.calls[before:])  # the kept SQL; the grants are still asked of Superset
+
+
+def test_a_writer_answer_is_kept_saying_it_depends_on_no_metric(served, monkeypatch):
+    """An empty list kept, so it is told from an answer kept before answers said what they depend on."""
+    client, runtime = served
+    seen: list = []
+    _routing(runtime, Routed(Intent.ASK, "x"))
+    _answering(monkeypatch, seen, snapshot_version="v-7")
+    talk = _new(client)
+    _send(client, talk, "how many policies by region?")
+    _, answer = _read(client, talk)["messages"]
+    assert answer["answer"]["metric_dependencies"] == []
+    assert "snapshot_version" not in answer["answer"] and "metrics" not in answer["answer"]
+
+
+def test_an_answer_kept_without_its_dependencies_is_no_history_and_shows_no_results(served, fake, monkeypatch):
+    """Kept before answers said what their SQL depends on, a writer answer may have copied a metric's formula: it is
+    no follow-up's history, and "Show results" asks the person to ask again."""
+    client, runtime = served
+    seen: list = []
+    _routing(runtime, Routed(Intent.ASK, "x"))
+    _answering(monkeypatch, seen, legacy=True)
+    talk = _new(client)
+    _send(client, talk, "how many policies by region?")
+    _send(client, talk, "and by channel?")
+    assert seen[1]["history"] == []
+    r = client.post(f"{PREFIX}/{talk}/messages/1/results", headers=_bearer(_token()))
+    assert r.json() == {"refused": _module().RERUN_REFUSED}
 
 
 WITHHELD = "The result may not correctly answer the question."
@@ -737,9 +818,11 @@ def test_each_answer_is_kept_with_the_question_it_answers(served, monkeypatch):
 
     docs = [{"role": "person", "kind": "ask", "text": "Q1"}, {"role": "person", "kind": "ask", "text": "Q2"},
             {"role": "mnemiq", "kind": "answer", "text": "", "replies_to": 0,
-             "answer": {"sentence": "a1", "sql": "SELECT 1", "grant_fingerprint": "g", "tables_used": []}},
+             "answer": {"sentence": "a1", "sql": "SELECT 1", "grant_fingerprint": "g", "tables_used": [],
+                        "metric_dependencies": []}},
             {"role": "mnemiq", "kind": "answer", "text": "", "replies_to": 1,
-             "answer": {"sentence": "a2", "sql": "SELECT 2", "grant_fingerprint": "g", "tables_used": []}}]
+             "answer": {"sentence": "a2", "sql": "SELECT 2", "grant_fingerprint": "g", "tables_used": [],
+                        "metric_dependencies": []}}]
     talk_ = Conversation(conversation_id="c", title="", created_at="t", updated_at="t", messages=tuple(
         Message(i, d["role"], d["kind"], d["text"], "t", d) for i, d in enumerate(docs)))
     assert [(turn.question, turn.sql) for turn in mod._history(talk_)] == [("Q1", "SELECT 1"), ("Q2", "SELECT 2")]

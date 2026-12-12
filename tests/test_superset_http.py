@@ -655,7 +655,9 @@ def test_expiry_mid_ask_is_a_stated_failure(server, fake, model, monkeypatch, ki
     body = {"question": "q"}
     if with_history:
         first = client.post("/v1/ask", json=body, headers=_bearer(_token(jti="first"))).json()
-        body["history"] = [{"question": "how many", "sql": SQL, "grant_fingerprint": first["grant_fingerprint"]}]
+        # As a current workbench echoes the earlier answer: its boundary, and what its SQL depends on.
+        body["history"] = [{"question": "how many", "sql": SQL, "grant_fingerprint": first["grant_fingerprint"],
+                            "metrics": first["metric_dependencies"], "snapshot_version": first["snapshot_version"]}]
     fake.calls.clear()
     reference = client.post("/v1/ask", json=body, headers=_bearer(_token(jti="reference")))
     assert reference.status_code == 200 and not reference.json()["failed"], reference.text
@@ -709,7 +711,9 @@ def _reference(client, fake, with_history: bool) -> tuple[dict, list[str]]:
     body = {"question": "q"}
     if with_history:
         first = client.post("/v1/ask", json=body, headers=_bearer(_token(jti="first"))).json()
-        body["history"] = [{"question": "how many", "sql": SQL, "grant_fingerprint": first["grant_fingerprint"]}]
+        # As a current workbench echoes the earlier answer: its boundary, and what its SQL depends on.
+        body["history"] = [{"question": "how many", "sql": SQL, "grant_fingerprint": first["grant_fingerprint"],
+                            "metrics": first["metric_dependencies"], "snapshot_version": first["snapshot_version"]}]
     fake.calls.clear()
     reference = client.post("/v1/ask", json=body, headers=_bearer(_token(jti="reference")))
     assert reference.status_code == 200 and not reference.json()["failed"], reference.text

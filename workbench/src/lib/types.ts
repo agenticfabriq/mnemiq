@@ -54,6 +54,10 @@ export type HistoryTurn = {
   rows: Cell[][];
   /** The authorization boundary the engine answered under; it re-checks this. */
   grant_fingerprint: string;
+  /** Every governed metric the turn's SQL may depend on (empty: none), and the snapshot that produced it: the engine
+   *  replays a turn naming a metric only while its snapshot still vouches for it, and one that does not say at all. */
+  metrics: string[];
+  snapshot_version: string | null;
 };
 
 /** One object a row or column policy narrowed. Mirrors `Narrowing` in src/mnemiq/sql/rls.py, whose
@@ -115,6 +119,12 @@ export type AnswerPayload = {
   metrics?: MetricUse[];
   /** Why a question with a metric in reach took the writer's path; null when it did not. */
   metric_fallback?: string | null;
+  /** The snapshot the answer came from, which a follow-up's history echoes. Optional, so an older engine reads as
+   *  not reported. */
+  snapshot_version?: string | null;
+  /** Every metric the answer's SQL may depend on: those it was computed from, and those its prompt or history
+   *  carried (a writer can copy any of them). Optional: an older engine's answer does not say. */
+  metric_dependencies?: string[];
 };
 
 /**

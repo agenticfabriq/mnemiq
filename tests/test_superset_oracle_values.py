@@ -818,7 +818,7 @@ def test_a_turn_answered_while_a_tables_values_were_shown_is_not_carried_once_th
     fake, model = served
     superset = RuledSuperset(fake, set())
     first = _ask(runtime)
-    turn = HistoryTurn(question="which orders await the desk?",
+    turn = HistoryTurn(metrics=[], question="which orders await the desk?",
                        sql=f"SELECT COUNT(*) AS n FROM {ORDERS} WHERE STATUS = '{HARVESTED[ORDERS]['code']}'",
                        grant_fingerprint=first.grant_fingerprint)
     model.requests.clear()
