@@ -188,7 +188,10 @@ def _history(conversation: Conversation) -> list[HistoryTurn]:
             answer = doc["answer"]
             turns.append(HistoryTurn(question=question, sql=answer["sql"],
                                      tables_used=list(answer.get("tables_used") or []),
-                                     grant_fingerprint=answer.get("grant_fingerprint") or ""))
+                                     grant_fingerprint=answer.get("grant_fingerprint") or "",
+                                     metrics=[str(use["id"]) for use in answer.get("metrics") or []
+                                              if isinstance(use, dict) and use.get("id")],
+                                     snapshot_version=answer.get("snapshot_version")))
     return turns[-HISTORY_TURNS:]
 
 
@@ -522,6 +525,9 @@ def mount_superset_conversations(app: FastAPI, runtime, doors, asker, build: Bui
             if used := [{"id": str(use.get("id")), "provenance": use.get("provenance")}
                         for use in value.get("metrics") or [] if isinstance(use, dict)]:
                 kept["metrics"] = used  # only where a metric was used, so every other answer is kept as before
+                if value.get("snapshot_version"):
+                    # What a follow-up naming these metrics is vouched by (`agent.history.vouched_history`).
+                    kept["snapshot_version"] = str(value["snapshot_version"])
             if _withheld(value):
                 # Declined or not given: kept as that, with its reason's code, so the reopened message reads as the
                 # live one did, and never as an answer whose sentence is the reason.

@@ -386,6 +386,24 @@ def _packets(monkeypatch) -> list:
     return seen
 
 
+def test_a_metric_turn_from_another_snapshot_is_neither_replayed_nor_run_again(runtime, fake, model, monkeypatch):
+    """Superset mode runs the newest turn's SQL again for its rows; a turn computed from a metric this request's
+    snapshot no longer vouches for is dropped before that, and before the prompt."""
+    _serve_runtime(fake, lambda run: _result(("west", 16666)))
+    first = runtime.ask("q", IDENTITY, delegation=DelegatedToken(TOKEN))
+    packets = _packets(monkeypatch)
+    ran = []
+    rows_now = history_module._rows_now
+    monkeypatch.setattr(history_module, "_rows_now", lambda *a, **k: ran.append(a) or rows_now(*a, **k))
+    turn = HistoryTurn(question="which region sold most", sql=WIDE_TOP, metrics=["sales_total"],
+                       snapshot_version="an-earlier-version", grant_fingerprint=first.grant_fingerprint)
+    answer = runtime.ask("and how many claims does it have?", IDENTITY, history=[turn],
+                         delegation=DelegatedToken(TOKEN))
+    assert not answer.failed, answer.answer
+    [packet] = packets
+    assert packet.history == [] and ran == []
+
+
 def test_client_rows_never_reach_the_prompt(runtime, fake, model, monkeypatch):
     _serve_runtime(fake, lambda run: _result(("west", 16666)))
     first = runtime.ask("q", IDENTITY, delegation=DelegatedToken(TOKEN))

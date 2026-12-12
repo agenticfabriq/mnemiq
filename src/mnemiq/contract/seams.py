@@ -90,6 +90,10 @@ class HistoryTurn(BaseModel):
     (a person's name, a masked column) could steer a query asked by an identity that
     may not see them, and the new answer would disclose through the filter what the
     policy withheld from the column.
+
+    `metrics` names the governed metrics the turn's SQL was compiled from (none when the writer wrote it), and
+    `snapshot_version` the snapshot that compiled it: a turn naming a metric is replayed only while the request's
+    snapshot is that version and still serves each one (`agent.history.vouched_history`).
     """
 
     question: str
@@ -98,6 +102,8 @@ class HistoryTurn(BaseModel):
     columns: list[str] = Field(default_factory=list)
     rows: list[list[object]] = Field(default_factory=list)  # bounded; the antecedent
     grant_fingerprint: str = ""
+    metrics: list[str] = Field(default_factory=list)
+    snapshot_version: str | None = None
 
 
 class Narrowed(BaseModel):

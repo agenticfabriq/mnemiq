@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 import duckdb
 from pydantic import BaseModel, ValidationError
 
-from mnemiq.agent.history import scope_history
+from mnemiq.agent.history import scope_history, vouched_history
 from mnemiq.agent.loop import Agent, AgentAnswer
 from mnemiq.metrics.step import LLMMetricStep
 from mnemiq.agent.modes import DEFAULT_MODE, MODES, Mode, build_agent, card_styles, modes_for
@@ -747,13 +747,14 @@ class Runtime:
             # No row the client sent back is kept. The newest turn with SQL is decided again under these grants, with
             # the answering agent's own value index and fan-out setting, and run again through this request's adapter
             # within the answer statement's time limit, so "it" in a follow-up names rows this person may read now.
-            packet.history = superset_history(history, grants=grants, snapshot=snapshot, adapter=adapter,
+            packet.history = superset_history(vouched_history(history, snapshot), grants=grants, snapshot=snapshot,
+                                              adapter=adapter,
                                               timeout_s=agent.timeout_s, values=agent.values,
                                               guard_fanout=agent.guard_fanout)
         else:
             # The examples came from the store's index, drawn only from tables the grants' row filters withhold nothing
             # of (`_retrieve`). Scoped against THIS identity's boundary, never the one that produced the turn.
-            packet.history = scope_history(history, grants.fingerprint)
+            packet.history = scope_history(vouched_history(history, snapshot), grants.fingerprint)
         # After the history, which the prompt carries too; before the agent, so the generator, the
         # corrector and the judge all read the cards the window has room for (M127).
         if fitter is not None:
@@ -778,6 +779,7 @@ class Runtime:
         answer.mode = name
         answer.grant_fingerprint = grants.fingerprint
         answer.engine_commit = self.engine_commit
+        answer.snapshot_version = served.version if served is not None else None
         if picked is not None:
             answer.profile = picked.profile.name
             answer.profile_version = picked.version

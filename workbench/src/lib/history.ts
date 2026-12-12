@@ -8,7 +8,9 @@
  *
  * Each turn carries the `grant_fingerprint` the engine stamped on the answer. The engine
  * replays a turn only to that same authorization boundary and re-checks it every time;
- * this is a faithful echo, never a claim about what the caller may see.
+ * this is a faithful echo, never a claim about what the caller may see. A turn computed
+ * from governed metrics also echoes their ids and the snapshot version that produced it,
+ * which the engine replays it under only while that snapshot still serves them.
  */
 
 import type { Turn } from "./store";
@@ -35,6 +37,9 @@ export function historyFrom(turns: Turn[]): HistoryTurn[] {
       columns: preview?.columns ?? [],
       rows: (preview?.rows ?? []).slice(0, MAX_ROWS),
       grant_fingerprint: answer.grant_fingerprint ?? "",
+      // Echoed so the engine can vouch for a turn computed from a metric; it drops one it no longer can.
+      metrics: (answer.metrics ?? []).map((use) => use.id),
+      snapshot_version: answer.snapshot_version ?? null,
     });
   }
   return out.slice(-MAX_TURNS);

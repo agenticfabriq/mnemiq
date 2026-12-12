@@ -41,6 +41,24 @@ describe("historyFrom", () => {
     expect(history[0]!.rows.length).toBeGreaterThan(0);
   });
 
+  it("carries the metrics an answer came from and the snapshot that produced it, so the engine can vouch for it", () => {
+    const metricAnswer: AnswerPayload = {
+      ...stamped(SCALAR_ANSWER),
+      metrics: [{ id: "claim_count", provenance: "certified" }],
+      snapshot_version: "v-7",
+    };
+    const turns = [userTurn("q"), answered("a", metricAnswer)];
+
+    expect(historyFrom(turns)[0]!.metrics).toEqual(["claim_count"]);
+    expect(historyFrom(turns)[0]!.snapshot_version).toBe("v-7");
+  });
+
+  it("names no metric for an answer the writer wrote", () => {
+    const turns = [userTurn("q"), answered("a", stamped(SCALAR_ANSWER))];
+
+    expect(historyFrom(turns)[0]!.metrics).toEqual([]);
+  });
+
   it("echoes the boundary the engine stamped, so the engine can re-check it", () => {
     const turns = [userTurn("q"), answered("a", stamped(SCALAR_ANSWER, "fp-claims-lead"))];
 

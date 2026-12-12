@@ -140,6 +140,9 @@ def answer_payload(ans: AgentAnswer) -> dict:
         # metric was in reach but the writer answered, why (`mnemiq.metrics`).
         "metrics": metric_uses(ans),
         "metric_fallback": ans.metric_fallback,
+        # The snapshot the answer came from, which a follow-up's history echoes so the engine can vouch for a turn
+        # computed from a metric (`agent.history.vouched_history`).
+        "snapshot_version": ans.snapshot_version,
     }
 
 

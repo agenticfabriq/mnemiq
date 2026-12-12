@@ -74,7 +74,8 @@ def _routing(runtime, *routed) -> FakeIntentReader:
 
 
 def _answering(monkeypatch, seen: list | None = None, *, fingerprint: str = "g1", sentence: str = SENTENCE,
-               deferred: bool = False, failed: bool = False, reason_code: str | None = None, metrics=()):
+               deferred: bool = False, failed: bool = False, reason_code: str | None = None, metrics=(),
+               snapshot_version: str | None = None):
     """The Ask path, standing in at the name the conversation routes call: what `chat_stream` yields for one answer,
     its rows ahead of the prose, and each call recorded."""
 
@@ -91,7 +92,8 @@ def _answering(monkeypatch, seen: list | None = None, *, fingerprint: str = "g1"
         yield frame({"type": "TEXT_MESSAGE_END", "messageId": "m1"})
         yield frame({"type": "CUSTOM", "name": "mnemiq.answer", "value": {
             "answer": sentence, "sql": SQL, "grant_fingerprint": fingerprint, "tables_used": ["policy"],
-            "deferred": deferred, "failed": failed, "reason_code": reason_code, "metrics": list(metrics)}})
+            "deferred": deferred, "failed": failed, "reason_code": reason_code, "metrics": list(metrics),
+            "snapshot_version": snapshot_version}})
         yield frame({"type": "RUN_FINISHED", "runId": "r1"})
 
     monkeypatch.setattr(_module(), "chat_stream", chat_stream)
@@ -224,6 +226,33 @@ def test_an_ask_carries_the_earlier_answers_as_history_with_their_fingerprints_a
     [turn] = seen[1]["history"]
     assert (turn.question, turn.sql, turn.grant_fingerprint, turn.rows, turn.columns) == (
         "how many policies by region?", SQL, "g1", [], [])
+
+
+def test_a_metric_answer_keeps_its_snapshot_and_a_follow_up_carries_its_metrics_and_version(served, monkeypatch):
+    """What the Ask path vouches a follow-up by: the metrics the earlier answer came from and the snapshot version
+    that produced it, kept with the answer and carried into the next ask's history."""
+    client, runtime = served
+    seen: list = []
+    _routing(runtime, Routed(Intent.ASK, "x"))
+    _answering(monkeypatch, seen, metrics=[{"id": "defect_rate", "provenance": "certified"}], snapshot_version="v-7")
+    talk = _new(client)
+    _send(client, talk, "defect rate by region?")
+    _send(client, talk, "and last month?")
+    [turn] = seen[1]["history"]
+    assert (turn.metrics, turn.snapshot_version) == (["defect_rate"], "v-7")
+    _, answer, *_ = _read(client, talk)["messages"]
+    assert answer["answer"]["snapshot_version"] == "v-7"
+
+
+def test_a_writer_answer_is_kept_as_before_without_a_snapshot_version(served, monkeypatch):
+    client, runtime = served
+    seen: list = []
+    _routing(runtime, Routed(Intent.ASK, "x"))
+    _answering(monkeypatch, seen, snapshot_version="v-7")
+    talk = _new(client)
+    _send(client, talk, "how many policies by region?")
+    _, answer = _read(client, talk)["messages"]
+    assert "snapshot_version" not in answer["answer"] and "metrics" not in answer["answer"]
 
 
 WITHHELD = "The result may not correctly answer the question."
