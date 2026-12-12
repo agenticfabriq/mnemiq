@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import hashlib
+import json
+
 import duckdb
 
 from mnemiq.catalog import is_key_like, is_sensitive_name
@@ -75,17 +78,20 @@ def clear_value_index(con: duckdb.DuckDBPyConnection, source_id: str) -> None:
 def build_value_index(
     adapter, snapshot: Snapshot, con: duckdb.DuckDBPyConnection, max_distinct: int = 200
 ) -> int:
-    """Harvest the full distinct-value set of each bounded, non-key, non-PII string column.
+    """Harvest the full distinct-value set of each bounded, non-key, non-PII string column, and write it
+    (`harvest_values`, then `write_value_index`). Enrichment does the two apart, so the snapshot's version covers what
+    it harvested (`value_index_digest`) before the snapshot is saved."""
+    return write_value_index(con, snapshot.source_id, harvest_values(adapter, snapshot, max_distinct))
 
-    One live index per source (delete-then-insert, like save_snapshot): a stale value set is
-    worse than a missing one, because at check time it is indistinguishable from a fresh one.
+
+def harvest_values(adapter, snapshot: Snapshot, max_distinct: int = 200) -> list[tuple[str, str, str]]:
+    """The full distinct-value set of each bounded, non-key, non-PII string column, as (object, column, value) rows.
+
     Only columns whose entire value set we can hold are indexed -- that is what makes a later
     'not found' a genuine signal rather than an artifact of sampling.
     """
-    clear_value_index(con, snapshot.source_id)
-
     physical = {sb.object_id: sb.source_object for sb in snapshot.source_bindings}
-    rows: list[list[str]] = []
+    rows: list[tuple[str, str, str]] = []
     for column in snapshot.columns:
         if not _qualifies(column, max_distinct):
             continue
@@ -98,15 +104,33 @@ def build_value_index(
         except Exception:
             continue  # fail-soft: one unreadable column never sinks enrichment
         for (value,) in values:
-            rows.append([snapshot.source_id, column.object_id, column.name, str(value)])
+            rows.append((column.object_id, column.name, str(value)))
+    return rows
 
+
+def write_value_index(con: duckdb.DuckDBPyConnection, source_id: str, rows: list[tuple[str, str, str]]) -> int:
+    """`rows` as `source_id`'s value index, in place of what it held.
+
+    One live index per source (delete-then-insert, like save_snapshot): a stale value set is
+    worse than a missing one, because at check time it is indistinguishable from a fresh one.
+    """
+    clear_value_index(con, source_id)
     if rows:
         con.executemany(
             "INSERT INTO value_index (source_id, object_id, column_name, value_text) "
             "VALUES (?, ?, ?, ?)",
-            rows,
+            [[source_id, *row] for row in rows],
         )
     return len(rows)
+
+
+def value_index_digest(rows) -> str | None:
+    """A digest of harvested (object, column, value) rows, whatever order they came in; None for none, so a source
+    with nothing to harvest keys its snapshot as it did before the digest."""
+    if not rows:
+        return None
+    lines = sorted(json.dumps([str(field) for field in row]) for row in rows)
+    return hashlib.sha256("\n".join(lines).encode()).hexdigest()[:16]
 
 
 class NoValueIndex:

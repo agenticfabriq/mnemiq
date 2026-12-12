@@ -2347,6 +2347,18 @@
         "title": "Table Facts",
         "type": "array"
       },
+      "value_index_digest": {
+        "anyOf": [
+          {
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Value Index Digest"
+      },
       "version": {
         "title": "Version",
         "type": "string"

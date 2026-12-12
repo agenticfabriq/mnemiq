@@ -514,7 +514,7 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
     from mnemiq.enrichment.semantic import enrich_semantic
     from mnemiq.llm.client import LLMClient
     from mnemiq.semantic.store import clear_example_index
-    from mnemiq.semantic.values import build_value_index, clear_value_index
+    from mnemiq.semantic.values import clear_value_index, harvest_values, value_index_digest, write_value_index
     from mnemiq.store.bootstrap import init_store
     from mnemiq.store.snapshot_store import save_snapshot
     from mnemiq.superset.settings import SupersetConfigError
@@ -765,6 +765,13 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
     if cuts:
         cut = cuts[0].model_copy(update={"detail": "; ".join(c.detail for c in cuts if c.detail) or None})
         snap = snap.model_copy(update={"jobs": [*snap.jobs, cut]})
+    # The values the value index will hold, read before the save: their digest is content (`value_index_digest`), so a
+    # value replaced at the source moves the version, as one kept in `coded_values` does. None harvested through
+    # Superset, nor where no column qualifies, which keys the snapshot as before.
+    harvested = [] if superset else harvest_values(adapter, snap)
+    if (digest := value_index_digest(harvested)) is not None:
+        snap = snap.model_copy(update={"value_index_digest": digest})
+        snap = snap.model_copy(update={"version": content_version(snap)})
     con = init_store(settings.store_path, local_only=settings.local_only)
     save_snapshot(con, snap)
     if superset:
@@ -773,7 +780,7 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
         clear_example_index(con, snap.source_id)
         n_values = 0
     else:
-        n_values = build_value_index(adapter, snap, con)
+        n_values = write_value_index(con, snap.source_id, harvested)  # the rows the version was keyed by
     n_concepts = 0
     if _onto is not None:
         from mnemiq.semantic.ontology_index import build_ontology_index
