@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
 import pyarrow as pa
 
@@ -165,7 +165,8 @@ class FederatedAdapter:
                     answers.update({keys[table]: kind for table, kind in found.items()})
         return answers
 
-    def execute_write(self, sql: str, catalogs: Iterable[str], timeout_s: float | None = None) -> list[tuple]:
+    def execute_write(self, sql: str, catalogs: Iterable[str], timeout_s: float | None = None, *,
+                      before_send: Callable[[], None] | None = None) -> list[tuple]:
         """A write, `sql`, reading and writing `catalogs` as it is sent (`ApprovedWrite.catalogs`, spelled as this
         federation's registry spells them), run after a setup that takes a connection to each, a `USE` of each: a source
         the write cannot reach is found there, before the write is sent, and raised as `SourceNotReached`
@@ -180,7 +181,7 @@ class FederatedAdapter:
             raise LookupError(f"the write names catalogs this federation does not attach: {', '.join(unknown)}")
         setup = tuple(f"USE {_identifier(catalog)}.{_identifier(self.registry[catalog])}" for catalog in taken)
         return execute_rows_bounded(self._con, sql, timeout_s, (*setup, "RESET search_path") if setup else (),
-                                    admission=self._admission)
+                                    admission=self._admission, before_send=before_send)
 
     def execute_arrow(self, sql: str, timeout_s: float | None = None) -> pa.Table:
         return execute_bounded(self._con, sql, timeout_s, admission=self._admission)

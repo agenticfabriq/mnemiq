@@ -6,7 +6,7 @@ import re
 import threading
 import time
 from contextlib import contextmanager
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import pyarrow as pa
@@ -1566,7 +1566,8 @@ class OracleAdapter:
 
     # -- execution ---------------------------------------------------------------------------
 
-    def execute(self, sql: str, timeout_s: float | None = None) -> list[tuple]:
+    def execute(self, sql: str, timeout_s: float | None = None, *,
+                before_send: Callable[[], None] | None = None) -> list[tuple]:
         """Rows for a query; `[]` for a statement that returns none, which the WRITE PATH needs.
 
         `timeout_s` bounds the statement as `execute_arrow` bounds one, by the driver's call timeout, and ends it with
@@ -1590,6 +1591,10 @@ class OracleAdapter:
             if timeout_s is not None:
                 # Inside the work, after `_cursor()`'s own `SET TRANSACTION READ ONLY`, as `execute_arrow` sets it.
                 _set_call_timeout(cur.connection, int(timeout_s * 1000))
+            if before_send is not None:
+                # A watched runtime's write, checked once its connection is leased and set up, right before the
+                # statement: what it raises sends nothing, and no DML has run to roll back.
+                before_send()
             cur.execute(sql)
             if cur.description is not None:
                 rows = cur.fetchall()
