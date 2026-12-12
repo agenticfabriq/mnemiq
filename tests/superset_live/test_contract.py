@@ -380,7 +380,8 @@ def _narrowed_follow_up(live, model, settings, recorder, test: str) -> None:
     first_seconds = time.perf_counter() - started
     assert rows_of(first) == [["west", everything]]
     turn = HistoryTurn(question=QUESTION, sql=first.trace.asked_sql, columns=first.preview.columns,
-                       rows=first.preview.rows, grant_fingerprint=first.grant_fingerprint)
+                       rows=first.preview.rows, grant_fingerprint=first.grant_fingerprint,
+                       metrics=list(first.metric_dependencies), snapshot_version=first.snapshot_version)
     try:
         observe(test, rule=run_setup("narrow", "west"))
         mark = recorder.mark()
