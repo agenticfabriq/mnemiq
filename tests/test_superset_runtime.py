@@ -461,7 +461,7 @@ def test_history_reaches_the_prompt_without_the_rows_the_client_sent(runtime, mo
     from mnemiq.contract import HistoryTurn
 
     first = runtime.ask("q", IDENTITY, delegation=DelegatedToken(TOKEN))
-    turn = HistoryTurn(question="which region sold most", sql="SELECT 'east' AS region", columns=["region"],
+    turn = HistoryTurn(metrics=[], question="which region sold most", sql="SELECT 'east' AS region", columns=["region"],
                        rows=[["east-secret-row"]], grant_fingerprint=first.grant_fingerprint)
     runtime.ask("and how many?", IDENTITY, history=[turn], delegation=DelegatedToken(TOKEN))
     prompts = [json.dumps(request) for request in model.requests]

@@ -54,10 +54,9 @@ export type HistoryTurn = {
   rows: Cell[][];
   /** The authorization boundary the engine answered under; it re-checks this. */
   grant_fingerprint: string;
-  /** Every governed metric the turn's SQL may depend on, and the snapshot that produced it: the engine replays a
-   *  turn naming a metric only while its snapshot still vouches for it, and one that does not say at all (an answer
-   *  from before answers said) not at all. */
-  metrics?: string[];
+  /** Every governed metric the turn's SQL may depend on (empty: none), and the snapshot that produced it: the engine
+   *  replays a turn naming a metric only while its snapshot still vouches for it, and one that does not say at all. */
+  metrics: string[];
   snapshot_version: string | null;
 };
 

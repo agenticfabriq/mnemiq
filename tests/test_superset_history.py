@@ -107,7 +107,7 @@ def _adapter(fake: FakeSuperset) -> SupersetSqlAdapter:
 
 def _turn(sql: str = TOP_REGION, rows=(("east", 16667),), *, question: str = "which region sold most",
           columns=("region", "total"), fingerprint: str = GRANTS.fingerprint) -> HistoryTurn:
-    return HistoryTurn(question=question, sql=sql, tables_used=["policy"], columns=list(columns),
+    return HistoryTurn(metrics=[], question=question, sql=sql, tables_used=["policy"], columns=list(columns),
                        rows=[list(row) for row in rows], grant_fingerprint=fingerprint)
 
 
@@ -408,7 +408,7 @@ def test_client_rows_never_reach_the_prompt(runtime, fake, model, monkeypatch):
     _serve_runtime(fake, lambda run: _result(("west", 16666)))
     first = runtime.ask("q", IDENTITY, delegation=DelegatedToken(TOKEN))
     packets = _packets(monkeypatch)
-    turn = HistoryTurn(question="which region sold most", sql=WIDE_TOP, columns=["region", "total"],
+    turn = HistoryTurn(metrics=[], question="which region sold most", sql=WIDE_TOP, columns=["region", "total"],
                        rows=[["east", 16667]], grant_fingerprint=first.grant_fingerprint)
     answer = runtime.ask("and how many claims does it have?", IDENTITY, history=[turn],
                          delegation=DelegatedToken(TOKEN))
@@ -434,7 +434,7 @@ def test_narrowed_access_shows_on_the_next_follow_up(runtime, fake, monkeypatch)
                    else _result(("west", 16666)))
     first = runtime.ask("q", IDENTITY, delegation=DelegatedToken(TOKEN))
     packets = _packets(monkeypatch)
-    turn = HistoryTurn(question="which regions sold", sql=WIDE_TOP, columns=["region", "total"],
+    turn = HistoryTurn(metrics=[], question="which regions sold", sql=WIDE_TOP, columns=["region", "total"],
                        rows=[["west", 16666], ["east", 16667]], grant_fingerprint=first.grant_fingerprint)
     for _ in range(2):
         runtime.ask("and how many claims does each have?", IDENTITY, history=[turn], delegation=DelegatedToken(TOKEN))
@@ -448,7 +448,7 @@ def test_a_refused_caller_during_history_ends_the_request_before_the_model_is_as
     first = runtime.ask("q", IDENTITY, delegation=DelegatedToken(TOKEN))
     asked = model.calls
     _serve_runtime(fake, lambda run: RuntimeError("User 'u' not found in Superset database"))
-    turn = HistoryTurn(question="which region sold most", sql=WIDE_TOP, columns=["region", "total"],
+    turn = HistoryTurn(metrics=[], question="which region sold most", sql=WIDE_TOP, columns=["region", "total"],
                        rows=[["east", 16667]], grant_fingerprint=first.grant_fingerprint)
     with pytest.raises(SupersetRefusedCaller):
         runtime.ask("and how many claims does it have?", IDENTITY, history=[turn], delegation=DelegatedToken(TOKEN))
@@ -475,7 +475,7 @@ def test_history_is_decided_with_what_a_new_question_is_decided_with(tmp_path, f
         runtime = build_runtime(superset_deployment(tmp_path, model.url, fake.url, guard_fanout=True))
         first = runtime.ask("q", IDENTITY, delegation=DelegatedToken(TOKEN))
         seen["answer"].clear()
-        turn = HistoryTurn(question="how many", sql=SQL, grant_fingerprint=first.grant_fingerprint)
+        turn = HistoryTurn(metrics=[], question="how many", sql=SQL, grant_fingerprint=first.grant_fingerprint)
         runtime.ask("and again?", IDENTITY, history=[turn], delegation=DelegatedToken(TOKEN))
         assert not model.all_errors()
     (answer_sql, answer_visible, answer_kwargs), = seen["answer"]

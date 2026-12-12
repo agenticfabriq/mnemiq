@@ -97,7 +97,7 @@ def _recording_judge(seen):
 def _turn(question: str, fingerprint: str):
     from mnemiq.contract import HistoryTurn
 
-    return HistoryTurn(question=question, sql="SELECT n FROM claim", columns=["n"], rows=[[7]],
+    return HistoryTurn(metrics=[], question=question, sql="SELECT n FROM claim", columns=["n"], rows=[[7]],
                        grant_fingerprint=fingerprint)
 
 

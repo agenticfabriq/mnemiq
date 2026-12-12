@@ -13,9 +13,11 @@ const answered = (text: string, answer: AnswerPayload): Turn => ({
   status: "complete",
 });
 
+// A current engine's answer: stamped with its boundary, and saying which metrics it depends on (none here).
 const stamped = (answer: AnswerPayload, fp = "fp-analyst"): AnswerPayload => ({
   ...answer,
   grant_fingerprint: fp,
+  metric_dependencies: answer.metric_dependencies ?? [],
 });
 
 describe("historyFrom", () => {
@@ -72,11 +74,30 @@ describe("historyFrom", () => {
     expect(historyFrom(turns)[0]!.metrics).toEqual([]);
   });
 
-  it("says nothing of metrics for an answer kept before answers said, so the engine does not replay it", () => {
-    const older: AnswerPayload = { ...stamped(SCALAR_ANSWER), metrics: [] };
+  it("leaves out an answer kept before answers said what they depend on, which may have copied a formula", () => {
+    const older: AnswerPayload = { ...SCALAR_ANSWER, grant_fingerprint: "fp-analyst", metrics: [] };
     const turns = [userTurn("q"), answered("a", older)];
 
-    expect("metrics" in historyFrom(turns)[0]!).toBe(false);
+    expect(historyFrom(turns)).toEqual([]);
+  });
+
+  it("keeps a turn it may send ahead of older answers that would have taken its place", () => {
+    const older: AnswerPayload = { ...TABLE_ANSWER, grant_fingerprint: "fp-analyst" };
+    const turns = [
+      userTurn("which region has the most?"),
+      answered("The west region.", stamped(TABLE_ANSWER)),
+      userTurn("o1"),
+      answered("1", older),
+      userTurn("o2"),
+      answered("2", older),
+      userTurn("o3"),
+      answered("3", older),
+    ];
+
+    const history = historyFrom(turns);
+
+    expect(history.map((turn) => turn.question)).toEqual(["which region has the most?"]);
+    expect(history.every((turn) => Array.isArray(turn.metrics))).toBe(true);
   });
 
   it("echoes the boundary the engine stamped, so the engine can re-check it", () => {

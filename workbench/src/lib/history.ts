@@ -28,6 +28,10 @@ export function historyFrom(turns: Turn[]): HistoryTurn[] {
     // A deferral or a failure has no result to resolve a pronoun against, and its
     // question was never answered -- carrying it forward would only add noise.
     if (turn.role !== "assistant" || !answer || answer.deferred || answer.failed) continue;
+    // An answer that does not say which metrics its SQL depends on (an older engine's, or a thread stored before)
+    // may have copied a metric's formula: the engine would not replay it, so it is not sent, and takes no place a
+    // turn the engine can vouch for would have.
+    if (answer.metric_dependencies === undefined) continue;
 
     const preview = answer.preview;
     out.push({
@@ -39,9 +43,7 @@ export function historyFrom(turns: Turn[]): HistoryTurn[] {
       grant_fingerprint: answer.grant_fingerprint ?? "",
       snapshot_version: answer.snapshot_version ?? null,
       // Echoed so the engine can vouch for a turn whose SQL may depend on a metric; it drops one it no longer can.
-      // Only an answer that says what it depends on says it: one kept before answers did (an older engine's, or a
-      // thread stored before) may have copied a formula, and the engine does not replay a turn that says nothing.
-      ...(answer.metric_dependencies !== undefined ? { metrics: answer.metric_dependencies } : {}),
+      metrics: answer.metric_dependencies,
     });
   }
   return out.slice(-MAX_TURNS);

@@ -786,7 +786,7 @@ class Runtime:
         answer.metric_dependencies = tuple(sorted(
             {use.id for use in answer.metrics}
             | {metric.id for metric in (getattr(packet, "metrics", None) or ())}
-            | {metric for turn in (getattr(packet, "history", None) or ()) for metric in turn.metrics}))
+            | {metric for turn in (getattr(packet, "history", None) or ()) for metric in (turn.metrics or ())}))
         if picked is not None:
             answer.profile = picked.profile.name
             answer.profile_version = picked.version

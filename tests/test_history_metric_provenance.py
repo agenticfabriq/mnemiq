@@ -15,7 +15,7 @@ from mnemiq.contract.seams import HistoryTurn
 from mnemiq.server.serialize import answer_payload
 from tests.test_direct_doors_reload import WHO, published  # noqa: F401 (fixture)
 
-WRITER = HistoryTurn(question="how many claims?", sql="SELECT count(*) FROM claim", grant_fingerprint="g")
+WRITER = HistoryTurn(metrics=[], question="how many claims?", sql="SELECT count(*) FROM claim", grant_fingerprint="g")
 
 
 def _metric_turn(version: str | None = "v2", metrics=("claim_count",)) -> HistoryTurn:
@@ -125,24 +125,28 @@ def test_a_snapshot_keyed_before_metrics_joined_its_version_vouches_for_no_metri
     assert answer.snapshot_version is None
 
 
-def test_a_client_turn_that_does_not_say_whether_it_came_from_a_metric_is_not_replayed():
-    """An older workbench sends no `metrics`: its turn cannot be told from a writer's, so it is not vouched for."""
+def test_a_client_turn_that_does_not_say_which_metrics_it_depends_on_is_not_replayed(published, monkeypatch):  # noqa: F811
+    """A workbench from before the field sends none: its turn cannot be told from a writer's that copied a formula, so
+    it is not replayed; one that says it depends on none is."""
     from fastapi.testclient import TestClient
 
     from mnemiq.server.app import build_app
 
-    seen: list = []
-
-    class _Asked:
-        def ask(self, question, identity, **kwargs):
-            seen.append(kwargs.get("history"))
-            return AgentAnswer(answer="A")
-
-    turn = {"question": "how many claims?", "sql": "SELECT count(*) FROM claim", "grant_fingerprint": "g"}
-    r = TestClient(build_app(_Asked(), WHO)).post("/v1/ask", json={
+    rt, first, newer = published
+    seen = _asking(rt, monkeypatch)
+    fingerprint = rt.authz.grants_for(WHO).fingerprint
+    turn = {"question": "how many claims?", "sql": "SELECT count(*) FROM claim", "grant_fingerprint": fingerprint}
+    r = TestClient(build_app(rt, WHO)).post("/v1/ask", json={
         "question": "and last month?", "history": [turn, {**turn, "question": "and open ones?", "metrics": []}]})
     assert r.status_code == 200, r.text
     assert [t.question for t in seen[0]] == ["and open ones?"]
+
+
+def test_a_turn_built_without_its_metrics_is_not_replayed():
+    """Wherever a turn comes from, one that does not say is unknown: `metrics` None."""
+    undeclared = HistoryTurn(question="how many claims?", sql="SELECT count(*) FROM claim", grant_fingerprint="g")
+    assert undeclared.metrics is None
+    assert vouched_history([undeclared], _snapshot()) == []
 
 
 def test_a_snapshot_keyed_before_metrics_joined_vouches_for_no_metric_turn_under_the_same_version():

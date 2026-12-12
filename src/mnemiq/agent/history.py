@@ -47,7 +47,9 @@ def scope_history(
 def vouched_history(history: list[HistoryTurn] | None, snapshot) -> list[HistoryTurn]:
     """The turns this request's `snapshot` can vouch for, in order: every turn the writer answered, and a turn computed
     from governed metrics only while the snapshot is the version that compiled it and still serves each metric it
-    names. A metric withdrawn or redefined moves the version (it keys everything a snapshot holds); one withheld from
+    names, and never one that does not say which metrics it depends on (`metrics` None), wherever it came from: an
+    older client's, or one built without them. A metric withdrawn or redefined moves the version (it keys everything a
+    snapshot holds); one withheld from
     this replica is not served under the same version; a turn kept without its version cannot be vouched for, and nor
     can any by a snapshot keyed before metrics joined the version, whose key does not cover their definitions. Dropped
     whole, its question and SQL with it, as a turn of another boundary is (`scope_history`)."""
@@ -59,8 +61,9 @@ def vouched_history(history: list[HistoryTurn] | None, snapshot) -> list[History
     served = {metric.id for metric in getattr(snapshot, "metrics", None) or ()}
     version = getattr(snapshot, "version", None)
     return [turn for turn in history
-            if not turn.metrics or (covered and turn.snapshot_version is not None and turn.snapshot_version == version
-                                    and all(metric in served for metric in turn.metrics))]
+            if turn.metrics is not None
+            and (not turn.metrics or (covered and turn.snapshot_version is not None and turn.snapshot_version == version
+                                      and all(metric in served for metric in turn.metrics)))]
 
 
 def _bound(turn: HistoryTurn) -> HistoryTurn:
