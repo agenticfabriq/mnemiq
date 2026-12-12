@@ -1035,3 +1035,33 @@ def test_a_description_and_the_question_are_compared_in_their_composed_form():
 def test_a_business_name_that_is_a_stop_word_names_no_column(name, question):
     """A word the fitter reads past in every question (`_STOP`) names nothing as a business name either."""
     assert _first(_named_beside_a_join_key([name]), question) == ("claims", "LOSS_DATE")
+
+
+def _beside_a_key_and_a_peer(names: list[str]) -> Snapshot:
+    """`_named_pair` with a described join key ahead of both columns: the key leads, and then the two columns, which
+    nothing else tells apart, follow in the snapshot's order unless a shared word moves the named one up."""
+    snap = _named_pair(names=names)
+    key = Column(id="claims.claim_id", object_id="claims", name="CLAIM_ID", data_type="NUMBER",
+                 description="Identifies the record.")
+    return snap.model_copy(update={
+        "columns": [key, *snap.columns],
+        "relationships": [Relationship(**{"id": "r1", "from": "claims", "to": "payments",
+                                          "cardinality": "one_to_many",
+                                          "join_keys": [JoinKey(left="CLAIM_ID", right="CLAIM_ID")]})]})
+
+
+@pytest.mark.parametrize(("name", "question"), [("SUM", "résumé please"), ("2024", "claims in 2024"),
+                                                ("A12", "status of a12 claims")])
+def test_a_business_name_shares_only_whole_words_of_two_letters(name, question):
+    """`sum` is a piece of `résumé`, not a word of it, on the question's side as on the name's; `2024` and `A12` hold
+    fewer than two letters. None of them moves the column ahead of an ordinary peer, beside a join key or not."""
+    assert _first(_named_pair(names=[name]), question) == ("claims", "LOSS_DATE")
+    snap = _beside_a_key_and_a_peer([name])
+    assert rank_columns(_packet(snap, question), snap, build_access_policy(snap, _grants(snap))) == [
+        ("claims", "CLAIM_ID"), ("claims", "LOSS_DATE"), ("claims", "CLM_AMT")]
+
+
+def test_a_name_written_with_a_letter_outside_ascii_is_held_as_contained_text_though_it_folds_to_ascii():
+    """`Straße` folds to `strasse`, all ASCII, but is written with `ß`: it is held as contained text, as `청구액` is, so
+    `Straßenbahn` names its column."""
+    assert _first(_named_beside_a_join_key(["Straße"]), "Straßenbahn claims by line") == ("claims", "CLM_AMT")
