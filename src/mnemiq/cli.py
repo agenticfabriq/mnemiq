@@ -514,7 +514,7 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
     from mnemiq.enrichment.semantic import enrich_semantic
     from mnemiq.llm.client import LLMClient
     from mnemiq.semantic.store import clear_example_index
-    from mnemiq.semantic.values import clear_value_index, harvest_values, value_index_digest, write_value_index
+    from mnemiq.semantic.values import clear_value_index, harvest_values, keyed_by_values, save_with_values
     from mnemiq.store.bootstrap import init_store
     from mnemiq.store.snapshot_store import save_snapshot
     from mnemiq.superset.settings import SupersetConfigError
@@ -758,36 +758,34 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
             return 1
         snap.version = content_version(snap)
 
-    # What the statement time limit cut before the save, on the snapshot; the closing warning names the value index's too.
+    # The values the value index will hold, read before the time limit's record and the save: a cut among them is the
+    # snapshot's record too, and their digest is content (`keyed_by_values`), so a value replaced at the source moves the
+    # version, as one kept in `coded_values` does. None read through Superset.
+    harvested = None if superset else harvest_values(adapter, snap)
+    # What the statement time limit cut before the save, on the snapshot, the value index's reads included.
     # Under --add the union's reads are cut by the same limit, and one job names both.
     cuts = [c for c in (time_limit_job(a, snap.source_id) for a in (adapter, union, union_for_views) if a is not None)
             if c is not None]
     if cuts:
         cut = cuts[0].model_copy(update={"detail": "; ".join(c.detail for c in cuts if c.detail) or None})
         snap = snap.model_copy(update={"jobs": [*snap.jobs, cut]})
-    # The values the value index will hold, read before the save: their digest is content (`value_index_digest`), so a
-    # value replaced at the source moves the version, as one kept in `coded_values` does. None harvested through
-    # Superset, nor where no column qualifies, which keys the snapshot as before.
-    harvested = [] if superset else harvest_values(adapter, snap)
-    if (digest := value_index_digest(harvested)) is not None:
-        snap = snap.model_copy(update={"value_index_digest": digest})
-        snap = snap.model_copy(update={"version": content_version(snap)})
     con = init_store(settings.store_path, local_only=settings.local_only)
-    # One transaction: a run that stops between the two never leaves a snapshot keyed by values the index does not hold.
-    con.execute("BEGIN TRANSACTION")
-    try:
-        save_snapshot(con, snap)
-        if superset:
+    if superset:
+        # One transaction: no snapshot saved beside values or examples a direct run left.
+        con.execute("BEGIN TRANSACTION")
+        try:
+            save_snapshot(con, snap)
             clear_value_index(con, snap.source_id)  # none harvested, and none left from a direct run
             # Nor any few-shot example a direct build left, whose SQL can carry the literals it read.
             clear_example_index(con, snap.source_id)
-            n_values = 0
-        else:
-            n_values = write_value_index(con, snap.source_id, harvested)  # the rows the version was keyed by
-        con.execute("COMMIT")
-    except BaseException:
-        con.execute("ROLLBACK")
-        raise
+            con.execute("COMMIT")
+        except BaseException:
+            con.execute("ROLLBACK")
+            raise
+        n_values = 0
+    else:
+        snap = keyed_by_values(snap, harvested)
+        n_values = save_with_values(con, snap, harvested)  # the rows the version was keyed by
     n_concepts = 0
     if _onto is not None:
         from mnemiq.semantic.ontology_index import build_ontology_index

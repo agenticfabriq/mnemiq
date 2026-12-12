@@ -124,13 +124,38 @@ def write_value_index(con: duckdb.DuckDBPyConnection, source_id: str, rows: list
     return len(rows)
 
 
-def value_index_digest(rows) -> str | None:
-    """A digest of harvested (object, column, value) rows, whatever order they came in; None for none, so a source
-    with nothing to harvest keys its snapshot as it did before the digest."""
-    if not rows:
-        return None
+def value_index_digest(rows) -> str:
+    """A digest of a harvest's (object, column, value) rows, whatever order they came in. A harvest that found nothing
+    has a digest too: an empty index is keyed as such, never as a snapshot from before the digest, whose index (unknown
+    to its version) may have held values."""
     lines = sorted(json.dumps([str(field) for field in row]) for row in rows)
     return hashlib.sha256("\n".join(lines).encode()).hexdigest()[:16]
+
+
+def keyed_by_values(snapshot: Snapshot, rows) -> Snapshot:
+    """`snapshot` with the digest of the values harvested for it, and its version computed with that digest: a value
+    replaced at the source moves the version, as one kept in `coded_values` does."""
+    from mnemiq.enrichment.pipeline import content_version  # here: the pipeline imports far more than this module
+
+    keyed = snapshot.model_copy(update={"value_index_digest": value_index_digest(rows)})
+    return keyed.model_copy(update={"version": content_version(keyed)})
+
+
+def save_with_values(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, rows) -> int:
+    """Save `snapshot` and write `rows` as its source's value index, in one transaction: a run that stops between the
+    two leaves the store as it was, never a snapshot keyed by values the index does not hold. Every path that saves an
+    enriched snapshot with its values goes through here (`mnemiq enrich`, `scripts/enrich_acme.py`)."""
+    from mnemiq.store.snapshot_store import save_snapshot
+
+    con.execute("BEGIN TRANSACTION")
+    try:
+        save_snapshot(con, snapshot)
+        written = write_value_index(con, snapshot.source_id, rows)
+        con.execute("COMMIT")
+    except BaseException:
+        con.execute("ROLLBACK")
+        raise
+    return written
 
 
 class NoValueIndex:

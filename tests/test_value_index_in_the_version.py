@@ -96,7 +96,6 @@ def test_the_digest_does_not_depend_on_the_order_the_values_came_in():
     rows = [("depot", "city", c) for c in CITIES]
     assert value_index_digest(rows) == value_index_digest(list(reversed(rows)))
     assert value_index_digest(rows) != value_index_digest([*rows[:-1], ("depot", "city", "city-99")])
-    assert value_index_digest([]) is None
 
 
 def test_a_snapshot_without_a_digest_keeps_its_version():
@@ -125,3 +124,65 @@ def test_a_snapshot_and_its_values_are_saved_together_or_not_at_all(depot, monke
         _cmd_enrich(settings)
     after, rows_after = _latest(settings)
     assert after.version == before.version and sorted(rows_after) == sorted(rows_before)
+
+
+def test_an_attempted_harvest_that_found_nothing_is_keyed_as_such(depot, monkeypatch):
+    """Every qualifying read timed out, say: the index is empty, and the version must not match one keyed before the
+    digest, whose index held values."""
+    import mnemiq.semantic.values as values_module
+
+    _path, settings = depot
+    monkeypatch.setattr(values_module, "harvest_values", lambda adapter, snapshot, max_distinct=200: [])
+    assert _cmd_enrich(settings) == 0
+    snap, rows = _latest(settings)
+    assert rows == [] and snap.value_index_digest == value_index_digest([]) is not None
+    assert snap.version != content_version(snap.model_copy(update={"value_index_digest": None}))
+
+
+def test_a_harvest_cut_by_the_time_limit_is_recorded_on_the_snapshot(depot, monkeypatch):
+    """The value index's reads come after the profile's; a cut there is the snapshot's record too."""
+    from mnemiq.adapters.base import QueryTimedOut
+
+    _path, settings = depot
+    settings = settings.model_copy(update={"enrich_statement_timeout_s": 5.0})
+    execute = SQLiteAdapter.execute
+
+    def cut_distinct(self, sql, timeout_s=None):
+        if sql.lstrip().upper().startswith("SELECT DISTINCT"):
+            raise QueryTimedOut("the value read ran out of time")
+        return execute(self, sql, timeout_s)
+
+    monkeypatch.setattr(SQLiteAdapter, "execute", cut_distinct)
+    assert _cmd_enrich(settings) == 0
+    snap, rows = _latest(settings)
+    assert rows == []
+    assert any(job.id == "enrich:time-limit" for job in snap.jobs)
+
+
+def test_direct_mode_reads_the_values_of_the_source_it_serves(tmp_path):
+    """Two sources enriched into one store, the same table and column in each: a runtime serving one reads its own."""
+    import duckdb
+
+    from mnemiq.assembly import build_components
+    from mnemiq.semantic.values import write_value_index
+    from tests.test_assembly import _settings
+
+    con = duckdb.connect(str(tmp_path / "store.duckdb"))
+    write_value_index(con, "depot", [("depot", "city", "Lisbon")])
+    write_value_index(con, "other", [("depot", "city", "Oslo")])
+    values = build_components(_settings(), type("A", (), {"dialect": "duckdb"})(), con, source_id="depot").values
+    assert values.values("depot", "city") == ["Lisbon"]
+
+
+def test_a_built_runtime_reads_its_own_sources_values(tmp_path):
+    """The runtime hands its agents the served source's values, not every source's in the store."""
+    from mnemiq.runtime import build_runtime
+    from mnemiq.semantic.values import ValueIndex
+    from tests.test_definition_codes import _boot
+
+    settings = _boot(tmp_path, [])
+    con = ValueIndex(__import__("duckdb").connect(settings.store_path))._con
+    con.execute("INSERT INTO value_index VALUES ('other', 'orders', 'PLANT_CODE', 'ZZ11')")
+    con.close()
+    rt = build_runtime(settings)
+    assert rt.agent.values.values("orders", "PLANT_CODE") == ["XY98"]

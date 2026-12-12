@@ -2082,7 +2082,7 @@ def build_runtime(settings: Settings) -> Runtime:
     dialect = getattr(adapter, "dialect", "duckdb")
     loaded: dict[str, LoadedProfile] = {}
     for profile_name, profile in profiles.items():
-        kit = build_components(profile.settings, adapter, con)
+        kit = build_components(profile.settings, adapter, con, source_id=snapshot.source_id)
         if superset:
             # Superset mode serves no value index from its agents, whatever the store holds: a direct
             # enrichment's values may be there, under this source id or another, and `ValueIndex`

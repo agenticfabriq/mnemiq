@@ -12,7 +12,7 @@ from mnemiq.enrichment.pipeline import enrich_structural
 from mnemiq.enrichment.semantic import enrich_semantic
 from mnemiq.llm.client import LLMClient
 from mnemiq.store.bootstrap import init_store
-from mnemiq.store.snapshot_store import save_snapshot
+from mnemiq.semantic.values import harvest_values, keyed_by_values, save_with_values
 
 
 def main() -> int:
@@ -44,8 +44,11 @@ def main() -> int:
         print(f"  failed: {', '.join(failed)}")
 
     store_path = os.getenv("MNEMIQ_STORE_PATH", "mnemiq.duckdb")
-    save_snapshot(init_store(store_path, local_only=settings.local_only), snapshot)
-    print(f"snapshot {snapshot.version} -> {store_path}")
+    # As `mnemiq enrich` saves one: keyed by the values harvested for it, saved with them in one transaction.
+    harvested = harvest_values(adapter, snapshot)
+    snapshot = keyed_by_values(snapshot, harvested)
+    n_values = save_with_values(init_store(store_path, local_only=settings.local_only), snapshot, harvested)
+    print(f"snapshot {snapshot.version} ({n_values} values) -> {store_path}")
     return 0
 
 

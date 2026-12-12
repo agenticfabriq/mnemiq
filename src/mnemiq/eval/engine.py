@@ -160,7 +160,7 @@ def build_engine(
         pass
     engine_grants = grants
 
-    kit = build_components(settings, adapter, con)
+    kit = build_components(settings, adapter, con, source_id=snapshot.source_id)
 
     verifier = None
     judge_client = None
