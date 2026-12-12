@@ -467,7 +467,11 @@ def served(live, model, enriched, store_dsn) -> Iterator[Served]:
     try:
         yield Served(TestClient(built["app"]), built["runtime"], built["store"], store_dsn)
     finally:
+        # Its snapshot watcher polls the build store's database, which the module drops after this. The store is closed
+        # whether or not the watcher stopped, and a watcher that did not is the teardown's failure.
+        stopped = built["runtime"].stop_watcher()
         built["store"].close()
+        assert stopped, "the snapshot watcher did not stop"
 
 
 @pytest.fixture(scope="module")

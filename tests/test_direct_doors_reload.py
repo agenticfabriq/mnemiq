@@ -335,24 +335,56 @@ def test_a_stored_snapshot_that_will_not_parse_is_refused_and_a_503(published, m
     assert any(newer.version in r.getMessage() and "columns" in r.getMessage() for r in caplog.records)
 
 
-def test_a_control_database_error_is_logged_by_its_class_and_sqlstate_never_its_text(monkeypatch, caplog):
-    """The caller gets one fixed sentence; the operator's log says which failure it was (a permission revoked is not an
-    outage), by the driver error's class and SQLSTATE, with neither the DSN nor the driver's own text."""
+def test_a_control_database_error_is_told_by_its_class_and_sqlstate_never_its_text(published, monkeypatch, caplog):
+    """The caller gets one fixed sentence; the operator learns which failure it was (a permission revoked is not an
+    outage), by the driver error's class and SQLSTATE, with neither the DSN nor the driver's own text: in the log of the
+    request it refuses, and in the traceback of a boot or a command it stops."""
     import logging
+    import traceback
 
     import psycopg
     from psycopg import errors
 
+    from mnemiq.runtime import SnapshotUnavailable
+
+    secret = "postgresql://secret_role:hunter2@control.example/db"
+
     def refused(dsn, **kwargs):
         raise errors.InsufficientPrivilege("permission denied for table mnemiq_version, user secret_role")
 
+    rt, first, newer = published
+    rt.settings = rt.settings.model_copy(update={"control_dsn": secret})
+    monkeypatch.setattr(control, "current_pointer", REAL_POINTER)
     monkeypatch.setattr(psycopg, "connect", refused)
-    with caplog.at_level(logging.WARNING, logger="mnemiq.store.control"):
-        with pytest.raises(control.ControlUnavailable):
-            REAL_POINTER("postgresql://secret_role:hunter2@control.example/db", "claims")
+    with caplog.at_level(logging.WARNING, logger="mnemiq"), pytest.raises(SnapshotUnavailable) as told:
+        rt.scope(WHO)
     said = " ".join(r.getMessage() for r in caplog.records)
-    assert "InsufficientPrivilege" in said and "42501" in said
-    assert "hunter2" not in said and "secret_role" not in said and "control.example" not in said
+    assert "InsufficientPrivilege" in said and "42501" in said and "this request" in said
+    with pytest.raises(control.ControlUnavailable) as raw:
+        REAL_POINTER(secret, "claims")
+    shown = "".join(traceback.format_exception(raw.value))
+    assert "InsufficientPrivilege" in shown and "42501" in shown
+    for text in (said, str(told.value), shown):
+        assert "hunter2" not in text and "secret_role" not in text and "control.example" not in text
+
+
+def test_a_snapshot_this_engine_cannot_read_names_its_fields_in_a_boot_traceback(published, monkeypatch):
+    """At boot no request logs it: the traceback carries the schema path, never a data key."""
+    import json
+    import traceback
+
+    import mnemiq.runtime as runtime_module
+    from mnemiq.contract import Snapshot
+
+    rt, first, newer = published
+    _pointer(monkeypatch, newer.version)
+    doc = json.loads(newer.model_dump_json(by_alias=True))
+    doc["columns"][0]["unique_within"] = {"SENTINEL-PARTITION-7781": None}
+    monkeypatch.setattr(runtime_module, "load_snapshot", lambda con, version: Snapshot.model_validate(doc))
+    with pytest.raises(runtime_module.SnapshotUnavailable) as raised:
+        runtime_module.load_current_snapshot(rt.settings, rt.con)
+    shown = "".join(traceback.format_exception(raised.value))
+    assert "columns.unique_within" in shown and "SENTINEL-PARTITION-7781" not in shown
 
 
 def test_a_local_store_that_fails_to_read_is_refused_and_a_503(published, monkeypatch):

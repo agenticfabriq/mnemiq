@@ -167,7 +167,11 @@ def build_app(
 
     @app.get("/healthz")
     def healthz() -> dict:
-        return {"ok": True}
+        # With a watcher, how long since it confirmed the published snapshot: a poll that hangs logs nothing, so this
+        # is where its age shows.
+        status = getattr(runtime, "control_status", None)
+        control = status() if callable(status) else None
+        return {"ok": True} if control is None else {"ok": True, "control": control}
 
     @app.get("/v1/whoami")
     def whoami(who: IdentityContext = Depends(caller)) -> dict:
@@ -276,7 +280,9 @@ def serve_http(settings, host: str, port: int) -> None:
         # In direct mode as well: a Superset database id set without the URL is refused there, rather than served
         # directly with mnemiq's own credential.
         check_superset_settings(settings, cfg)
-    runtime = build_runtime(settings)
+    # A long-running server watches the published snapshot from a thread of its own, so no request reads the control
+    # database; the same process runs uvicorn below, with no forked workers.
+    runtime = build_runtime(settings).start_watcher()
     doors = mcp_app = None
     if cfg is not None:
         from mnemiq.auth.doors import HttpDoors

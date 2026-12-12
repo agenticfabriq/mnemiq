@@ -1,13 +1,11 @@
 from __future__ import annotations
 
-import logging
 from typing import NamedTuple
 
 import duckdb
 
 from mnemiq.store.snapshot_store import current_version, has_snapshot
 
-logger = logging.getLogger(__name__)
 
 _CREATE = (
     "CREATE TABLE IF NOT EXISTS mnemiq_version "
@@ -29,10 +27,15 @@ def publish_version(control_dsn: str, source_id: str, version: str) -> None:
 
 class ControlUnavailable(RuntimeError):
     """The control database did not answer, so which snapshot is published cannot be read. Its message is fixed: a
-    driver's error can name the host and the user, and none of it is the caller's to read."""
+    driver's error can name the host and the user, and none of it is the caller's to read. `reason` says which failure
+    it was, by the driver error's class and SQLSTATE only, for whoever logs it (a refused request, the watcher once per
+    outage) and, as a note, for the traceback of a boot or a command it stops."""
 
-    def __init__(self) -> None:
+    def __init__(self, reason: str = "") -> None:
         super().__init__("the control database did not answer")
+        self.reason = reason or "the control database did not answer"
+        if reason:
+            self.add_note(reason)
 
 
 # How long the pointer read waits on its own side: to connect, and for a peer that goes silent. The database's own waits
@@ -80,10 +83,9 @@ def current_pointer(control_dsn: str, source_id: str) -> str | None:
             return row[0] if row else None
     except psycopg.Error as exc:
         # Which failure it was, for the operator (a permission revoked is not an outage): the driver error's class and
-        # SQLSTATE only, never its text or the DSN, which can name the host, the user and more.
-        logger.warning("the control database's pointer read failed: %s (SQLSTATE %s)", type(exc).__name__,
-                       getattr(exc, "sqlstate", None) or "none")
-        raise ControlUnavailable() from None
+        # SQLSTATE only, never its text or the DSN, which can name the host, the user and more. Carried, not logged
+        # here: a watcher polling every 2 s through an outage logs it once, and a refused request logs it as its own.
+        raise ControlUnavailable(f"{type(exc).__name__} (SQLSTATE {getattr(exc, 'sqlstate', None) or 'none'})") from None
 
 
 class Resolved(NamedTuple):

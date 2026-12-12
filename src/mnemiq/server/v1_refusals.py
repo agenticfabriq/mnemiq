@@ -35,19 +35,25 @@ def refused(exc: Exception, doors) -> HTTPException | None:
     other exception. A 401 asks for the Bearer again, as the door's own does, and a 403 carries where Sign out ends, as
     every /v1 403 does."""
     from mnemiq.runtime import SnapshotMissing, SnapshotUnavailable
+    from mnemiq.superset.settings import SupersetSnapshotRefused
 
     if isinstance(exc, (SnapshotUnavailable, SnapshotMissing)):
         # Direct mode and Superset mode alike: the control database did not answer, or the store no longer holds the
         # snapshot to serve. 503 says this server cannot serve now; the workbench shows it as unavailable, never as a
         # schema with nothing in it. The caller gets the one fixed sentence; a missing snapshot's message names the
-        # store's path, which is the log's alone.
-        logger.warning("/v1 answered 503 (%s): %s", type(exc).__name__, exc)
+        # store's path, which is the log's alone. An unavailable snapshot was logged with its reason by the reload that
+        # raised it, so only a missing one is logged here.
+        if isinstance(exc, SnapshotMissing):
+            logger.warning("/v1 answered 503 (%s): %s", type(exc).__name__, exc)
         return HTTPException(status_code=503, detail=SnapshotUnavailable.MESSAGE)
     found = superset_refusal(exc)
     if found is None:
         return None
-    log = logger.warning if found.status >= 500 else logger.info
-    log("/v1 answered %d for %s: %s", found.status, type(exc).__name__, found.detail)
+    # A snapshot Superset mode will not serve was logged with why by the reload that refused it, or once by the
+    # watcher that recorded it: not again on every request it refuses.
+    if not isinstance(exc, SupersetSnapshotRefused):
+        log = logger.warning if found.status >= 500 else logger.info
+        log("/v1 answered %d for %s: %s", found.status, type(exc).__name__, found.detail)
     if found.status == 401:
         return HTTPException(status_code=401, detail=found.detail, headers={"WWW-Authenticate": "Bearer"})
     if found.status == 403:
