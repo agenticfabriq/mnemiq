@@ -229,17 +229,17 @@ def test_the_guard_on_the_shipped_folder_catches_a_write():
 
 
 def test_the_qwen_starter_ships():
-    # published from a check alone, read worst against worst, on a question set where every question has an answer
+    # published from a check alone, read run by run, on a question set where every question has an answer
     assert "qwen2.5-coder-32b-instruct-awq" in starter_names()
     evidence = read_evidence("qwen2.5-coder-32b-instruct-awq")
     assert evidence.safe_by == "check" and evidence.search is None
-    assert (evidence.rule.strategy, evidence.rule.harm) == ("check", "worst")
+    assert (evidence.rule.strategy, evidence.rule.harm) == ("check", "per_run")
     assert (evidence.rule.max_more_wrong, evidence.rule.max_more_made_up) == (0, 0)
     assert evidence.made_up_measured is False
     assert sorted(evidence.check) == ["instant", "thinking"] and "deep" in evidence.unmeasured_modes
     assert evidence.rule.repeats == 2 and all(len(runs) == 2 for runs in evidence.check.values())
-    for runs in evidence.check.values():         # the reading the evidence records, on the counts it holds
-        assert max(r.start.wrong for r in runs) <= max(r.defaults.wrong for r in runs)
-        assert max(r.start.made_up for r in runs) <= max(r.defaults.made_up for r in runs)
+    for runs in evidence.check.values():         # the reading the evidence records, run by run, on the counts it holds
+        for r in runs:
+            assert r.start.wrong <= r.defaults.wrong and r.start.made_up <= r.defaults.made_up
     assert fewer_right({m: [r.start.right for r in runs] for m, runs in evidence.check.items()},
                        {m: [r.defaults.right for r in runs] for m, runs in evidence.check.items()}) == []
