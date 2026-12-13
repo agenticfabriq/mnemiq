@@ -99,8 +99,9 @@ def test_the_shipped_starters_numbers_are_its_evidences():
                 assert "made_up" not in shown[side]   # not measured: no question to make an answer up for
                 assert {k: shown[side][k] for k in ("right", "wrong", "declined", "cases")} == {
                     "right": counts.right, "wrong": counts.wrong, "declined": counts.declined, "cases": counts.cases}
-    assert shipped["changes"]["profile"] == {"prompt_layout": '`"question_last"`'}
-    assert shipped["changes"]["instant"] == {"max_attempts": "`3`"}
+    # every mode's changes, so a section edited after the check (and its digest with it) cannot pass unseen
+    assert shipped["changes"] == {"profile": {"prompt_layout": '`"question_last"`'}, "instant": {"max_attempts": "`3`"},
+                                  "thinking": {}, "deep": {}}
 
 
 def test_a_starter_without_check_results_shows_conditions_only(tmp_path, monkeypatch):
