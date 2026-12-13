@@ -144,7 +144,7 @@ def keyed_by_values(snapshot: Snapshot, rows) -> Snapshot:
 def save_with_values(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, rows) -> int:
     """Save `snapshot` and write `rows` as its source's value index, in one transaction: a run that stops between the
     two leaves the store as it was, never a snapshot keyed by values the index does not hold. Every path that saves an
-    enriched snapshot with its values goes through here (`mnemiq enrich`, `scripts/enrich_acme.py`)."""
+    enriched snapshot with its values goes through here: `mnemiq enrich`, which `scripts/enrich_acme.py` runs."""
     from mnemiq.store.snapshot_store import save_snapshot
 
     con.execute("BEGIN TRANSACTION")
