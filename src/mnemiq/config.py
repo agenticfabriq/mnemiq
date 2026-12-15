@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import typing
 from dataclasses import dataclass, field
 from urllib.parse import unquote, unquote_plus, urlsplit
 
@@ -335,6 +336,13 @@ class ModeSettings(BaseModel):
             if getattr(self, name) is None:
                 raise ValueError(f"{name} cannot be null: leave it out to keep the mode's own value")
         return self
+
+
+def _optional_non_text(model: type[BaseModel]) -> frozenset[str]:
+    """The fields of `model` that accept None and hold something other than text."""
+    return frozenset(
+        name for name, info in model.model_fields.items()
+        if type(None) in typing.get_args(info.annotation) and str not in typing.get_args(info.annotation))
 
 
 class Settings(BaseSettings):
@@ -784,12 +792,15 @@ class Settings(BaseSettings):
         return [SourceSpec(id=self.source_id or "acme", kind="postgres",
                            target=self.pg_dsn or "", catalog="src", schema="public")]
 
-    @field_validator("pg_pool_max", mode="before")
+    @field_validator("*", mode="before")
     @classmethod
-    def _blank_pool_is_unset(cls, value):
-        # `.env.example` renders this unset default as `MNEMIQ_PG_POOL_MAX=`, and a sourced copy sets the variable to
-        # "", which an optional int refuses, failing every boot: blank reads as unset, the default derived.
-        if isinstance(value, str) and not value.strip():
+    def _blank_optional_number_is_unset(cls, value, info):
+        # `.env.example` renders each unset optional setting as `MNEMIQ_<NAME>=`, and a sourced copy sets the variable to
+        # "", which an optional number refuses, failing every boot. One rule for every optional field that is not text,
+        # rather than one validator per field: a number added later with no default is covered without anyone
+        # remembering to, and tests/test_blank_optional_settings.py loads the whole template to prove it. A text
+        # setting keeps the blank it was given, and a bad value is still refused, not read as unset.
+        if isinstance(value, str) and not value.strip() and info.field_name in _OPTIONAL_NON_TEXT:
             return None
         return value
 
@@ -832,3 +843,6 @@ def identity_from_settings(settings: "Settings | None"):
         # normalizer reads a token's roles claim and the identity map, so no surface strips differently.
         roles=normalize_roles(((settings.roles if settings else "") or "").split(",")),
     )
+
+
+_OPTIONAL_NON_TEXT = _optional_non_text(Settings)
