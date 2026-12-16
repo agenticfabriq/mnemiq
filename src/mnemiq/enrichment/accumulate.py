@@ -40,7 +40,8 @@ logger = logging.getLogger(__name__)
 #   run            the run's, since it applied the current records, certified set and ontology
 #   relationships  re-derived over the union by the caller (`union_relationships`); here, a consistent interim
 #   version        recomputed by the caller (`content_version`); `version_scheme` is stamped as the row is
-#                  saved (`save_snapshot`)
+#                  saved (`save_snapshot`); `value_index_digest` is recomputed by the caller from the values it
+#                  harvests over the merged snapshot, before the version
 MERGE_FIELDS: dict[str, str] = {
     "version": "version",
     "source_id": "run",
@@ -61,6 +62,7 @@ MERGE_FIELDS: dict[str, str] = {
     "examples": "examples",
     "certified_refs": "run",
     "version_scheme": "version",
+    "value_index_digest": "version",
 }
 _PER_TABLE = tuple(field for field, rule in MERGE_FIELDS.items() if rule in ("per_table", "union"))
 VIEWS_JOB = "discover:views"

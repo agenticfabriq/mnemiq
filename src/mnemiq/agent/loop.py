@@ -526,6 +526,7 @@ class Agent:
         # `repair_hints`: what this turn may look into for a missing value, built only when one is missing.
         reach_for = (lambda: self._reach(packet, snapshot, grants)) if self.repair_hints else None
         failure: ExecutionError | None = None
+        out_of_time = False  # the budget ran out before a failed query could be repaired
         # An empty result tried again (`empty_retries`): each retry adds one try to the budget, so
         # `max_attempts` still counts what the database rejects. `standing` is the result before
         # the retry, kept to answer with if the retry produces nothing to answer with.
@@ -593,9 +594,14 @@ class Agent:
             if hit is not None:
                 table, cached, execute_ms = hit, True, 0.0
             else:
+                late = False
                 try:
                     with step(emit, Stage.EXECUTE):
-                        result = run(self.adapter, approved.target_sql, timeout_s=self.timeout_s, answer=True)
+                        # A repair whose writing ran past the budget is not run, for the same reason (M470). Read
+                        # here, after the step's listener has heard it start, the last thing before the statement.
+                        late = _attempt > 1 and deadline.expired
+                        if not late:
+                            result = run(self.adapter, approved.target_sql, timeout_s=self.timeout_s, answer=True)
                 except SourceUnavailableError as exc:
                     # Not the statement's failure, so not fed back: the model would rewrite a correct
                     # query because the network failed (M188). A failure, not a deferral (M6), as the
@@ -632,7 +638,20 @@ class Agent:
                                                 executed=approved.target_sql, dialect=self.dialect)
                     shown = ExecutionError(exc.message, source_detail=detail)
                     feedback = Feedback(shown.repair_text, from_source=detail is not None)
+                    if _attempt < tries and deadline.expired:
+                        # Each attempt runs under the statement timeout, not the turn's remaining time, so a
+                        # repair started now could run a whole timeout past the budget (M470): the failure stands.
+                        # Only where a repair was still allowed: the last one failing is every attempt failing.
+                        out_of_time = True
+                        break
                     continue
+                if late:
+                    # What the repair was for stands: an empty result's retry leaves that result, a rejection its
+                    # failure.
+                    if standing is not None:
+                        return self._settled(packet, identity, deadline, emit, _attempt, *standing)
+                    out_of_time = True
+                    break
                 self.cache.put(key, to_ipc(result.table))
                 table, cached, execute_ms = result.table, False, result.elapsed_ms
             ran[key] = table
@@ -679,7 +698,9 @@ class Agent:
         )
         return AgentAnswer(
             answer=(
-                "Could not answer this question: the database rejected every attempt. "
+                ("Could not answer this question: the database rejected the query, and the time allowed for the "
+                 "question ran out before it could be repaired. " if out_of_time else
+                 "Could not answer this question: the database rejected every attempt. ")
                 + (failure.message if failure is not None else "No attempt was made.")
             ),
             failed=True,

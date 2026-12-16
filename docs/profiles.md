@@ -179,3 +179,42 @@ The best profile for a model and a dataset is found by measuring, not by guessin
 questions with known answers, keep what moves the score by more than the run-to-run noise, and check the result on
 questions the search did not use before relying on it. `mnemiq sweep` does exactly this and proposes a profile for each
 model, with its evidence, for you to promote: see [sweeps.md](sweeps.md).
+
+## Answering more
+
+Some deployments would rather answer and sometimes be wrong than decline. `examples/profiles/qwen32b-answer-more.toml`
+offers a profile for that beside the default, for Qwen2.5-Coder-32B-Instruct (AWQ) served by vLLM. It is opt-in
+(`roles = ["*"]`) and never a starter: a starter gives no more wrong answers than the engine's defaults in any mode
+it was measured in, and this profile gives more (142 and 149 wrong below, where the engine's defaults gave 116 and
+113 in a separate run on the same build).
+
+**What it sets.** The question last (`prompt_layout`), 36 cards (`retrieval_k`), a verify threshold of 0.7 and
+reasoning before the SQL (`writer_reasoning`), and in instant three attempts and five candidates. It names no parent,
+as it was measured: these values over the deployment's own settings.
+
+**What it was measured to do.** In instant, on BIRD mini-dev (SQLite, 444 of its 500 questions), two runs, against the
+same profile without the reasoning and the candidates, on the engine at commit `666b9685` with the model on vLLM
+0.9.0.1 and one RTX 4090:
+
+That engine's `question_last` put the context in the system message; the context now goes in the user message,
+before the question ([prompt layout](settings.md#prompt-layout)). The counts below are of the earlier layout and
+have not been measured again since.
+
+| Of 444 (run 1 / run 2) | This profile | Without the two |
+|---|---|---|
+| Right | 277 / 266 | 224 / 217 |
+| Wrong | 142 / 149 | 101 / 109 |
+| Declined | 25 / 29 | 119 / 118 |
+| Made up | 0 / 0 | 0 / 0 |
+
+- It answers about 90 more questions a run: right answers rise by 53 and 49, wrong ones by 41 and 40.
+- Right among the answers it gives falls a little: 66.1% and 64.1%, against 68.9% and 66.6%.
+- It costs time and tokens, since it writes five candidates, each with its reasoning: a median of 47 s a question
+  against 3 s, and about 4.5 times the prompt tokens.
+
+**Where it was not measured: thinking and deep.** A profile cannot hold `prompt_layout`, `retrieval_k`,
+`verify_threshold` or `writer_reasoning` for one mode, so these four reach thinking and deep too. In thinking, a separate
+run of the question last with 36 cards and a verify threshold of 0.7, without reasoning before the SQL, gave about as many
+right answers as the question last alone and more wrong ones: 199 and 201 right and 79 and 87 wrong, against 200 and 194
+right and 77 and 78 wrong. Offer it for instant questions, and measure it on your own questions before relying on it
+([sweeps.md](sweeps.md)).

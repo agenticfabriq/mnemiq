@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import hashlib
+import json
+
 import duckdb
 
 from mnemiq.catalog import is_key_like, is_sensitive_name
@@ -75,17 +78,20 @@ def clear_value_index(con: duckdb.DuckDBPyConnection, source_id: str) -> None:
 def build_value_index(
     adapter, snapshot: Snapshot, con: duckdb.DuckDBPyConnection, max_distinct: int = 200
 ) -> int:
-    """Harvest the full distinct-value set of each bounded, non-key, non-PII string column.
+    """Harvest the full distinct-value set of each bounded, non-key, non-PII string column, and write it
+    (`harvest_values`, then `write_value_index`). Enrichment does the two apart, so the snapshot's version covers what
+    it harvested (`value_index_digest`) before the snapshot is saved."""
+    return write_value_index(con, snapshot.source_id, harvest_values(adapter, snapshot, max_distinct))
 
-    One live index per source (delete-then-insert, like save_snapshot): a stale value set is
-    worse than a missing one, because at check time it is indistinguishable from a fresh one.
+
+def harvest_values(adapter, snapshot: Snapshot, max_distinct: int = 200) -> list[tuple[str, str, str]]:
+    """The full distinct-value set of each bounded, non-key, non-PII string column, as (object, column, value) rows.
+
     Only columns whose entire value set we can hold are indexed -- that is what makes a later
     'not found' a genuine signal rather than an artifact of sampling.
     """
-    clear_value_index(con, snapshot.source_id)
-
     physical = {sb.object_id: sb.source_object for sb in snapshot.source_bindings}
-    rows: list[list[str]] = []
+    rows: list[tuple[str, str, str]] = []
     for column in snapshot.columns:
         if not _qualifies(column, max_distinct):
             continue
@@ -98,15 +104,58 @@ def build_value_index(
         except Exception:
             continue  # fail-soft: one unreadable column never sinks enrichment
         for (value,) in values:
-            rows.append([snapshot.source_id, column.object_id, column.name, str(value)])
+            rows.append((column.object_id, column.name, str(value)))
+    return rows
 
+
+def write_value_index(con: duckdb.DuckDBPyConnection, source_id: str, rows: list[tuple[str, str, str]]) -> int:
+    """`rows` as `source_id`'s value index, in place of what it held.
+
+    One live index per source (delete-then-insert, like save_snapshot): a stale value set is
+    worse than a missing one, because at check time it is indistinguishable from a fresh one.
+    """
+    clear_value_index(con, source_id)
     if rows:
         con.executemany(
             "INSERT INTO value_index (source_id, object_id, column_name, value_text) "
             "VALUES (?, ?, ?, ?)",
-            rows,
+            [[source_id, *row] for row in rows],
         )
     return len(rows)
+
+
+def value_index_digest(rows) -> str:
+    """A digest of a harvest's (object, column, value) rows, whatever order they came in. A harvest that found nothing
+    has a digest too: an empty index is keyed as such, never as a snapshot from before the digest, whose index (unknown
+    to its version) may have held values."""
+    lines = sorted(json.dumps([str(field) for field in row]) for row in rows)
+    return hashlib.sha256("\n".join(lines).encode()).hexdigest()[:16]
+
+
+def keyed_by_values(snapshot: Snapshot, rows) -> Snapshot:
+    """`snapshot` with the digest of the values harvested for it, and its version computed with that digest: a value
+    replaced at the source moves the version, as one kept in `coded_values` does."""
+    from mnemiq.enrichment.pipeline import content_version  # here: the pipeline imports far more than this module
+
+    keyed = snapshot.model_copy(update={"value_index_digest": value_index_digest(rows)})
+    return keyed.model_copy(update={"version": content_version(keyed)})
+
+
+def save_with_values(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, rows) -> int:
+    """Save `snapshot` and write `rows` as its source's value index, in one transaction: a run that stops between the
+    two leaves the store as it was, never a snapshot keyed by values the index does not hold. Every path that saves an
+    enriched snapshot with its values goes through here: `mnemiq enrich`, which `scripts/enrich_acme.py` runs."""
+    from mnemiq.store.snapshot_store import save_snapshot
+
+    con.execute("BEGIN TRANSACTION")
+    try:
+        save_snapshot(con, snapshot)
+        written = write_value_index(con, snapshot.source_id, rows)
+        con.execute("COMMIT")
+    except BaseException:
+        con.execute("ROLLBACK")
+        raise
+    return written
 
 
 class NoValueIndex:

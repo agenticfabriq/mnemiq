@@ -1,0 +1,37 @@
+# Answering more, for Qwen2.5-Coder-32B-Instruct (AWQ) served by vLLM: an opt-in profile, measured in instant mode only.
+#
+# Measured with the engine at 666b9685, whose question_last put the context in the system message (it now goes in the
+# user message, before the question; not measured again since), on BIRD mini-dev (SQLite, 444 of its 500
+# questions), two runs, in instant, against the same profile without reasoning before the SQL and five candidates
+# (run 1 / run 2):
+#
+#                 this profile   without the two
+#   right         277 / 266      224 / 217
+#   wrong         142 / 149      101 / 109
+#   declined       25 / 29       119 / 118
+#   made up         0 / 0          0 / 0
+#
+# It answers about 90 more questions a run, a little more than half of them right, and takes about 15 times as long a
+# question (a median of 47 s against 3 s) with about 4.5 times the prompt tokens.
+#
+# Thinking and deep were not measured with it. Its four profile-wide values reach every mode, and in thinking, 36 cards
+# and a verify threshold of 0.7 beside the question last gave about as many right answers and more wrong ones. Offer it
+# for instant questions. docs/profiles.md, "Answering more", has the rest.
+default = "qwen32b"
+
+[profiles.qwen32b]
+description = "Qwen2.5-Coder-32B with the settings the engine ships for it"
+starter = "qwen2.5-coder-32b-instruct-awq"
+
+# No parent, as it was measured: these values over the deployment's own settings, not over the starter.
+[profiles.answer-more]
+description = "Answers more questions, and more of them wrong: measured in instant mode on BIRD with Qwen2.5-Coder-32B"
+roles = ["*"]
+prompt_layout = "question_last"
+retrieval_k = 36
+verify_threshold = 0.7
+writer_reasoning = "before_sql"
+
+[profiles.answer-more.instant]
+max_attempts = 3
+candidates = 5

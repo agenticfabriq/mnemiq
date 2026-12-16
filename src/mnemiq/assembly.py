@@ -41,7 +41,7 @@ class Components:
     intent: LLMIntentReader
 
 
-def build_components(settings: Settings, adapter, con) -> Components:
+def build_components(settings: Settings, adapter, con, *, source_id: str | None = None) -> Components:
     client = LLMClient(settings)
     # Generate in the dialect the source executes, so generation, parsing, and execution stay
     # on one dialect and no cross-dialect transpile gap can bite.
@@ -53,7 +53,8 @@ def build_components(settings: Settings, adapter, con) -> Components:
                              temperature=settings.writer_temperature, layout=settings.prompt_layout,
                              reasoning=settings.writer_reasoning, rules=settings.writer_rules)
     return Components(client=client, generator=generator, synthesizer=LLMSynthesizer(client, markdown=settings.answer_markdown),
-                      corrector=LLMCorrector(client), values=ValueIndex(con),
+                      # The served source's values alone: a store can hold other sources' rows (`ValueIndex`).
+                      corrector=LLMCorrector(client), values=ValueIndex(con, source_id=source_id),
                       selector=LLMSelector(client),
                       fitter=fitter_for(settings, getattr(adapter, "dialect", "duckdb")),
                       planner=LLMPlanner(client), interpreter=LLMChangeInterpreter(client),

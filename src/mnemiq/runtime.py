@@ -1448,7 +1448,8 @@ def _warn_stale_codes(snapshot: Snapshot | None, con, authz: AuthzProvider | Non
     if snapshot is None:
         return
     try:
-        found = stale_codes(snapshot, NoValueIndex() if superset else ValueIndex(con))
+        # The served source's values alone: another source's in the same store never vouches for a code, nor is shown.
+        found = stale_codes(snapshot, NoValueIndex() if superset else ValueIndex(con, source_id=snapshot.source_id))
         filtered = _row_filtered_tables(authz) if found else set()
     except Exception as exc:  # the index, the store or the policy unreadable: report and go on
         logger.warning("definitions were not checked against the value index (%s: %s)", type(exc).__name__, exc)
@@ -2082,7 +2083,7 @@ def build_runtime(settings: Settings) -> Runtime:
     dialect = getattr(adapter, "dialect", "duckdb")
     loaded: dict[str, LoadedProfile] = {}
     for profile_name, profile in profiles.items():
-        kit = build_components(profile.settings, adapter, con)
+        kit = build_components(profile.settings, adapter, con, source_id=snapshot.source_id)
         if superset:
             # Superset mode serves no value index from its agents, whatever the store holds: a direct
             # enrichment's values may be there, under this source id or another, and `ValueIndex`

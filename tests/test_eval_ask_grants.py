@@ -32,7 +32,7 @@ def _engine(monkeypatch, tmp_path, grants):
             seen["fit"].append(grants.objects)
             return packet
 
-    monkeypatch.setattr(engine, "build_components", lambda settings, adapter, con: SimpleNamespace(
+    monkeypatch.setattr(engine, "build_components", lambda settings, adapter, con, **kwargs: SimpleNamespace(
         fitter=Fitter(), client=None, generator=None, synthesizer=None, corrector=None,
         values=None, selector=None))
 

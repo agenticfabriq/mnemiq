@@ -299,7 +299,7 @@ def test_the_eval_engine_declines_an_over_limit_question_before_retrieval(monkey
     monkeypatch.setattr(engine, "build_value_index", lambda *a, **k: 0)
     monkeypatch.setattr(engine, "retrieve", _no_retrieve)
     generator = FakeGenerator([_REPLY])
-    monkeypatch.setattr(engine, "build_components", lambda settings, adapter, con: SimpleNamespace(
+    monkeypatch.setattr(engine, "build_components", lambda settings, adapter, con, **kwargs: SimpleNamespace(
         fitter=_NoFit(), client=None, generator=generator, synthesizer=FakeSynthesizer("x"), corrector=None,
         values=None, selector=None))
 
