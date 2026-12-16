@@ -669,11 +669,13 @@ def test_a_retry_written_past_the_budget_is_not_run_and_the_result_before_it_sta
             return super().propose(packet, feedback, strategy)
 
     adapter, snap, values = source
-    agent, _ = _retrying(adapter, values, [], empty_retries=1)
+    recording = _Recording(adapter)
+    agent, _ = _retrying(recording, values, [], empty_retries=1)
     agent.generator = generator = _SlowRetry([json.dumps({"sql": sql}) for sql in (MISSPELLED_SQL, FOUND_SQL)])
     ans = _ask(agent, snap)
     assert len(generator.calls) == 2
     assert ans.deferred is True and ans.answer.startswith(MISSPELLED_DECLINE), ans.answer
+    assert not any("agent_0042'" in sql for sql in recording.statements), "the late retry's query ran"
 
 # A column the table does not have: the decider refuses it every time.
 REFUSED_SQL = "SELECT nope FROM claim"

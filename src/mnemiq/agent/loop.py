@@ -594,16 +594,14 @@ class Agent:
             if hit is not None:
                 table, cached, execute_ms = hit, True, 0.0
             else:
-                if _attempt > 1 and deadline.expired:
-                    # A repair whose writing ran past the budget is not run, for the same reason (M470). What it
-                    # repaired stands: an empty result's retry leaves that result, a rejection its failure.
-                    if standing is not None:
-                        return self._settled(packet, identity, deadline, emit, _attempt, *standing)
-                    out_of_time = True
-                    break
+                late = False
                 try:
                     with step(emit, Stage.EXECUTE):
-                        result = run(self.adapter, approved.target_sql, timeout_s=self.timeout_s, answer=True)
+                        # A repair whose writing ran past the budget is not run, for the same reason (M470). Read
+                        # here, after the step's listener has heard it start, the last thing before the statement.
+                        late = _attempt > 1 and deadline.expired
+                        if not late:
+                            result = run(self.adapter, approved.target_sql, timeout_s=self.timeout_s, answer=True)
                 except SourceUnavailableError as exc:
                     # Not the statement's failure, so not fed back: the model would rewrite a correct
                     # query because the network failed (M188). A failure, not a deferral (M6), as the
@@ -647,6 +645,13 @@ class Agent:
                         out_of_time = True
                         break
                     continue
+                if late:
+                    # What the repair was for stands: an empty result's retry leaves that result, a rejection its
+                    # failure.
+                    if standing is not None:
+                        return self._settled(packet, identity, deadline, emit, _attempt, *standing)
+                    out_of_time = True
+                    break
                 self.cache.put(key, to_ipc(result.table))
                 table, cached, execute_ms = result.table, False, result.elapsed_ms
             ran[key] = table

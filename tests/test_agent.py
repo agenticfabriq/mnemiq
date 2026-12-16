@@ -283,6 +283,45 @@ def test_the_last_allowed_attempt_failing_past_the_budget_reads_as_every_attempt
     assert "rejected every attempt" in result.answer and _OUT_OF_TIME not in result.answer
 
 
+def test_a_repair_written_past_the_budget_is_still_answered_from_the_cache(monkeypatch):
+    """Only a run is withheld once the budget is spent: a repair whose result is already cached costs no statement."""
+    clock = _Clock(monkeypatch)
+
+    class _OnceRejecting(_FakeAdapter):
+        def execute_arrow(self, sql, timeout_s=None):
+            self.queries.append(sql)
+            clock.now += 20.0
+            raise ExecutionError("The source rejected this query.")
+
+    source, cache = _OnceRejecting(), TwoTierCache(L1Cache())
+    repaired = "SELECT n AS claims FROM claim"
+    seeded = _agent(['{"sql": "%s"}' % repaired], cache=cache)  # puts the repair's rows in the shared cache
+    assert _answer(seeded).answer == "There are 7 claims."
+    agent = _agent([], adapter=source, cache=cache, budget=Budget(wall_clock_s=30.0, max_attempts=3))
+    agent.generator = _SlowWriter(['{"sql": "SELECT n FROM claim"}', '{"sql": "%s"}' % repaired], clock, [0.0, 15.0])
+    result = _answer(agent)
+    assert len(source.queries) == 1 and result.answer == "There are 7 claims."
+
+
+def test_a_progress_listener_that_runs_past_the_budget_still_stops_the_repair(monkeypatch):
+    """The listener hears the repair's execute step start before it runs: time it spends counts, so the check is the
+    last thing before the statement."""
+    clock = _Clock(monkeypatch)
+    source = _Rejecting(clock, [20.0, 1.0])
+    agent = _agent(_SQL3, adapter=source, budget=Budget(wall_clock_s=30.0, max_attempts=3))
+    starts = []
+
+    def listener(event):
+        if event.get("stage") == "execute" and event.get("phase") == "started":
+            starts.append(event)
+            if len(starts) == 2:
+                clock.now += 15.0  # the repair's step starts at 20 s and the listener takes it past 30 s
+
+    result = agent.answer(_packet(), _snapshot(), _GRANTS, _IDENTITY, emit=listener)
+    assert len(starts) == 2 and len(source.queries) == 1
+    assert _OUT_OF_TIME in result.answer
+
+
 def test_a_failed_query_is_still_repaired_while_the_budget_lasts():
     slow = _FakeAdapter(errors=2)
     agent = _agent(['{"sql": "SELECT n FROM claim"}'] * 3, adapter=slow, budget=Budget(wall_clock_s=60.0, max_attempts=3))
