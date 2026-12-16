@@ -278,9 +278,13 @@ def _feedback_parts(feedback: str | None) -> list[str]:
 
 
 def question_last_prompt(system: str, packet: ContextPacket, feedback: str | None = None) -> tuple[str, str]:
-    """(system, user) with the context in the system message and the question alone in the user message."""
+    """(system, user) with the question after its context, both in the user message.
+
+    The system message stays the engine's instructions alone, as in the default layout: the context is written by others
+    (a catalog's comments, a worked example's question, an earlier turn's rows), and text in the system message is read
+    as the engine's own. A repair's feedback follows the question, as it follows the context in the default layout."""
     context = "\n".join(_context_parts(packet)).strip("\n")
-    return f"{system}\n\n{context}", "\n".join([f"QUESTION: {packet.question}", *_feedback_parts(feedback)])
+    return system, "\n".join([context, "", f"QUESTION: {packet.question}", *_feedback_parts(feedback)])
 
 
 def user_prompt(packet: ContextPacket, feedback: str | None = None) -> str:

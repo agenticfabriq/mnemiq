@@ -196,6 +196,10 @@ as it was measured: these values over the deployment's own settings.
 same profile without the reasoning and the candidates, on the engine at commit `666b9685` with the model on vLLM
 0.9.0.1 and one RTX 4090:
 
+That engine's `question_last` put the context in the system message; the context now goes in the user message,
+before the question ([prompt layout](settings.md#prompt-layout)). The counts below are of the earlier layout and
+have not been measured again since.
+
 | Of 444 (run 1 / run 2) | This profile | Without the two |
 |---|---|---|
 | Right | 277 / 266 | 224 / 217 |

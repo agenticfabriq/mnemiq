@@ -99,8 +99,10 @@ engine allows to run.
 
 ### Prompt layout
 
-`prompt_layout`. With `question_first`, the question and its context go in the user message. With `question_last`,
-the context goes in the system message and the question alone in the user message.
+`prompt_layout`. With `question_first`, the question and then its context go in the user message. With
+`question_last`, the context comes first and the question after it, both in the user message. Either way the system
+message holds the engine's instructions alone: the context is written by others (a catalog's comments, an earlier
+turn's rows), so it never shares a message with them.
 
 ### Attempting rather than declining
 

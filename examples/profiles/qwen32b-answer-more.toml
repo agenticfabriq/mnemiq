@@ -1,7 +1,9 @@
 # Answering more, for Qwen2.5-Coder-32B-Instruct (AWQ) served by vLLM: an opt-in profile, measured in instant mode only.
 #
-# Measured on BIRD mini-dev (SQLite, 444 of its 500 questions), two runs, in instant, against the same profile without
-# reasoning before the SQL and five candidates (run 1 / run 2):
+# Measured with the engine at 666b9685, whose question_last put the context in the system message (it now goes in the
+# user message, before the question; not measured again since), on BIRD mini-dev (SQLite, 444 of its 500
+# questions), two runs, in instant, against the same profile without reasoning before the SQL and five candidates
+# (run 1 / run 2):
 #
 #                 this profile   without the two
 #   right         277 / 266      224 / 217
