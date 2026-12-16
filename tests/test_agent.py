@@ -202,6 +202,29 @@ def test_the_timeout_message_reaches_the_repair_loop():
     assert "timed out" in result.answer.lower()
 
 
+
+def test_a_spent_budget_repairs_no_failed_query():
+    """Each attempt runs under the statement timeout, so a repair started after the turn's budget ran out spends up to
+    another timeout past it, and three attempts spent three (M470). Once the budget is spent the failure stands."""
+    class _Slow(_FakeAdapter):
+        def execute_arrow(self, sql, timeout_s=None):
+            self.queries.append(sql)
+            raise ExecutionError("The query timed out after 0.5s.")
+
+    slow = _Slow()
+    agent = _agent(['{"sql": "SELECT n FROM claim"}'] * 3, adapter=slow, budget=Budget(wall_clock_s=0.0, max_attempts=3))
+    result = _answer(agent)
+    assert len(slow.queries) == 1 and len(agent.generator.calls) == 1
+    assert result.failed is True and result.reason_code is DeferralReason.EXECUTION_FAILED
+    assert "timed out" in result.answer.lower() and "every attempt" not in result.answer
+
+
+def test_a_failed_query_is_still_repaired_while_the_budget_lasts():
+    slow = _FakeAdapter(errors=2)
+    agent = _agent(['{"sql": "SELECT n FROM claim"}'] * 3, adapter=slow, budget=Budget(wall_clock_s=60.0, max_attempts=3))
+    result = _answer(agent)
+    assert len(slow.queries) == 3 and result.answer == "There are 7 claims."
+
 # --- Plan 12: self-consistency (candidate voting) -------------------------------------
 class _VotingAdapter:
     """Returns a result keyed by a marker in the SQL, so candidates form clusters."""

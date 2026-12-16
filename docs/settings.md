@@ -130,8 +130,9 @@ a column that does not exist, the writer is asked again with the reason, up to `
 problems are a statement that would run and answer wrong: a logic error the linter recognises, a filter value the data
 does not contain, and an aggregate over rows a join has multiplied. For those, the `corrector`, when on, makes one
 targeted edit, and the decider checks the result again. When the database rejects a statement the decider passed, the
-whole step runs again with the database's error, up to `max_attempts` times. Instant mode makes one attempt and has no
-corrector.
+whole step runs again with the database's error, up to `max_attempts` times, and not once the mode's `budget_s` has
+passed: each attempt runs under the statement timeout, so a repair started then could run a whole timeout past the
+budget. Instant mode makes one attempt and has no corrector.
 
 A third loop, off in every mode until a profile sets it, is for a statement that ran and returned no rows, or only an
 empty value. With `empty_retries` above 0, the writer is asked again, told the result was empty and why the result

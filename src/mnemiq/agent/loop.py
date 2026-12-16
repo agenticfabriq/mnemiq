@@ -526,6 +526,7 @@ class Agent:
         # `repair_hints`: what this turn may look into for a missing value, built only when one is missing.
         reach_for = (lambda: self._reach(packet, snapshot, grants)) if self.repair_hints else None
         failure: ExecutionError | None = None
+        out_of_time = False  # the budget ran out before a failed query could be repaired
         # An empty result tried again (`empty_retries`): each retry adds one try to the budget, so
         # `max_attempts` still counts what the database rejects. `standing` is the result before
         # the retry, kept to answer with if the retry produces nothing to answer with.
@@ -632,6 +633,11 @@ class Agent:
                                                 executed=approved.target_sql, dialect=self.dialect)
                     shown = ExecutionError(exc.message, source_detail=detail)
                     feedback = Feedback(shown.repair_text, from_source=detail is not None)
+                    if deadline.expired:
+                        # Each attempt runs under the statement timeout, not the turn's remaining time, so a
+                        # repair started now could run a whole timeout past the budget (M470): the failure stands.
+                        out_of_time = True
+                        break
                     continue
                 self.cache.put(key, to_ipc(result.table))
                 table, cached, execute_ms = result.table, False, result.elapsed_ms
@@ -679,7 +685,9 @@ class Agent:
         )
         return AgentAnswer(
             answer=(
-                "Could not answer this question: the database rejected every attempt. "
+                ("Could not answer this question: the database rejected the query, and the time allowed for the "
+                 "question ran out before it could be repaired. " if out_of_time else
+                 "Could not answer this question: the database rejected every attempt. ")
                 + (failure.message if failure is not None else "No attempt was made.")
             ),
             failed=True,
