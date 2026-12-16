@@ -651,6 +651,30 @@ def test_an_answered_empty_result_is_tried_again_only_when_asked(source):
     assert len(generator.calls) == 2 and "every value it filters on was found" in generator.calls[1]
 
 
+
+def test_a_retry_written_past_the_budget_is_not_run_and_the_result_before_it_stands(source, monkeypatch):
+    """A retry runs under the statement timeout, so one written after the turn's budget ran out is not run (M470): the
+    result it would have retried stands, as when a retry produces nothing to answer with."""
+    import types
+
+    import mnemiq.agent.budget as budget
+
+    clock = types.SimpleNamespace(now=0.0)
+    monkeypatch.setattr(budget, "time", types.SimpleNamespace(perf_counter=lambda: clock.now))
+
+    class _SlowRetry(FakeGenerator):
+        def propose(self, packet, feedback=None, strategy=None):
+            if self.calls:  # the retry's writing takes the rest of the budget and more
+                clock.now += MODES["instant"].budget_s + 1
+            return super().propose(packet, feedback, strategy)
+
+    adapter, snap, values = source
+    agent, _ = _retrying(adapter, values, [], empty_retries=1)
+    agent.generator = generator = _SlowRetry([json.dumps({"sql": sql}) for sql in (MISSPELLED_SQL, FOUND_SQL)])
+    ans = _ask(agent, snap)
+    assert len(generator.calls) == 2
+    assert ans.deferred is True and ans.answer.startswith(MISSPELLED_DECLINE), ans.answer
+
 # A column the table does not have: the decider refuses it every time.
 REFUSED_SQL = "SELECT nope FROM claim"
 

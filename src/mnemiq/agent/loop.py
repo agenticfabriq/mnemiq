@@ -594,6 +594,13 @@ class Agent:
             if hit is not None:
                 table, cached, execute_ms = hit, True, 0.0
             else:
+                if _attempt > 1 and deadline.expired:
+                    # A repair whose writing ran past the budget is not run, for the same reason (M470). What it
+                    # repaired stands: an empty result's retry leaves that result, a rejection its failure.
+                    if standing is not None:
+                        return self._settled(packet, identity, deadline, emit, _attempt, *standing)
+                    out_of_time = True
+                    break
                 try:
                     with step(emit, Stage.EXECUTE):
                         result = run(self.adapter, approved.target_sql, timeout_s=self.timeout_s, answer=True)
@@ -633,9 +640,10 @@ class Agent:
                                                 executed=approved.target_sql, dialect=self.dialect)
                     shown = ExecutionError(exc.message, source_detail=detail)
                     feedback = Feedback(shown.repair_text, from_source=detail is not None)
-                    if deadline.expired:
+                    if _attempt < tries and deadline.expired:
                         # Each attempt runs under the statement timeout, not the turn's remaining time, so a
                         # repair started now could run a whole timeout past the budget (M470): the failure stands.
+                        # Only where a repair was still allowed: the last one failing is every attempt failing.
                         out_of_time = True
                         break
                     continue

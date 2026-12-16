@@ -203,20 +203,84 @@ def test_the_timeout_message_reaches_the_repair_loop():
 
 
 
-def test_a_spent_budget_repairs_no_failed_query():
-    """Each attempt runs under the statement timeout, so a repair started after the turn's budget ran out spends up to
-    another timeout past it, and three attempts spent three (M470). Once the budget is spent the failure stands."""
-    class _Slow(_FakeAdapter):
-        def execute_arrow(self, sql, timeout_s=None):
-            self.queries.append(sql)
-            raise ExecutionError("The query timed out after 0.5s.")
+class _Clock:
+    """The turn's clock (`mnemiq.agent.budget`'s), moved only by the fakes that spend time."""
 
-    slow = _Slow()
-    agent = _agent(['{"sql": "SELECT n FROM claim"}'] * 3, adapter=slow, budget=Budget(wall_clock_s=0.0, max_attempts=3))
+    def __init__(self, monkeypatch):
+        import types
+
+        import mnemiq.agent.budget as budget
+
+        self.now = 0.0
+        monkeypatch.setattr(budget, "time", types.SimpleNamespace(perf_counter=lambda: self.now))
+
+
+class _Rejecting(_FakeAdapter):
+    """Every statement rejected, each after `spends` seconds of the turn's clock."""
+
+    def __init__(self, clock, spends):
+        super().__init__()
+        self.clock, self.spends = clock, list(spends)
+
+    def execute_arrow(self, sql, timeout_s=None):
+        self.queries.append(sql)
+        self.clock.now += self.spends.pop(0)
+        raise ExecutionError("The source rejected this query.")
+
+
+class _SlowWriter(FakeGenerator):
+    """A writer whose `n`th call spends `spends[n]` seconds of the turn's clock."""
+
+    def __init__(self, replies, clock, spends):
+        super().__init__(replies)
+        self.clock, self.spends = clock, list(spends)
+
+    def propose(self, packet, feedback=None, strategy=None):
+        self.clock.now += self.spends.pop(0) if self.spends else 0.0
+        return super().propose(packet, feedback, strategy)
+
+
+_OUT_OF_TIME = "the time allowed for the question ran out before it could be repaired"
+_SQL3 = ['{"sql": "SELECT n FROM claim"}'] * 3
+
+
+def test_a_rejection_after_the_budget_is_not_repaired(monkeypatch):
+    """Each attempt runs under the statement timeout, so a repair started past the turn's budget spends up to another
+    timeout past it (M470): a query the source rejects once the budget is spent is not written or run again."""
+    clock = _Clock(monkeypatch)
+    source = _Rejecting(clock, [31.0])
+    agent = _agent(_SQL3, adapter=source, budget=Budget(wall_clock_s=30.0, max_attempts=3))
     result = _answer(agent)
-    assert len(slow.queries) == 1 and len(agent.generator.calls) == 1
+    assert len(source.queries) == 1 and len(agent.generator.calls) == 1
     assert result.failed is True and result.reason_code is DeferralReason.EXECUTION_FAILED
-    assert "timed out" in result.answer.lower() and "every attempt" not in result.answer
+    assert _OUT_OF_TIME in result.answer and "every attempt" not in result.answer
+
+
+def test_a_repair_written_past_the_budget_is_not_run(monkeypatch):
+    """The source rejects the first query with time left; the repair's writing runs past the budget: it is not run."""
+    clock = _Clock(monkeypatch)
+    source = _Rejecting(clock, [20.0, 1.0])
+    agent = _agent([], adapter=source, budget=Budget(wall_clock_s=30.0, max_attempts=3))
+    agent.generator = _SlowWriter(_SQL3, clock, [0.0, 15.0])
+    result = _answer(agent)
+    assert len(source.queries) == 1 and len(agent.generator.calls) == 2
+    assert _OUT_OF_TIME in result.answer
+
+
+def test_one_allowed_attempt_is_never_said_to_be_cut_short_by_time(monkeypatch):
+    clock = _Clock(monkeypatch)
+    source = _Rejecting(clock, [31.0])
+    result = _answer(_agent(_SQL3, adapter=source, budget=Budget(wall_clock_s=30.0, max_attempts=1)))
+    assert len(source.queries) == 1
+    assert "rejected every attempt" in result.answer and _OUT_OF_TIME not in result.answer
+
+
+def test_the_last_allowed_attempt_failing_past_the_budget_reads_as_every_attempt(monkeypatch):
+    clock = _Clock(monkeypatch)
+    source = _Rejecting(clock, [10.0, 25.0])
+    result = _answer(_agent(_SQL3, adapter=source, budget=Budget(wall_clock_s=30.0, max_attempts=2)))
+    assert len(source.queries) == 2
+    assert "rejected every attempt" in result.answer and _OUT_OF_TIME not in result.answer
 
 
 def test_a_failed_query_is_still_repaired_while_the_budget_lasts():
