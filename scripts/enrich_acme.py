@@ -1,52 +1,24 @@
-"""Enrich the ACME source end to end (structural + semantic) and persist the snapshot."""
+"""Enrich the ACME source end to end (structural + semantic) and persist the snapshot, by running `mnemiq enrich`.
+
+The command is the one way a snapshot and its values are saved: it lays the certified records over the snapshot before
+it harvests values (a column they mark sensitive keeps its values out of the index), refuses a source read as unreadable
+or empty rather than replace the last snapshot and its values, and bounds each statement it runs. This script names the
+source from `MNEMIQ_PG_DSN` and hands it to the command, so none of that is repeated here.
+"""
 
 from __future__ import annotations
 
-import os
 import sys
 
-from mnemiq.adapters.duckdb_postgres import DuckDBPostgresAdapter
+import mnemiq.cli
 from mnemiq.config import Settings
-from mnemiq.enrichment.enricher import LLMEnricher
-from mnemiq.enrichment.pipeline import enrich_structural
-from mnemiq.enrichment.semantic import enrich_semantic
-from mnemiq.llm.client import LLMClient
-from mnemiq.store.bootstrap import init_store
-from mnemiq.store.snapshot_store import save_snapshot
 
 
 def main() -> int:
-    settings = Settings.from_env()
-    if not settings.pg_dsn:
+    if not Settings.from_env().pg_dsn:
         print("set MNEMIQ_PG_DSN", file=sys.stderr)
         return 1
-
-    adapter = DuckDBPostgresAdapter(settings.pg_dsn, local_only=settings.local_only)
-
-    print("structural pass...")
-    snapshot = enrich_structural(adapter, "acme")
-    print(
-        f"  {len(snapshot.source_bindings)} tables, {len(snapshot.columns)} columns, "
-        f"{len(snapshot.relationships)} relationships"
-    )
-
-    print(f"semantic pass ({len(snapshot.source_bindings)} LLM calls)...")
-    snapshot = enrich_semantic(snapshot, LLMEnricher(LLMClient(settings)))
-
-    described = sum(1 for c in snapshot.columns if c.description)
-    codes = [cv for c in snapshot.columns for cv in c.coded_values]
-    explained = sum(1 for cv in codes if cv.meaning)
-    failed = [j.id for j in snapshot.jobs if j.status == "failed"]
-
-    print(f"  described {described}/{len(snapshot.columns)} columns")
-    print(f"  explained {explained}/{len(codes)} codes")
-    if failed:
-        print(f"  failed: {', '.join(failed)}")
-
-    store_path = os.getenv("MNEMIQ_STORE_PATH", "mnemiq.duckdb")
-    save_snapshot(init_store(store_path, local_only=settings.local_only), snapshot)
-    print(f"snapshot {snapshot.version} -> {store_path}")
-    return 0
+    return mnemiq.cli.main(["enrich"])
 
 
 if __name__ == "__main__":

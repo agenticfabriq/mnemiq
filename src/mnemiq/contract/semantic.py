@@ -308,6 +308,11 @@ class Snapshot(BaseModel):
     compatibility_profiles: list[CompatibilityProfile] = Field(default_factory=list)
     table_facts: list[TableFacts] = Field(default_factory=list)
     examples: list[Example] = Field(default_factory=list)
+    # A digest of the distinct values enrichment harvested into the value index (`semantic.values.value_index_digest`),
+    # which lives outside the snapshot: content, so a value replaced at the source moves `content_version` as a value
+    # kept in `coded_values` does. None where none were harvested, and on a snapshot enriched before the field, whose
+    # version stays as it was.
+    value_index_digest: str | None = None
     # PROVENANCE, not content: which certified versions supplied the meaning above. Deliberately
     # absent from `content_version`'s body, so two snapshots asserting the same meaning from
     # different record versions still share a cache entry (M24).
