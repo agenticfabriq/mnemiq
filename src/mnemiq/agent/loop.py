@@ -52,7 +52,7 @@ from mnemiq.sql.verdict import Approved, Refusal
 from mnemiq.metrics.compile import UnsupportedDialect, UnsupportedExpression, compile_request
 from mnemiq.metrics.offer import MetricUse, build_offer
 from mnemiq.metrics.request import Decline, check_request
-from mnemiq.semantic.values import NoValueIndex
+from mnemiq.semantic.values import NoValueIndex, ValueIndex
 from mnemiq.sql.values_check import (ABSENT, confirm_by_source, locate_elsewhere, probe_sql,
                                      source_holds)
 from mnemiq.sql.views import ViewInventory, inventory_for
@@ -404,6 +404,16 @@ class Agent:
         twin.values = values
         return twin
 
+    def _values_of(self, snapshot: Snapshot | None):
+        """`self.values` held to `snapshot`'s value generation; itself when it already is, when it is no store reader (a
+        request's `ShownValues`, `NoValueIndex`, none), or with no snapshot."""
+        values = self.values
+        if not isinstance(values, ValueIndex) or snapshot is None:
+            return values
+        if values.bound and values.generation == snapshot.value_index_digest:
+            return values
+        return values.at(snapshot.value_index_digest)
+
     def decline_if_too_long(self, question: str) -> AgentAnswer | None:
         """The decline for a question too long to read whole, or None. Every stage reads the question whole, so
         a longer one is declined, never cut (M147). Both doors call this before retrieval, which embeds the
@@ -429,6 +439,10 @@ class Agent:
     ) -> AgentAnswer:
         if (declined := self.decline_if_too_long(packet.question)) is not None:
             return declined
+        if (bound := self._values_of(snapshot)) is not self.values:
+            # The generation of the snapshot this request is answered from, not the one the agent was built with: a
+            # replica swaps snapshots under a running agent, and each snapshot reads the values it was keyed by (M392).
+            return self.with_values(bound).answer(packet, snapshot, grants, identity, emit)
         deadline = self.budget.started()
         # A metric in the question's context answers it by its own definition, before the writer's single and voting
         # paths split; anything else goes on to them unchanged, and the answer says why (`metric_fallback`).

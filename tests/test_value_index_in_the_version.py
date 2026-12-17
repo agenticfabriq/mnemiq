@@ -28,6 +28,11 @@ CITIES = [f"city-{i:02d}" for i in range(30)]  # more than the coded-values limi
 
 @pytest.fixture
 def depot(tmp_path, monkeypatch):
+    return make_depot(tmp_path, monkeypatch)
+
+
+def make_depot(tmp_path, monkeypatch):
+    """The SQLite depot as a source of `mnemiq enrich`, the model's descriptions stubbed out: its path and settings."""
     path = tmp_path / "depot.sqlite"
     con = sqlite3.connect(path)
     con.execute("CREATE TABLE depot (id INTEGER PRIMARY KEY, city TEXT NOT NULL)")
@@ -115,7 +120,7 @@ def test_a_snapshot_and_its_values_are_saved_together_or_not_at_all(depot, monke
     before, rows_before = _latest(settings)
     _replace(path, "city-03", "city-99")
 
-    def failing(con, source_id, rows):
+    def failing(con, source_id, rows, generation=None):
         con.execute("DELETE FROM value_index WHERE source_id = ?", [source_id])
         raise RuntimeError("the store stopped while the values were written")
 
@@ -182,7 +187,7 @@ def test_a_built_runtime_reads_its_own_sources_values(tmp_path):
 
     settings = _boot(tmp_path, [])
     con = ValueIndex(__import__("duckdb").connect(settings.store_path))._con
-    con.execute("INSERT INTO value_index VALUES ('other', 'orders', 'PLANT_CODE', 'ZZ11')")
+    con.execute("INSERT INTO value_index (source_id, object_id, column_name, value_text) VALUES ('other', 'orders', 'PLANT_CODE', 'ZZ11')")
     con.close()
     rt = build_runtime(settings)
     assert rt.agent.values.values("orders", "PLANT_CODE") == ["XY98"]

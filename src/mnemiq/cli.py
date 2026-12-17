@@ -782,10 +782,10 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
         except BaseException:
             con.execute("ROLLBACK")
             raise
-        n_values = 0
+        n_values, pruned = 0, []
     else:
         snap = keyed_by_values(snap, harvested)
-        n_values = save_with_values(con, snap, harvested)  # the rows the version was keyed by
+        n_values, pruned = save_with_values(con, snap, harvested)  # the rows the version was keyed by
     n_concepts = 0
     if _onto is not None:
         from mnemiq.semantic.ontology_index import build_ontology_index
@@ -826,6 +826,7 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
         + (f", {n_concepts} indexed concepts" if n_concepts else "")
         + f") -> {settings.store_path}"
     )
+    _say_pruned(settings, con, snap.source_id, pruned)
     if failed:
         # Never report a silent partial success: a whole class of tables failing (e.g. a missing
         # driver dep for a column type) would otherwise look like a healthy run.
@@ -850,6 +851,35 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
     if warning := time_limit_warning(adapter, snap.source_id):
         print(warning, file=sys.stderr)
     return 0
+
+
+def _say_pruned(settings: Settings, con, source_id: str, pruned) -> None:
+    """Each value generation an enrich pruned, keeping the source's current and previous (M392): a server still serving
+    the snapshot that named one reads no values for it. Under a control database, when it can be read, also whether the
+    published snapshot read one, as its replicas then do until the next `mnemiq build` publishes. The control database
+    is read for this message alone: unreadable, nothing else changes."""
+    if not pruned:
+        return
+    for generation, version in pruned:
+        named = f"snapshot {version}" if version is not None else "no stored snapshot"
+        print(f"pruned value generation {generation or '(none: values from before digests)'} ({named}): a server still "
+              "serving that snapshot reads no values until `mnemiq build` serves a newer one (and, without a control "
+              "database, a restart)")
+    if not settings.control_dsn:
+        return
+    from mnemiq.store import control
+    from mnemiq.store.snapshot_store import has_snapshot, load_snapshot
+
+    try:
+        published = control.current_pointer(settings.control_dsn, source_id)
+    except control.ControlUnavailable:
+        return
+    if published is None or not has_snapshot(con, published):
+        return
+    digest = load_snapshot(con, published).value_index_digest
+    if any(generation == digest for generation, _version in pruned):
+        print(f"the published snapshot {published} read a pruned generation: its replicas read no values until the next "
+              "`mnemiq build` publishes")
 
 
 def _cmd_build(settings: Settings) -> int:

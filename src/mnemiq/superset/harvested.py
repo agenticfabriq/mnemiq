@@ -148,4 +148,5 @@ def served_values(index: ValueIndex | None, snapshot: Snapshot | None, grants: G
     other, none, whatever the store holds (`NoValueIndex`)."""
     if index is None or snapshot is None or index.source_id != snapshot.source_id or not values_harvested(snapshot):
         return NoValueIndex()
-    return ShownValues(index, grants, _tables(snapshot))
+    # The snapshot's own generation: the values it was keyed by, not a later enrich's (M392).
+    return ShownValues(index.at(snapshot.value_index_digest), grants, _tables(snapshot))

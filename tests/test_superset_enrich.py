@@ -447,7 +447,7 @@ def test_a_value_index_left_by_a_direct_enrichment_is_cleared(tmp_path, model, f
     con = init_store(settings.store_path)
     con.execute("CREATE TABLE IF NOT EXISTS value_index (source_id TEXT, object_id TEXT, column_name TEXT, "
                 "value_text TEXT)")
-    con.execute("INSERT INTO value_index VALUES (?, 'claim', 'region', 'Northgate')", [SOURCE_ID])
+    con.execute("INSERT INTO value_index (source_id, object_id, column_name, value_text) VALUES (?, 'claim', 'region', 'Northgate')", [SOURCE_ID])
     assert _cmd_enrich(settings) == 0
     assert con.execute("SELECT count(*) FROM value_index WHERE source_id = ?", [SOURCE_ID]).fetchone() == (0,)
 
@@ -476,7 +476,7 @@ def test_superset_mode_serves_no_value_index(tmp_path, model, fake, no_direct_so
     con = init_store(settings.store_path)
     con.execute("CREATE TABLE IF NOT EXISTS value_index (source_id TEXT, object_id TEXT, column_name TEXT, "
                 "value_text TEXT)")
-    con.execute("INSERT INTO value_index VALUES ('acme', 'wide', 'col_0', 'Northgate')")
+    con.execute("INSERT INTO value_index (source_id, object_id, column_name, value_text) VALUES ('acme', 'wide', 'col_0', 'Northgate')")
     con.close()
     runtime = build_runtime(settings)
     assert ValueIndex(runtime.con).nearest("wide", "col_0", "North") == ["Northgate"]  # the rows are there
