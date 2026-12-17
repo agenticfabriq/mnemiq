@@ -90,9 +90,14 @@ def _store_with_examples(tmp_path):
 def test_an_example_on_a_table_the_current_snapshot_does_not_hold_is_withheld(tmp_path):
     # Codex's review of #288: the cards were left out, but example retrieval still took every granted table, and the
     # current snapshot holds no columns of the dropped table to deny, so its stored example SQL reached the prompt.
+    from mnemiq.contract import Example
+
     con = _store_with_examples(tmp_path)
+    # The re-enrich kept the orders example (an example is served only if the served snapshot holds it, M392).
+    current = CURRENT.model_copy(update={"examples": [
+        Example(question="orders amount", sql="SELECT amount FROM orders", tables=["orders"], object_id="orders")]})
     packet = retrieve(con, "payroll salary band", IDENTITY, _Authz(), FakeEmbedder(), k=12,
-                      snapshot=CURRENT, grants=_Authz().grants_for(IDENTITY), withheld=None)
+                      snapshot=current, grants=_Authz().grants_for(IDENTITY), withheld=None)
     assert not any("payroll" in e.tables or "salary_band" in e.sql for e in packet.examples)
     assert any(e.tables == ["orders"] for e in packet.examples), "an example on a held table is still served"
 
