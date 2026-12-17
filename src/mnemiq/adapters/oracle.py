@@ -765,6 +765,20 @@ class OracleAdapter:
             )
         ]
 
+    def table_columns(self, name: str) -> list[tuple[str, str, str]]:
+        """The rows `list_columns` holds for each table whose name equals `name` without regard to case, in its order:
+        one table's columns, the name a predicate of the query, for a caller that makes the exact match itself
+        (`guard.live_written_columns`)."""
+        return [
+            (r[0], r[1], (r[2] or "unknown"))
+            for r in self._rows(
+                "SELECT c.table_name, c.column_name, c.data_type FROM all_tab_columns c "
+                "JOIN all_tables t ON t.owner = c.owner AND t.table_name = c.table_name "
+                "WHERE c.owner = :owner AND UPPER(c.table_name) = UPPER(:name) ORDER BY c.table_name, c.column_id",
+                owner=self._schema, name=name,
+            )
+        ]
+
     # Oracle resolves a BUILT-IN SQL function before a schema object of the same name, so a UDF
     # cannot collect a call the query did not qualify. MEASURED on Oracle AI Database 26ai Free,
     # with a `LENGTH` function owned by the connecting user: `SELECT length('abc') FROM dual`

@@ -34,6 +34,7 @@ A role given as a list grants read access to those tables. A role given as an ob
   - A column classified `pii` or `phi` is read raw where `pii_clearance` lists every level it carries.
   - It is masked where each of its levels is in `pii_clearance` or `pii_mask`. A masked column may be selected, but not used in a filter, join, grouping, ordering or aggregate.
   - Otherwise it is denied.
+  - A write sets only a column read raw: an UPDATE's SET, an INSERT's column list (and the output names of a DuckDB `INSERT ... BY NAME` source), and an upsert's conflict target and update may name no masked or denied column. An INSERT that gives values without listing the columns they go to writes every column of its table, so it is refused where the table has a masked or denied column, or a column the snapshot does not list (one added at the source since it was read). The left side of each SET item, an UPDATE's or an upsert's, must be the column's name or a parenthesised list of names; anything else, a quoted string among them, is refused, since some engines read a string there as a column's name. A query inside an INSERT's RETURNING or upsert, a VALUES list included, is refused, whatever it names, since it can read the row written or met.
 - `row_filters`: the rows of a table this role may see.
 
 An identity holding several roles may read every table any of them grants. Two roles filtering the same table combine with `OR`. A filter one role sets still applies when another role grants the same table without one.

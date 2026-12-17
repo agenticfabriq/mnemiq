@@ -139,6 +139,19 @@ class FederatedAdapter:
         return [(f"{cat}.{tbl}", col, (typ or "unknown")) for cat, sch, tbl, col, typ in rows
                 if registered.get(cat.casefold()) == sch.casefold()]
 
+    def table_columns(self, name: str) -> list[tuple[str, str, str]]:
+        """The rows `list_columns` holds for each table, in any attached catalog's registered schema, whose name (the
+        part after `catalog.`) equals `name` without regard to case: one table's columns, the name a predicate of the
+        query, for a caller that makes the exact match itself (`guard.live_written_columns`)."""
+        with admitted_cursor(self._con, (), self._admission) as cur:
+            rows = cur.execute(
+                "SELECT table_catalog, table_schema, table_name, column_name, data_type FROM information_schema.columns "
+                "WHERE lower(table_name) = lower(?)", [name]
+            ).fetchall()
+        registered = {catalog.casefold(): schema.casefold() for catalog, schema in self.registry.items()}
+        return [(f"{cat}.{tbl}", col, (typ or "unknown")) for cat, sch, tbl, col, typ in rows
+                if registered.get(cat.casefold()) == sch.casefold()]
+
     def execute(self, sql: str, timeout_s: float | None = None) -> list[tuple]:
         return execute_rows_bounded(self._con, sql, timeout_s, admission=self._admission)
 

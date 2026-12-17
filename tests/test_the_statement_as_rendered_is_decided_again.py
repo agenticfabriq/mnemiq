@@ -235,14 +235,15 @@ def test_a_rendering_reading_only_what_the_statement_reads_is_approved(strings_s
 @pytest.mark.parametrize("variant", VARIANTS)
 def test_a_write_s_rendering_writing_another_table_is_refused(monkeypatch, variant):
     # The write as rendered is decided again, and what it writes is compared too: a rendering writing another table
-    # the grant lets this identity write is refused all the same.
+    # the grant lets this identity write is refused all the same. It writes only a column both tables are granted, so
+    # the column it writes is no reason to refuse it.
     import mnemiq.sql.decide_write as module
 
     real = module.read_back
     monkeypatch.setattr(module, "read_back", lambda tree, dialect, engine: real(tree, dialect, engine).replace(
         "INTO sink", "INTO other"))
     visible, policy = _grant(variant)
-    verdict = decide_write("INSERT INTO sink (id, note) SELECT 2, c.id FROM claim c", visible,
+    verdict = decide_write("INSERT INTO sink (id) SELECT c.id FROM claim c", visible,
                            GrantSet(frozenset(visible), writable=frozenset({"sink", "other"})), policy=policy,
                            dialect="duckdb", target="duckdb", writes_enabled=True)
     assert _as_rendered(verdict, "duckdb") and "writes `other`" in verdict.message, verdict

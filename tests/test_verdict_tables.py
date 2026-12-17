@@ -115,7 +115,7 @@ def test_a_leading_with_records_what_its_inside_spelling_records():
 def test_the_write_target_is_recorded_even_though_nothing_reads_it():
     """An INSERT target is written and never read, so `base_tables` cannot see it and the audit
     would under-report what the statement touched. Unioned in explicitly for that reason."""
-    assert _write_tables("INSERT INTO scratch SELECT id, id FROM orders") == ["orders", "scratch"]
+    assert _write_tables("INSERT INTO scratch (id, customer_id) SELECT id, id FROM orders") == ["orders", "scratch"]
 
 
 def test_an_update_target_is_a_read_the_resolver_now_names():
@@ -135,6 +135,6 @@ def test_a_plain_insert_target_still_reaches_the_record_only_through_the_union()
     """The union is not redundant after the resolver change. A plain INSERT genuinely does not
     read its target, so `_target_reads` returns [] and `base_tables` correctly omits it -- while
     the audit record must still name what the write touched."""
-    sql = "INSERT INTO scratch SELECT id, id FROM orders"
+    sql = "INSERT INTO scratch (id, customer_id) SELECT id, id FROM orders"
     assert {t.name for t in base_tables(sqlglot.parse_one(sql, read="duckdb"))} == {"orders"}
     assert _write_tables(sql) == ["orders", "scratch"]

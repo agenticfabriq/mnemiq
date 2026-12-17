@@ -32,15 +32,17 @@ _UNREAD = (RefusalCode.PARSE_ERROR, RefusalCode.NOT_A_SINGLE_STATEMENT)
 
 class SourceFacts(NamedTuple):
     """What the checks of the statement as written read from the source: the live columns of its tables where a word
-    needed them, the names it calls, the source's function inventory for them and the columns it computes on read.
-    The decision of the statement as rendered reads them again rather than asking the source again; it asks again
-    for the function inventory only where the rendering calls a name the source was not asked about, and for the
-    live columns only where none were read."""
+    needed them, the names it calls, the source's function inventory for them, the columns it computes on read, and
+    the columns the table an INSERT writes every column of holds now (`guard.live_written_columns`). The decision of
+    the statement as rendered reads them again rather than asking the source again; it asks again for the function
+    inventory only where the rendering calls a name the source was not asked about, and for the live columns, or the
+    written table's, only where none were read."""
 
     live: dict | None
     called: frozenset[str] | None
     functions: object
     computed_columns: object
+    written: tuple[str, ...] | None = None
 
     def inventory_for(self, called: frozenset[str] | None):
         """The function inventory asked about `called`, where it answers for them; else None (ask again)."""

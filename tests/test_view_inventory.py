@@ -112,7 +112,7 @@ def test_the_write_decider_refuses_it_identically():
     from mnemiq.sql.decide_write import decide_write
     from mnemiq.sql.policy import AccessPolicy
     visible = {"claim_v": {"id", "amount"}, "scratch": {"id", "amount"}}
-    v = decide_write("INSERT INTO scratch SELECT id, amount FROM claim_v", visible,
+    v = decide_write("INSERT INTO scratch (id, amount) SELECT id, amount FROM claim_v", visible,
                      GrantSet(objects=frozenset(visible), writable=frozenset({"scratch"})),
                      adapter=None, dialect="duckdb",
                      policy=AccessPolicy(row_filters={"claim": "region = 'west'"}),
@@ -325,7 +325,7 @@ def test_the_write_door_refuses_the_federated_view_identically():
     grants = GrantSet(objects=frozenset({"pg.claim_v2", "pg.scratch"}),
                       writable=frozenset({"pg.scratch"}),
                       row_filters={"pg.claim": "region = 'west'"})
-    v = decide_write("INSERT INTO pg.scratch SELECT id FROM pg.claim_v2",
+    v = decide_write("INSERT INTO pg.scratch (id) SELECT id FROM pg.claim_v2",
                      {"pg.claim_v2": {"id"}, "pg.scratch": {"id"}}, grants, adapter=None,
                      dialect="duckdb", policy=build_access_policy(fed, grants),
                      views=inventory_for(fed), writes_enabled=True, registry=FED_REGISTRY)

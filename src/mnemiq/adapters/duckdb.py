@@ -739,6 +739,20 @@ class DuckDBAdapter:
             ).fetchall()
         return [(r[0], r[1], r[2]) for r in rows]
 
+    def table_columns(self, name: str) -> list[tuple[str, str, str]]:
+        """The rows `list_columns` holds for each table whose name equals `name` without regard to case, in its order:
+        one table's columns read where the caller needs no other's (the columns an INSERT writing every column of a
+        table writes, `guard.live_written_columns`), which makes the exact match itself. The name is a predicate of
+        the query, so the source returns only those rows."""
+        with self._cursor() as cur:
+            rows = cur.execute(
+                "SELECT table_name, column_name, data_type FROM information_schema.columns "
+                "WHERE lower(table_catalog) = lower(?) AND lower(table_schema) = lower(?) "
+                "AND lower(table_name) = lower(?) ORDER BY table_name, ordinal_position",
+                [self._catalog, self._table_schema, name],
+            ).fetchall()
+        return [(r[0], r[1], r[2]) for r in rows]
+
     def comments(self, tables: Sequence[str]) -> tuple[dict[str, str], dict[tuple[str, str], str]]:
         """The tables' comments and their columns', from DuckDB's own catalogue, for a DuckDB file: the shape
         `OracleAdapter.comments` reads, so a store built on a DuckDB copy of an Oracle schema keeps the comments the copy

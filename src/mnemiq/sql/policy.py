@@ -80,6 +80,12 @@ class AccessPolicy:
         return any(names_one_object(table, [t]) and c.lower() == column.lower()
                    for t, c in self.masked)
 
+    def held_columns(self, table: str) -> frozenset[str]:
+        """The columns of `table` this policy denies or masks, lowered as `denies` and `masks` compare them: a column is
+        denied or masked exactly where its name lowered is in the set. For a caller asking about many columns of one
+        table, which folds the policy once rather than once per column; computed per call, as above."""
+        return frozenset(c.lower() for t, c in self.denied | self.masked if names_one_object(table, [t]))
+
     def row_filter_for(self, table: str) -> str | None:
         """Every filter naming this table, whatever its spelling, AND-combined.
 

@@ -651,6 +651,32 @@ def a_table_named_in_text(text: str, dialect: str | None, outer: frozenset[str] 
     return None
 
 
+def _returned_target(ast: exp.Expression) -> tuple[exp.Returning, exp.Table] | None:
+    """An INSERT's RETURNING and the table it writes, whose row the RETURNING reads though a plain INSERT reads no
+    table (`scope._target_reads`); None for any other statement, or a target that is no one table. Found by node type,
+    not by arg name. Measured: DuckDB 1.5.4 read `INSERT INTO claim (id, note) SELECT 7, 'x' RETURNING current_date`
+    as claim's column current_date, and SQLite 3.50.4 `... RETURNING true` as claim's column true."""
+    from mnemiq.sql.scope import insert_target  # scope imports this module's checks
+
+    if not isinstance(ast, exp.Insert):
+        return None
+    returning = next((arg for arg in ast.args.values() if isinstance(arg, exp.Returning)), None)
+    written = insert_target(ast) if returning is not None else None
+    return (returning, written) if written is not None else None
+
+
+def _tables_words_bind_to(ast: exp.Expression, engine: str | None) -> list[exp.Table]:
+    """The tables whose columns a bare word of `ast` may be read as: those it reads (`base_tables`), and an INSERT's
+    target where its RETURNING reads the row written (`_returned_target`): the tables the source is asked about."""
+    from mnemiq.sql.scope import base_tables  # scope imports this module's checks
+
+    tables = list(base_tables(ast, engine))
+    returned = _returned_target(ast)
+    if returned is not None and not any(table is returned[1] for table in tables):
+        tables.append(returned[1])
+    return tables
+
+
 class LiveColumnsUnavailable(Exception):
     """The source runs the statement but cannot list its columns, so a word that reads as a column
     cannot be told from the function: the decider fails closed (M225)."""
@@ -658,14 +684,12 @@ class LiveColumnsUnavailable(Exception):
 
 def live_columns_for_bare_words(ast: exp.Expression, policy, adapter, engine: str | None,
                                 printed: str | None = None) -> dict:
-    """The columns the source says the statement's tables and the policy's hold now, lowercased by
-    table, when a word the engine reads as a column (`_words_for`) appears in the statement or a row
-    filter; else {}. The snapshot can lag the source, so a filter or a read of such a column the
+    """The columns the source says the statement's tables (`_tables_words_bind_to`) and the policy's hold
+    now, lowercased by table, when a word the engine reads as a column (`_words_for`) appears in the
+    statement or a row filter; else {}. The snapshot can lag the source, so a filter or a read of such a column the
     snapshot does not list was approved (M225). Raises if the source must be asked and cannot answer,
     and the caller fails closed; with no source, {} (the snapshot alone decides, as before). The words are read off
     `printed` where the caller holds the statement as printed for the engine."""
-    from mnemiq.sql.scope import base_tables
-
     texts = [f for f in (policy.row_filters or {}).values() if f] if policy is not None else []
     try:
         texts.append(printed if printed is not None else ast.sql(dialect=engine))
@@ -679,7 +703,7 @@ def live_columns_for_bare_words(ast: exp.Expression, policy, adapter, engine: st
         # A source that runs the statement but cannot be inventoried: a federated adapter without the
         # method read as "no source" and the check failed open (Codex's second review of (c)). Refuse.
         raise LiveColumnsUnavailable("the source cannot list its columns")
-    wanted = {object_key(table).lower() for table in base_tables(ast, engine)}
+    wanted = {object_key(table).lower() for table in _tables_words_bind_to(ast, engine)}
     if policy is not None:
         wanted |= {key.lower() for key in (policy.policy_schema or {})}
     live: dict[str, set[str]] = {}
@@ -693,6 +717,40 @@ def live_columns_for_bare_words(ast: exp.Expression, policy, adapter, engine: st
     return live
 
 
+def live_written_columns(table: exp.Table, adapter, dialect: str | None,
+                         registry: dict[str, str] | None = None) -> tuple[str, ...] | None:
+    """The columns the execution source says `table` holds now, as it stores them: what an INSERT that does not list its
+    columns writes, which can be more than the snapshot lists (a column added at the source after it was read, which
+    no grant lists). None with no source (enrichment, tests): the snapshot alone decides, as before. Read by the
+    source for the table's name alone where it can (`table_columns`, the execution source's, as on a scoped wrapper),
+    else from the execution source's whole inventory where the adapter narrows discovery, as
+    `live_columns_for_bare_words` reads it; and only the rows of the one table the engine (`dialect`) reads the
+    reference as: each listed name read as a stored name (`stored_parts`, a federation's `catalog.table` split by its
+    `registry`) against the reference read as the engine reads it (`engine_parts`), so on Oracle or PostgreSQL a
+    table differing from it in case alone is no stand-in for it. Raises `LiveColumnsUnavailable` where the source
+    cannot list its columns, where which table the engine reads cannot be told, or where the source lists no column
+    of it; and whatever the source raises where it does not answer. The caller fails closed."""
+    from mnemiq.sql.qualify import engine_parts, stored_parts
+
+    if adapter is None:
+        return None
+    wanted = engine_parts(table, dialect)  # None where the engine's reading cannot be told: then no listing matches
+    scoped = getattr(adapter, "table_columns", None)
+    if scoped is not None and wanted:
+        # The source's rows for the tables of the name the engine reads, without regard to case, read by the source
+        # itself rather than out of its whole inventory; the match below is the exact one either way.
+        rows = scoped(wanted[-1])
+    else:
+        inventory = getattr(adapter, "execution_columns", None) or getattr(adapter, "list_columns", None)
+        if inventory is None:
+            raise LiveColumnsUnavailable("the source cannot list its columns")
+        rows = inventory()
+    found = tuple(dict.fromkeys(str(row[1]) for row in rows if stored_parts(str(row[0]), registry, dialect) == wanted))
+    if not found:
+        raise LiveColumnsUnavailable("the source lists no column of the table written")
+    return found
+
+
 def niladic_names(ast: exp.Expression, columns, dialect: str | None = None,
                   target: str | None = None, live: dict | None = None, printed: str | None = None,
                   visible: dict | None = None, registry: dict | None = None) -> Refusal | None:
@@ -703,6 +761,9 @@ def niladic_names(ast: exp.Expression, columns, dialect: str | None = None,
     `current_time`, `localtime`, `localtimestamp`, `session_user` and `current_catalog`, in a
     projection, an aggregate, a WHERE, an ORDER BY, a derived table, a CTE and a write, each
     returned a withheld column's value or an oracle on it (M194, the ui lane's replay of #169).
+    An INSERT's RETURNING binds the word to the target's column too: the words of the RETURNING alone are
+    read against the target's columns (`_returned_target`), while the source query's words keep the tables it
+    reads, where a word bound to the target only by the RETURNING's presence would refuse a valid write.
     The call form is no safer: `current_date()` and `today()` parse to the same node and the
     target SQL prints the bare name, which the engine binds to the column. Refused where a
     table the statement reads has a column so named: DuckDB binds the column only from the
@@ -739,6 +800,10 @@ def niladic_names(ast: exp.Expression, columns, dialect: str | None = None,
         return aliased
     referenced = {object_key(table) for table in base_tables(ast, engine)
                   if visible is None or _table_refusal(table, visible, engine, registry) is None}
+    returned = _returned_target(ast)
+    if returned is not None and visible is not None and _table_refusal(returned[1], visible, engine,
+                                                                       registry) is not None:
+        returned = None  # a target the grant does not hold is the table check's
 
     def columns_of(table: str) -> set[str]:
         # Every inventory keyed by a spelling that folds onto the table's: a grant keyed `KW`
@@ -778,8 +843,25 @@ def niladic_names(ast: exp.Expression, columns, dialect: str | None = None,
     checked += collections.Counter(
         key.name.lower() for join in ast.find_all(exp.Join) for key in join.args.get("using") or ()
         if isinstance(key, exp.Identifier) and _bare_niladic_words(key.sql(dialect=engine), engine))
-    for name in words_read_as_columns(printed, engine, taken, checked=checked):
-        owners = sorted(table for table in referenced if name in columns_of(table))
+    found = [(name, sorted(table for table in referenced if name in columns_of(table)))
+             for name in words_read_as_columns(printed, engine, taken, checked=checked)]
+    if returned is not None:
+        # The RETURNING's words against the target's columns, read off the RETURNING alone as printed for the engine
+        # (as a SELECT list, so an output alias declares a name and reads none), each column reference the checks
+        # read there accounting for one bare occurrence of its word, as above.
+        returning, written = returned
+        owner = object_key(written)
+        try:
+            text = exp.select(*(e.copy() for e in returning.expressions)).sql(dialect=engine)
+        except Exception as exc:  # noqa: BLE001 -- what cannot be printed for the engine is not read here
+            return unprintable(engine, exc, policys=False, tree=ast)
+        held = collections.Counter(
+            column.name.lower() for column in returning.find_all(exp.Column)
+            if not column.table and _bare_niladic_words(column.sql(dialect=engine), engine))
+        found += [(name, [owner]) for name in words_read_as_columns(text, engine, frozenset(columns_of(owner)),
+                                                                     checked=held)]
+        taken |= columns_of(owner)
+    for name, owners in found:
         if name in _LITERAL_ADVICE:
             # Quoted: sqlglot reads `kw.true` as no column at all, so the repair would be refused. A spelling the
             # grant lists where it lists one; else the word's own, which the grant check then refuses as hidden.

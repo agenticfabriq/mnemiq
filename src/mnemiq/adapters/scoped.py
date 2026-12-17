@@ -79,6 +79,18 @@ class TableScopedAdapter:
         and a scoped inventory hid them (Codex's third review of the live-column change)."""
         return self._inner.list_columns()
 
+    def table_columns(self, name: str) -> list[tuple[str, str, str]]:
+        """The execution source's rows for each table whose name equals `name` without regard to case, NOT narrowed to
+        the manifest's scope, as `execution_columns` reads them: the source's own scoped read where it has one, else
+        its whole inventory, filtered here to each row whose table name, or its part after a dot (a federation's
+        `catalog.table`), is `name`: more rows than the caller keeps, never fewer."""
+        scoped = getattr(self._inner, "table_columns", None)
+        if scoped is not None:
+            return scoped(name)
+        wanted = name.lower()
+        return [row for row in self._inner.list_columns()
+                if str(row[0]).lower() == wanted or str(row[0]).lower().endswith("." + wanted)]
+
     def list_columns(self) -> list[tuple[str, str, str]]:
         rows = self._inner.list_columns()
         self._check({table for table, _col, _type in rows})
