@@ -887,6 +887,10 @@ def _say_pruned(settings: Settings, con, source_id: str, pruned) -> None:
                        [source_id, digest]).fetchone()
     if held is not None or digest == value_index_digest([]):
         print(f"the published snapshot {published} keeps its values (generation {digest or '(none)'})")
+    elif digest is None and all(generation is not None for generation, _version in pruned):
+        # A snapshot naming no generation (one enriched through Superset) may hold none from the start: no prune of
+        # its rows is in evidence unless this enrich removed unlabelled ones.
+        print(f"the published snapshot {published} reads no indexed values: it names no value generation")
     else:
         print(f"the published snapshot {published} reads no values: its generation {digest or '(none)'} was pruned, so "
               "its replicas read none until the next `mnemiq build` publishes")

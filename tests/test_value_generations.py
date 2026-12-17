@@ -304,3 +304,43 @@ def test_clearing_on_its_own_migrates_whole_or_not_at_all(tmp_path, monkeypatch)
     monkeypatch.setattr(snapshot_store, "load_snapshot", real)
     clear_value_index(store, "depot")
     assert ValueIndex(store, source_id="other").at("d-other").contains("other", "city", "Oslo")
+
+
+def test_a_question_too_long_is_declined_before_any_value_is_read(tmp_path):
+    """The decline `Agent.answer` promises a caller that skipped the length check comes first: binding the reader reads
+    the store, which may be gone."""
+    from mnemiq.agent.loop import Agent
+    from mnemiq.authz.grants import GrantSet
+    from mnemiq.cache.store import NullCache
+    from mnemiq.contract import DeferralReason
+
+    store = init_store(str(tmp_path / "s.duckdb"))
+    agent = Agent(generator=None, synthesizer=None, adapter=None, cache=NullCache(),
+                  values=ValueIndex(store, source_id="depot"))
+    store.close()  # the store is gone: binding the reader would raise
+    snapshot = Snapshot(version="v1", source_id="depot", created_at="2026-12-16T00:00:00Z", value_index_digest="d")
+    question = "x" * (agent.max_question_chars + 1)
+    packet = ContextPacket(question=question, cards=[], grant_fingerprint="g", enrichment_version="v1", withheld=None)
+    answer = agent.answer(packet, snapshot, GrantSet(frozenset()), IdentityContext(tenant_id="t", principal_id="p",
+                                                                                   roles=["r"]))
+    assert answer.reason_code is DeferralReason.QUESTION_TOO_LONG
+
+
+def test_a_published_snapshot_that_names_no_generation_is_not_said_to_be_pruned(depot, capsys, monkeypatch):
+    """A published snapshot without a digest (one enriched through Superset) may hold no values from the start: it reads
+    none, which is said, and pruning is named only when this enrich removed its unlabelled rows."""
+    path, settings = depot
+    settings.control_dsn = "postgresql://control.invalid/mnemiq"
+    store = init_store(settings.store_path)
+    save_snapshot(store, Snapshot(version="v-superset", source_id="depot", created_at="2026-12-01T00:00:00Z"))
+    store.close()
+    monkeypatch.setattr("mnemiq.store.control.current_pointer", lambda _dsn, _source_id: "v-superset")
+    _enrich(settings)
+    _replace(path, "city-03", "city-99")
+    _enrich(settings)
+    capsys.readouterr()
+    _replace(path, "city-99", "city-98")
+    assert _cmd_enrich(settings) == 0
+    said = capsys.readouterr().out
+    assert "the published snapshot v-superset reads no indexed values" in said, said
+    assert "was pruned" not in said.split("the published snapshot v-superset", 1)[1], said
