@@ -272,7 +272,9 @@ engine".
 | `qwen2.5-coder-32b-instruct-awq` | Qwen2.5-Coder-32B-Instruct, AWQ, served by vLLM 0.9.0.1 with a 28,672-token window on one GeForce RTX 4090 | instant, thinking | [evidence](../src/mnemiq/starter_profiles/qwen2.5-coder-32b-instruct-awq.evidence.json) |
 
 `qwen2.5-coder-32b-instruct-awq` was found safe by check mode alone (`safe_by: check`, no search in its evidence), read
-worst against worst (`harm: worst`), with two runs of each arm, on BIRD mini-dev (SQLite), 444 of its 500 questions.
-Its settings came from an earlier search on part of those questions, so the check measured it partly on questions it
-was tuned on. Made-up answers were not measured, since every question in that set has an answer. Deep was not
-measured: there the engine's own deep settings apply, under the starter's `writer_temperature` of 0.
+run by run (no `harm` in its evidence), with two runs of each arm, on BIRD mini-dev (SQLite), 444 of its 500 questions.
+Over the engine's defaults it sets the question last (`prompt_layout`) and three attempts in instant
+(`instant.max_attempts`). Each was kept by the screen beside it ([screen evidence](#screen-evidence)) on 311 of those
+questions, so the check measured it partly on questions its values were chosen on. Made-up answers were not measured,
+since every question in that set has an answer. Deep was not measured: there the engine's own deep settings apply,
+under the starter's question-last layout.

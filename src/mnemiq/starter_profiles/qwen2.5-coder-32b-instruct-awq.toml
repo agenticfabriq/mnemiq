@@ -9,25 +9,28 @@ guard_undefined_terms = false
 guided_sql = false
 llm_prompt_cut_check = true
 llm_window_check = true
-prompt_layout = "question_first"
+prompt_layout = "question_last"
 retrieval_k = 24
 verify_grounding = false
 verify_sanity = true
 verify_threshold = 0.5
 writer_reasoning = "none"
 writer_rules = "full"
-writer_temperature = 0.0
 
 [profiles."qwen2.5-coder-32b-instruct-awq".instant]
-card_style = "bare"
 candidates = 1
 corrector = false
 judge = false
 budget_s = 30.0
-max_attempts = 1
+max_attempts = 3
 verify = "sanity"
 plan_attempts = 3
 prose = true
+empty_retries = 0
+retry_answered_empties = false
+repair_hints = false
+metric_step = false
+short_vote = "decline"
 
 [profiles."qwen2.5-coder-32b-instruct-awq".thinking]
 candidates = 1
@@ -38,3 +41,8 @@ max_attempts = 3
 verify = "full"
 plan_attempts = 3
 prose = true
+empty_retries = 0
+retry_answered_empties = false
+repair_hints = false
+metric_step = false
+short_vote = "decline"

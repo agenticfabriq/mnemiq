@@ -70,9 +70,11 @@ def test_each_literal_knows_which_starts_it_equals():
     # corrector is off in instant and on in thinking by default: `false` is no arm in instant, `true` none in thinking
     assert by["corrector"].equals_start["defaults"]["instant"] == ["false"]
     assert by["corrector"].equals_start["defaults"]["thinking"] == ["true"]
-    # the shipped starter sets writer_temperature 0.0, which the engine leaves unset
-    assert by["writer_temperature"].equals_start["defaults"]["profile"] == []
-    assert by["writer_temperature"].equals_start[SHIPPED]["profile"] == ["0.0"]
+    # the shipped starter sets the question last, which the engine leaves unset, and three attempts in instant
+    assert by["prompt_layout"].equals_start["defaults"]["profile"] == []
+    assert by["prompt_layout"].equals_start[SHIPPED]["profile"] == ['"question_last"']
+    assert by["max_attempts"].equals_start["defaults"]["instant"] == ["1"]
+    assert by["max_attempts"].equals_start[SHIPPED]["instant"] == ["3"]
 
 
 def test_with_no_starters_and_no_sweep_there_is_no_measured_number(tmp_path):
@@ -97,8 +99,9 @@ def test_the_shipped_starters_numbers_are_its_evidences():
                 assert "made_up" not in shown[side]   # not measured: no question to make an answer up for
                 assert {k: shown[side][k] for k in ("right", "wrong", "declined", "cases")} == {
                     "right": counts.right, "wrong": counts.wrong, "declined": counts.declined, "cases": counts.cases}
-    assert shipped["changes"]["profile"] == {"writer_temperature": "`0.0`"}
-    assert shipped["changes"]["instant"] == {"card_style": '`"bare"`'}
+    # every mode's changes, so a section edited after the check (and its digest with it) cannot pass unseen
+    assert shipped["changes"] == {"profile": {"prompt_layout": '`"question_last"`'}, "instant": {"max_attempts": "`3`"},
+                                  "thinking": {}, "deep": {}}
 
 
 def test_a_starter_without_check_results_shows_conditions_only(tmp_path, monkeypatch):
