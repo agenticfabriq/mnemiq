@@ -72,6 +72,38 @@ def test_an_example_the_served_snapshot_withdrew_is_never_retrieved(tmp_path):
     assert [e.question for e in packet.examples] == [_OTHER.question]
 
 
+def test_withdrawn_examples_never_fill_the_cut_and_are_matched_on_their_sql_too(tmp_path):
+    """Three withdrawn examples rank ahead of the held one (the same question, SQL that sorts first) and fill the
+    `k * 3` the query fetches for k = 1: matched after the fetch, the held one would never be reached; matched on the
+    question alone, a withdrawn one would be served for it."""
+    held = Example(question=_ASKED.question, sql="SELECT count(*) FROM claim WHERE status = 'open' -- held",
+                   tables=["claim"], object_id="claim")
+    withdrawn = [Example(question=_ASKED.question, sql=f"SELECT {n} FROM claim", tables=["claim"], object_id="claim")
+                 for n in ("1", "2", "3")]
+    con = _store(tmp_path, _snapshot("v1", [*withdrawn, held]))
+    packet = _ask(con, _snapshot("v2", [held]), k=1)
+    assert [(e.question, e.sql) for e in packet.examples] == [(held.question, held.sql)]
+
+
+def test_a_packet_with_no_card_is_still_stamped_with_the_served_snapshots_version(tmp_path):
+    from mnemiq.authz.grants import GrantSet
+
+    class _Nothing:
+        def grants_for(self, identity):
+            return GrantSet(frozenset())
+
+    class _OnlyNew:
+        def grants_for(self, identity):
+            return GrantSet(frozenset({"refund"}))
+
+    con = _store(tmp_path, _snapshot("v1"))
+    served = _snapshot("v2")
+    for authz in (_Nothing(), _OnlyNew()):  # nothing granted; a table the index has not seen
+        packet = retrieve(con, "refunds", _IDENTITY, authz, FakeEmbedder(), snapshot=served, columns=served.columns,
+                          withheld=None)
+        assert packet.cards == [] and packet.enrichment_version == "v2"
+
+
 def test_an_example_the_served_snapshot_holds_is_retrieved_as_before(tmp_path):
     con = _store(tmp_path, _snapshot("v1", [_ASKED, _OTHER]))
     packet = _ask(con, _snapshot("v1", [_ASKED, _OTHER]), k=1)

@@ -97,6 +97,60 @@ def _old_store(tmp_path, digest: str | None) -> duckdb.DuckDBPyConnection:
     return store
 
 
+
+def test_the_first_enrich_on_a_store_from_before_generations_keeps_the_previous_snapshots_values(tmp_path):
+    """The rows are labelled with the snapshot they were written with before the new one is saved: labelled after, they
+    took the new snapshot's digest and were overwritten by its harvest, and the previous snapshot read nothing."""
+    from mnemiq.semantic.values import keyed_by_values, save_with_values
+
+    store = _old_store(tmp_path, "d-previous")
+    rows = [("depot", "city", "city-99")]
+    new = keyed_by_values(Snapshot(version="v-new", source_id="depot", created_at="2026-12-16T00:00:00Z"), rows)
+    save_with_values(store, new, rows)
+    reader = ValueIndex(store, source_id="depot")
+    assert reader.at("d-previous").contains(*_CITY, "city-03") and not reader.at("d-previous").contains(*_CITY, "city-99")
+    assert reader.at(new.value_index_digest).contains(*_CITY, "city-99")
+
+
+def test_a_migration_that_fails_part_way_is_completed_on_the_next_open(tmp_path, monkeypatch):
+    """The column and the labels are one transaction: a failure between them leaves the store as it was, so the next
+    open migrates it whole, never a column whose rows were left unlabelled for good."""
+    import mnemiq.store.snapshot_store as snapshot_store
+
+    store = _old_store(tmp_path, "d-current")
+    real = snapshot_store.load_snapshot
+
+    def failing(con, version):
+        raise RuntimeError("the store stopped mid-migration")
+
+    monkeypatch.setattr(snapshot_store, "load_snapshot", failing)
+    with pytest.raises(RuntimeError):
+        ValueIndex(store, source_id="depot")
+    monkeypatch.setattr(snapshot_store, "load_snapshot", real)
+    assert ValueIndex(store, source_id="depot").at("d-current").contains(*_CITY, "city-03")
+
+
+def test_the_eval_index_says_when_its_harvest_differs_from_the_snapshots(tmp_path, caplog):
+    """Eval re-harvests the live source and reads it under the snapshot's generation, as it always read what it harvested;
+    a harvest whose digest is not the snapshot's is said, since the values measured are not the ones the snapshot named."""
+    from mnemiq.semantic.values import build_value_index
+
+    class _Source:
+        dialect = "duckdb"
+
+        def execute(self, sql):
+            return [("city-03",)]
+
+    con = init_store(str(tmp_path / "s.duckdb"))
+    column = Column(id="depot.city", object_id="depot", name="city", data_type="VARCHAR", distinct_count=1)
+    matching = Snapshot(version="v1", source_id="depot", created_at="t", columns=[column],
+                        value_index_digest=value_index_digest([("depot", "city", "city-03")]))
+    with caplog.at_level(logging.WARNING, logger="mnemiq.semantic.values"):
+        build_value_index(_Source(), matching, con)
+        assert not caplog.records
+        build_value_index(_Source(), matching.model_copy(update={"value_index_digest": "d-other"}), con)
+    assert [r for r in caplog.records if "d-other" in r.getMessage()]
+
 def test_a_store_from_before_generations_labels_its_rows_with_the_current_snapshots_digest(tmp_path):
     store = _old_store(tmp_path, "d-current")
     reader = ValueIndex(store, source_id="depot")
@@ -189,7 +243,7 @@ def test_the_eval_index_is_written_under_the_snapshots_generation(tmp_path):
     assert ValueIndex(con, source_id="depot").at("d-snap").contains(*_CITY, "city-03")
 
 
-@pytest.mark.parametrize("published", ["first", "unreadable"])
+@pytest.mark.parametrize("published", ["first", "second", "unreadable"])
 def test_a_pruned_published_generation_is_named_and_an_unreadable_control_database_changes_nothing(
         depot, capsys, monkeypatch, published):
     from mnemiq.store.control import ControlUnavailable
@@ -201,7 +255,7 @@ def test_a_pruned_published_generation_is_named_and_an_unreadable_control_databa
     def pointer(_dsn, _source_id):
         if published == "unreadable":
             raise ControlUnavailable("OperationalError (SQLSTATE none)")
-        return first.version
+        return first.version if published == "first" else _current(settings).version
 
     monkeypatch.setattr("mnemiq.store.control.current_pointer", pointer)
     if first is None:
@@ -213,5 +267,9 @@ def test_a_pruned_published_generation_is_named_and_an_unreadable_control_databa
     assert _cmd_enrich(settings) == 0
     said = capsys.readouterr().out
     assert not _reader(settings).at(first.value_index_digest).has(*_CITY)  # pruned either way
-    named = "the published snapshot" in said and first.version in said
-    assert named if published == "first" else not named, said
+    if published == "first":
+        assert "the published snapshot" in said and first.version in said and "read a pruned generation" in said, said
+    elif published == "second":
+        assert "the published snapshot" in said and "keeps its values" in said, said
+    else:
+        assert "the published snapshot" not in said, said

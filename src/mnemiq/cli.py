@@ -771,6 +771,9 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
         snap = snap.model_copy(update={"jobs": [*snap.jobs, cut]})
     con = init_store(settings.store_path, local_only=settings.local_only)
     if superset:
+        from mnemiq.semantic.values import ensure_value_index
+
+        ensure_value_index(con)  # a store from before value generations is migrated before the transaction below
         # One transaction: no snapshot saved beside values or examples a direct run left.
         con.execute("BEGIN TRANSACTION")
         try:
@@ -880,6 +883,8 @@ def _say_pruned(settings: Settings, con, source_id: str, pruned) -> None:
     if any(generation == digest for generation, _version in pruned):
         print(f"the published snapshot {published} read a pruned generation: its replicas read no values until the next "
               "`mnemiq build` publishes")
+    else:
+        print(f"the published snapshot {published} keeps its values (generation {digest or '(none)'})")
 
 
 def _cmd_build(settings: Settings) -> int:

@@ -446,7 +446,9 @@ def retrieve(
         question=question,
         cards=[],
         grant_fingerprint=grants.fingerprint,
-        enrichment_version=None,
+        # The served snapshot's version from the start, so a packet the returns below leave without a card carries it
+        # too (M392); without a snapshot, the index's, set where the cards are read.
+        enrichment_version=snapshot.version if snapshot is not None else None,
         withheld=withheld,
     )
     if not grants.objects:
