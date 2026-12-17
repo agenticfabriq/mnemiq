@@ -879,12 +879,17 @@ def _say_pruned(settings: Settings, con, source_id: str, pruned) -> None:
         return
     if published is None or not has_snapshot(con, published):
         return
+    from mnemiq.semantic.values import value_index_digest
+
     digest = load_snapshot(con, published).value_index_digest
-    if any(generation == digest for generation, _version in pruned):
-        print(f"the published snapshot {published} read a pruned generation: its replicas read no values until the next "
-              "`mnemiq build` publishes")
-    else:
+    # The rows the store holds, not this enrich's prunes alone: an earlier enrich may have pruned it.
+    held = con.execute("SELECT 1 FROM value_index WHERE source_id = ? AND generation IS NOT DISTINCT FROM ? LIMIT 1",
+                       [source_id, digest]).fetchone()
+    if held is not None or digest == value_index_digest([]):
         print(f"the published snapshot {published} keeps its values (generation {digest or '(none)'})")
+    else:
+        print(f"the published snapshot {published} reads no values: its generation {digest or '(none)'} was pruned, so "
+              "its replicas read none until the next `mnemiq build` publishes")
 
 
 def _cmd_build(settings: Settings) -> int:

@@ -246,30 +246,61 @@ def test_the_eval_index_is_written_under_the_snapshots_generation(tmp_path):
 @pytest.mark.parametrize("published", ["first", "second", "unreadable"])
 def test_a_pruned_published_generation_is_named_and_an_unreadable_control_database_changes_nothing(
         depot, capsys, monkeypatch, published):
+    """The published snapshot is pinned to a captured version: the first (pruned by the third enrich, and still without
+    values at the fourth, which prunes another) or the second (kept by the third). Unreadable, nothing is said of it."""
     from mnemiq.store.control import ControlUnavailable
 
     path, settings = depot
     settings.control_dsn = "postgresql://control.invalid/mnemiq"
-    first = _enrich(settings) if published == "first" else None
+    pinned = {}
 
     def pointer(_dsn, _source_id):
         if published == "unreadable":
             raise ControlUnavailable("OperationalError (SQLSTATE none)")
-        return first.version if published == "first" else _current(settings).version
+        return pinned[published].version
 
     monkeypatch.setattr("mnemiq.store.control.current_pointer", pointer)
-    if first is None:
-        first = _enrich(settings)
+    pinned["first"] = _enrich(settings)
     _replace(path, "city-03", "city-99")
-    _enrich(settings)
+    pinned["second"] = _enrich(settings)
     capsys.readouterr()
     _replace(path, "city-99", "city-98")
     assert _cmd_enrich(settings) == 0
-    said = capsys.readouterr().out
-    assert not _reader(settings).at(first.value_index_digest).has(*_CITY)  # pruned either way
+    third = capsys.readouterr().out
+    _replace(path, "city-98", "city-97")
+    assert _cmd_enrich(settings) == 0
+    fourth = capsys.readouterr().out
+    assert not _reader(settings).at(pinned["first"].value_index_digest).has(*_CITY)
     if published == "first":
-        assert "the published snapshot" in said and first.version in said and "read a pruned generation" in said, said
+        for said in (third, fourth):
+            assert f"the published snapshot {pinned['first'].version} reads no values" in said, said
+            assert "keeps its values" not in said, said
     elif published == "second":
-        assert "the published snapshot" in said and "keeps its values" in said, said
+        assert f"the published snapshot {pinned['second'].version} keeps its values" in third, third
+        assert f"the published snapshot {pinned['second'].version} reads no values" in fourth, fourth
     else:
-        assert "the published snapshot" not in said, said
+        assert "the published snapshot" not in third + fourth, third + fourth
+
+
+def test_clearing_on_its_own_migrates_whole_or_not_at_all(tmp_path, monkeypatch):
+    """`clear_value_index` called outside any transaction owns the migration's: a failure part way leaves the store as it
+    was, so another source's rows are labelled when it is retried."""
+    import mnemiq.store.snapshot_store as snapshot_store
+    from mnemiq.semantic.values import clear_value_index
+
+    store = _old_store(tmp_path, "d-current")
+    store.execute("INSERT INTO value_index (source_id, object_id, column_name, value_text) "
+                  "VALUES ('other', 'other', 'city', 'Oslo')")
+    save_snapshot(store, Snapshot(version="v-other", source_id="other", created_at="2026-12-01T00:00:00Z",
+                                  value_index_digest="d-other"))
+    real = snapshot_store.load_snapshot
+
+    def failing(con, version):
+        raise RuntimeError("the store stopped mid-migration")
+
+    monkeypatch.setattr(snapshot_store, "load_snapshot", failing)
+    with pytest.raises(RuntimeError):
+        clear_value_index(store, "depot")
+    monkeypatch.setattr(snapshot_store, "load_snapshot", real)
+    clear_value_index(store, "depot")
+    assert ValueIndex(store, source_id="other").at("d-other").contains("other", "city", "Oslo")

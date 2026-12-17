@@ -120,7 +120,8 @@ def clear_value_index(con: duckdb.DuckDBPyConnection, source_id: str) -> None:
     """Remove every value the index holds for `source_id`. What enrichment through Superset does in
     place of building the index, since it harvests no values: none read over a direct connection
     before survive it."""
-    ensure_value_index(con, own_transaction=False)  # called inside the Superset path's transaction, migrated before it
+    # Its own transaction for a migration: the Superset path, which calls this inside one, migrates before opening it.
+    ensure_value_index(con)
     con.execute("DELETE FROM value_index WHERE source_id = ?", [source_id])
 
 

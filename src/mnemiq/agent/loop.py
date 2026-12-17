@@ -437,12 +437,17 @@ class Agent:
         identity: IdentityContext,
         emit: Emit | None = None,
     ) -> AgentAnswer:
+        # Answered with the value generation of the snapshot this request is answered from, not the one the agent was
+        # built with: a replica swaps snapshots under a running agent, and each snapshot reads the values it was keyed
+        # by (M392). A copy when it differs (`with_values`), so one request's reader never becomes another's.
+        bound = self._values_of(snapshot)
+        agent = self if bound is self.values else self.with_values(bound)
+        return agent._answer(packet, snapshot, grants, identity, emit)
+
+    def _answer(self, packet: ContextPacket, snapshot: Snapshot, grants: GrantSet, identity: IdentityContext,
+                emit: Emit | None) -> AgentAnswer:
         if (declined := self.decline_if_too_long(packet.question)) is not None:
             return declined
-        if (bound := self._values_of(snapshot)) is not self.values:
-            # The generation of the snapshot this request is answered from, not the one the agent was built with: a
-            # replica swaps snapshots under a running agent, and each snapshot reads the values it was keyed by (M392).
-            return self.with_values(bound).answer(packet, snapshot, grants, identity, emit)
         deadline = self.budget.started()
         # A metric in the question's context answers it by its own definition, before the writer's single and voting
         # paths split; anything else goes on to them unchanged, and the answer says why (`metric_fallback`).
