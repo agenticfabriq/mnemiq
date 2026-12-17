@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 import sqlglot
 from sqlglot import exp
 
@@ -14,7 +16,10 @@ from mnemiq.sql.authz_guard import (
     check_tables,
     check_unmodelled_calls,
     check_unmodelled_source,
+    check_written_columns,
     not_read_as_written,
+    table_held,
+    written_columns_unread,
     not_read_back_by_oracle,
     renamed_for_oracle,
     unsent_calls,
@@ -26,23 +31,26 @@ from mnemiq.sql.functions import (
     inventory_from,
     opaque_columns,
 )
-from mnemiq.sql.cls import check_cls
+from mnemiq.sql.cls import check_cls, check_written_cls
 from mnemiq.sql.date_trunc import oracle_truncations
-from mnemiq.sql.guard import (a_table_clause_not_literal, bound_by_position, lacked_by_the_engine,
-                               live_columns_for_bare_words, misgrouped_set_chain, niladic_names, qualify_bound,
-                               unnamed_read)
+from mnemiq.sql.guard import (LiveColumnsUnavailable, a_table_clause_not_literal, bound_by_position,
+                               lacked_by_the_engine, live_columns_for_bare_words, live_written_columns,
+                               misgrouped_set_chain, niladic_names, qualify_bound, unnamed_read)
 from mnemiq.sql.lambdas import check_lambdas, check_rendered, check_words
 from mnemiq.sql.marks import RefusedText, parse, parse_one, refusal_for
 from mnemiq.sql.policy import AccessPolicy
-from mnemiq.sql.prove import prove_governed
+from mnemiq.sql.prove import prove_governed, source_did_not_answer
 from mnemiq.sql.qualify import expand_tables, object_key
 from mnemiq.sql.reading import as_duckdb_reads, dotted_map_keys, rendered_for, unprintable
-from mnemiq.sql.scope import base_tables, check_policy_target, fields_as_members, known_columns
+from mnemiq.sql.scope import (base_tables, check_policy_target, fields_as_members, insert_columns, insert_target,
+                              known_columns)
 from mnemiq.sql.rls import (apply_row_filters_to_write, as_written, check_filter_targets,
                             check_filtered_insert, unplaceable_policy, with_filters_held)
 from mnemiq.sql.verdict import ApprovedWrite, Refusal, RefusalCode
 from mnemiq.sql.views import check_views
 from mnemiq.sql.write_targets import check_write_target
+
+logger = logging.getLogger(__name__)
 
 _WRITE_ROOTS = (exp.Insert, exp.Update, exp.Delete)
 
@@ -250,6 +258,44 @@ def _target_table(ast: exp.Expression) -> str | None:
     return object_key(node) if node is not None else None
 
 
+def _names_a_column(node: exp.Expression) -> bool:
+    """Whether `node` is a column written as its name: a column reference whose name and each qualifier are names."""
+    return isinstance(node, exp.Column) and all(isinstance(part, exp.Identifier) for part in node.parts)
+
+
+def set_target_not_a_column(ast: exp.Expression, dialect: str | None = None) -> Refusal | None:
+    """The refusal of a SET item -- an UPDATE's, an upsert's DO UPDATE SET or ON DUPLICATE KEY UPDATE -- whose left side
+    is not a column or a parenthesised list of columns, written as names; else None. Every check of a column written
+    reads the column references there, so another left side sets a column no check reads: SQLite takes a quoted string
+    as a column's name in that place (measured on 3.50.4: `UPDATE claim SET 'ssn' = 'w' WHERE id = 1`, and an upsert's
+    `DO UPDATE SET 'ssn' = 'w'` or `SET ('ssn') = ('w')`, each wrote ssn), while the parse reads a string. Refused by
+    shape, before any check, saying nothing of the table: what it sets cannot be told, held or not. The refusal quotes
+    the left side as `dialect`, the statement's own, writes it."""
+    if isinstance(ast, exp.Update):
+        items = ast.args.get("expressions") or []
+    elif isinstance(ast, exp.Insert) and isinstance(ast.args.get("conflict"), exp.OnConflict):
+        items = ast.args["conflict"].args.get("expressions") or []
+    else:
+        return None
+    for item in items:
+        left = item.this if isinstance(item, exp.EQ) else item
+        names = (left.expressions if isinstance(left, exp.Tuple)
+                 else [left.this] if isinstance(left, exp.Paren) else [left])
+        if not isinstance(item, exp.EQ) or not names or not all(_names_a_column(name) for name in names):
+            try:
+                spelled = left.sql(dialect=dialect)
+            except Exception:  # noqa: BLE001 -- quoted for the refusal only
+                spelled = left.sql()
+            return Refusal(
+                code=RefusalCode.UNKNOWN_COLUMN,
+                message=(f"The left side of a SET item names the column it sets, or a parenthesised list of them, "
+                         f"and `{spelled}` is neither, so which column it sets cannot be checked. Write the column's "
+                         "name."),
+                subject=spelled,
+            )
+    return None
+
+
 def check_write_shape(sql: str, dialect: str = "duckdb", executes_as: str | None = None,
                       columns: dict[str, set[str]] | None = None, *, reread=None) -> exp.Expression | Refusal:
     """One bounded DML statement, or a Refusal. UPDATE/DELETE must be bounded by a WHERE. A
@@ -321,6 +367,9 @@ def check_write_shape(sql: str, dialect: str = "duckdb", executes_as: str | None
     lacked = lacked_by_the_engine(ast, dialect, executes_as or dialect) or a_table_clause_not_literal(ast, dialect)
     if lacked is not None:
         return lacked
+    unnamed_target = set_target_not_a_column(ast, dialect)
+    if unnamed_target is not None:
+        return unnamed_target
     for part in ast.iter_expressions():
         if part is ast.this:
             continue  # the target: an INSERT's alias column list names the columns written
@@ -331,10 +380,12 @@ def check_write_shape(sql: str, dialect: str = "duckdb", executes_as: str | None
 
 
 def _write_cls(shaped: exp.Expression, policy: AccessPolicy, visible: dict[str, set[str]],
-               target: str) -> Refusal | None:
-    """`check_cls` for a write, which needs RAW access: a masked column is treated as denied for writes."""
-    return check_cls(shaped, AccessPolicy(denied=policy.denied | policy.masked), target,
-                     columns=known_columns(visible, policy))
+               target: str, registry: dict[str, str] | None) -> Refusal | None:
+    """`check_cls` for a write, which needs RAW access: a masked column is treated as denied for writes. The columns an
+    INSERT writes name no column node, and are held to it as an UPDATE's SET target is (`check_written_cls`)."""
+    held, columns = AccessPolicy(denied=policy.denied | policy.masked), known_columns(visible, policy)
+    return (check_cls(shaped, held, target, columns=columns)
+            or check_written_cls(shaped, held, target, columns, visible=visible, registry=registry))
 
 
 def _written_table(shaped: exp.Expression, grants: GrantSet, target: str,
@@ -367,7 +418,7 @@ def _refused_access(shaped: exp.Expression, visible: dict[str, set[str]], grants
     table it reads that the grant does not hold (`check_tables`), a column the policy denies or masks
     (`_write_cls`), and a table the write grant does not hold (`_written_table`). For a refusal reached before those
     checks, so a table or column the request may not read is still the refusal returned."""
-    refused = check_tables(shaped, visible, target, registry) or _write_cls(shaped, policy, visible, target)
+    refused = check_tables(shaped, visible, target, registry) or _write_cls(shaped, policy, visible, target, registry)
     if refused is not None:
         return refused
     written = _written_table(shaped, grants, target, registry)
@@ -483,7 +534,30 @@ def _checked_write(shaped: exp.Expression, sql: str, visible: dict[str, set[str]
     if computed is not None:
         return computed
 
-    write_cls = _write_cls(shaped, policy, visible, target)
+    # The columns an INSERT writes name no column node, so `check_access` never reads them: each is held to the grant
+    # here, as an UPDATE's SET target is there, in the same words, and an INSERT with no list to every column, those
+    # the source holds now included (a column added after the snapshot is no column the grant lists); then to the deny
+    # and the mask with every other column (`_write_cls`).
+    written = facts.written if facts is not None else None
+    node = insert_target(shaped)
+    if (written is None and node is not None and insert_columns(shaped) is None
+            and table_held(node, visible, target, registry)):
+        try:
+            written = live_written_columns(node, adapter, target, registry)
+        except Exception as exc:  # noqa: BLE001 -- any failure: the write is refused, never sent unread
+            # As `write_targets.check_write_target` reads a fault: an outage where the source did not answer, else
+            # that which columns the table holds cannot be told. Logged either way, as there.
+            if not isinstance(exc, LiveColumnsUnavailable) and source_did_not_answer(adapter, exc):
+                logger.warning("The source could not be asked which columns a table an INSERT writes holds: %s", exc)
+                return written_columns_unread(object_key(node), type(exc).__name__)
+            logger.warning("Which columns %r holds could not be read; an INSERT writing every column of it is refused: "
+                           "%s", object_key(node), exc)
+            return written_columns_unread(object_key(node), None)
+    unwritable = check_written_columns(shaped, visible, target, columns=known_columns(visible, policy),
+                                       registry=registry, live=written)
+    if unwritable is not None:
+        return unwritable
+    write_cls = _write_cls(shaped, policy, visible, target, registry)
     if write_cls is not None:
         return write_cls
 
@@ -514,7 +588,7 @@ def _checked_write(shaped: exp.Expression, sql: str, visible: dict[str, set[str]
                              granted=set(visible), dialect=target)
     if ungoverned is not None:
         return ungoverned
-    return tgt, SourceFacts(live, called, functions, computed_columns)
+    return tgt, SourceFacts(live, called, functions, computed_columns, written)
 
 
 def decide_write_as_rendered(asked: exp.Expression, dialect: str, target: str, visible: dict[str, set[str]],

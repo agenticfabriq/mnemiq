@@ -407,7 +407,7 @@ def decide(
                        as_written=as_written_tree if oracle else None)
     if isinstance(checked, Refusal):
         return checked
-    live, called, functions, computed_columns = checked
+    live, called, functions, computed_columns = checked.live, checked.called, checked.functions, checked.computed_columns
 
     violation = lint(shaped)
     if violation is not None:

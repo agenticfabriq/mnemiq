@@ -2,11 +2,12 @@ from __future__ import annotations
 
 from sqlglot import exp
 
-from mnemiq.sql.authz_guard import oracle_bound
+from mnemiq.sql.authz_guard import oracle_bound, table_held
 from mnemiq.sql.identifiers import reference_name
 from mnemiq.sql.policy import AccessPolicy
-from mnemiq.sql.qualify import object_key
-from mnemiq.sql.scope import base_tables, bound_tables, candidate_tables, column_tables, known_columns
+from mnemiq.sql.qualify import names_one_object, object_key
+from mnemiq.sql.scope import (base_tables, bound_tables, candidate_tables, column_tables, insert_columns, insert_target,
+                              insert_clause_columns, known_columns)
 from mnemiq.sql.verdict import Refusal, RefusalCode
 
 
@@ -123,4 +124,47 @@ def check_cls(ast: exp.Expression, policy: AccessPolicy,
                            "filter, join, grouping, ordering, or aggregate.")
             return Refusal(code=RefusalCode.MASKED_COLUMN_IN_PREDICATE, message=message,
                            subject=spelled)
+    return None
+
+
+def check_written_cls(ast: exp.Expression, policy: AccessPolicy, dialect: str | None = None,
+                      columns: dict[str, set[str]] | None = None, *,
+                      visible=None, registry: dict[str, str] | None = None) -> Refusal | None:
+    """`check_cls` of each column an INSERT writes, which names no `exp.Column` (`scope.insert_columns`), and of each
+    column its own clauses read of the target (its conflict target, its update, its RETURNING:
+    `scope.insert_clause_columns`, bound with `columns`; one bound to no column of the target is refused by the grant's
+    check, `authz_guard.check_written_columns`), which `check_cls` reads against the tables the statement reads and a
+    plain INSERT's target is not one: held to the deny and the mask as an UPDATE's SET target is, and
+    refused in its words, a write being refused a masked column as a denied one (`decide_write._write_cls`). The policy
+    is asked about the name as `check_cls` asks it (`reference_name`: on Oracle the stored name Oracle looks it up by),
+    and folds its case wider than any engine, so on PostgreSQL an unquoted `Ssn`, which is ssn, is held to ssn's deny.
+    An INSERT that writes every column of its table (no list) is refused where the policy denies or masks any column of
+    it, in words that name the table, as a NATURAL join over it is. A target the grant (`visible`, where given) does
+    not hold as the engine reads its name (`authz_guard.table_held`) is left to the checks of the table, which say
+    nothing of its columns."""
+    if not policy.denied and not policy.masked:
+        return None
+    target = insert_target(ast)
+    if target is None or (visible is not None and not table_held(target, visible, dialect, registry)):
+        return None
+    table = object_key(target)
+    names = insert_columns(ast)
+    if names is None and any(names_one_object(table, [owner]) for owner, _ in policy.denied | policy.masked):
+        return Refusal(
+            code=RefusalCode.UNAUTHORIZED_COLUMN,
+            message=(f"Unless an INSERT lists each column it writes, it writes every column of {table!r}, and "
+                     f"{table!r} has one you may not write. List the columns it writes."),
+            subject=table,
+        )
+    schema = columns if columns is not None else known_columns(visible, policy)
+    clauses = insert_clause_columns(ast, dialect, schema)
+    held = policy.held_columns(table)  # once: each written name is then one lookup, not a pass over the policy
+    for name in [*(names or ()), *(column.this for column, bound in clauses if bound)]:
+        spelled, asked = name.name, reference_name(name, dialect)
+        if asked.lower() in held:
+            return Refusal(
+                code=RefusalCode.UNAUTHORIZED_COLUMN,
+                message=f"You may not read the column {spelled!r}.",
+                subject=spelled,
+            )
     return None

@@ -21,8 +21,9 @@ from mnemiq.sql.functions import (
     qualified_call_nodes,
     split_qualified,
 )
-from mnemiq.sql.identifiers import (column_as_stored, columns_read, engine_name, reads_column_names, reference_name,
-                                    resolve, resolve_exactly, resolve_identifier, resolve_stored, rules_for)
+from mnemiq.sql.identifiers import (column_as_stored, column_index, columns_read, columns_read_in, engine_name,
+                                    reads_column_names, reference_name, resolve, resolve_exactly, resolve_identifier,
+                                    resolve_stored, rules_for)
 from mnemiq.sql.marks import is_marked, mark, marked, parse_one
 from mnemiq.sql.qualify import engine_key, engine_parts, object_key, stored_key, stored_parts
 from mnemiq.sql.scope import (
@@ -41,7 +42,11 @@ from mnemiq.sql.scope import (
     candidate_tables,
     column_tables,
     fields_as_members,
+    insert_columns,
+    insert_target,
     oracle_bindings,
+    insert_clause_columns,
+    insert_clause_query,
     unbound_qualifiers,
     write_clause_tables,
     write_from_items,
@@ -539,6 +544,13 @@ def _table_refusal(table: exp.Table, visible: dict[str, set[str]], dialect: str 
     return None
 
 
+def table_held(table: exp.Table, visible: dict[str, set[str]], dialect: str | None,
+               registry: dict[str, str] | None = None) -> bool:
+    """Whether the grant (`visible`) holds `table` as the engine (`dialect`) reads its name: the table check
+    (`_table_refusal`) refuses nothing about it."""
+    return _table_refusal(table, visible, dialect, registry) is None
+
+
 def check_tables(ast: exp.Expression, visible: dict[str, set[str]], dialect: str | None,
                  registry: dict[str, str] | None = None) -> Refusal | None:
     """The refusal of the first table `ast` reads (`base_tables`) that `check_access` refuses for its name
@@ -924,8 +936,21 @@ def _check_access(ast: exp.Expression, visible: dict[str, set[str]], dialect: st
     return _as_oracle_receives(ast, visible, columns, registry) if oracle else None
 
 
+def _table_columns(table: str, visible: dict[str, set[str]], listed) -> set[str]:
+    """Every name a catalog stores for `table` (`listed`'s `stored` where it has them, the grant's and the policy
+    schema's; else all it lists, with the grant's own): what `_not_one_granted_column` reads a column's name against."""
+    stored = getattr(listed, "stored", None)
+    return set(visible[table]) | set((stored if stored is not None else listed).get(table, ()))
+
+
+def _table_index(table: str, visible: dict[str, set[str]], listed, dialect: str | None) -> dict[str, tuple[str, ...]]:
+    """`_table_columns` keyed as the engine reads each (`identifiers.column_index`), for a caller asking about many of
+    the table's columns."""
+    return column_index(_table_columns(table, visible, listed), dialect)
+
+
 def _not_one_granted_column(column: exp.Column, table: str, visible: dict[str, set[str]], listed,
-                            dialect: str | None) -> Refusal | None:
+                            dialect: str | None, index: dict[str, tuple[str, ...]] | None = None) -> Refusal | None:
     """The refusal of `column`, which the shared binding binds to the base table `table`, unless the engine reads its
     name as exactly one column of the table, among every name a catalog stores for it (`listed`'s `stored` where it
     has them, the grant's and the policy schema's; else all it lists, with the grant's own), and the grant (`visible`)
@@ -933,13 +958,15 @@ def _not_one_granted_column(column: exp.Column, table: str, visible: dict[str, s
     alone, which no catalog of theirs holds) are the engine's choice, which cannot be told here: refused, in words that
     do not say whether either is hidden. A deny's or a mask's spelling of a name is no column of its own. On an engine
     whose rules this package does not hold, the name as written whatever node holds it (MySQL parses `c."Amount"` with
-    a string where the name stands), as before; on one whose rules it holds, a node that is no name reads none."""
+    a string where the name stands), as before; on one whose rules it holds, a node that is no name reads none.
+    `index`, where given, is the table's `_table_index`, built once by a caller asking about many of its columns; else
+    the table's columns are scanned for this one name (`identifiers.columns_read`), the same reading."""
     granted = visible[table]
-    stored = getattr(listed, "stored", None)
-    known = set(granted) | set((stored if stored is not None else listed).get(table, ()))
     identifier = column.this
-    read = (columns_read(column.name, quoted=bool(identifier.args.get("quoted")), stored=known, dialect=dialect)
-            if isinstance(identifier, exp.Identifier) or not reads_column_names(dialect) else ())
+    quoted = bool(identifier.args.get("quoted"))
+    read = (() if not (isinstance(identifier, exp.Identifier) or not reads_column_names(dialect)) else
+            columns_read_in(column.name, quoted=quoted, index=index, dialect=dialect) if index is not None else
+            columns_read(column.name, quoted=quoted, stored=_table_columns(table, visible, listed), dialect=dialect))
     if len(read) == 1 and read[0] in granted:
         return None
     if len(read) > 1:
@@ -1037,6 +1064,92 @@ def _read_as_another_name(column: exp.Column, tables, visible: dict[str, set[str
             subject=column.name,
         )
     return None
+
+
+def check_written_columns(ast: exp.Expression, visible: dict[str, set[str]], dialect: str | None,
+                          columns: dict[str, set[str]] | None = None,
+                          registry: dict[str, str] | None = None,
+                          live: tuple[str, ...] | None = None) -> Refusal | None:
+    """Each column an INSERT writes held to the grant as an UPDATE's SET target is held to it by `check_access`, and
+    refused in its words: the names of its column list or of a DuckDB `BY NAME` source (`scope.insert_columns`), which
+    name no `exp.Column`, each read as the engine (`dialect`) reads it (`_not_one_granted_column`, `columns_read`), so
+    on PostgreSQL an unquoted `Ssn` writes the column ssn. An INSERT that writes every column of its table (no list) is
+    refused where the table has a column the grant leaves out -- among the columns the snapshot lists and those the
+    source holds now (`live`, `guard.live_written_columns`), so a column added after the snapshot counts -- or where
+    the table is not listed in full (`columns`' `complete`), so none can be ruled out, as a NATURAL join is; its words
+    name the table and no column. Its own clauses -- everything outside its source query: its conflict target, its
+    update, its RETURNING -- are held as one: a query inside them is refused whole (`scope.insert_clause_query`), and
+    each column they name (`scope.insert_clause_columns`) must be a column of the target the grant holds, as
+    `check_access` holds them where it reads them, and is held so where it reads none (a source of constants reads no
+    table): one bound to no column of the target -- a reference to the whole row, a name the snapshot does not know --
+    is refused in the words `check_access` gives it in an UPDATE (`_unknown_column`). A target the grant does not hold
+    as the engine reads its name (`table_held`) is left to the checks of the table, which refuse it in their own words,
+    as an UPDATE's target is refused before its SET is read."""
+    target = insert_target(ast)
+    if target is None or not table_held(target, visible, dialect, registry):
+        return None
+    table = object_key(target)
+    names = insert_columns(ast)
+    listed = columns if columns is not None else visible
+    if names is None:
+        stored = getattr(listed, "stored", None)
+        granted = visible[table]
+        known = set(granted) | set((stored if stored is not None else listed).get(table, ())) | set(live or ())
+        readings = column_index(granted, dialect)  # once: each column is then one lookup, not a pass over the grant
+        hidden = any(not columns_read_in(name, quoted=True, index=readings, dialect=dialect) for name in known)
+        if hidden or table not in getattr(listed, "complete", ()):
+            return Refusal(
+                code=RefusalCode.UNKNOWN_COLUMN,
+                message=(f"Unless an INSERT lists each column it writes, it writes every column of {table!r}, and "
+                         f"{table!r} has columns you may not write, or is not listed in full. List the columns it "
+                         "writes."),
+                subject=table,
+            )
+    query = insert_clause_query(ast)
+    if query is not None:
+        return _insert_clause_query_refusal(ast, query)
+    clauses = insert_clause_columns(ast, dialect, listed)
+    unbound = next((column for column, bound in clauses if not bound), None)
+    if unbound is not None:
+        return _unknown_column(unbound.name)
+    index = _table_index(table, visible, listed, dialect)  # once for every column the INSERT names
+    for column in [*(exp.Column(this=name.copy()) for name in names or ()), *(column for column, _ in clauses)]:
+        refused = _not_one_granted_column(column, table, visible, listed, dialect, index)
+        if refused is not None:
+            return _read_as_another_name(column, [table], visible, listed, dialect) or refused
+    return None
+
+
+def _insert_clause_query_refusal(ast: exp.Insert, query: exp.Expression) -> Refusal:
+    """The refusal of a query inside an INSERT's own clauses (`scope.insert_clause_query`), naming the clause."""
+    conflict = ast.args.get("conflict")
+    if conflict is not None and query.find_ancestor(exp.OnConflict) is conflict:
+        place = "ON DUPLICATE KEY UPDATE" if conflict.args.get("duplicate") else "ON CONFLICT clause"
+        advice = "Set the column from a value or from the row being inserted instead."
+    else:
+        place, advice = "RETURNING", "Return the columns of the row written by name instead."
+    return Refusal(
+        code=RefusalCode.UNMODELLED_SOURCE,
+        message=(f"A query inside an INSERT's {place} is not supported, so this engine cannot tell which columns of "
+                 f"the row written or met it reads. {advice}"),
+        subject=place,
+    )
+
+
+def written_columns_unread(table: str, reason: str | None) -> Refusal:
+    """The refusal of an INSERT that writes every column of `table` where the source could not say which columns it
+    holds now (`guard.live_written_columns`): where it did not answer (`reason`, the fault's type: an outage), as a
+    catalogue question the source did not answer is refused (`_source_did_not_answer`); where it answered nothing that
+    tells (it cannot list its columns, lists none of the table, or refused the question), saying to list the columns
+    written, which needs no such answer."""
+    if reason is not None:
+        return _source_did_not_answer(f"which columns {table!r} holds", reason)
+    return Refusal(
+        code=RefusalCode.UNKNOWN_COLUMN,
+        message=(f"Which columns {table!r} holds now could not be read from the source, and an INSERT that does not "
+                 "list each column it writes writes every one of them. List the columns it writes."),
+        subject=table,
+    )
 
 
 def check_bound_as_written(ast: exp.Expression, columns, dialect: str | None) -> Refusal | None:

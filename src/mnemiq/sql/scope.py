@@ -13,8 +13,8 @@ from sqlglot.errors import OptimizeError
 from sqlglot.optimizer.scope import ScopeType, build_scope
 
 from mnemiq.sql.deadline import paused
-from mnemiq.sql.identifiers import (columns_read, entry_name, reads_column_names, resolve, resolve_exactly,
-                                    resolve_identifier, resolve_name, resolve_stored, rules_for)
+from mnemiq.sql.identifiers import (column_index, columns_read, columns_read_in, entry_name, reads_column_names,
+                                    resolve, resolve_exactly, resolve_identifier, resolve_name, resolve_stored, rules_for)
 from mnemiq.sql.qualify import object_key
 
 
@@ -620,6 +620,120 @@ def _written_targets(ast: exp.Expression) -> list[exp.Table]:
     return found
 
 
+def insert_columns(ast: exp.Expression) -> list[exp.Identifier] | None:
+    """The names of the columns an INSERT writes a value of its own into, as written, which name no `exp.Column` and
+    so meet no rule a column meets: its column list (MySQL's `INSERT ... SET a = 1` parses into one), and the names a
+    DuckDB `BY NAME` source gives its outputs, an alias or a column's own name, which DuckDB writes the columns of the
+    same names (`_by_name_outputs`). None where it writes every column of its table: with no list it writes by
+    position, and a `BY NAME` source with an output that is neither, or a set operation matching its branches by
+    name, gives names not read here. `DEFAULT VALUES` writes each column's default, as a column a list leaves out gets
+    one, so it writes no value of its own: no names. An upsert's conflict target and its update's SET items, and a
+    RETURNING, are columns (`insert_clause_columns`). Not an INSERT: no names."""
+    if not isinstance(ast, exp.Insert):
+        return []
+    names: list[exp.Identifier] | None = None
+    if isinstance(ast.this, exp.Schema):
+        names = list(ast.this.expressions)
+        if not all(isinstance(name, exp.Identifier) for name in names):
+            return None  # a list item that is no name: which column it writes is not read here
+    if ast.args.get("by_name"):
+        outputs = _by_name_outputs(ast.expression)
+        if outputs is None:
+            return None
+        names = [*(names or []), *outputs]
+    if names is None and ast.args.get("default"):
+        return []
+    return names
+
+
+def insert_target(ast: exp.Expression) -> exp.Table | None:
+    """The table an INSERT writes (`_written_targets`); None for another statement, or a target that is no table."""
+    found = _written_targets(ast) if isinstance(ast, exp.Insert) else []
+    return found[0] if len(found) == 1 else None
+
+
+def _within(node: exp.Expression, ancestor: exp.Expression | None) -> bool:
+    while node is not None:
+        if node is ancestor:
+            return True
+        node = node.parent
+    return False
+
+
+def insert_clause_query(ast: exp.Expression) -> exp.Expression | None:
+    """The first query an INSERT holds in its own clauses -- outside its source query (`ast.expression`): in its
+    RETURNING, its ON CONFLICT or its ON DUPLICATE KEY UPDATE -- or None. Such a query reads the row written or met
+    through outer references no check binds where the statement reads no table, so the caller refuses it whole
+    (measured on PostgreSQL 16: `INSERT ... SELECT 7, 'x' RETURNING (SELECT ssn)` returned the new row's ssn). DuckDB
+    takes no query in a RETURNING at all. A VALUES list is a query there too, which sqlglot builds as no `exp.Query`
+    where it stands bare in EXISTS, IN or ARRAY (`RETURNING EXISTS (VALUES (1))` on PostgreSQL); MySQL's `VALUES(note)`
+    in ON DUPLICATE KEY UPDATE is a call, no VALUES list. Not an INSERT: None."""
+    if not isinstance(ast, exp.Insert):
+        return None
+    return next((query for query in ast.find_all(exp.Query, exp.Values) if not _within(query, ast.expression)), None)
+
+
+def insert_clause_columns(ast: exp.Expression, dialect: str | None, columns) -> list[tuple[exp.Column, bool]]:
+    """Every column an INSERT names in its own clauses -- everything outside its source query (`ast.expression`): its
+    conflict target and update (`excluded.x` too), its RETURNING -- each with whether it is bound to the table the INSERT
+    writes, as a write's own clauses are bound (`write_clause_tables`). Each reads the row written or the row it meets,
+    so each must be a column of the target: one bound to nothing is a name the snapshot does not know or a reference to
+    the whole row (`RETURNING claim`, `claim::VARCHAR`), and the caller refuses it. `check_access` binds these columns
+    too, but reads none where the statement reads no table, as a source of constants does not (`INSERT ... SELECT 1,
+    'x' RETURNING ssn`), and the column policy's check reads them against the tables the statement reads, which a plain
+    INSERT's target is not. A column of the source query is the source's, a set operation's ORDER BY among them; a
+    query inside the own clauses is refused whole before these are read (`insert_clause_query`); a star is the shape
+    check's. A lambda's own parameter is no column node (sqlglot reads it as an Identifier). Not an INSERT, or a
+    target that is no one table: none."""
+    target = insert_target(ast)
+    if target is None:
+        return []
+    key = object_key(target)
+    bound = write_clause_tables(ast, dialect, columns)
+    return [(column, bound.get(id(column)) == key) for column in ast.find_all(exp.Column)
+            if not _within(column, ast.expression) and not isinstance(column.this, exp.Star)]
+
+
+# The projections whose output DuckDB may expand into several columns, each under a name of its own, so the alias
+# written is not the name written: UNNEST of a STRUCT writes its fields (measured on DuckDB 1.5.4: `INSERT INTO t BY
+# NAME SELECT id, UNNEST(s) AS note FROM src` writes width and height, note NULL).
+_EXPANDING = tuple(c for c in (getattr(exp, n, None) for n in ("Explode", "ExplodeOuter", "Unnest", "Inline"))
+                   if isinstance(c, type))
+
+
+def _expands(projection: exp.Expression) -> bool:
+    """Whether `projection` holds a node that may expand it into several outputs (`_EXPANDING`) outside any query nested
+    in it: an UNNEST inside a scalar subquery expands that query's rows, not this projection (measured on DuckDB 1.5.4:
+    `INSERT INTO sink BY NAME SELECT (SELECT unnest([7])) AS id` wrote id alone)."""
+    return any(isinstance(node, _EXPANDING) for node in projection.walk(
+        prune=lambda node: node is not projection and isinstance(node, exp.Query)))
+
+
+def _by_name_outputs(source: exp.Expression | None) -> list[exp.Identifier] | None:
+    """The name each output of a SELECT goes by, as written (an alias, else a column's own name), or None where an
+    output has neither, may expand into several (`_EXPANDING`), or the source is no SELECT. A set operation's outputs go by its first branch's names, as
+    `_projected_names` reads them, unless it matches its branches by name (`_by_name`), where they are every branch's:
+    None (measured on DuckDB 1.5.4: `INSERT INTO t BY NAME (SELECT 7 AS id, 'n' AS note UNION ALL SELECT 6 AS x,
+    'm' AS ssn)` writes 'm' to note; with `UNION ALL BY NAME` the second branch's ssn is written)."""
+    while isinstance(source, (exp.Subquery, exp.Paren)):
+        source = source.this
+    if isinstance(source, exp.SetOperation):
+        return None if _by_name(source) else _by_name_outputs(source.this)
+    if not isinstance(source, exp.Select):
+        return None
+    names = []
+    for projection in source.expressions:
+        if _expands(projection):
+            return None  # its output may be several columns of names not written here
+        if isinstance(projection, exp.Alias) and isinstance(projection.args.get("alias"), exp.Identifier):
+            names.append(projection.args["alias"])
+        elif isinstance(projection, exp.Column) and isinstance(projection.this, exp.Identifier):
+            names.append(projection.this)
+        else:
+            return None
+    return names
+
+
 def fields_as_members(ast: exp.Expression, dialect: str | None = None,
                       columns: dict[str, set[str]] | None = None):
     """Rewrite, in place, every column reference that reads a FIELD of another column into a
@@ -976,7 +1090,7 @@ def _stored_matches(stored: str, name: str, dialect: str | None) -> bool:
     return resolve_stored(stored, dialect) == name or stored == name
 
 
-def _schema_lists(columns, key: str, column: exp.Column, dialect: str | None) -> bool:
+def _schema_lists(columns, key: str, column: exp.Column, dialect: str | None, index=None) -> bool:
     """Whether the schema lists table `key` with a column the engine reads the reference's name as
     (`identifiers.columns_read`, the grant check's reading too): the name read as the engine reads
     it, an unquoted one folded and a quoted one as written, against the stored names as the engine
@@ -991,7 +1105,10 @@ def _schema_lists(columns, key: str, column: exp.Column, dialect: str | None) ->
 
     On an engine whose rules this package does not hold (`identifiers.reads_column_names`), MySQL among them, the name
     as written against the stored names as they are, whatever node holds it, as before: MySQL parses `c."Amount"` with
-    a string where the name stands."""
+    a string where the name stands.
+
+    `index`, where given, is `identifiers.column_index` of `columns[key]`, built once by a caller binding many names
+    against the table (`_WriteSources`): each name is then one lookup, to the same answers."""
     if columns is None or key not in columns:
         return False
     if not reads_column_names(dialect):
@@ -999,6 +1116,12 @@ def _schema_lists(columns, key: str, column: exp.Column, dialect: str | None) ->
     if not isinstance(column.this, exp.Identifier):
         return False
     quoted = bool(column.this.args.get("quoted"))
+    if index is not None:
+        if columns_read_in(column.name, quoted=quoted, index=index, dialect=dialect):
+            return True
+        # The index's keys are the stored names as `resolve` reads them, quoted: the set the scan below builds.
+        return resolve_exactly(column.name, quoted=quoted, dialect=dialect) is None and resolve(
+            column.name, quoted=quoted, dialect=dialect) in index
     if columns_read(column.name, quoted=quoted, stored=columns[key], dialect=dialect):
         return True
     return resolve_exactly(column.name, quoted=quoted, dialect=dialect) is None and resolve(
@@ -3470,6 +3593,16 @@ class _WriteSources:
                             frozenset().union(*(one.keys for one in sights)))
         self.joined = [item for head in heads for item in _chain_items(head)]
         self.complete = getattr(columns, "complete", ())
+        self._indexes: dict[str, dict] = {}  # each table's `column_index`, built when a name is first bound against it
+
+    def _index(self, key: str) -> dict | None:
+        """`identifiers.column_index` of the table `key` as the schema lists it, built once per binding of the write's
+        own clauses, where many names may be bound against one table; None where the schema does not list it."""
+        if self.columns is None or key not in self.columns or not reads_column_names(self.dialect):
+            return None
+        if key not in self._indexes:
+            self._indexes[key] = column_index(self.columns[key], self.dialect)
+        return self._indexes[key]
 
     def _add(self, node: exp.Expression) -> None:
         if isinstance(node, exp.Subquery) and not node.alias \
@@ -3491,7 +3624,7 @@ class _WriteSources:
         source projects it, else None."""
         if isinstance(item, exp.Table):
             key = object_key(item)
-            if _schema_lists(self.columns, key, column, self.dialect):
+            if _schema_lists(self.columns, key, column, self.dialect, self._index(key)):
                 return "table"
             return ("maybe" if self.columns is None or key not in self.columns or key not in self.complete
                     else None)

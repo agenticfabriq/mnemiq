@@ -159,13 +159,40 @@ def columns_read(name: str, *, quoted: bool, stored, dialect: str | None) -> tup
     On an engine this module has no rules for (`reads_column_names`), MySQL among them, the name is read as written,
     as every check read a column's name there before: the strict reading `rules_for` gives such an engine's tables
     folds an unquoted name, and MySQL reads a column's name in any case, so that reading would refuse every column a
-    catalog stores in upper case."""
+    catalog stores in upper case.
+
+    A scan of `stored`, for a caller asking about one name: each stored name read by `resolve`, quoted, the key
+    `column_index` files it under, so a caller asking about many names of one table builds that index once and looks
+    each up (`columns_read_in`) to the same answers."""
     if not reads_column_names(dialect):
         return tuple(column for column in stored if column == name)
     read = resolve_exactly(name, quoted=quoted, dialect=dialect)
     if read is None:
         return ()
     return tuple(column for column in stored if resolve(column, quoted=True, dialect=dialect) == read)
+
+
+def column_index(stored, dialect: str | None) -> dict[str, tuple[str, ...]]:
+    """`stored`, one table's column names as stored, keyed by how the engine (`dialect`) reads each -- `resolve`,
+    quoted, the reading `columns_read` compares a name's reading with; the name as written on an engine this module
+    has no rules for (`reads_column_names`) -- each key's names in `stored`'s order. Built once by a caller asking
+    about many names of one table (`columns_read_in`), so a check of every column of a wide table stays linear in its
+    width."""
+    rules = reads_column_names(dialect)
+    index: dict[str, list[str]] = {}
+    for column in stored:
+        index.setdefault(resolve(column, quoted=True, dialect=dialect) if rules else column, []).append(column)
+    return {key: tuple(columns) for key, columns in index.items()}
+
+
+def columns_read_in(name: str, *, quoted: bool, index: dict[str, tuple[str, ...]],
+                    dialect: str | None) -> tuple[str, ...]:
+    """`columns_read` of `name` against a table's `column_index`, by one lookup of the name read as `columns_read`
+    reads it."""
+    if not reads_column_names(dialect):
+        return index.get(name, ())
+    read = resolve_exactly(name, quoted=quoted, dialect=dialect)
+    return () if read is None else index.get(read, ())
 
 
 def column_as_stored(name: str, dialect: str | None) -> exp.Identifier:
