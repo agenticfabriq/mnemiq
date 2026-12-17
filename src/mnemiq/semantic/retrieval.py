@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
@@ -205,14 +206,33 @@ def _scoped_facts(tf: TableFacts, grants, columns: Sequence[Column],
                                  "grain": grain, "gotchas": gotchas})
 
 
+_SAID: set[tuple[str, str]] = set()
+_SAID_LOCK = threading.Lock()
+
+
+def _say_index_is_another_version(indexed: str, served: str) -> None:
+    """Once per (index, served) pair: tables are ranked on another version's index until `mnemiq build`, and in direct
+    mode a restart, so a table that version has not seen is not retrieved."""
+    with _SAID_LOCK:
+        if (indexed, served) in _SAID:
+            return
+        _SAID.add((indexed, served))
+    logger.warning("the card index was built for snapshot %s and the snapshot served is %s: tables are ranked on %s's "
+                   "index, and a table it has not seen is not retrieved, until `mnemiq build` (and, without a control "
+                   "database, a restart)", indexed, served, indexed)
+
+
 def _retrieve_examples(con, embedding, allowed: set[str], k: int = 5, *,
-                       not_raw: frozenset[tuple[str, str]]) -> list[Example]:
+                       not_raw: frozenset[tuple[str, str]],
+                       held: frozenset[tuple[str, str]] | None = None) -> list[Example]:
     """Top-k validated examples by QUESTION similarity to the asked question -- on-target
     few-shot, not per-table. Never surfaces an example touching a table outside the grants, nor
     one reading a column the identity does not read raw (`not_raw`, M144): its SQL would show the
-    model that column's name and use, which the card withheld."""
-    if not allowed:
-        return []  # no eligible table: an empty answer, not a query `IN ()` would fail
+    model that column's name and use, which the card withheld. With `held`, only the examples it
+    names, as (question, SQL), are eligible: the served snapshot's, so one it withdrew is never
+    shown from an index built for another (M392)."""
+    if not allowed or held is not None and not held:
+        return []  # no eligible table or example: an empty answer, not a query `IN ()` would fail
     placeholders = ", ".join("?" for _ in allowed)
     # Never built -- checked explicitly, by name, schema AND catalog (matching
     # DefinitionIndex.nearest's identical check; a same-named table in a different attached
@@ -234,13 +254,19 @@ def _retrieve_examples(con, embedding, allowed: set[str], k: int = 5, *,
         # Every table an example reads, not its own alone, is checked against `allowed` before the cut: checked only
         # after it, examples reading a table outside it could fill the cut and leave none that may be shown. Checked
         # again below, as stored, so the store's reading of `tables` can only leave an example out.
+        # The held examples are matched in the query, before the cut, so a withdrawn one never takes a held one's
+        # place: on the pair, as two parallel lists, the position of each in the other's.
+        pairs = sorted(held) if held is not None else []
         rows = con.execute(
             "SELECT question, sql, tables, object_id, "
             f"array_cosine_similarity(embedding, ?::FLOAT[{len(embedding)}]) AS s "
             f"FROM example WHERE object_id IN ({placeholders}) "
             "AND list_has_all(?::VARCHAR[], from_json(tables, '[\"VARCHAR\"]')) "
-            "ORDER BY s DESC, object_id, question, sql, tables LIMIT ?",
-            [embedding, *allowed, sorted(allowed), k * 3],
+            + ("AND list_contains(?::STRUCT(q VARCHAR, s VARCHAR)[], {'q': question, 's': sql}) "
+               if held is not None else "")
+            + "ORDER BY s DESC, object_id, question, sql, tables LIMIT ?",
+            [embedding, *allowed, sorted(allowed),
+             *([[{"q": q, "s": sql} for q, sql in pairs]] if held is not None else []), k * 3],
         ).fetchall()
     except Exception as exc:
         # The table exists but the query still failed. The case this branch is FOR is an
@@ -420,7 +446,9 @@ def retrieve(
         question=question,
         cards=[],
         grant_fingerprint=grants.fingerprint,
-        enrichment_version=None,
+        # The served snapshot's version from the start, so a packet the returns below leave without a card carries it
+        # too (M392); without a snapshot, the index's, set where the cards are read.
+        enrichment_version=snapshot.version if snapshot is not None else None,
         withheld=withheld,
     )
     if not grants.objects:
@@ -516,7 +544,15 @@ def retrieve(
         for object_id, score in top
         if object_id in cards and (snapshot is None or object_id in scoped)
     ]
-    packet.enrichment_version = next(iter(cards.values()))[1] if cards else None
+    # The served snapshot's version, never the index's: the index can be another snapshot's, between `enrich` and
+    # `build`, and in direct mode until a restart, and the version keys the result cache and the trace (M392).
+    indexed = next(iter(cards.values()))[1] if cards else None
+    if snapshot is not None:
+        packet.enrichment_version = snapshot.version
+        if indexed is not None and indexed != snapshot.version:
+            _say_index_is_another_version(indexed, snapshot.version)
+    else:
+        packet.enrichment_version = indexed
     _attach_facts(packet.cards, table_facts, card_style, grants=grants, columns=columns,
                   relationships=known_relationships(snapshot))
     # After the cards are chosen, because a certified measure rides with its table -- see
@@ -536,7 +572,8 @@ def retrieve(
     eligible = set(grants.objects) & set(scoped) if snapshot is not None else set(grants.objects)
     if withheld is not None:
         eligible = {table for table in eligible if not withheld(table)}
-    packet.examples = _retrieve_examples(con, embedding, eligible, k=k, not_raw=not_raw)
+    held = frozenset((e.question, e.sql) for e in snapshot.examples) if snapshot is not None else None
+    packet.examples = _retrieve_examples(con, embedding, eligible, k=k, not_raw=not_raw, held=held)
     if ontology_index is not None and packet.cards:
         packet.concepts = _resolve_concepts(
             question, columns, {c.object_id for c in packet.cards}, ontology_index, grants

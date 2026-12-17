@@ -1217,6 +1217,7 @@ FIELD_READERS = {
         "cli.py", "enrichment/accumulate.py", "semantic/federation.py", "semantic/store.py", "store/federated_build.py",
         "generate/prompts.py",  # a packet's, which Superset mode empties and direct mode retrieves from tables shown
         "semantic/starters.py", "semantic/withheld.py", "superset/harvested.py",  # the request's snapshot
+        "semantic/retrieval.py",  # the request's snapshot, scoped: the examples it may serve, none it was stripped of
     },
     # A column's counts and estimates: profiling and enrichment offline; the fan-out guard, which decides and never
     # shows; the card and the starters, handed the snapshot a request shows. `row_count` is also a result's (an answer's

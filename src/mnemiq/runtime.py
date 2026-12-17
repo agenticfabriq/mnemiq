@@ -1449,7 +1449,8 @@ def _warn_stale_codes(snapshot: Snapshot | None, con, authz: AuthzProvider | Non
         return
     try:
         # The served source's values alone: another source's in the same store never vouches for a code, nor is shown.
-        found = stale_codes(snapshot, NoValueIndex() if superset else ValueIndex(con, source_id=snapshot.source_id))
+        found = stale_codes(snapshot, NoValueIndex() if superset else
+                            ValueIndex(con, source_id=snapshot.source_id).at(snapshot.value_index_digest))
         filtered = _row_filtered_tables(authz) if found else set()
     except Exception as exc:  # the index, the store or the policy unreadable: report and go on
         logger.warning("definitions were not checked against the value index (%s: %s)", type(exc).__name__, exc)

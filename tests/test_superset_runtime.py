@@ -480,13 +480,22 @@ EXAMPLE_LITERALS = {SOURCE_ID: "own-example-literal", "acme": "other-example-lit
 def _store_examples(settings: Settings) -> None:
     """Index the store's snapshot as `mnemiq build` does, and store one example under each source id in
     `EXAMPLE_LITERALS`, each reading `wide` and carrying its own literal."""
+    from mnemiq.enrichment.pipeline import content_version
+    from mnemiq.store.snapshot_store import save_snapshot
+
     con = init_store(settings.store_path)
     snapshot = load_snapshot(con, current_version(con, SOURCE_ID))
     embedder = LLMEmbedder(settings)
+    examples = {source_id: Example(question=EXAMPLE_QUESTION, tables=["wide"], object_id="wide",
+                                   sql=f"SELECT COUNT(*) AS n FROM wide WHERE col_0 = '{literal}'")
+                for source_id, literal in EXAMPLE_LITERALS.items()}
+    # The served snapshot holds its own source's example, as an enrich that harvested it would: an example is served
+    # only when the served snapshot holds it (M392).
+    snapshot = snapshot.model_copy(update={"examples": [examples[SOURCE_ID]]})
+    snapshot = snapshot.model_copy(update={"version": content_version(snapshot)})
+    save_snapshot(con, snapshot)
     build_index(con, snapshot, embedder)
-    for source_id, literal in EXAMPLE_LITERALS.items():
-        example = Example(question=EXAMPLE_QUESTION, sql=f"SELECT COUNT(*) AS n FROM wide WHERE col_0 = '{literal}'",
-                          tables=["wide"], object_id="wide")
+    for source_id, example in examples.items():
         build_example_index(con, snapshot.model_copy(update={"source_id": source_id, "examples": [example]}),
                             embedder)
     con.close()

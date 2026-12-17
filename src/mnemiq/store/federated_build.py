@@ -53,15 +53,16 @@ def build_federated_snapshot(
 
 
 def _requalify_value_index(con, pairs: list[tuple[SourceSpec, Snapshot]]) -> None:
-    con.execute(
-        "CREATE TABLE IF NOT EXISTS value_index ("
-        "  source_id TEXT, object_id TEXT, column_name TEXT, value_text TEXT)"
-    )
+    """Each member's generation for the snapshot federated, moved under the source `federated` and labelled NULL, the
+    generation of the merged snapshot (it carries no digest): a member's other generations stay its own (M392)."""
+    from mnemiq.semantic.values import ensure_value_index
+
+    ensure_value_index(con)
     for spec, snap in pairs:
         con.execute(
-            "UPDATE value_index SET object_id = ? || '.' || object_id, source_id = 'federated' "
-            "WHERE source_id = ? AND object_id NOT LIKE ?",
-            [spec.catalog, snap.source_id, f"{spec.catalog}.%"],
+            "UPDATE value_index SET object_id = ? || '.' || object_id, source_id = 'federated', generation = NULL "
+            "WHERE source_id = ? AND object_id NOT LIKE ? AND generation IS NOT DISTINCT FROM ?",
+            [spec.catalog, snap.source_id, f"{spec.catalog}.%", snap.value_index_digest],
         )
 
 

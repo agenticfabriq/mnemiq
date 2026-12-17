@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
+import logging
+import threading
+from typing import NamedTuple
 
 import duckdb
 
@@ -34,15 +38,60 @@ def shown(value: str) -> str:
     return (f"{value[:SHOWN_LIMIT]}...[cut: the first {SHOWN_LIMIT} of {len(value):,} characters, "
             "never compare with it]")
 
-# Physical column names avoid `column`/`value`, which are reserved words in DuckDB.
+logger = logging.getLogger(__name__)
+
+# Physical column names avoid `column`/`value`, which are reserved words in DuckDB. `generation` is the digest the rows
+# were harvested under (`value_index_digest`), NULL for a snapshot without one: a source keeps a generation per digest,
+# so each snapshot reads the values it was keyed by (M392).
 _DDL = """
 CREATE TABLE IF NOT EXISTS value_index (
   source_id   TEXT,
   object_id   TEXT,
   column_name TEXT,
-  value_text  TEXT
+  value_text  TEXT,
+  generation  TEXT
 )
 """
+
+
+def ensure_value_index(con, *, own_transaction: bool = True) -> None:
+    """The table, and on a store from before generations its `generation` column, with each source's rows labelled by
+    the digest of its current snapshot where it has one: since #356 enrichment writes a source's rows and its snapshot
+    together, so they are that snapshot's. Rows of a source with no snapshot, or whose snapshot has no digest, stay
+    NULL, the generation of a snapshot without one.
+
+    No schema change once migrated: the columns are read first. The column and the labels are one transaction: its own,
+    or with `own_transaction` False the caller's (an enrich's save), so a failure between them leaves the store as it
+    was and the next open migrates it whole. Said by the caller, not probed: a `BEGIN` refused inside a transaction
+    aborts it on DuckDB. A caller saving a snapshot runs this before the save: run after, it would label the rows with
+    the new snapshot's digest."""
+    columns = {name for (name,) in con.execute(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = 'value_index' "
+        "AND table_schema = current_schema() AND table_catalog = current_database()").fetchall()}
+    if "generation" in columns:
+        return
+    if not columns:
+        con.execute(_DDL)
+        return
+    from mnemiq.store.snapshot_store import current_version, load_snapshot  # here: the store imports this module's types
+
+    own = own_transaction
+    if own:
+        con.execute("BEGIN TRANSACTION")
+    try:
+        con.execute("ALTER TABLE value_index ADD COLUMN generation TEXT")
+        for (source_id,) in con.execute("SELECT DISTINCT source_id FROM value_index").fetchall():
+            version = current_version(con, source_id)
+            digest = load_snapshot(con, version).value_index_digest if version is not None else None
+            if digest is not None:
+                con.execute("UPDATE value_index SET generation = ? WHERE source_id = ?", [digest, source_id])
+        if own:
+            con.execute("COMMIT")
+    except BaseException:
+        if own:
+            con.execute("ROLLBACK")
+        raise
+
 
 # String types across our adapters: DuckDB VARCHAR, Postgres 'character varying', SQLite TEXT.
 # Substring matching stays robust to the exact spelling each source reports.
@@ -71,7 +120,8 @@ def clear_value_index(con: duckdb.DuckDBPyConnection, source_id: str) -> None:
     """Remove every value the index holds for `source_id`. What enrichment through Superset does in
     place of building the index, since it harvests no values: none read over a direct connection
     before survive it."""
-    con.execute(_DDL)
+    # Its own transaction for a migration: the Superset path, which calls this inside one, migrates before opening it.
+    ensure_value_index(con)
     con.execute("DELETE FROM value_index WHERE source_id = ?", [source_id])
 
 
@@ -80,8 +130,16 @@ def build_value_index(
 ) -> int:
     """Harvest the full distinct-value set of each bounded, non-key, non-PII string column, and write it
     (`harvest_values`, then `write_value_index`). Enrichment does the two apart, so the snapshot's version covers what
-    it harvested (`value_index_digest`) before the snapshot is saved."""
-    return write_value_index(con, snapshot.source_id, harvest_values(adapter, snapshot, max_distinct))
+    it harvested (`value_index_digest`) before the snapshot is saved. Written as the snapshot's own generation, the one a
+    reader bound to it reads."""
+    rows = harvest_values(adapter, snapshot, max_distinct)
+    if snapshot.value_index_digest is not None and value_index_digest(rows) != snapshot.value_index_digest:
+        # Read as the snapshot's generation all the same, as this index was always read: what eval measures is the
+        # source as it is now, which is not what the snapshot's version names.
+        logger.warning("the values harvested now for source %s (digest %s) are not those snapshot %s was keyed by "
+                       "(digest %s): they are read as its generation, so what is measured is the source as it is now",
+                       snapshot.source_id, value_index_digest(rows), snapshot.version, snapshot.value_index_digest)
+    return write_value_index(con, snapshot.source_id, rows, generation=snapshot.value_index_digest)
 
 
 def harvest_values(adapter, snapshot: Snapshot, max_distinct: int = 200) -> list[tuple[str, str, str]]:
@@ -108,20 +166,52 @@ def harvest_values(adapter, snapshot: Snapshot, max_distinct: int = 200) -> list
     return rows
 
 
-def write_value_index(con: duckdb.DuckDBPyConnection, source_id: str, rows: list[tuple[str, str, str]]) -> int:
-    """`rows` as `source_id`'s value index, in place of what it held.
-
-    One live index per source (delete-then-insert, like save_snapshot): a stale value set is
-    worse than a missing one, because at check time it is indistinguishable from a fresh one.
-    """
-    clear_value_index(con, source_id)
+def write_value_index(con: duckdb.DuckDBPyConnection, source_id: str, rows: list[tuple[str, str, str]],
+                      generation: str | None = None) -> int:
+    """`rows` as `source_id`'s `generation`, in place of what that generation held; the source's other generations are
+    left as they are, for the snapshots that name them (`prune_value_index` keeps the ones still wanted)."""
+    ensure_value_index(con)
+    con.execute("DELETE FROM value_index WHERE source_id = ? AND generation IS NOT DISTINCT FROM ?",
+                [source_id, generation])
     if rows:
         con.executemany(
-            "INSERT INTO value_index (source_id, object_id, column_name, value_text) "
-            "VALUES (?, ?, ?, ?)",
-            [[source_id, *row] for row in rows],
+            "INSERT INTO value_index (source_id, object_id, column_name, value_text, generation) "
+            "VALUES (?, ?, ?, ?, ?)",
+            [[source_id, *row, generation] for row in rows],
         )
     return len(rows)
+
+
+class Pruned(NamedTuple):
+    """A generation an enrich removed, and the latest snapshot version that named it (None: none still does)."""
+
+    generation: str | None
+    version: str | None
+
+
+class SavedValues(NamedTuple):
+    written: int
+    pruned: list[Pruned]
+
+
+def prune_value_index(con, source_id: str) -> list[Pruned]:
+    """Remove `source_id`'s generations other than those of its two latest snapshot versions, the owner's "current and
+    previous" (M392): a server still serving the previous snapshot reads its own values. Returns what was removed. Only
+    the two latest digests are read to decide, and the version naming a removed one only when one is removed: the
+    snapshot history grows with every enrich, and its documents stay in the store."""
+    digest_of = "json_extract_string(doc, '$.value_index_digest')"
+    keep = {d for (d,) in con.execute(
+        f"SELECT {digest_of} FROM snapshot WHERE source_id = ? ORDER BY seq DESC LIMIT 2", [source_id]).fetchall()}
+    held = [g for (g,) in con.execute("SELECT DISTINCT generation FROM value_index WHERE source_id = ?",
+                                      [source_id]).fetchall()]
+    pruned = []
+    for generation in sorted((g for g in held if g not in keep), key=lambda g: "" if g is None else g):
+        con.execute("DELETE FROM value_index WHERE source_id = ? AND generation IS NOT DISTINCT FROM ?",
+                    [source_id, generation])
+        named = con.execute(f"SELECT version FROM snapshot WHERE source_id = ? AND {digest_of} IS NOT DISTINCT FROM ? "
+                            "ORDER BY seq DESC LIMIT 1", [source_id, generation]).fetchone()
+        pruned.append(Pruned(generation, named[0] if named else None))
+    return pruned
 
 
 def value_index_digest(rows) -> str:
@@ -130,6 +220,9 @@ def value_index_digest(rows) -> str:
     to its version) may have held values."""
     lines = sorted(json.dumps([str(field) for field in row]) for row in rows)
     return hashlib.sha256("\n".join(lines).encode()).hexdigest()[:16]
+
+
+_EMPTY = value_index_digest([])  # the generation of an attempted harvest that found nothing
 
 
 def keyed_by_values(snapshot: Snapshot, rows) -> Snapshot:
@@ -141,21 +234,31 @@ def keyed_by_values(snapshot: Snapshot, rows) -> Snapshot:
     return keyed.model_copy(update={"version": content_version(keyed)})
 
 
-def save_with_values(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, rows) -> int:
-    """Save `snapshot` and write `rows` as its source's value index, in one transaction: a run that stops between the
-    two leaves the store as it was, never a snapshot keyed by values the index does not hold. Every path that saves an
-    enriched snapshot with its values goes through here: `mnemiq enrich`, which `scripts/enrich_acme.py` runs."""
+def save_with_values(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, rows) -> SavedValues:
+    """Save `snapshot`, write `rows` as its generation, and prune the source to its current and previous generations, in
+    one transaction: a run that stops part way leaves the store as it was, never a snapshot keyed by values the index
+    does not hold. Every path that saves an enriched snapshot with its values goes through here: `mnemiq enrich`, which
+    `scripts/enrich_acme.py` runs."""
     from mnemiq.store.snapshot_store import save_snapshot
 
     con.execute("BEGIN TRANSACTION")
     try:
+        ensure_value_index(con, own_transaction=False)  # before the save: the rows are the current snapshot's
         save_snapshot(con, snapshot)
-        written = write_value_index(con, snapshot.source_id, rows)
+        written = write_value_index(con, snapshot.source_id, rows, generation=snapshot.value_index_digest)
+        pruned = prune_value_index(con, snapshot.source_id)
+        # A column this snapshot classifies sensitive leaves every generation, the previous one included, as it left the
+        # store's only one before generations: privacy over a previous snapshot's value checks on it.
+        sensitive = [[snapshot.source_id, column.object_id, column.name] for column in snapshot.columns
+                     if is_sensitive_name(column.name) or column.pii_levels() & SENSITIVE_PII]
+        if sensitive:
+            con.executemany("DELETE FROM value_index WHERE source_id = ? AND object_id = ? AND column_name = ?",
+                            sensitive)
         con.execute("COMMIT")
     except BaseException:
         con.execute("ROLLBACK")
         raise
-    return written
+    return SavedValues(written, pruned)
 
 
 class NoValueIndex:
@@ -178,18 +281,61 @@ class NoValueIndex:
         return set()
 
 
+_UNBOUND = object()
+_SAID: set[tuple[str | None, str]] = set()
+_SAID_LOCK = threading.Lock()
+
+
 class ValueIndex:
     """Read side of the value index. Resilient to a store built before value grounding: the
     table is ensured on construction, so an un-indexed store simply answers 'not indexed'.
 
     With `source_id`, the index reads the rows enrichment wrote for that source alone; without
-    it, every row it holds."""
+    it, every row it holds. Bound to a generation (`at`), it reads that generation's rows alone, the
+    values the snapshot naming it was keyed by; unbound, every generation, as before generations."""
 
     def __init__(self, con: duckdb.DuckDBPyConnection, source_id: str | None = None) -> None:
         self._con = con
         self._source_id = source_id
+        self._generation = _UNBOUND
         with store_cursor(con) as cursor:
-            cursor.execute(_DDL)
+            ensure_value_index(cursor)
+
+    @property
+    def bound(self) -> bool:
+        """Whether this reader is held to one generation."""
+        return self._generation is not _UNBOUND
+
+    @property
+    def generation(self) -> str | None:
+        """The generation this reader is held to; None when bound to the NULL one or unbound (`bound` tells which)."""
+        return None if self._generation is _UNBOUND else self._generation
+
+    def at(self, generation: str | None) -> ValueIndex:
+        """This reader held to `generation`, a snapshot's `value_index_digest`: a copy, so a reader one request binds
+        never becomes another request's. A generation an enrich pruned is said once (`_say_if_pruned`)."""
+        twin = copy.copy(self)
+        twin._generation = generation
+        twin._say_if_pruned()
+        return twin
+
+    def _say_if_pruned(self) -> None:
+        """Once per (source, generation) in a process: a bound generation with no rows was pruned, unless it is the empty
+        harvest's (an attempted harvest that found nothing) or NULL (a snapshot without a digest: Superset mode, a merged
+        federated snapshot, one from before #356), where none is a normal state."""
+        generation = self._generation
+        if generation is None or generation is _UNBOUND or generation == _EMPTY:
+            return
+        if self._rows("SELECT 1 FROM value_index WHERE TRUE", [], " LIMIT 1"):
+            return
+        with _SAID_LOCK:
+            if (self._source_id, generation) in _SAID:
+                return
+            _SAID.add((self._source_id, generation))
+        logger.warning("the value generation %s of source %s holds no rows: an enrich since the snapshot naming it was "
+                       "pruned it, keeping the current and previous ones, so that snapshot's columns read as not indexed "
+                       "(no value check) until `mnemiq build` serves a newer one (and, without a control database, a "
+                       "restart)", generation, self._source_id)
 
     @property
     def source_id(self) -> str | None:
@@ -201,6 +347,8 @@ class ValueIndex:
         cursor of its own (`store_cursor`): requests read the index from worker threads that share its connection."""
         if self._source_id is not None:
             query, params = f"{query} AND source_id = ?", [*params, self._source_id]
+        if self._generation is not _UNBOUND:
+            query, params = f"{query} AND generation IS NOT DISTINCT FROM ?", [*params, self._generation]
         with store_cursor(self._con) as cursor:
             return cursor.execute(query + tail, params).fetchall()
 

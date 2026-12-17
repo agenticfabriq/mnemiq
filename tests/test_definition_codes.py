@@ -25,7 +25,7 @@ def _index(values: dict[tuple[str, str], list[str]]) -> ValueIndex:
     index = ValueIndex(duckdb.connect())
     for (obj, col), vals in values.items():
         for v in vals:
-            index._con.execute("INSERT INTO value_index VALUES ('src', ?, ?, ?)", [obj, col, v])
+            index._con.execute("INSERT INTO value_index (source_id, object_id, column_name, value_text) VALUES ('src', ?, ?, ?)", [obj, col, v])
     return index
 
 
@@ -153,7 +153,7 @@ def _boot(tmp_path, definitions: list[tuple[str, str]], policy: dict | None = No
                     definitions=[Definition(id=f"d:{t}", term=t, domain="plant", definition=text)
                                  for t, text in definitions])
     save_snapshot(con, snap)
-    ValueIndex(con)._con.execute("INSERT INTO value_index VALUES ('only', 'orders', 'PLANT_CODE', 'XY98')")
+    ValueIndex(con)._con.execute("INSERT INTO value_index (source_id, object_id, column_name, value_text) VALUES ('only', 'orders', 'PLANT_CODE', 'XY98')")
     con.close()
     manifest = tmp_path / "sources.json"
     manifest.write_text(json.dumps([{"id": "only", "kind": "duckdb", "target": str(source),
@@ -214,7 +214,7 @@ def test_a_hot_swapped_snapshot_is_checked_for_stale_codes(tmp_path, monkeypatch
         ack_advisories = ""
 
     store = duckdb.connect()
-    ValueIndex(store)._con.execute("INSERT INTO value_index VALUES ('src', 'orders', 'PLANT_CODE', 'XY98')")
+    ValueIndex(store)._con.execute("INSERT INTO value_index (source_id, object_id, column_name, value_text) VALUES ('src', 'orders', 'PLANT_CODE', 'XY98')")
     new = _snapshot([("plant", "Every order ships from plant AB12, on PLANT_CODE.")], [("orders", "PLANT_CODE")])
     rt = Runtime.__new__(Runtime)
     rt.settings, rt.con, rt.authz = _Settings(), store, None
@@ -259,7 +259,7 @@ def test_superset_mode_judges_nothing(caplog):
     from mnemiq.runtime import _warn_stale_codes
 
     store = duckdb.connect()
-    ValueIndex(store)._con.execute("INSERT INTO value_index VALUES ('src', 'orders', 'PLANT_CODE', 'XY98')")
+    ValueIndex(store)._con.execute("INSERT INTO value_index (source_id, object_id, column_name, value_text) VALUES ('src', 'orders', 'PLANT_CODE', 'XY98')")
     snap = _snapshot([("plant", "Every order ships from plant AB12, on PLANT_CODE.")], [("orders", "PLANT_CODE")])
     with caplog.at_level(logging.WARNING):
         _warn_stale_codes(snap, store, None, superset=True)
@@ -297,7 +297,7 @@ def test_an_unreadable_policy_lists_no_values(tmp_path, caplog):
     from mnemiq.runtime import _warn_stale_codes
 
     store = duckdb.connect()
-    ValueIndex(store)._con.execute("INSERT INTO value_index VALUES ('src', 'orders', 'PLANT_CODE', 'XY98')")
+    ValueIndex(store)._con.execute("INSERT INTO value_index (source_id, object_id, column_name, value_text) VALUES ('src', 'orders', 'PLANT_CODE', 'XY98')")
     snap = _snapshot([("plant", "Every order ships from plant AB12, on PLANT_CODE.")], [("orders", "PLANT_CODE")])
     with caplog.at_level(logging.WARNING):
         _warn_stale_codes(snap, store, FileAuthzProvider(str(tmp_path / "missing.json")), superset=False)
@@ -364,7 +364,7 @@ def test_the_warning_reads_the_policy_once(tmp_path, monkeypatch, caplog):
 
     monkeypatch.setattr(builtins, "open", counting_open)
     store = duckdb.connect()
-    ValueIndex(store)._con.execute("INSERT INTO value_index VALUES ('src', 'orders', 'PLANT_CODE', 'XY98')")
+    ValueIndex(store)._con.execute("INSERT INTO value_index (source_id, object_id, column_name, value_text) VALUES ('src', 'orders', 'PLANT_CODE', 'XY98')")
     snap = _snapshot([("plant", "Every order ships from plant AB12, on PLANT_CODE.")], [("orders", "PLANT_CODE")])
     with caplog.at_level(logging.WARNING):
         _warn_stale_codes(snap, store, FileAuthzProvider(str(path)), superset=False)
@@ -495,7 +495,7 @@ def _two_sources_store(served: str, other: str) -> duckdb.DuckDBPyConnection:
     """One store holding `orders.PLANT_CODE` for the served source `src` and for another source, as two enrichments
     into one store leave it."""
     store = duckdb.connect()
-    ValueIndex(store)._con.execute("INSERT INTO value_index VALUES ('src', 'orders', 'PLANT_CODE', ?), "
+    ValueIndex(store)._con.execute("INSERT INTO value_index (source_id, object_id, column_name, value_text) VALUES ('src', 'orders', 'PLANT_CODE', ?), "
                                    "('elsewhere', 'orders', 'PLANT_CODE', ?)", [served, other])
     return store
 
@@ -518,7 +518,7 @@ def test_the_warning_lists_only_the_served_sources_values(tmp_path, caplog):
 
     settings = _boot(tmp_path, [("plant", "Every order ships from plant AB12; PLANT_CODE carries it.")])
     con = duckdb.connect(settings.store_path)
-    con.execute("INSERT INTO value_index VALUES ('elsewhere', 'orders', 'PLANT_CODE', 'ZZ11')")
+    con.execute("INSERT INTO value_index (source_id, object_id, column_name, value_text) VALUES ('elsewhere', 'orders', 'PLANT_CODE', 'ZZ11')")
     con.close()
     with caplog.at_level(logging.WARNING):
         build_runtime(settings)
