@@ -344,3 +344,23 @@ def test_a_published_snapshot_that_names_no_generation_is_not_said_to_be_pruned(
     said = capsys.readouterr().out
     assert "the published snapshot v-superset reads no indexed values" in said, said
     assert "was pruned" not in said.split("the published snapshot v-superset", 1)[1], said
+
+
+def test_a_column_newly_classified_sensitive_leaves_every_generation(tmp_path):
+    """A column a snapshot classifies sensitive (a certification, say) is harvested by no generation: its values leave
+    the previous generation too, as they left the store's only one before generations. Privacy over the previous
+    snapshot's value checks: a server on it reads that column as not indexed."""
+    from mnemiq.semantic.values import keyed_by_values, save_with_values
+
+    store = init_store(str(tmp_path / "s.duckdb"))
+    open_column = Column(id="depot.city", object_id="depot", name="city", data_type="VARCHAR", distinct_count=1)
+    first_rows = [("depot", "city", "city-03"), ("depot", "zone", "z1")]
+    first = keyed_by_values(Snapshot(version="v1", source_id="depot", created_at="t", columns=[open_column]), first_rows)
+    save_with_values(store, first, first_rows)
+    sensitive = open_column.model_copy(update={"pii_level": "pii"})
+    second_rows = [("depot", "zone", "z2")]
+    second = keyed_by_values(Snapshot(version="v2", source_id="depot", created_at="t", columns=[sensitive]), second_rows)
+    save_with_values(store, second, second_rows)
+    reader = ValueIndex(store, source_id="depot")
+    assert not reader.at(first.value_index_digest).has(*_CITY), "the sensitive column's values left the previous one"
+    assert reader.at(first.value_index_digest).contains("depot", "zone", "z1"), "its other values stay"

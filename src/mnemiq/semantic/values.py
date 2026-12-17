@@ -247,6 +247,13 @@ def save_with_values(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, rows) -
         save_snapshot(con, snapshot)
         written = write_value_index(con, snapshot.source_id, rows, generation=snapshot.value_index_digest)
         pruned = prune_value_index(con, snapshot.source_id)
+        # A column this snapshot classifies sensitive leaves every generation, the previous one included, as it left the
+        # store's only one before generations: privacy over a previous snapshot's value checks on it.
+        sensitive = [[snapshot.source_id, column.object_id, column.name] for column in snapshot.columns
+                     if is_sensitive_name(column.name) or column.pii_levels() & SENSITIVE_PII]
+        if sensitive:
+            con.executemany("DELETE FROM value_index WHERE source_id = ? AND object_id = ? AND column_name = ?",
+                            sensitive)
         con.execute("COMMIT")
     except BaseException:
         con.execute("ROLLBACK")
