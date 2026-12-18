@@ -1221,11 +1221,13 @@ FIELD_READERS = {
     },
     # A column's counts and estimates: profiling and enrichment offline; the fan-out guard, which decides and never
     # shows; the card and the starters, handed the snapshot a request shows. `row_count` is also a result's (an answer's
-    # preview, as the MCP door, a trace and the server serialise it).
+    # preview, as the MCP door, a trace and the server serialise it; the count of rows Superset reports for the
+    # catalogue's encoding-width read, which the catalogue holds to the one row it delivers).
     "row_count": {
         "enrichment/joins.py", "enrichment/pipeline.py", "enrichment/profiling.py", "enrichment/prompts.py",
         "enrichment/semantic.py", "sql/fanout_check.py", "semantic/cards.py", "semantic/starters.py",
         "mcp/server.py", "observability/trace_sink.py", "server/serialize.py", "server/superset_conversations.py",
+        "superset/pg_catalog.py",
     },
     "distinct_count": {
         "enrichment/grounding.py", "enrichment/joins.py", "enrichment/pipeline.py", "enrichment/profiling.py",

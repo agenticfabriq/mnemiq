@@ -36,6 +36,7 @@ from mnemiq.sql.date_trunc import oracle_truncations
 from mnemiq.sql.guard import (LiveColumnsUnavailable, a_table_clause_not_literal, bound_by_position,
                                lacked_by_the_engine, live_columns_for_bare_words, live_written_columns,
                                misgrouped_set_chain, niladic_names, qualify_bound, unnamed_read)
+from mnemiq.sql.identifiers import read_names_as_the_server
 from mnemiq.sql.lambdas import check_lambdas, check_rendered, check_words
 from mnemiq.sql.marks import RefusedText, parse, parse_one, refusal_for
 from mnemiq.sql.policy import AccessPolicy
@@ -627,6 +628,7 @@ def decide_write_as_rendered(asked: exp.Expression, dialect: str, target: str, v
 
 
 @bounded
+@read_names_as_the_server
 def decide_write(
     sql: str,
     visible: dict[str, set[str]],

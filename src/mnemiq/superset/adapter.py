@@ -90,11 +90,14 @@ from mnemiq.superset.extension import (
     tables_read,
 )
 from mnemiq.superset.payload import (
+    ResultAsSent,
     ResultCut,
     SupersetQueryFailed,
     check_execute_response,
+    read_execute_as_sent,
     read_execute_prefix,
     read_execute_response,
+    table_from_payload,
 )
 from mnemiq.redact import policy_safe_detail
 from mnemiq.superset.fence import fence
@@ -179,8 +182,9 @@ class SupersetSqlAdapter:
 
     Each catalogue method reads its part of the catalogue from the database on the first call, never from Superset's
     result cache, and answers every later call with a copy of what it read: `decide` reads the function inventory on
-    every decision, and one adapter serves one request, so the inventory is read live once per request. A read that
-    raises is not remembered, and the next call asks again. On Oracle the function inventory, asked for the names a
+    every decision, and one adapter serves one request, so the inventory is read live once per request; so is whether
+    PostgreSQL folds only the ASCII letters of an unquoted name (`folds_names_ascii_only`), where a decision needs it.
+    A read that raises is not remembered, and the next call asks again. On Oracle the function inventory, asked for the names a
     statement calls (`resolve_called_functions`), and the virtual columns are read through the extension's
     `catalogue_read` (`OracleCatalogue`), and no table catalogue is read."""
 
@@ -462,13 +466,22 @@ class SupersetSqlAdapter:
     def virtual_columns(self) -> list[tuple[str, str, str]]:
         return list(self._virtual_columns)
 
+    def folds_names_ascii_only(self) -> bool:
+        """On PostgreSQL, whether the database folds only the ASCII letters of an unquoted name, read through
+        `execute_sql` (`PostgresCatalogue.folds_names_ascii_only`) and kept for the request once read; a read that
+        fails is asked again at the next call. A decider reads a PostgreSQL name by the answer
+        (`identifiers.read_names_as_the_server`). Never asked on Oracle, where it raises."""
+        if self.dialect == "oracle":
+            raise SupersetQueryFailed("how a PostgreSQL server folds a name is asked only on PostgreSQL")
+        return self._folds_names_ascii_only
+
     @cached_property
     def _catalogue(self) -> PostgresCatalogue | OracleCatalogue:
         """The catalogue by the adapter's dialect: on Oracle the function inventory and the virtual columns, read
         through the extension's `catalogue_read` (`_catalogue_page`); else Postgres's, through `execute_sql`."""
         if self.dialect == "oracle":
             return OracleCatalogue(self._catalogue_page)
-        return PostgresCatalogue(self._catalogue_rows, self._schema)
+        return PostgresCatalogue(self._catalogue_rows, self._schema, as_sent=self._catalogue_as_sent)
 
     def _catalogue_page(self, kind: str, after: tuple[str, ...] | None,
                         asked: list | None) -> tuple[list[tuple[str, ...]], bool]:
@@ -498,6 +511,11 @@ class SupersetSqlAdapter:
         A page too large to send raises `ResultCut`, as a page cut to size does, so the catalogue asks for it again
         smaller."""
         return _tuples(self._result(sql, None, force_refresh=True))
+
+    def _catalogue_as_sent(self, sql: str) -> ResultAsSent:
+        """A catalogue statement's result as Superset sent it, read afresh as `_catalogue_rows` reads it, for an answer
+        held to its values and its row count as sent (`PostgresCatalogue.folds_names_ascii_only`)."""
+        return self._as_sent(sql, None, force_refresh=True)
 
     @cached_property
     def _tables(self) -> tuple[str, ...]:
@@ -532,16 +550,26 @@ class SupersetSqlAdapter:
         return tuple(self._catalogue.virtual_columns())
 
     @cached_property
+    def _folds_names_ascii_only(self) -> bool:
+        return self._catalogue.folds_names_ascii_only()
+
+    @cached_property
     def _unresolvable_aliases(self) -> tuple[str, ...]:
         return tuple(self._catalogue.unresolvable_aliases())
 
     def _result(self, sql: str, timeout_s: float | None, *, force_refresh: bool = False) -> pa.Table:
         """The table `sql` returns, read from `execute_sql`'s payload; a result too large to send raises `ResultCut`."""
+        sent = self._as_sent(sql, timeout_s, force_refresh=force_refresh)
+        return table_from_payload(sent.columns, sent.rows)
+
+    def _as_sent(self, sql: str, timeout_s: float | None, *, force_refresh: bool = False) -> ResultAsSent:
+        """The result `sql` returns, as `execute_sql`'s payload carries it (`read_execute_as_sent`), before any value
+        takes its column's type; failing as `_result` fails."""
         try:
             payload = self._execute_sql(sql, timeout_s, force_refresh=force_refresh)
         except SupersetResponseTooLarge as exc:
             raise ResultCut(_TOO_LARGE_TO_SEND) from exc
-        return read_execute_response(payload)
+        return read_execute_as_sent(payload)
 
     def _execute_sql(self, sql: str, timeout_s: float | None, *, dry_run: bool = False,
                      force_refresh: bool = False, row_limit: int | None = None) -> dict:

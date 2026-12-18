@@ -12,9 +12,10 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.tokens import TokenType
 
-from mnemiq.sql.authz_guard import OCCURRENCE, POLICYS, oracle_bound
+from mnemiq.sql.authz_guard import OCCURRENCE, POLICYS, oracle_bound, source_not_answering
 from mnemiq.sql.deadline import paused
-from mnemiq.sql.identifiers import column_as_stored, engine_name, reference_name, resolve_exactly, resolve_identifier
+from mnemiq.sql.identifiers import (column_as_stored, engine_name, name_not_known, postgres_server_answer,
+                                    reference_name, resolve_exactly, resolve_identifier)
 from mnemiq.sql.marks import carry, is_marked, mark, marked, parse_one, placed, token_places, unmark
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.qualify import expand_tables, names_one_object, object_key
@@ -131,6 +132,26 @@ def _validate_filter(
         wrapped = _parsed(filt, dialect, wrapped=True)
     except Exception:
         return None
+    # Each name read as the engine reads it before it is bound or held to the policy: one whose unquoted reading is not
+    # known (`identifiers.name_not_known`, which reads a statement's names too: on PostgreSQL any character past ASCII
+    # where the server is not known to fold ASCII alone, a collation's name as well) is no name the checks below can
+    # hold the filter to, for the server may read another column, table or collation. A function's name too: the
+    # filter is sent as written, its calls the operator's own, so a bare one the server folds would call another
+    # function. (A statement's call to a function the engine cannot model is refused as that, by name.)
+    identifier = name_not_known(wrapped, executes_as or dialect, calls=True)
+    if identifier is not None:
+        logger.warning("a row filter names %s unquoted, whose reading on %s is not known here; the filter is refused: "
+                       "write the name quoted, as it is stored", identifier.sql(dialect=dialect),
+                       engine_name(executes_as or dialect))
+        return None
+    # And each word as written, which the parse may not keep: sqlglot reads a call whose name's Unicode upper case is a
+    # built-in's (`ſqrt`, with a long s) as that built-in, and a keyword so spelled (`ıs`) as the keyword, while the
+    # filter is sent as written, so the server reads the word, by its fold. Any word but a literal and a quoted name.
+    word = _word_not_known(filt, dialect, executes_as or dialect)
+    if word is not None:
+        logger.warning("a row filter writes %s unquoted, whose reading on %s is not known here; the filter is refused: "
+                       "write the name quoted, as it is stored", word, engine_name(executes_as or dialect))
+        return None
     resolved = column_tables(wrapped, executes_as or dialect, schema)
     if resolved is None:
         return None  # scopes unreadable -> the filter cannot be validated, so it is refused
@@ -160,6 +181,43 @@ def _validate_filter(
             return None
     mark(expr, _AS_WRITTEN, _without_a_closing_semicolon(filt, dialect))
     return expr
+
+
+# The tokens whose text is no word the server folds: a literal of each kind, and a quoted name, which reads as written.
+_AS_WRITTEN_TOKENS = frozenset({
+    TokenType.STRING, TokenType.NATIONAL_STRING, TokenType.RAW_STRING, TokenType.NATIONAL_RAW_STRING,
+    TokenType.HEREDOC_STRING, TokenType.UNICODE_STRING, TokenType.BIT_STRING, TokenType.HEX_STRING,
+    TokenType.BYTE_STRING, TokenType.IDENTIFIER,
+})
+
+
+def _word_not_known(filt: str, dialect: str, engine: str) -> str | None:
+    """The first word of `filt`, as `dialect`'s tokenizer reads its text, that is neither a literal nor a quoted name
+    (`_AS_WRITTEN_TOKENS`) and whose reading as an unquoted name on `engine` is not known
+    (`identifiers.resolve_exactly`): on PostgreSQL any word holding a character past ASCII where the server is not
+    known to fold ASCII alone. A filter that cannot be tokenized gives its whole text, so it is refused."""
+    try:
+        tokens = sqlglot.tokenize(filt, read=dialect)
+    except Exception:  # noqa: BLE001 -- a filter whose words cannot be read is not held to them
+        return filt
+    for token in tokens:
+        if (token.token_type not in _AS_WRITTEN_TOKENS and any(c > "\x7f" for c in token.text)
+                and resolve_exactly(token.text, quoted=False, dialect=engine) is None):
+            return token.text
+    return None
+
+
+def _invalid_filter(name: str, engine: str) -> Refusal:
+    """The refusal of `name`'s row filter where `_validate_filter` cannot hold it to the policy: not a valid predicate;
+    or, where the PostgreSQL server was asked how it folds a name the filter holds and did not answer, the source not
+    answering, which is nothing the policy's author or the caller can mend."""
+    if engine.lower() in ("postgres", "postgresql") and (fault := postgres_server_answer().fault) is not None:
+        return source_not_answering("how it folds an unquoted name", fault)
+    return Refusal(
+        code=RefusalCode.INVALID_ROW_FILTER,
+        message=f"The row-access policy for {name!r} is not a valid predicate.",
+        subject=name,
+    )
 
 
 _NAME_TOKENS = frozenset({TokenType.VAR, TokenType.IDENTIFIER})
@@ -3452,11 +3510,7 @@ def apply_row_and_mask(
                 executes_as=executes_as,
             )
             if filt is None:
-                return Refusal(
-                    code=RefusalCode.INVALID_ROW_FILTER,
-                    message=f"The row-access policy for {name!r} is not a valid predicate.",
-                    subject=name,
-                ), []
+                return _invalid_filter(name, executes_as or dialect), []
             raising = raising_conversion(policy.row_filter_for(name), name, dialect, policy,
                                          executes_as=executes_as)
             if raising is not None:
@@ -3797,11 +3851,7 @@ def apply_row_filters_to_write(
     predicate = _validate_filter(filt, visible.get(name, set()), dialect, policy.policy_schema,
                                  executes_as=executes_as)
     if predicate is None:
-        return Refusal(
-            code=RefusalCode.INVALID_ROW_FILTER,
-            message=f"The row-access policy for {name!r} is not a valid predicate.",
-            subject=name,
-        ), []
+        return _invalid_filter(name, executes_as or dialect), []
     raising = raising_conversion(filt, name, dialect, policy, executes_as=executes_as)
     if raising is not None:
         return _raising_refusal(raising, name, (executes_as or dialect).lower()), []

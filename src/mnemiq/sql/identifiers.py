@@ -18,6 +18,16 @@ Three rules, and a dialect needs all of them:
     view check (Codex's review of #144). Oracle folds each letter UP by its one-character
     uppercase: `ä` is stored `Ä`, and `orderſ` reads `ORDERS`; but `straße` is stored `STRAßE`,
     where Python's `str.upper` gives `STRASSE`, one object with `strasse` (measured, Oracle Free).
+    PostgreSQL folds ASCII alone only where its server encoding takes more than one byte per
+    character (UTF8 among them): where it takes one (LATIN1, WIN1252, ISO_8859_5, SQL_ASCII) it
+    folds every other byte of an unquoted name by the database's locale too (`downcase_identifier`
+    in PostgreSQL's `scansup.c`). Measured on PostgreSQL 16: in a LATIN1 database with a de_DE
+    locale an unquoted `ÄREA` is the column `ärea`, in WIN1252 `ŠKODA` is `škoda`, in ISO_8859_5
+    `ДОМ` is `дом`; in a LATIN1 database with the C locale `ÄREA` is `Ärea`, as in UTF8. SQL_ASCII
+    folds each byte of a UTF-8 character on its own: under a de_DE LATIN1 locale an unquoted `ärea`
+    fails, and under a de_DE CP1252 locale an unquoted `⊊_t` (U+228A, a symbol) is the table `⚚_t`
+    (U+269A), another valid name. So a PostgreSQL name's reading is held to what its server says
+    (`read_names_as_the_server`).
     The direction of a comparison decides how far it may fold: one that GRANTS or VOUCHES folds no
     wider than the engine -- this resolver, `AccessPolicy.names`, the view check's known objects
     and the facts grant check do (M154). Comparisons that only RESTRICT still fold every letter,
@@ -37,11 +47,19 @@ refused.
 
 from __future__ import annotations
 
+import functools
+import inspect
+import logging
 import string
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 from sqlglot import exp
+
+from mnemiq.sql.verdict import Approved, ApprovedWrite
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -101,9 +119,74 @@ def oracle_lower(text: str) -> str:
     return "".join(_ORACLE_LOWER_APART.get(c) or c.lower() for c in text)
 
 
+@dataclass(frozen=True)
+class ServerAnswer:
+    """What a decision's PostgreSQL server said when asked whether it folds only the ASCII letters of an unquoted name,
+    for the words of a refusal: `ascii_only` as it said, None where it was not asked (no server to ask, or no reading
+    needed it yet) or did not answer; `fault`, the type of the error that stopped it answering."""
+
+    ascii_only: bool | None
+    fault: str | None = None
+
+
+class _ServerAsked:
+    """A PostgreSQL server's answer to whether it folds only the ASCII letters of an unquoted name
+    (`folds_names_ascii_only`, an adapter's), asked the first time a reading needs it and kept: False where it could
+    not answer, the error's type kept as its `fault`, and while it is being asked."""
+
+    def __init__(self, ask: Callable[[], bool]) -> None:
+        self._ask = ask
+        self._answer: bool | None = None
+        self._asking = False
+        self.fault: str | None = None
+
+    def __call__(self) -> bool:
+        if self._answer is None:
+            self._answer = False  # until it answers: a reading the asking itself makes is not known
+            self._asking = True
+            try:
+                self._answer = self._ask() is True
+            except Exception as exc:  # noqa: BLE001 -- whatever stops the answer, the server's fold is not known
+                self.fault = type(exc).__name__
+                logger.warning("the PostgreSQL server did not say how it folds an unquoted name (%s); a name holding "
+                               "a character past ASCII is not read, and the decision is refused as the source not "
+                               "answering", self.fault)
+            finally:
+                self._asking = False
+        return self._answer
+
+    def said(self) -> ServerAnswer:
+        """The answer as far as it was asked, without asking."""
+        if self._answer is None or self._asking or self.fault is not None:
+            return ServerAnswer(None, self.fault)
+        return ServerAnswer(self._answer)
+
+
+# Whether the PostgreSQL server names are read for is known to fold only the ASCII letters of an unquoted name: a word,
+# or a question asked of the server when a reading first needs it. Not known unless said: each decision asks its own
+# server (`read_names_as_the_server`), and a caller deciding with no server to ask may say it
+# (`postgres_folds_ascii_only`).
+_POSTGRES_FOLDS_ASCII_ONLY: ContextVar[bool | _ServerAsked] = ContextVar("postgres_folds_ascii_only", default=False)
+
+
+def _postgres_unmeasured(c: str) -> bool:
+    """A character past ASCII, where the PostgreSQL server is not known to fold ASCII letters alone: a server whose
+    encoding takes one byte per character folds it by its locale, which nothing here knows, and a server whose
+    encoding is not known may be one. Any such character, not only a letter: under SQL_ASCII the server folds the
+    bytes of a UTF-8 character one at a time, so a lower-case letter's change too, and under a CP1252 locale the symbol
+    `⊊` (U+228A) is read as the symbol `⚚` (U+269A) (measured). The server is asked only here, for a character past
+    ASCII, so a statement that holds none is decided without asking it."""
+    if c <= "\x7f":
+        return False
+    said = _POSTGRES_FOLDS_ASCII_ONLY.get()
+    return not (said if isinstance(said, bool) else said())
+
+
+_POSTGRES_NAMES = frozenset({"postgres", "postgresql"})
+
 _RULES: dict[str, IdentifierRules] = {
-    "postgres": IdentifierRules(ascii_lower, True),
-    "postgresql": IdentifierRules(ascii_lower, True),
+    "postgres": IdentifierRules(ascii_lower, True, _postgres_unmeasured),
+    "postgresql": IdentifierRules(ascii_lower, True, _postgres_unmeasured),
     "oracle": IdentifierRules(_oracle_upper, True, _oracle_unmeasured),
     "duckdb": IdentifierRules(ascii_lower, False),
     "sqlite": IdentifierRules(ascii_lower, False),
@@ -118,6 +201,73 @@ _UNKNOWN = IdentifierRules(ascii_lower, True)
 
 def rules_for(dialect: str | None) -> IdentifierRules:
     return _RULES.get((dialect or "").lower(), _UNKNOWN)
+
+
+def _known_ascii_only() -> bool:
+    """Whether the PostgreSQL server names are read for is already known to fold ASCII letters alone: the caller's
+    word, or a server asked in this decision that said so. Asks nothing."""
+    said = _POSTGRES_FOLDS_ASCII_ONLY.get()
+    return said if isinstance(said, bool) else said.said().ascii_only is True
+
+
+def postgres_server_answer() -> ServerAnswer:
+    """What this decision's PostgreSQL server said, as far as it was asked (`ServerAnswer`), for a refusal of a name
+    whose reading is not known to say why: never asks."""
+    said = _POSTGRES_FOLDS_ASCII_ONLY.get()
+    return said.said() if isinstance(said, _ServerAsked) else ServerAnswer(None)
+
+
+class postgres_folds_ascii_only:
+    """Within the block, a PostgreSQL server's names are read as one that folds only the ASCII letters of an unquoted
+    name, as a server whose encoding takes more than one byte per character (UTF8) does; `known=False` reads them as
+    a server's whose fold is not known. For a caller that knows its server and decides with no adapter to ask; a
+    decision whose adapter can be asked reads its server's answer instead (`read_names_as_the_server`)."""
+
+    def __init__(self, known: bool | _ServerAsked = True) -> None:
+        self._known = known
+        self._token = None
+
+    def __enter__(self) -> None:
+        self._token = _POSTGRES_FOLDS_ASCII_ONLY.set(self._known)
+
+    def __exit__(self, *exc) -> None:
+        _POSTGRES_FOLDS_ASCII_ONLY.reset(self._token)
+
+
+def read_names_as_the_server(decider):
+    """`decider` (`decide`, `decide_write`) run with each PostgreSQL name read as the server it decides for reads it.
+    Where the statement runs on PostgreSQL (its `target`, else its `dialect`) and the decision's adapter can say whether
+    the server folds only ASCII letters (`folds_names_ascii_only`), it is asked, once in the decision, the first time
+    the decision needs the exact reading of an unquoted name holding a character past ASCII (`_postgres_unmeasured`):
+    where it says so, the name is read with its ASCII letters folded alone; where it says its encoding takes one byte
+    per character, the name reads as not known, refused saying to quote it, for the binding and the grant check alike;
+    where it does not answer, the decision is refused as the source not answering (`authz_guard._not_known`). A
+    decision that needs no such reading, a statement refused before it needs one among them, asks nothing; one that
+    asked and got no answer is never approved. With no adapter to ask, the caller's word stands
+    (`postgres_folds_ascii_only`), else not known. Every door decides through one of the two deciders, so the
+    reading is set here for each decision rather than at each door, as `deadline.bounded` bounds it."""
+    signature = inspect.signature(decider)
+
+    @functools.wraps(decider)
+    def run(*args, **kwargs):
+        bound = signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        engine = bound.arguments.get("target") or bound.arguments.get("dialect")
+        adapter = bound.arguments.get("adapter")
+        ask = getattr(adapter, "folds_names_ascii_only", None) if adapter is not None else None
+        if (engine or "").lower() not in _POSTGRES_NAMES or ask is None:
+            return decider(*args, **kwargs)
+        asked = _ServerAsked(ask)
+        with postgres_folds_ascii_only(asked):
+            verdict = decider(*args, **kwargs)
+        if asked.fault is not None and isinstance(verdict, (Approved, ApprovedWrite)):
+            # A reading the decision asked for went unanswered, whatever it then concluded: never an approval.
+            from mnemiq.sql.authz_guard import source_not_answering  # imports this module: imported where used
+
+            return source_not_answering("how it folds an unquoted name", asked.fault)
+        return verdict
+
+    return run
 
 
 def resolve(text: str, *, quoted: bool, dialect: str | None) -> str:
@@ -135,6 +285,34 @@ def resolve_exactly(text: str, *, quoted: bool, dialect: str | None) -> str | No
     if not (quoted and rules.quoting_preserves_case) and any(map(rules.unmeasured, text)):
         return None
     return resolve(text, quoted=quoted, dialect=dialect)
+
+
+def names_written(tree: exp.Expression, *, calls: bool = False) -> Iterator[exp.Identifier]:
+    """Every name `tree` writes, each with its quoting, in the order `find_all` walks them: each Identifier, and a
+    collation's name written bare (`x COLLATE dé`), which sqlglot holds as a word, not a name, given here as the
+    unquoted Identifier it is to the engine: PostgreSQL folds a collation's name as any name. Quoted, a collation's name
+    is an Identifier already; qualified (`public.dé`), a column's parts. With `calls`, a function's name written bare
+    too (`Äfn(x)`), which sqlglot holds as text, and the engine folds as any name; quoted (`"Äfn"(x)`), it is an
+    Identifier already."""
+    for node in tree.find_all(exp.Identifier, exp.Var, exp.Anonymous):
+        if isinstance(node, exp.Identifier):
+            yield node
+        elif isinstance(node, exp.Var):
+            if isinstance(node.parent, exp.Collate) and node.arg_key == "expression":
+                yield exp.Identifier(this=node.name, quoted=False)
+        elif calls and isinstance(node.this, str):
+            yield exp.Identifier(this=node.this, quoted=False)
+
+
+def name_not_known(tree: exp.Expression, dialect: str | None, *, calls: bool = False) -> exp.Identifier | None:
+    """The first name `tree` writes (`names_written`, a bare function's name among them with `calls`) whose reading on
+    `dialect` is not known (`resolve_exactly`): one unquoted holding a character the engine may fold another way. A
+    check that holds a statement or a row filter to what its names read needs each one's reading; None where every
+    name has one."""
+    for name in names_written(tree, calls=calls):
+        if name.name and resolve_exactly(name.name, quoted=bool(name.quoted), dialect=dialect) is None:
+            return name
+    return None
 
 
 def reads_column_names(dialect: str | None) -> bool:
@@ -201,9 +379,18 @@ def column_as_stored(name: str, dialect: str | None) -> exp.Identifier:
     is no bare word at all (`*`, `a b`) quoted as sqlglot quotes one. On PostgreSQL a column stored as `Secret` is
     `"Secret"`, since the bare word is the column secret, and one stored as `select` or `user` is `"select"` and
     `"user"`: the parser reads neither as a name after a qualifier, and PostgreSQL reads a bare `user` as its own
-    function. DuckDB reads every spelling of a name alike, so there a word stays bare unless DuckDB reserves it."""
+    function. DuckDB reads every spelling of a name alike, so there a word stays bare unless DuckDB reserves it.
+    A PostgreSQL name holding a character past ASCII, where the decision does not already know its server folds
+    ASCII letters alone (`_known_ascii_only`), is quoted without asking how the server reads it bare: its stored
+    spelling is known, and quoted it reads as that on every server. Where it does know, the name is spelled as before."""
     from mnemiq.sql.reserved_words import reserved  # a leaf module, imported where used as the rest of this package does
 
+    if (dialect or "").lower() in _POSTGRES_NAMES and any(c > "\x7f" for c in name) and not _known_ascii_only():
+        # Never a question to the server for a name the deciders write themselves. So a decision that reads no unquoted
+        # name past ASCII, in the statement or its row filters, asks nothing, and a stored name past ASCII a policy's
+        # rewrite writes is quoted even on a UTF8 server (`mnemiq_source."région"` where it was
+        # `mnemiq_source.région`): the same column, in other text than before.
+        return exp.to_identifier(name, quoted=True)
     bare = columns_read(name, quoted=False, stored=(name,), dialect=dialect) == (name,) and not reserved(name, dialect)
     return exp.to_identifier(name, quoted=None if bare else True)
 

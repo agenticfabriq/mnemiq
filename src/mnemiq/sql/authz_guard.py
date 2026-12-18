@@ -22,8 +22,8 @@ from mnemiq.sql.functions import (
     split_qualified,
 )
 from mnemiq.sql.identifiers import (column_as_stored, column_index, columns_read, columns_read_in, engine_name,
-                                    reads_column_names, reference_name, resolve, resolve_exactly, resolve_identifier,
-                                    resolve_stored, rules_for)
+                                    name_not_known, postgres_server_answer, reads_column_names, reference_name,
+                                    resolve, resolve_exactly, resolve_identifier, resolve_stored, rules_for)
 from mnemiq.sql.marks import is_marked, mark, marked, parse_one
 from mnemiq.sql.qualify import engine_key, engine_parts, object_key, stored_key, stored_parts
 from mnemiq.sql.scope import (
@@ -414,7 +414,13 @@ def _unmeasured_name(ast: exp.Expression, dialect: str | None) -> Refusal | None
     `WITH "ᾀ" AS (...) SELECT ... FROM ᾀ` both read as `ᾀ`, the reference was taken for the CTE and
     left unchecked, where Oracle folds the unquoted `ᾀ` to one letter of its own and reads a table
     of that name (Codex's review of the M223 branch); unquoted in the CTE and quoted in the
-    reference, the same the other way. Quoted, a name reads as written on every engine."""
+    reference, the same the other way. Quoted, a name reads as written on every engine.
+
+    On PostgreSQL every character past ASCII is such a character unless the server is known to fold ASCII alone
+    (`identifiers.read_names_as_the_server`): a server whose encoding takes one byte per character folds it by its
+    locale, so with `"Ärea"` granted an unquoted `ÄREA` reads the column `ärea` on a LATIN1 database. Where the server
+    was asked and did not answer, nothing about the statement is wrong: that is refused as the source not answering
+    (`source_not_answering`), which no rewording mends."""
     for node in ast.find_all(exp.Table, exp.CTE):
         if isinstance(node, exp.Table):
             parts = [node.args.get(arg) for arg in ("catalog", "db", "this")]
@@ -424,24 +430,32 @@ def _unmeasured_name(ast: exp.Expression, dialect: str | None) -> Refusal | None
         for part in parts:
             if isinstance(part, exp.Identifier) and resolve_exactly(
                     part.name, quoted=bool(part.quoted), dialect=dialect) is None:
-                return Refusal(
-                    code=RefusalCode.UNKNOWN_TABLE,
-                    message=(f"How {part.sql(dialect=dialect)} reads unquoted here is not known. "
-                             "Write the name quoted, as it is stored."),
-                    subject=part.name,
-                )
-    # Every other name the same way: an alias, a qualifier, a column's or an output's name. Each is
-    # matched to a source or a column by how the engine reads it, and a match that approves needs
-    # the engine's own reading, which these characters do not have unquoted.
-    for part in ast.find_all(exp.Identifier):
-        if part.name and resolve_exactly(part.name, quoted=bool(part.quoted), dialect=dialect) is None:
-            return Refusal(
-                code=RefusalCode.UNKNOWN_COLUMN,
-                message=(f"How {part.sql(dialect=dialect)} reads unquoted here is not known. "
-                         "Write the name quoted."),
-                subject=part.name,
-            )
+                return _not_known(part, dialect, RefusalCode.UNKNOWN_TABLE, "Write the name quoted, as it is stored.")
+    # Every other name the same way: an alias, a qualifier, a column's or an output's name, a collation's. Each is
+    # matched to a source, a column or a collation by how the engine reads it, and a match that approves needs the
+    # engine's own reading, which these characters do not have unquoted.
+    part = name_not_known(ast, dialect)
+    if part is not None:
+        return _not_known(part, dialect, RefusalCode.UNKNOWN_COLUMN, "Write the name quoted.")
     return None
+
+
+def _not_known(part: exp.Identifier, dialect: str | None, code: RefusalCode, repair: str) -> Refusal:
+    """The refusal of `part`, a name whose unquoted reading is not known (`_unmeasured_name`): saying to quote it, and on
+    PostgreSQL why; or, where the PostgreSQL server was asked how it folds a name and did not answer, the source not
+    answering."""
+    postgres = (dialect or "").lower() in ("postgres", "postgresql")
+    answer = postgres_server_answer() if postgres else None
+    if answer is not None and answer.fault is not None:
+        return source_not_answering("how it folds an unquoted name", answer.fault)
+    why = ""
+    if answer is not None:
+        said = ("as this database's does" if answer.ascii_only is False
+                else "and this database's encoding is not known here")
+        why = (" PostgreSQL folds an unquoted name's characters past ASCII by the database's locale where its "
+               f"encoding takes one byte per character, {said}.")
+    return Refusal(code=code, message=f"How {part.sql(dialect=dialect)} reads unquoted here is not known.{why} {repair}",
+                   subject=part.name)
 
 
 def _what_each_place_sees(dialect: str | None) -> str:
@@ -1139,11 +1153,11 @@ def _insert_clause_query_refusal(ast: exp.Insert, query: exp.Expression) -> Refu
 def written_columns_unread(table: str, reason: str | None) -> Refusal:
     """The refusal of an INSERT that writes every column of `table` where the source could not say which columns it
     holds now (`guard.live_written_columns`): where it did not answer (`reason`, the fault's type: an outage), as a
-    catalogue question the source did not answer is refused (`_source_did_not_answer`); where it answered nothing that
+    catalogue question the source did not answer is refused (`source_not_answering`); where it answered nothing that
     tells (it cannot list its columns, lists none of the table, or refused the question), saying to list the columns
     written, which needs no such answer."""
     if reason is not None:
-        return _source_did_not_answer(f"which columns {table!r} holds", reason)
+        return source_not_answering(f"which columns {table!r} holds", reason)
     return Refusal(
         code=RefusalCode.UNKNOWN_COLUMN,
         message=(f"Which columns {table!r} holds now could not be read from the source, and an INSERT that does not "
@@ -2006,7 +2020,7 @@ def check_unmodelled_calls(
         # guard written to use it: measured, a raising `user_functions()` on a source holding a
         # `median` macro left `SELECT median(id) FROM claim` approved.
         if inventory.unanswered:
-            return _source_did_not_answer("which functions it defines", inventory.reason)
+            return source_not_answering("which functions it defines", inventory.reason)
         return _cannot_resolve(inventory)
     # On an Oracle target, a call carrying a qualifier runs what the qualifier names, whatever builtin shares its bare
     # name: only a source asked about the call can place it (`places_qualified`, below). With no inventory, or one
@@ -2148,7 +2162,7 @@ def check_opaque_columns(ast: exp.Expression, opaque, dialect: str | None = None
     Oracle's dictionary reports by the names it stores, as they are.
     """
     if isinstance(opaque, Unanswered):
-        return _source_did_not_answer("which of its columns are computed", opaque.reason)
+        return source_not_answering("which of its columns are computed", opaque.reason)
     if opaque is None:
         # ASKED and could not answer. Every column could be computed by an expression nobody can
         # read, and `check_access` passes a listed column, so there is nothing else looking.
@@ -2247,7 +2261,7 @@ def check_opaque_columns(ast: exp.Expression, opaque, dialect: str | None = None
     return None
 
 
-def _source_did_not_answer(asked: str, reason: str) -> Refusal:
+def source_not_answering(asked: str, reason: str) -> Refusal:
     """The source did not answer a catalogue question the decider put (M180): an outage, refused
     as the proof seam refuses one, SOURCE_UNAVAILABLE, which no rewrite mends and the agent
     reports as the source being down after one model call. The reason kept is the fault's type
