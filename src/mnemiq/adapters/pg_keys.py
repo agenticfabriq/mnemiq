@@ -7,6 +7,25 @@ Both ways mnemiq reads a Postgres source run it: the direct adapter, whole, thro
 Postgres database that reads `information_schema`, and `information_schema.constraint_column_usage` carries no position
 in the key, so a composite key's columns could only be paired with every target column rather than each with its own.
 
+Every statement mnemiq sends to read a Postgres catalogue names each function, operator and type it uses with its
+schema, `pg_catalog` (`pg_catalog_operator`), so that none is resolved on the session's search path, where a role could
+put an exact match of its own: measured on PostgreSQL 16, an ordinary role's `public.generate_subscripts(smallint[],
+integer)` answering no row took this statement's `generate_subscripts(con.conkey, 1)` from `pg_catalog`'s
+`generate_subscripts(anyarray, integer)`, and both ways of reading keys then found none. Left as written: what
+PostgreSQL resolves through an operator class (`ORDER BY`, `DISTINCT`), which only a superuser makes; array
+subscripts; and `AND`, `OR`, `NOT`, `IS`, `EXISTS` and keyword types (`bigint`, `integer`), which no search path
+resolves.
+
+And each comparison there, and each call of a builtin taking types of its own, gives that builtin its own argument
+types, so it is an exact match: a value of another type is cast to the builtin's where pg_cast holds that cast
+(`oid_constant`, `CAST(p.proname AS pg_catalog.text)`), a literal standing where the builtin takes no text is cast too
+(`CAST(NULL AS integer)`), and an oid is written as text by its type's own output function
+(`pg_catalog.textin(pg_catalog.oidout(...))`), pg_cast holding no cast from oid to text for a CAST to run but one a
+superuser makes. PostgreSQL resolves `OPERATOR(pg_catalog.>=)` among `pg_catalog`'s operators an exact match of the
+argument types first, and a superuser can add one there: measured on PostgreSQL 16, a superuser's `pg_catalog.>= (oid,
+integer)` answering false took `p.oid >= 16384` from the builtin's `>= (oid, oid)`, and the inventory then listed
+nothing made after `initdb`.
+
 Nothing here imports `mnemiq.superset`, so the direct path reads keys without it.
 """
 
@@ -16,6 +35,21 @@ from typing import NamedTuple
 
 # Where the configured schema goes in a statement, as a string literal.
 SCHEMA_PLACEHOLDER = ":schema"
+
+
+def pg_catalog_operator(symbol: str) -> str:
+    """`pg_catalog`'s operator `symbol`, as a statement names it so that no search path resolves it."""
+    return f"OPERATOR(pg_catalog.{symbol})"
+
+
+EQ, NE, GT = pg_catalog_operator("="), pg_catalog_operator("<>"), pg_catalog_operator(">")
+
+
+def oid_constant(value: int) -> str:
+    """The oid `value`, as a statement compares a catalogue's oid column with it: of type oid, so the comparison is an
+    exact match of `pg_catalog`'s operator over two oids. An integer literal is of type integer, and no builtin compares
+    an oid with an integer."""
+    return f"CAST({value} AS pg_catalog.oid)"
 
 
 class CatalogueStatement(NamedTuple):
@@ -51,16 +85,16 @@ DECLARED_KEYS = CatalogueStatement(
     "SELECT src.relname AS from_table, src_col.attname AS from_column, dst.relname AS to_table, "
     "dst_col.attname AS to_column, con.conname AS constraint_name, k.key_position AS key_position "
     "FROM pg_catalog.pg_constraint AS con "
-    "JOIN pg_catalog.pg_class AS src ON src.oid = con.conrelid "
-    "JOIN pg_catalog.pg_namespace AS n ON n.oid = src.relnamespace "
-    "JOIN pg_catalog.pg_class AS dst ON dst.oid = con.confrelid "
-    "CROSS JOIN LATERAL generate_subscripts(con.conkey, 1) AS k(key_position) "
-    "JOIN pg_catalog.pg_attribute AS src_col ON src_col.attrelid = con.conrelid "
-    "AND src_col.attnum = con.conkey[k.key_position] "
-    "JOIN pg_catalog.pg_attribute AS dst_col ON dst_col.attrelid = con.confrelid "
-    "AND dst_col.attnum = con.confkey[k.key_position] "
-    f"WHERE con.contype = 'f' AND n.nspname = {SCHEMA_PLACEHOLDER} AND dst.relnamespace = src.relnamespace "
-    "AND con.conparentid = 0",
+    f"JOIN pg_catalog.pg_class AS src ON src.oid {EQ} con.conrelid "
+    f"JOIN pg_catalog.pg_namespace AS n ON n.oid {EQ} src.relnamespace "
+    f"JOIN pg_catalog.pg_class AS dst ON dst.oid {EQ} con.confrelid "
+    "CROSS JOIN LATERAL pg_catalog.generate_subscripts(con.conkey, 1) AS k(key_position) "
+    f"JOIN pg_catalog.pg_attribute AS src_col ON src_col.attrelid {EQ} con.conrelid "
+    f"AND src_col.attnum {EQ} con.conkey[k.key_position] "
+    f"JOIN pg_catalog.pg_attribute AS dst_col ON dst_col.attrelid {EQ} con.confrelid "
+    f"AND dst_col.attnum {EQ} con.confkey[k.key_position] "
+    f"WHERE con.contype {EQ} 'f' AND n.nspname {EQ} {SCHEMA_PLACEHOLDER} AND dst.relnamespace {EQ} src.relnamespace "
+    f"AND con.conparentid {EQ} {oid_constant(0)}",
     ("src.relname", "k.key_position", "con.conname"), (0, 5, 4))
 
 

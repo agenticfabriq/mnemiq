@@ -76,7 +76,8 @@ from mnemiq.superset.client import (
 from mnemiq.execute.cut import mark_sent
 from mnemiq.sql.guard import MAX_ROWS
 from mnemiq.superset.binding import ConnectionNotBound
-from mnemiq.superset.executed import check_executed, check_tables_read, executed_sql, physical_reads, rule_key
+from mnemiq.superset.executed import (
+    check_executed, check_tables_read, check_unruled, executed_sql, physical_reads, rule_key)
 from mnemiq.superset.extension import (
     PRESENCE_PROBE,
     TOOL_PREFIX,
@@ -438,6 +439,13 @@ class SupersetSqlAdapter:
     def view_definitions(self) -> list[tuple[str, str, str]]:
         return list(self._views)
 
+    def unsupported_release(self) -> str | None:
+        """On PostgreSQL, None where the database runs release 14 or later, else the release in words
+        (`PostgresCatalogue.unsupported_release`). Never asked on Oracle, where it raises."""
+        if self.dialect == "oracle":
+            raise SupersetQueryFailed("the PostgreSQL release a database runs is read only on PostgreSQL")
+        return self._unsupported_release
+
     def user_functions(self) -> list[str]:
         return list(self._user_functions)
 
@@ -465,6 +473,17 @@ class SupersetSqlAdapter:
 
     def virtual_columns(self) -> list[tuple[str, str, str]]:
         return list(self._virtual_columns)
+
+    def unnamed_user_code(self) -> list[str]:
+        """On PostgreSQL, the operators in the configured schema or in `pg_catalog`, the casts, domain checks, types and
+        operator families this engine does not trust, each in words (`PostgresCatalogue.unnamed_user_code`). Never
+        asked on Oracle, where it raises: the whole inventory is not read there, and `user_functions`, asked first,
+        raises already."""
+        if self.dialect == "oracle":
+            raise SupersetQueryFailed(
+                "the operators, casts, domain checks, types and operator families a statement runs unnamed are read "
+                "only on PostgreSQL")
+        return list(self._unnamed_user_code)
 
     def folds_names_ascii_only(self) -> bool:
         """On PostgreSQL, whether the database folds only the ASCII letters of an unquoted name, read through
@@ -509,13 +528,24 @@ class SupersetSqlAdapter:
         and the pages of one read could come from different moments, skipping a row or repeating one.
 
         A page too large to send raises `ResultCut`, as a page cut to size does, so the catalogue asks for it again
-        smaller."""
-        return _tuples(self._result(sql, None, force_refresh=True))
+        smaller.
+
+        Taken only whole (`whole`): Superset puts a row rule of a dataset made over a `pg_catalog` table on every
+        statement reading that table, a catalogue read too, which then answers with rows missing and nothing in its
+        rows to say so (measured with Superset 7.0.0rc2's own rendering: the unnamed-code read answered no row of a
+        source holding an untrusted operator under a rule on `pg_operator`). So a read on a table the extension says a
+        rule applies to is not sent, and a read that was is taken only where Superset's account of the one statement it
+        ran (`statements[].executed_sql`) is the statement sent with no table under a rule, and the rows it delivered
+        are every row it reports: the statement's columns, an empty page's included, each row with those alone, and as
+        many rows as the counts Superset gives for the result and the statement (`_taken_whole`). Anything else raises
+        `SupersetQueryFailed`, and the source answers nothing."""
+        return _tuples(self._result(sql, None, force_refresh=True, whole=True))
 
     def _catalogue_as_sent(self, sql: str) -> ResultAsSent:
-        """A catalogue statement's result as Superset sent it, read afresh as `_catalogue_rows` reads it, for an answer
-        held to its values and its row count as sent (`PostgresCatalogue.folds_names_ascii_only`)."""
-        return self._as_sent(sql, None, force_refresh=True)
+        """A catalogue statement's result as Superset sent it, read afresh and taken only whole as `_catalogue_rows`
+        reads it (`_taken_whole`), for an answer held to its values and its row count as sent
+        (`PostgresCatalogue.folds_names_ascii_only`)."""
+        return self._as_sent(sql, None, force_refresh=True, whole=True)
 
     @cached_property
     def _tables(self) -> tuple[str, ...]:
@@ -534,6 +564,10 @@ class SupersetSqlAdapter:
         return tuple(self._catalogue.views())
 
     @cached_property
+    def _unsupported_release(self) -> str | None:
+        return self._catalogue.unsupported_release()
+
+    @cached_property
     def _user_functions(self) -> tuple[str, ...]:
         return tuple(self._catalogue.user_functions())
 
@@ -550,6 +584,10 @@ class SupersetSqlAdapter:
         return tuple(self._catalogue.virtual_columns())
 
     @cached_property
+    def _unnamed_user_code(self) -> tuple[str, ...]:
+        return tuple(self._catalogue.unnamed_user_code())
+
+    @cached_property
     def _folds_names_ascii_only(self) -> bool:
         return self._catalogue.folds_names_ascii_only()
 
@@ -557,22 +595,25 @@ class SupersetSqlAdapter:
     def _unresolvable_aliases(self) -> tuple[str, ...]:
         return tuple(self._catalogue.unresolvable_aliases())
 
-    def _result(self, sql: str, timeout_s: float | None, *, force_refresh: bool = False) -> pa.Table:
-        """The table `sql` returns, read from `execute_sql`'s payload; a result too large to send raises `ResultCut`."""
-        sent = self._as_sent(sql, timeout_s, force_refresh=force_refresh)
+    def _result(self, sql: str, timeout_s: float | None, *, force_refresh: bool = False,
+                whole: bool = False) -> pa.Table:
+        """The table `sql` returns, read from `execute_sql`'s payload; a result too large to send raises `ResultCut`.
+        `whole`: a catalogue read, taken only where no row rule narrowed it (`_catalogue_rows`)."""
+        sent = self._as_sent(sql, timeout_s, force_refresh=force_refresh, whole=whole)
         return table_from_payload(sent.columns, sent.rows)
 
-    def _as_sent(self, sql: str, timeout_s: float | None, *, force_refresh: bool = False) -> ResultAsSent:
+    def _as_sent(self, sql: str, timeout_s: float | None, *, force_refresh: bool = False,
+                 whole: bool = False) -> ResultAsSent:
         """The result `sql` returns, as `execute_sql`'s payload carries it (`read_execute_as_sent`), before any value
-        takes its column's type; failing as `_result` fails."""
+        takes its column's type; failing as `_result` fails, and with `whole` taken only whole as `_result` takes it."""
         try:
-            payload = self._execute_sql(sql, timeout_s, force_refresh=force_refresh)
+            payload = self._execute_sql(sql, timeout_s, force_refresh=force_refresh, whole=whole)
         except SupersetResponseTooLarge as exc:
             raise ResultCut(_TOO_LARGE_TO_SEND) from exc
         return read_execute_as_sent(payload)
 
     def _execute_sql(self, sql: str, timeout_s: float | None, *, dry_run: bool = False,
-                     force_refresh: bool = False, row_limit: int | None = None) -> dict:
+                     force_refresh: bool = False, row_limit: int | None = None, whole: bool = False) -> dict:
         _refuse_template_markers(sql)
         try:
             # Each table as Superset names it, and sent only when Superset reads the tables mnemiq reads (`names`).
@@ -586,8 +627,11 @@ class SupersetSqlAdapter:
         # `table_rules` answers, which on Oracle the statement is held to as well.
         try:
             rules = self._table_rules(sql, require=self.dialect == "oracle")
-            ruled = {key for key, (_, _, name) in physical_reads(sql, dialect=self.dialect).items()
-                     if name and rules.get(key) is not False}
+            if whole:
+                _never_under_a_told_rule(sql, rules, dialect=self.dialect)
+            # A catalogue read is never fenced: it is sent as written, and taken only where no rule narrowed it.
+            ruled = set() if whole else {key for key, (_, _, name) in physical_reads(sql, dialect=self.dialect).items()
+                                         if name and rules.get(key) is not False}
             sql = fence(sql, dialect=self.dialect,
                         fenced=lambda table: rule_key(table.catalog, table.db, table.name) in ruled)
         except RefusedStatement as exc:
@@ -613,7 +657,10 @@ class SupersetSqlAdapter:
                 raise SupersetQueryFailed(str(exc)) from exc
             if dry_run:
                 return checked  # the dry run asked for is the one the statement was checked by
-        return self._class_only(self._call(request, timeout), withheld=bool(ruled), sent=sql)
+        payload = self._call(request, timeout)
+        if whole:
+            _taken_whole(sql, payload, dialect=self.dialect)
+        return self._class_only(payload, withheld=bool(ruled), sent=sql)
 
     def _class_only(self, payload: dict, *, withheld: bool, sent: str) -> dict:
         """`payload`, an answer of `execute_sql` for `sent`; when it is an error and `withheld` (a read of the statement
@@ -793,6 +840,72 @@ class _HeldClient:
         if tool != _BINDING_TOOL and (tool, request) != _PRESENCE_PROBE:
             self._adapter._hold()
         return self._client.call(tool, request, **options)
+
+
+def _never_under_a_told_rule(sent: str, rules: dict[str, bool | None], *, dialect: str) -> None:
+    """Raise `SupersetQueryFailed`, before `sent` (a catalogue read) is sent, where the extension says a row rule
+    applies to the caller on a table it reads (`rules`): its rows would not be all the table's."""
+    for key, (catalog, schema, name) in physical_reads(sent, dialect=dialect).items():
+        if rules.get(key) is True:
+            table = ".".join(part for part in (catalog, schema, name) if part)
+            logger.warning("A Superset row rule applies to %s for this caller, so mnemiq does not read the source's "
+                           "catalogue through it, and the source answers nothing", table)
+            raise SupersetQueryFailed(f"a row rule applies to {table} for the caller in Superset, so the source's "
+                                      "catalogue cannot be read whole")
+
+
+def _taken_whole(sent: str, payload: dict, *, dialect: str) -> None:
+    """Return when Superset's answer to `sent`, a catalogue read, shows it read every row it asked for and delivered
+    each; raise `SupersetQueryFailed` otherwise. The answer says how Superset ran the one statement
+    (`statements[].executed_sql`, as Superset 7.0.0rc2 always does), and that statement is `sent` with no table under a
+    row rule (`executed.check_unruled`); an answer saying nothing of it, or of more than one statement, is not taken,
+    whatever the extension said of the rules on the tables `sent` reads, since that says nothing of how Superset ran
+    it. And the rows it delivered are every row it reports (`_delivered_whole`). An answer that is an error, or a page
+    cut to size, is left to be read as one: a cut page is asked for again smaller (`PostgresCatalogue._read`), and
+    held to this then."""
+    if payload.get("success") is not True or payload.get("_response_truncated"):
+        return
+    try:
+        ran = executed_sql(payload)
+    except RefusedStatement:
+        logger.warning("Superset's answer to a catalogue read of the source does not say how it ran the one statement "
+                       "sent, so the source answers nothing")
+        raise SupersetQueryFailed("Superset's answer does not say how it ran the statement that reads the source's "
+                                  "catalogue, so the catalogue cannot be read whole") from None
+    try:
+        columns = check_unruled(sent, ran, dialect=dialect)
+    except RefusedStatement as exc:
+        logger.warning("Superset did not run a catalogue read of the source as mnemiq sent it (%s), so the source "
+                       "answers nothing", exc)
+        raise SupersetQueryFailed(f"{exc}; the source's catalogue cannot be read whole") from None
+    _delivered_whole(payload, payload["statements"][0], columns)
+
+
+def _delivered_whole(payload: dict, statement: dict, columns: list[str]) -> None:
+    """Raise `SupersetQueryFailed` unless the rows `payload`, a successful answer to a catalogue read Superset ran as
+    sent, delivers are every row it says the statement answered: its columns are `columns`, the ones the statement
+    answers with, in their order, on an empty page too; each row carries those and no other; and the count of rows
+    Superset reports for the result (`row_count`) and for the one statement it ran (`statement`'s) is each the number
+    of rows delivered, as Superset 7.0.0rc2 counts them. A page short of its rows would be read as the catalogue's
+    last."""
+    given, rows = payload.get("columns"), payload.get("rows")
+    names = [column.get("name") if isinstance(column, dict) else None for column in given] \
+        if isinstance(given, list) else None
+    if names != columns:
+        reason = f"carries the columns {names} where the statement answers with {columns}"
+    elif not isinstance(rows, list) or not all(
+            isinstance(row, dict) and len(row) == len(columns) and set(row) == set(columns) for row in rows):
+        reason = "carries a row without exactly the statement's columns"
+    else:
+        reason = next((f"reports {count!r} rows for {counted} and delivered {len(rows)}"
+                       for counted, count in (("the result", payload.get("row_count")),
+                                              ("the statement", statement.get("row_count")))
+                       if type(count) is not int or count != len(rows)), None)  # `type`: a bool is an int too
+        if reason is None:
+            return
+    logger.warning("Superset's answer to a catalogue read of the source %s, so the source answers nothing", reason)
+    raise SupersetQueryFailed(f"Superset's answer to a read of the source's catalogue {reason}, so the catalogue "
+                              "cannot be read whole")
 
 
 def _refuse_template_markers(sql: str) -> None:

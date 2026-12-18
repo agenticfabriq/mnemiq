@@ -53,6 +53,13 @@ def _is_type_error(adapter: SourceAdapter, exc: Exception) -> bool:
     return getattr(err, "code", None) in codes
 
 
+def source_count(adapter: SourceAdapter) -> str:
+    """The name enrichment calls `count` by on `adapter`'s source: `pg_catalog.count` on PostgreSQL, `count` elsewhere.
+    PostgreSQL resolves an unqualified call to an exact match of its argument types wherever its search path finds
+    one, ahead of `pg_catalog`'s `count("any")` whatever the path's order; named so, the count is PostgreSQL's own."""
+    return "pg_catalog.count" if getattr(adapter, "dialect", "duckdb") == "postgres" else "count"
+
+
 def _unaggregatable(adapter: SourceAdapter) -> frozenset[str]:
     """The base type names `adapter`'s source cannot aggregate: the adapter's own `unaggregatable_types` where it
     declares them, else its dialect's entry in `_UNAGGREGATABLE`. An adapter declares its own where its dialect's entry
@@ -125,7 +132,7 @@ def _top_k(adapter: SourceAdapter, table: str, column: str, k: int) -> list[tupl
     # ordinal into a name, so transpiling alone left this broken: it fixed `LIMIT` and 26 tables
     # still failed on the ordinal. Naming the column needs no dialect knowledge at all.
     query = (
-        f'SELECT "{column}", count(*) AS c FROM "{table}" WHERE "{column}" IS NOT NULL '
+        f'SELECT "{column}", {source_count(adapter)}(*) AS c FROM "{table}" WHERE "{column}" IS NOT NULL '
         f'GROUP BY "{column}" ORDER BY c DESC, "{column}" LIMIT {k}'
     )
     dialect = getattr(adapter, "dialect", "duckdb")
@@ -150,14 +157,15 @@ def profile_column(adapter: SourceAdapter, table: str, column: str, k: int = 10,
 
     Callers that cannot supply a type get today's behaviour exactly: the column is queried.
     """
+    count = source_count(adapter)
     if data_type is not None and _base_type(data_type) in _unaggregatable(adapter):
         # No query at all. Unknown counts make `is_key_of` false, which is the conservative and
         # correct answer -- a column whose values cannot be counted cannot be shown to be a key.
         return ColumnStats(table=table, column=column,
-                           row_count=adapter.execute(f'SELECT count(*) FROM "{table}"')[0][0],
+                           row_count=adapter.execute(f'SELECT {count}(*) FROM "{table}"')[0][0],
                            distinct_count=None, null_count=None)
     row_count, distinct_count, non_null = adapter.execute(
-        f'SELECT count(*), count(DISTINCT "{column}"), count("{column}") FROM "{table}"'
+        f'SELECT {count}(*), {count}(DISTINCT "{column}"), {count}("{column}") FROM "{table}"'
     )[0]
     return ColumnStats(
         table=table,
@@ -191,6 +199,7 @@ def profile_table(
     # lost to `LIMIT`. A column whose values cannot be counted is still a column the model should
     # know exists; its absence is what makes the engine answer as though the field is not there.
     blocked = _unaggregatable(adapter)
+    count = source_count(adapter)
     cols = [c.name for c in table.columns if _base_type(c.data_type) not in blocked]
     skipped = [c.name for c in table.columns if _base_type(c.data_type) in blocked]
 
@@ -198,9 +207,9 @@ def profile_table(
     # column -> (measurement, cause). Absent means measured.
     why: dict[str, tuple[str, str]] = {}
     if cols:
-        selects = ["count(*)"]
+        selects = [f"{count}(*)"]
         for c in cols:
-            selects += [f'count(DISTINCT "{c}")', f'count("{c}")']
+            selects += [f'{count}(DISTINCT "{c}")', f'{count}("{c}")']
         try:
             row = adapter.execute(f'SELECT {", ".join(selects)} FROM "{table.name}"')[0]
             row_count = row[0]
@@ -227,12 +236,12 @@ def profile_table(
             #
             # So on failure, measure column by column. A column that will not count costs ITSELF
             # and nothing else, whatever the reason and whatever Oracle calls it.
-            row_count = adapter.execute(f'SELECT count(*) FROM "{table.name}"')[0][0]
+            row_count = adapter.execute(f'SELECT {count}(*) FROM "{table.name}"')[0][0]
             failures: list[Exception] = []
             for c in cols:
                 try:
                     measured[c] = adapter.execute(
-                        f'SELECT count(DISTINCT "{c}"), count("{c}") FROM "{table.name}"')[0]
+                        f'SELECT {count}(DISTINCT "{c}"), {count}("{c}") FROM "{table.name}"')[0]
                 except QueryTimedOut:
                     raise  # as above: the table, not the column
                 except Exception as col_exc:
@@ -271,7 +280,7 @@ def profile_table(
     else:
         # Every column is unaggregatable, so there is nothing to count them WITH; the row count
         # still is, and it is what tells a reader the table is not empty.
-        row_count = adapter.execute(f'SELECT count(*) FROM "{table.name}"')[0][0]
+        row_count = adapter.execute(f'SELECT {count}(*) FROM "{table.name}"')[0][0]
 
     stats: list[ColumnStats] = []
     for name in skipped:
@@ -341,6 +350,7 @@ def _profile_partitions(adapter: SourceAdapter, table: TableInfo, stats: list[Co
     from mnemiq.sql.fanout_check import partition_label
 
     types = {c.name: _base_type(c.data_type or "") for c in table.columns}
+    count = source_count(adapter)
     measured = [s for s in stats if s.measurement == MEASURED and s.distinct_count is not None]
     repeating = [s.column for s in measured
                  if s.distinct_count < s.row_count - (s.null_count or 0)]
@@ -361,16 +371,16 @@ def _profile_partitions(adapter: SourceAdapter, table: TableInfo, stats: list[Co
         others = [c for c in repeating if c != part.column]
         if not others:
             continue
-        counts = ", ".join(f'count(DISTINCT "{c}"), count("{c}")' for c in others)
+        counts = ", ".join(f'{count}(DISTINCT "{c}"), {count}("{c}")' for c in others)
         try:
             if kind == "flag":
                 rows = adapter.execute(
-                    f'SELECT "{part.column}", count(*), {counts} FROM "{table.name}" '
+                    f'SELECT "{part.column}", {count}(*), {counts} FROM "{table.name}" '
                     f'WHERE "{part.column}" IS NOT NULL GROUP BY "{part.column}"')
                 groups = [(partition_label(row[0]), row[1:]) for row in rows]
             else:
                 rows = adapter.execute(
-                    f'SELECT count(*), {counts} FROM "{table.name}" WHERE "{part.column}" IS NULL')
+                    f'SELECT {count}(*), {counts} FROM "{table.name}" WHERE "{part.column}" IS NULL')
                 groups = [("IS NULL", rows[0])]
             within: dict[str, list[str]] = {}
             for label, (size, *row) in groups:

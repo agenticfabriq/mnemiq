@@ -1,5 +1,7 @@
-"""The catalogue of a Postgres database behind Superset: its tables, columns, foreign keys, views, functions and virtual
-columns, and how it folds an unquoted name, read from `pg_catalog` through statements Superset runs.
+"""The catalogue of a Postgres database behind Superset: its tables, columns, foreign keys, views, functions, virtual
+columns, and the operators, casts, domain checks, types and operator families it runs that are not trusted, and how it
+folds an unquoted name, read from `pg_catalog` through statements Superset runs. The function inventory's statements are
+the direct adapter's too, in the schema Superset sets the search path to (`mnemiq.adapters.pg_functions`).
 
 Superset refuses, on a Postgres database, a statement that reads `information_schema` or calls `current_schema()` or
 `current_setting()` (`DISALLOWED_SQL_TABLES` and `DISALLOWED_SQL_FUNCTIONS` in `superset/config.py`). So every answer
@@ -25,18 +27,20 @@ import re
 from collections.abc import Callable
 
 from mnemiq.adapters.pg import NAME_FOLD_COLUMN, NAME_FOLD_SQL, folds_ascii_only
-from mnemiq.adapters.pg_keys import DECLARED_KEYS, SCHEMA_PLACEHOLDER, CatalogueStatement, quoted
+from mnemiq.adapters.pg_functions import (
+    CONFIGURED_SCHEMA, RELEASE_COLUMNS_MISSING, function_statements, holds_the_bootstrap_superusers_privileges)
+from mnemiq.adapters.pg_keys import (
+    DECLARED_KEYS, EQ, GT, SCHEMA_PLACEHOLDER, CatalogueStatement, pg_catalog_operator, quoted)
 from mnemiq.superset.payload import ResultAsSent, ResultCut, SupersetQueryFailed
 
 # The rows asked for in a statement's first page.
 PAGE_ROWS = 500
 
 # The relations Postgres's own `information_schema.tables` lists: tables, partitioned tables, views and foreign tables.
-_LISTED = "c.relkind IN ('r', 'p', 'v', 'f')"
-_IN_SCHEMA = ("FROM pg_catalog.pg_class AS c JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace "
-              f"WHERE n.nspname = {SCHEMA_PLACEHOLDER}")
-_FUNCTIONS = ("SELECT DISTINCT lower(p.proname) AS function_name FROM pg_catalog.pg_proc AS p "
-              "JOIN pg_catalog.pg_namespace AS n ON n.oid = p.pronamespace")
+# Every function, operator and type each statement here names is `pg_catalog`'s, named so (`mnemiq.adapters.pg_keys`).
+_LISTED = "(" + " OR ".join(f"c.relkind {EQ} '{kind}'" for kind in "rpvf") + ")"
+_IN_SCHEMA = (f"FROM pg_catalog.pg_class AS c JOIN pg_catalog.pg_namespace AS n ON n.oid {EQ} c.relnamespace "
+              f"WHERE n.nspname {EQ} {SCHEMA_PLACEHOLDER}")
 
 
 # Each catalogue method's statement.
@@ -45,38 +49,26 @@ CATALOGUE_SQL: dict[str, CatalogueStatement] = {
     # A column's number is unique in its table, and is the order its columns come in.
     "columns": CatalogueStatement(
         "SELECT c.relname AS table_name, a.attname AS column_name, "
-        "format_type(a.atttypid, a.atttypmod) AS data_type, a.attnum AS column_number "
-        "FROM pg_catalog.pg_attribute AS a JOIN pg_catalog.pg_class AS c ON c.oid = a.attrelid "
-        "JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace "
-        f"WHERE n.nspname = {SCHEMA_PLACEHOLDER} AND {_LISTED} AND a.attnum > 0 AND NOT a.attisdropped",
+        "pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type, a.attnum AS column_number "
+        f"FROM pg_catalog.pg_attribute AS a JOIN pg_catalog.pg_class AS c ON c.oid {EQ} a.attrelid "
+        f"JOIN pg_catalog.pg_namespace AS n ON n.oid {EQ} c.relnamespace "
+        f"WHERE n.nspname {EQ} {SCHEMA_PLACEHOLDER} AND {_LISTED} AND a.attnum {GT} 0 AND NOT a.attisdropped",
         ("c.relname", "a.attnum"), (0, 3)),
     # The declared keys, read by the statement the direct Postgres adapter runs too (`mnemiq.adapters.pg_keys`).
     "foreign_keys": DECLARED_KEYS,
     "views": CatalogueStatement(
-        f"SELECT c.relname AS view_name, pg_get_viewdef(c.oid, true) AS definition {_IN_SCHEMA} AND c.relkind = 'v'",
+        f"SELECT c.relname AS view_name, pg_catalog.pg_get_viewdef(c.oid, true) AS definition {_IN_SCHEMA} "
+        f"AND c.relkind {EQ} 'v'",
         ("c.relname",), (0,)),
-    # Every schema a user can define a function in: a query may call one in another schema by its qualified name.
-    # DISTINCT makes a function's lowered name unique.
-    "user_functions": CatalogueStatement(
-        f"{_FUNCTIONS} WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') "
-        "AND left(n.nspname, 8) <> 'pg_toast'",
-        ("lower(p.proname)",), (0,)),
-    "builtin_functions": CatalogueStatement(
-        f"{_FUNCTIONS} WHERE n.nspname = 'pg_catalog'", ("lower(p.proname)",), (0,)),
-    # What an unqualified call can reach: Superset sets the search path to the configured schema alone, and Postgres
-    # looks in `pg_catalog` before it, whose functions are the builtins.
-    "reachable_user_functions": CatalogueStatement(
-        f"{_FUNCTIONS} WHERE n.nspname = {SCHEMA_PLACEHOLDER}", ("lower(p.proname)",), (0,)),
-    # A virtual column's expression runs as the column is read (Postgres 18 onward); a stored one's ran when the row
-    # was written.
-    "virtual_columns": CatalogueStatement(
-        "SELECT c.relname AS table_name, a.attname AS column_name, pg_get_expr(d.adbin, d.adrelid) AS expression, "
-        "a.attnum AS column_number "
-        "FROM pg_catalog.pg_attribute AS a JOIN pg_catalog.pg_class AS c ON c.oid = a.attrelid "
-        "JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace "
-        "JOIN pg_catalog.pg_attrdef AS d ON d.adrelid = a.attrelid AND d.adnum = a.attnum "
-        f"WHERE n.nspname = {SCHEMA_PLACEHOLDER} AND a.attgenerated = 'v' AND a.attnum > 0 AND NOT a.attisdropped",
-        ("c.relname", "a.attnum"), (0, 3)),
+    # The function inventory, the code no call names that is not trusted included, read as the direct adapter
+    # reads it, but in the configured schema: an unqualified name reaches it alone, beside `pg_catalog`, and a
+    # statement's tables are read in it. Superset refuses a statement reading `pg_roles`, so a superuser is a role
+    # holding the bootstrap superuser's privileges, a role a superuser made a member of it inheriting them included.
+    **function_statements(reached=CONFIGURED_SCHEMA, read=CONFIGURED_SCHEMA,
+                          superuser=holds_the_bootstrap_superusers_privileges),
+    # The catalogue columns PostgreSQL 14 added that the server lacks: Superset refuses a statement asking the server's
+    # release itself (`current_setting`, `version`, `pg_settings`).
+    "unsupported_release": RELEASE_COLUMNS_MISSING,
 }
 
 # The dialect of a view's definition: Postgres's own SQL, as `pg_get_viewdef` writes it.
@@ -87,6 +79,8 @@ VIEW_DIALECT = "postgres"
 # (see `schema_literal` in `mnemiq.adapters.pg_keys`), and an opening brace, which starts each of the template markers
 # Superset reads, `{{`, `{%` and `{#`.
 _BY_CODE = re.compile(r"([\\{])")
+# `pg_catalog`'s text concatenation, which joins the parts `_text` writes.
+_CONCATENATED = pg_catalog_operator("||")
 
 
 class PostgresCatalogue:
@@ -108,12 +102,12 @@ class PostgresCatalogue:
 
         The rows after are those whose key, compared as a row where it has more than one expression, is greater than
         `after`: Postgres compares a row column by column, each by the same comparison its ORDER BY sorts with, so the
-        two agree on which rows come after. The schema goes in first, so a value holding the placeholder stays as it
-        is."""
+        two agree on which rows come after. `pg_catalog`'s `>`, named so, as every operator here is. The schema goes in
+        first, so a value holding the placeholder stays as it is."""
         statement = CATALOGUE_SQL[method]
         sql = statement.in_schema(self._schema)
         if after is not None:
-            sql += f" AND {_row(statement.key)} > {_row(tuple(_key_value(value) for value in after))}"
+            sql += f" AND {_row(statement.key)} {GT} {_row(tuple(_key_value(value) for value in after))}"
         return f"{sql} ORDER BY {', '.join(statement.key)}"
 
     def tables(self) -> list[str]:
@@ -129,6 +123,12 @@ class PostgresCatalogue:
     def views(self) -> list[tuple[str, str, str]]:
         return [(view, definition, VIEW_DIALECT) for view, definition in self._read("views")]
 
+    def unsupported_release(self) -> str | None:
+        """None where the database's catalogue holds the columns PostgreSQL 14 added that the inventory reads, as on
+        every release from 14 on; else the release in words, naming the columns it lacks."""
+        missing = [column for (column,) in self._read("unsupported_release")]
+        return f"a PostgreSQL release older than 14 (it has no {' or '.join(missing)})" if missing else None
+
     def user_functions(self) -> list[str]:
         return [name for (name,) in self._read("user_functions")]
 
@@ -140,6 +140,9 @@ class PostgresCatalogue:
 
     def virtual_columns(self) -> list[tuple[str, str, str]]:
         return [(table, column, expression) for table, column, expression, _ in self._read("virtual_columns")]
+
+    def unnamed_user_code(self) -> list[str]:
+        return [description for description, _, _ in self._read("unnamed_user_code")]
 
     def folds_names_ascii_only(self) -> bool:
         """Whether the database folds only the ASCII letters of an unquoted name: its encoding's widest character takes
@@ -214,10 +217,10 @@ def _key_value(value) -> str:
 
 def _text(text: str) -> str:
     """`text` as a Postgres string expression that holds neither a backslash nor an opening brace: each of those as
-    `chr(<code>)`, each run of text between them as a literal, its quotes doubled, joined by `||` in parentheses. A
-    name in the catalogue can hold either, which a literal cannot carry here (`_BY_CODE`)."""
-    parts = [f"chr({ord(part)})" if _BY_CODE.fullmatch(part) else quoted(part)
+    `pg_catalog.chr(<code>)`, each run of text between them as a literal, its quotes doubled, joined by `pg_catalog`'s
+    `||` in parentheses. A name in the catalogue can hold either, which a literal cannot carry here (`_BY_CODE`)."""
+    parts = [f"pg_catalog.chr({ord(part)})" if _BY_CODE.fullmatch(part) else quoted(part)
              for part in _BY_CODE.split(text) if part]
     if len(parts) <= 1:
         return parts[0] if parts else "''"
-    return f"({' || '.join(parts)})"
+    return "(" + f" {_CONCATENATED} ".join(parts) + ")"

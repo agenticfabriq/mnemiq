@@ -678,6 +678,7 @@ def test_inheriting_exclusion_only_state_is_announced_not_silent():
     computed against `max_rows_cap` and a re-run under a different cap would skip those cases
     without ever probing them.
     """
+    import gc
     import tempfile
     import warnings
 
@@ -693,6 +694,10 @@ def test_inheriting_exclusion_only_state_is_announced_not_silent():
         path = f"{d}/results.jsonl"
         _save_meta(path, 500, 3, ["bird-4"], True, results_rows=0)
 
+        # Collected first: an earlier test's unclosed SQLite connection (`test_enrich_cache_is_model_aware` leaves two)
+        # warns when the garbage collector reaches it, which a block recording every warning would take for the
+        # runner's. Measured: with one more module collected before this file, the collector ran inside the second block.
+        gc.collect()
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             assert resume_state(path, True)[1:] == (500, 3, ["bird-4"])
@@ -704,6 +709,7 @@ def test_inheriting_exclusion_only_state_is_announced_not_silent():
 
         # And no noise when there is nothing to inherit.
         _save_meta(path, 0, 0, [], True, results_rows=0)
+        gc.collect()
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             resume_state(path, True)

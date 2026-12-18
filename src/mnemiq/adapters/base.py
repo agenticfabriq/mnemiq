@@ -137,6 +137,19 @@ class SourceAdapter(Protocol):
     # holds a subquery is refused at bind time, so a macro reachable there cannot read a table.
     def virtual_columns(self) -> list[tuple[str, str, str]]: ...
 
+    # The source's own code a statement runs without naming it, each described in words: on PostgreSQL an operator on
+    # the search path, a cast, a domain's check, a type or an operator family that this engine does not trust
+    # (`mnemiq.adapters.pg_functions`). Read through `hasattr`, in the call that reads `user_functions`; an adapter
+    # that omits it reports none, and any it reports refuses every statement against the source
+    # (`FunctionInventory.unnamed_code`). A failure RAISES.
+    def unnamed_user_code(self) -> list[str]: ...
+
+    # On PostgreSQL: None where the source runs release 14 or later, whose catalogue holds every column the function
+    # inventory reads; else the release it runs, in words. Read through `hasattr`, first, before `user_functions`; a
+    # source on an earlier release is refused saying the release it needs (`FunctionInventory.unsupported_release`), and
+    # an adapter that omits it is never asked. A failure RAISES.
+    def unsupported_release(self) -> str | None: ...
+
     # What each of the tables named is for a write this adapter sends through DuckDB's PostgreSQL
     # scanner (`TargetFacts`); a table the source does not report is absent. Read through `getattr`
     # by `mnemiq.sql.write_targets`, and only an adapter writing through that scanner has it: one

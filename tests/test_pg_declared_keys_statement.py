@@ -103,7 +103,7 @@ def test_the_direct_adapter_sends_the_statement_the_superset_catalogue_sends(sch
     PostgresCatalogue(lambda sql: superset.append(sql) or [], schema).foreign_keys()
     assert direct == PostgresCatalogue(lambda sql: [], schema).statement("foreign_keys")
     assert superset == [f"{direct} LIMIT {PAGE_ROWS}"]
-    assert f"n.nspname = {pg_keys.quoted(schema)}" in direct
+    assert f"n.nspname {pg_keys.EQ} {pg_keys.quoted(schema)}" in direct
 
 
 def test_the_direct_adapter_orders_the_keys_it_reads_by_the_statements_key():

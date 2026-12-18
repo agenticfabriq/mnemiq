@@ -203,6 +203,19 @@ def test_the_sibling_validator_accepts_these_keys(caplog):
     assert "names no advisory" in caplog.text and "functions" in caplog.text
 
 
+def test_a_source_on_a_release_too_old_is_said_as_such_not_as_an_outage(caplog, monkeypatch):
+    """A PostgreSQL source older than 14 answered, so it is not said to have failed to: the advisory names its release
+    and the one this engine needs."""
+    import logging
+
+    inventory = _Inv(available=False)
+    inventory.unsupported_release = "PostgreSQL 13.4"
+    with caplog.at_level(logging.WARNING):
+        _advise(monkeypatch, inventory)
+    assert "PostgreSQL 13.4" in caplog.text and "PostgreSQL 14 or later" in caplog.text
+    assert "UNAVAILABLE" in caplog.text and "could not answer" not in caplog.text
+
+
 def test_a_key_that_silenced_nothing_says_so(caplog, monkeypatch):
     """The gap the sibling's skip opened. It stopped reporting on `functions:` keys, correctly,
     because it cannot produce their verdicts -- and left them unmentioned by ANYONE, which is

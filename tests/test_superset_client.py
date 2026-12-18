@@ -51,7 +51,8 @@ TOO_LARGE = ("Response too large: 61,234 bytes (limit: 50,000)\n\nThis response 
 
 @pytest.fixture
 def fake():
-    with FakeSuperset() as served:
+    # Each answer sent as its handler gives it: these tests read the transport, not what Superset puts in an answer.
+    with FakeSuperset(as_rc2=False) as served:
         yield served
 
 

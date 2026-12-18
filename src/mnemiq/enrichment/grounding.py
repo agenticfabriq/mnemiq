@@ -5,6 +5,7 @@ import logging
 from mnemiq.catalog import is_key_like
 from mnemiq.contract import CodedValue, Snapshot
 from mnemiq.enrichment.pipeline import content_version
+from mnemiq.enrichment.profiling import source_count
 from mnemiq.enrichment.statistics import estimated_tables
 
 logger = logging.getLogger(__name__)
@@ -30,7 +31,7 @@ def _columns_by_table(snapshot: Snapshot) -> dict[str, list]:
 def _is_functional(adapter, table: str, c: str, d: str) -> bool:
     """Each non-null C value maps to exactly one D value."""
     rows = adapter.execute(
-        f'SELECT "{c}", count(DISTINCT "{d}") FROM "{table}" '
+        f'SELECT "{c}", {source_count(adapter)}(DISTINCT "{d}") FROM "{table}" '
         f'WHERE "{c}" IS NOT NULL GROUP BY "{c}"'
     )
     return bool(rows) and all(r[1] == 1 for r in rows)

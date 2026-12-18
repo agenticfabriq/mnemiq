@@ -43,8 +43,10 @@ measured against that Superset.
 ## What Superset needs
 
 - **Superset 7.0.0rc2.**
-- **A PostgreSQL database, version 12 or later, or an Oracle database, 23ai or later.** On PostgreSQL mnemiq reads
-  `pg_attribute.attgenerated`, which PostgreSQL 12 added. Oracle needs more of Superset: see
+- **A PostgreSQL database, version 14 or later, or an Oracle database, 23ai or later.** On PostgreSQL mnemiq reads
+  `pg_proc.prosqlbody` and `pg_type.typsubscript`, which PostgreSQL 14 added, to tell what a statement runs (below). A
+  database on an earlier release answers no question: every statement is declined with "This source runs a PostgreSQL
+  release older than 14 (...), and this engine needs PostgreSQL 14 or later ...". Oracle needs more of Superset: see
   [Superset mode on Oracle](#superset-mode-on-oracle).
 - **MCP auth on, verifying your identity provider's tokens with RS256.** One token serves both sides: mnemiq's door
   checks it, then passes it on, so Superset must accept the issuer and audience mnemiq does.
@@ -108,6 +110,79 @@ on that database (off by default), both reach PostgreSQL as the one role its con
 - **Near 300 s,** enrichment's statements get the whole time mnemiq gives them, but a builder's statement can go on
   running for up to that long after mnemiq stopped waiting for it, holding the database and a process of Superset's
   MCP service ([Capacity](#capacity)).
+
+**No code a statement runs unnamed that mnemiq does not trust.** PostgreSQL runs code no function in the statement
+names: the operator a symbol resolves to (`id + 1.5` runs a `+ (integer, numeric)` in the configured schema in place of
+PostgreSQL's own), a cast wherever a value's types call for it (an implicit one where nothing is written at all), a
+domain's check on a value cast to the domain, a type's own input, output and planner functions as a value of it is read
+or a statement planned, and an operator family's support functions as a value is sorted or indexed. mnemiq reads each
+operator in the configured schema and in `pg_catalog`, and every cast, domain, type and operator family, and trusts one
+only where every function and operator it runs, an operator's estimators, negator and commutator included, and every
+function and operator those depend on, is either:
+
+- PostgreSQL's own, made when the cluster was initialized (an object id below 16384), wherever it is; a function or an
+  operator a superuser adds to `pg_catalog` later is read as any other is; or
+- a superuser's function written in C or `internal`, not an aggregate.
+
+Anything else made later that they depend on must be a type, cast, schema, collation or their extension. An operator
+made later must be a superuser's too, and a cast made later must be between two types a superuser owns. SQL or PL
+bodies, and PostgreSQL's own functions that run a statement given as text or read a named relation, or a function
+written in `internal` that runs one of theirs under a name of its own, are not trusted behind an operator, cast, domain
+check, type or operator family; nor is an aggregate made later, a table or a view, whose rules and row policies run
+when it is read. A superuser's SQL function whose whole body, kept as text, applies one operator, named with its
+schema, to its two arguments is trusted as that operator is.
+
+Superset refuses a statement that reads `pg_roles`, where PostgreSQL says which roles are superusers, so in Superset
+mode a superuser is a role holding the bootstrap superuser's privileges: a role that a superuser made a member of the
+bootstrap superuser, inheriting its privileges, is trusted here as a superuser is, though it is none. The direct
+PostgreSQL adapter reads `rolsuper` from `pg_roles`, and trusts only a superuser.
+
+mnemiq reads all of this from `pg_catalog` through `execute_sql`, as the person, and Superset puts a row rule of a
+dataset made over a `pg_catalog` table on those reads too, which then answer with rows missing (measured with Superset
+7.0.0rc2's own rendering). So a catalogue read is taken only whole: where the extension's `table_rules` says a row rule
+applies to the person on a `pg_catalog` table a read reads, where Superset's answer does not say how it ran the one
+statement sent (its `executed_sql`, which Superset 7.0.0rc2 always gives), where it shows it ran a read otherwise than
+mnemiq sent it, a table under a rule included, or where the rows it delivered are not every row it reports, by its
+count of them or by the statement's columns, the database answers no question. Make no dataset with a row rule over a
+`pg_catalog` table.
+
+A database holding anything not trusted answers no question: every statement is declined with "This source has the
+operator public.+ (integer, numeric), which PostgreSQL runs ...", naming it (a type as `type su_range`, a family as
+`operator family public.mood_ops (btree)`). Use a C function a superuser made, or drop it.
+
+The operators, casts, types and operator families of PostgreSQL 16's twenty trusted extensions, which any role with
+CREATE on the database can install (`pg_trgm`, `hstore` and `citext` among them), and of the other extensions the
+PostgreSQL 16 image ships, meet that: the bootstrap superuser or the superuser installing them makes them, and their
+functions are C or `internal` (measured). One of those others, `earthdistance`, makes a domain, `earth`, whose check
+calls `earth()`, a function written in SQL (`RETURN '6378168'::double precision`), so a database where it is installed
+answers no question.
+
+PostGIS lists nothing of its core extension's (measured: PostGIS 3.4 on PostgreSQL 16): `postgis` runs C functions
+behind its operators, types, casts and operator families, and behind five of the ten operators between a geometry or a
+geography and the box types its indexes keep, exact wrappers of the other five. A database where it is installed in the
+configured schema (on the direct path, a schema on its search path) still answers no question: `postgis` defines
+functions under names core functions have (`box`, `path`, `point`, `polygon` and `text`), which a call written for a
+core function can reach, and Superset mode has declined such a database for that before. `postgis_raster` adds nineteen
+operators over functions written in SQL, a cast from `raster` to `box3d` over one, and a hash operator family holding
+raster's `=`; `postgis_topology` adds two casts from `topogeometry`, over a SQL and a PL/pgSQL function.
+
+A function made after the cluster was initialized is a user's function wherever it is, in `pg_catalog` too: a call naming
+one is declined, and one that overloads a core name (as `citext`'s do) makes the database answer no question.
+
+Some declines this brings, so they are not a surprise:
+
+- An operator, cast, domain check, type or operator family over a function written in SQL or PL/pgSQL, a superuser's
+  whose body reaches only PostgreSQL's own functions included (an operator's exact wrapper, above, aside), over one of
+  PostgreSQL's own functions that run a statement given as text or read a named relation, or over one that reads a
+  table or a view, calls an aggregate made later, or gives an argument a default that runs any of these.
+- A range type a role other than a superuser makes brings PostgreSQL's automatic cast from the range to its
+  multirange, between two types that role owns.
+- A database where PostGIS is installed in the configured schema, or `earthdistance` in any, as above.
+- On a managed PostgreSQL service whose administrator is not a superuser, an operator, cast or function that
+  administrator made may be declined the same way (not measured).
+
+An operator in another schema is reached only as `OPERATOR(schema.+)`, which mnemiq declines unless the schema is
+`pg_catalog`.
 
 ## What your identity provider puts in a builder's token
 

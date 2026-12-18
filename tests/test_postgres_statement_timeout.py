@@ -145,6 +145,10 @@ def _attaches(monkeypatch, module, build, limit="0"):
     """The ATTACH and DETACH statements an adapter issues, so the bound is checked where it is
     applied without a live Postgres."""
     con = _RecordingCon(limit)
+    # the search path a connection would have, read as `search_path_pinned` reads it, without a server
+    import mnemiq.adapters.duckdb as attaching  # where every Postgres ATTACH reads its search path
+
+    monkeypatch.setattr(attaching, "_search_path_of", lambda dsn: ('"$user", public', None))
     monkeypatch.setattr(module, "connect_duckdb", lambda **kw: con)
     monkeypatch.setattr(module, "load_extension", lambda *a, **kw: None)
     monkeypatch.setattr(module, "lock_configuration", lambda *a, **kw: None)
@@ -158,7 +162,7 @@ def test_a_source_with_no_limit_is_re_attached_with_the_bound(monkeypatch):
     statements = _attaches(monkeypatch, module, lambda: DuckDBAdapter.postgres(
         "host=h dbname=d", statement_timeout_s=30))
     assert statements[1] == "DETACH src"
-    assert "options=''-c statement_timeout=30000''" in statements[-1], statements
+    assert "options=''-c statement_timeout=30000 -c search_path=pg_catalog," in statements[-1], statements
 
 
 def test_a_source_whose_own_limit_is_tighter_keeps_it(monkeypatch):

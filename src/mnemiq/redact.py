@@ -141,6 +141,12 @@ def _placeholder(connection_string: str) -> str | None:
     return f"<{WITHHELD}: {named}>" if named else f"<{WITHHELD}>"
 
 
+def shown_as(connection_string: str) -> str:
+    """`connection_string` as a message of this engine's own names it: by where it is, as a driver's message quoting it
+    is rewritten to (`_placeholder`), or the placeholder alone where libpq's parser cannot read it."""
+    return _placeholder(connection_string) or f"<{WITHHELD}>"
+
+
 def withhold_connection_strings(text: str, connection_strings: Iterable[str] = (), *,
                                 statement_excerpts: bool = False) -> str:
     """`text` with no connection string in it.

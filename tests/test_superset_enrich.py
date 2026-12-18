@@ -89,6 +89,8 @@ CATALOGUE_COLUMNS = {
     "builtin_functions": ("function_name",),
     "reachable_user_functions": ("function_name",),
     "virtual_columns": ("table_name", "column_name", "expression", "column_number"),
+    "unnamed_user_code": ("description", "kind", "object_id"),
+    "unsupported_release": ("missing",),
 }
 _DUCKDB_TYPES = {"integer": "INTEGER", "text": "VARCHAR"}
 # The statement profiling's `_top_k` sends to read a column's values, as it is written for Postgres.
@@ -113,8 +115,8 @@ def _no_mnemiq_environment(monkeypatch):
 class SourceBehindSuperset:
     """`execute_sql` over the schema `TABLES` and `ROWS` hold, as Superset answers it: the first page of each
     `PostgresCatalogue` statement from the schema's catalogue rows, and any other statement run by DuckDB over its
-    tables. A catalogue method named in `refused` is answered `success: false`, as Superset answers a statement the
-    database refused."""
+    tables, PostgreSQL's `pg_catalog.count` read as DuckDB's `count`. A catalogue method named in `refused` is answered
+    `success: false`, as Superset answers a statement the database refused."""
 
     def __init__(self) -> None:
         self.tables = {name: list(columns) for name, columns in TABLES.items()}
@@ -143,7 +145,7 @@ class SourceBehindSuperset:
             return _payload(CATALOGUE_COLUMNS[method], self._catalogue(method))
         with self._lock:
             try:
-                cursor = self._data.execute(sql)
+                cursor = self._data.execute(sql.replace("pg_catalog.count(", "count("))
                 names, rows = [d[0] for d in cursor.description], cursor.fetchall()
             except duckdb.Error as exc:
                 return {"success": False, "error": str(exc), "error_type": "GENERIC_DB_ENGINE_ERROR"}
@@ -584,7 +586,8 @@ def test_every_enrichment_statement_forces_a_refresh(tmp_path, model, fake, key_
     and the time limit, and nothing else."""
     assert _cmd_enrich(_settings(tmp_path, model, fake)) == 0
     statements = _statements(fake)
-    assert any(request["sql"].startswith("SELECT count(*), count(DISTINCT") for request in statements)
+    assert any(request["sql"].startswith("SELECT pg_catalog.count(*), pg_catalog.count(DISTINCT")
+               for request in statements)
     assert statements and [request for request in statements
                            if set(request) != {"database_id", "sql", "schema", "timeout", "force_refresh"}] == []
     assert {(r["database_id"], r["schema"], r["timeout"], r["force_refresh"]) for r in statements} == {

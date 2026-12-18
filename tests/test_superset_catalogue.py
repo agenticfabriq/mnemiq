@@ -27,6 +27,7 @@ from mnemiq.superset import pg_catalog
 from mnemiq.superset.adapter import JINJA_DELIMITERS, SupersetSqlAdapter
 from mnemiq.superset.client import SupersetResponseTooLarge, SupersetUnavailable
 from mnemiq.superset.payload import ResultCut, SupersetAccessRefused, SupersetQueryFailed
+from mnemiq.adapters.pg_keys import EQ
 from mnemiq.superset.pg_catalog import CATALOGUE_SQL, PAGE_ROWS, SCHEMA_PLACEHOLDER, PostgresCatalogue
 from tests.superset_fake import RecordingClient, no_rules, without_rules
 
@@ -56,7 +57,7 @@ SUPERSET_BLOCKED_FUNCTIONS = frozenset({
 })
 
 METHODS = ("tables", "columns", "foreign_keys", "views", "user_functions", "builtin_functions",
-           "reachable_user_functions", "virtual_columns")
+           "reachable_user_functions", "virtual_columns", "unnamed_user_code", "unsupported_release")
 # The output columns each statement selects, which are the keys of each row `execute_sql` answers with: what its method
 # returns, then any value of its ordering key that the method does not return.
 COLUMNS = {
@@ -68,21 +69,26 @@ COLUMNS = {
     "builtin_functions": ("function_name",),
     "reachable_user_functions": ("function_name",),
     "virtual_columns": ("table_name", "column_name", "expression", "column_number"),
+    "unnamed_user_code": ("description", "kind", "object_id"),
+    "unsupported_release": ("missing",),
 }
 # How many of a row's values its method returns, where that is fewer than the row carries.
-RETURNED = {"columns": 3, "foreign_keys": 5, "virtual_columns": 3}
+RETURNED = {"columns": 3, "foreign_keys": 5, "virtual_columns": 3, "unnamed_user_code": 1}
 # The columns that carry a number, which Postgres keeps as an integer.
-NUMBERS = frozenset({"column_number", "key_position"})
+NUMBERS = frozenset({"column_number", "key_position", "object_id"})
 # Each statement's ordering key, as where in a row its values are: the order its rows come in, which no two of them
 # share. A table's name is unique in its schema, a column's number in its table, a position in its constraint and a
-# constraint's name on its table; a function's lowered name is made unique by DISTINCT.
+# constraint's name on its table; a function's lowered name is made unique by DISTINCT; an operator's or a cast's oid is
+# unique among its kind.
 ORDER_KEYS = {"tables": (0,), "columns": (0, 3), "foreign_keys": (0, 5, 4), "views": (0,), "user_functions": (0,),
-              "builtin_functions": (0,), "reachable_user_functions": (0,), "virtual_columns": (0, 3)}
+              "builtin_functions": (0,), "reachable_user_functions": (0,), "virtual_columns": (0, 3),
+              "unnamed_user_code": (1, 2), "unsupported_release": (0,)}
 # Each `SupersetSqlAdapter` method and the catalogue method it answers from.
 ADAPTER_METHODS = {
     "introspect": "tables", "list_columns": "columns", "foreign_keys": "foreign_keys",
     "view_definitions": "views", "user_functions": "user_functions", "builtin_functions": "builtin_functions",
     "reachable_user_functions": "reachable_user_functions", "virtual_columns": "virtual_columns",
+    "unnamed_user_code": "unnamed_user_code",
 }
 _LIMIT = re.compile(r" LIMIT (\d+)$")
 # A name holding what a literal must be careful with: a quote, a backslash, each of Superset's template markers, and
@@ -138,11 +144,17 @@ def _page(sql: str, schema: str = "sales") -> tuple[str, int, tuple | None]:
     return method, limit, after
 
 
+def _is_continuation(node: exp.Expression) -> bool:
+    """Whether `node` is the comparison a later page continues by: `pg_catalog`'s `>`, named so, as the catalogue names
+    every operator (`mnemiq.adapters.pg_keys`)."""
+    return isinstance(node, exp.Operator) and node.args.get("operator") == "pg_catalog.>"
+
+
 def _continued_after(condition: str, order: str) -> tuple:
     """The values `condition` keeps the rows after, checked to compare the expressions a page is ordered by: as a row,
     where they are more than one, which Postgres compares column by column, as its order does."""
     comparison = sqlglot.parse_one(condition, read="postgres")
-    assert isinstance(comparison, exp.GT), condition
+    assert _is_continuation(comparison), condition
     ordered_by = sqlglot.parse_one(f"SELECT {order}", read="postgres").expressions
     key = exp.Tuple(expressions=ordered_by) if len(ordered_by) > 1 else ordered_by[0]
     assert comparison.this.sql("postgres") == key.sql("postgres"), condition
@@ -152,7 +164,8 @@ def _continued_after(condition: str, order: str) -> tuple:
 def _values(node: exp.Expression) -> tuple:
     """The values `node` writes, one or a row of them, each as Postgres reads it."""
     values = node.expressions if isinstance(node, exp.Tuple) else [node]
-    return tuple(run_sql(f"SELECT {value.sql('postgres')} AS v", dialect="postgres").rows[0][0] for value in values)
+    return tuple(run_sql(_as_the_executor_reads_it(f"SELECT {value.sql('postgres')} AS v"),
+                         dialect="postgres").rows[0][0] for value in values)
 
 
 def _key(method: str, row: tuple) -> tuple:
@@ -179,6 +192,43 @@ def _as_superset_writes_it(sql: str) -> str:
     generator = type("Normalized", (dialect.generator_class,), {"MULTI_ARG_DISTINCT": True})
     return generator(dialect=dialect, pretty=True, comments=True).generate(sqlglot.parse_one(sql, read="postgres"),
                                                                            copy=True)
+
+
+# The types the catalogue's statements cast to by `pg_catalog`'s names, as sqlglot's executor reads them.
+_PG_CATALOG_TYPES = {"pg_catalog.oid": "BIGINT", "pg_catalog.text": "TEXT"}
+# The operators the catalogue's statements name with `pg_catalog`, as sqlglot's executor reads them: it runs a binary
+# node, not `OPERATOR(pg_catalog.=)`.
+_PG_CATALOG_OPERATORS = {"pg_catalog.=": exp.EQ, "pg_catalog.<>": exp.NEQ, "pg_catalog.>": exp.GT,
+                         "pg_catalog.>=": exp.GTE, "pg_catalog.||": exp.DPipe}
+
+
+def _as_the_executor_reads_it(sql: str) -> str:
+    """`sql` as sqlglot's executor can run it: each `pg_catalog` operator its binary node, and each function named with
+    `pg_catalog` that function, unqualified. The statements name both with their schema so that PostgreSQL resolves
+    neither on the search path (`mnemiq.adapters.pg_functions`); the executor has no search path to mislead."""
+
+    def unqualified(node: exp.Expression) -> exp.Expression:
+        if (isinstance(node, exp.Dot) and isinstance(node.this, exp.Identifier) and node.this.name == "pg_catalog"
+                and isinstance(node.expression, exp.Func)):
+            # Read again unqualified, so a function the parser models (`left`, `lower`) is its own node again.
+            return sqlglot.parse_one(node.expression.sql("postgres"), read="postgres")
+        return node
+
+    def plain_type(node: exp.Expression) -> exp.Expression:
+        # A cast to `pg_catalog`'s oid or text, which the statements name so that the comparison or call is an exact
+        # match of its builtin's argument types: the executor's own integer or text.
+        if isinstance(node, exp.DataType) and node.this == exp.DataType.Type.USERDEFINED:
+            named = node.sql("postgres")
+            if named in _PG_CATALOG_TYPES:
+                return exp.DataType.build(_PG_CATALOG_TYPES[named])
+        return node
+
+    tree = sqlglot.parse_one(sql, read="postgres").transform(unqualified).transform(plain_type)
+    # Innermost first, so that each operator a chain nests (`a || b || c`) is its node before the one around it is.
+    for node in reversed(list(tree.find_all(exp.Operator))):
+        if node.args.get("operator") in _PG_CATALOG_OPERATORS:
+            node.replace(_PG_CATALOG_OPERATORS[node.args["operator"]](this=node.this, expression=node.expression))
+    return tree.sql("postgres")
 
 
 def _payload(names: tuple[str, ...], rows: list[tuple], types: tuple[str, ...] | None = None) -> dict:
@@ -218,7 +268,8 @@ class PgCatalog:
 
     def __call__(self, sql: str) -> list[tuple]:
         self.sent.append(sql)
-        rows = run_sql(_as_superset_writes_it(sql), dialect="postgres", tables=self._rows()).rows
+        rows = run_sql(_as_the_executor_reads_it(_as_superset_writes_it(sql)), dialect="postgres",
+                       tables=self._rows()).rows
         if self.between_pages:
             self.between_pages(self, len(self.sent))
         return rows
@@ -229,7 +280,8 @@ class PgCatalog:
         attributes = [{"attrelid": 1000 + i, "attnum": number, "attname": column, "atttypid": 23, "atttypmod": -1,
                        "attisdropped": False}
                       for i, columns in enumerate(self.tables.values()) for number, column in enumerate(columns, 1)]
-        procs = [{"oid": 5000 + i, "proname": name, "pronamespace": 2200} for i, name in enumerate(self.functions)]
+        # Functions a user made, so each has an oid above the last `initdb` gives (`FIRST_NORMAL_OID`).
+        procs = [{"oid": 20000 + i, "proname": name, "pronamespace": 2200} for i, name in enumerate(self.functions)]
         return {"pg_catalog": {"pg_namespace": [{"oid": 11, "nspname": "pg_catalog"}, {"oid": 2200, "nspname": "sales"}],
                                "pg_class": classes, "pg_attribute": attributes, "pg_proc": procs}}
 
@@ -346,7 +398,7 @@ def test_the_continuation_survives_superset_writing_the_statement_back(method, m
         where = tree.args["where"].this
         conditions = list(where.flatten()) if isinstance(where, exp.And) else [where]
         continuations = [condition for condition in conditions
-                         if isinstance(condition, exp.GT) and condition.this.sql("postgres") == key]
+                         if _is_continuation(condition) and condition.this.sql("postgres") == key]
         assert len(continuations) == 1, sql
         assert _values(continuations[0].expression) == _key(method, row), sql
 
@@ -365,11 +417,11 @@ def test_foreign_keys_stay_inside_the_configured_schema():
     (sent,) = _sent_by("foreign_keys")
     for sql in (sent, sqlglot.parse_one(sent, read="postgres").sql("postgres")):
         conditions = _where_conjuncts(sql)
-        assert "n.nspname = 'sales'" in conditions
-        assert {"dst.relnamespace = src.relnamespace", "src.relnamespace = dst.relnamespace"} & conditions
-        assert "con.conparentid = 0" in conditions
+        assert f"n.nspname {EQ} 'sales'" in conditions
+        assert {f"dst.relnamespace {EQ} src.relnamespace", f"src.relnamespace {EQ} dst.relnamespace"} & conditions
+        assert f"con.conparentid {EQ} CAST(0 AS pg_catalog.oid)" in conditions
     # The check reads the WHERE clause: a statement without the two conditions fails it.
-    assert not {"dst.relnamespace = src.relnamespace", "con.conparentid = 0"} & _where_conjuncts(
+    assert not {f"dst.relnamespace {EQ} src.relnamespace", f"con.conparentid {EQ} 0"} & _where_conjuncts(
         "SELECT 1 FROM pg_catalog.pg_constraint AS con WHERE con.contype = 'f'")
 
 
@@ -639,10 +691,13 @@ def test_the_schema_is_a_literal_matched_as_stored(schema):
     """The schema goes into each statement as one string literal, its quotes doubled, and is compared as stored:
     Superset sets the search path to the schema quoted, so `Sales` and `sales` are two schemas there too."""
     for method in METHODS:
-        if method in ("user_functions", "builtin_functions"):
-            continue  # neither reads the configured schema
+        if method in ("user_functions", "builtin_functions", "unsupported_release"):
+            continue  # none reads the configured schema
         (sent,) = _sent_by(method, schema)
-        compared = [(eq.left, eq.right) for eq in sqlglot.parse_one(sent, read="postgres").find_all(exp.EQ)]
+        tree = sqlglot.parse_one(sent, read="postgres")
+        compared = [(eq.left, eq.right) for eq in tree.find_all(exp.EQ)]
+        compared += [(op.this, op.expression) for op in tree.find_all(exp.Operator)
+                     if op.args.get("operator") == "pg_catalog.="]
         assert any(isinstance(left, exp.Column) and left.name == "nspname" and isinstance(right, exp.Literal)
                    and right.is_string and right.this == schema for left, right in compared), method
 
@@ -655,31 +710,34 @@ def test_a_schema_holding_a_backslash_is_refused_before_anything_is_sent():
     assert sent == []
 
 
-# Rows shaped like `pg_namespace` and `pg_proc`: the configured schema, another user schema, and the system schemas.
-NAMESPACES = [{"oid": 11, "nspname": "pg_catalog"}, {"oid": 99, "nspname": "pg_toast"},
-              {"oid": 98, "nspname": "pg_toast_temp_1"}, {"oid": 13, "nspname": "information_schema"},
-              {"oid": 2200, "nspname": "sales"}, {"oid": 2300, "nspname": "audit"}]
+# Rows shaped like `pg_namespace` and `pg_proc`: the configured schema, another user schema, and the system schemas;
+# the functions `initdb` made, each with an oid below 16384, and those made later, each above it, one of them a
+# superuser's in `pg_catalog`.
+NAMESPACES = [{"oid": 11, "nspname": "pg_catalog"}, {"oid": 13, "nspname": "information_schema"},
+              {"oid": 2200, "nspname": "sales"}, {"oid": 16500, "nspname": "audit"}]
 PROCS = [{"oid": 1, "proname": "count", "pronamespace": 11}, {"oid": 2, "proname": "median", "pronamespace": 11},
-         {"oid": 3, "proname": "_pg_expandarray", "pronamespace": 13},
-         {"oid": 4, "proname": "toast_helper", "pronamespace": 99},
-         {"oid": 5, "proname": "toast_temp_helper", "pronamespace": 98},
-         {"oid": 6, "proname": "Median", "pronamespace": 2200}, {"oid": 7, "proname": "median", "pronamespace": 2200},
-         {"oid": 8, "proname": "safe_helper", "pronamespace": 2200},
-         {"oid": 9, "proname": "audit_log", "pronamespace": 2300}]
+         {"oid": 13277, "proname": "_pg_expandarray", "pronamespace": 13},
+         {"oid": 16390, "proname": "Median", "pronamespace": 2200},
+         {"oid": 16391, "proname": "median", "pronamespace": 2200},
+         {"oid": 16392, "proname": "safe_helper", "pronamespace": 2200},
+         {"oid": 16393, "proname": "audit_log", "pronamespace": 16500},
+         {"oid": 16394, "proname": "added_later", "pronamespace": 11}]
 
 
 def test_user_functions_span_schemas_reachable_ones_do_not():
-    """`user_functions` lists what any user schema defines, since a query may call `audit.audit_log(...)` by its
-    qualified name; `reachable_user_functions` lists only what the configured schema defines, the one schema on the
-    search path Superset sets. The statements the methods send, run over a few catalogue rows."""
+    """`user_functions` lists every function made after `initdb`, in any schema, since a query may call
+    `audit.audit_log(...)` by its qualified name, `pg_catalog` included, where a superuser can add one;
+    `reachable_user_functions` lists only those in the configured schema, the one schema on the search path Superset
+    sets, or in `pg_catalog`, searched before it; and `builtin_functions` those `initdb` made in `pg_catalog`. The
+    statements the methods send, run over a few catalogue rows."""
 
     def rows(sql: str) -> list[tuple]:
-        return run_sql(sql, dialect="postgres",
+        return run_sql(_as_the_executor_reads_it(sql), dialect="postgres",
                        tables={"pg_catalog": {"pg_namespace": NAMESPACES, "pg_proc": PROCS}}).rows
 
     catalogue = PostgresCatalogue(rows, "sales")
-    assert catalogue.user_functions() == ["audit_log", "median", "safe_helper"]
-    assert catalogue.reachable_user_functions() == ["median", "safe_helper"]
+    assert catalogue.user_functions() == ["added_later", "audit_log", "median", "safe_helper"]
+    assert catalogue.reachable_user_functions() == ["added_later", "median", "safe_helper"]
     assert catalogue.builtin_functions() == ["count", "median"]
 
 
@@ -694,6 +752,7 @@ def test_catalogue_reads_bypass_superset_cache():
     adapter = _adapter(source)
     for method in ADAPTER_METHODS:
         getattr(adapter, method)()
+    adapter.unsupported_release()
     read = [_page(call.request["sql"])[0] for call in without_rules(adapter.client.calls)]
     assert sorted(set(read)) == sorted(METHODS) and read.count("builtin_functions") == 3
     for call in without_rules(adapter.client.calls):
@@ -715,7 +774,8 @@ def test_function_inventory_is_read_once_per_adapter():
         assert inventory.names == frozenset({"median"})
         assert opaque_columns(adapter, inventory) == frozenset()
     read = sorted(_page(call.request["sql"])[0] for call in without_rules(adapter.client.calls))
-    assert read == ["builtin_functions", "reachable_user_functions", "user_functions", "virtual_columns"]
+    assert read == ["builtin_functions", "reachable_user_functions", "unnamed_user_code", "unsupported_release",
+                    "user_functions", "virtual_columns"]
     assert len(_adapter(source).user_functions()) == 1  # a new adapter, for the next request, reads afresh
 
 
@@ -746,7 +806,7 @@ def test_json_columns_are_left_out_of_counts(data_type):
     adapter = _adapter(_counts)
     stats = profile_table(adapter, TableInfo("docs", [ColumnInfo("id", "integer"), ColumnInfo("doc", data_type)]))
     sent = [call.request["sql"] for call in without_rules(adapter.client.calls)]
-    assert sent == ['SELECT count(*), count(DISTINCT "id"), count("id") FROM "docs"']
+    assert sent == ['SELECT pg_catalog.count(*), pg_catalog.count(DISTINCT "id"), pg_catalog.count("id") FROM "docs"']
     assert {s.column: s.measurement for s in stats}["doc"] == UNSUPPORTED
 
 
@@ -780,5 +840,5 @@ def test_direct_postgres_profiling_is_unchanged():
     assert "CLOB" in _unaggregatable(type("Oracle", (), {"dialect": "oracle"})())
     direct = _DirectPostgres()
     profile_table(direct, TableInfo("docs", [ColumnInfo("id", "integer"), ColumnInfo("doc", "json")]))
-    assert direct.sql[0] == ('SELECT count(*), count(DISTINCT "id"), count("id"), count(DISTINCT "doc"), '
-                             'count("doc") FROM "docs"')
+    assert direct.sql[0] == ('SELECT pg_catalog.count(*), pg_catalog.count(DISTINCT "id"), pg_catalog.count("id"), '
+                             'pg_catalog.count(DISTINCT "doc"), pg_catalog.count("doc") FROM "docs"')

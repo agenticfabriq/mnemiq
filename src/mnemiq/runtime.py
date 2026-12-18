@@ -1550,10 +1550,18 @@ def _warn_unconfirmable_functions(adapter, acknowledged: frozenset[str] = frozen
         # from one that never occurred.
         verdict = "functions:unavailable"
         log = logger.info if verdict in acknowledged else logger.warning
-        log(
-            "source function inventory UNAVAILABLE: the source was asked and could not answer, "
-            "so no answer can confirm what a call is bound to and every one carrying a call "
-            "will report lineage 'unknown'")
+        release = getattr(inventory, "unsupported_release", "")
+        if release:
+            # Not an outage: the source answered, and its release is older than the inventory's reads need.
+            log(
+                "source function inventory UNAVAILABLE: the source runs %s, and this engine needs "
+                "PostgreSQL 14 or later to read what a statement runs on it, so every statement "
+                "against it is refused until it does", release)
+        else:
+            log(
+                "source function inventory UNAVAILABLE: the source was asked and could not answer, "
+                "so no answer can confirm what a call is bound to and every one carrying a call "
+                "will report lineage 'unknown'")
         _ack_did_not_apply(acknowledged, verdict)
         return
     if not inventory.asked:

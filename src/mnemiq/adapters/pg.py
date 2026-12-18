@@ -3,6 +3,13 @@ from __future__ import annotations
 import pyarrow as pa
 
 from mnemiq.adapters.base import QueryTimedOut
+from mnemiq.adapters.pg_functions import (
+    LATER_RELATIONS, MINIMUM_RELEASE, ON_SEARCH_PATH, SERVER_RELEASE, function_statements, rolsuper)
+
+# The function inventory's statements on a connection of this adapter's own: an unqualified name reaches the schemas on
+# its search path, a statement may read a table of any schema, and a superuser is a role whose `rolsuper` is true, read
+# from `pg_roles`: a role a superuser made a member of one is not.
+_INVENTORY = function_statements(reached=ON_SEARCH_PATH, read=LATER_RELATIONS, superuser=rolsuper)
 
 # How many bytes the database's encoding takes for its widest character. PostgreSQL folds an unquoted name's characters
 # past ASCII by the server's locale where that is one (`downcase_identifier` in `scansup.c`), and its ASCII letters
@@ -49,9 +56,19 @@ def unavailable_fault(exc: BaseException) -> bool:
 class PostgresAdapter:
     """Native Postgres via psycopg -- executes BIRD gold SQL exactly as written (PG dialect),
     for grading. The engine's own SQL runs via DuckDBAdapter (DuckDB ATTACH); this is the gold
-    side only, so a gold query is never transpiled."""
+    side only, so a gold query is never transpiled.
+
+    A statement decided against it is decided with PostgreSQL's own function inventory, read live on its connection
+    by the statements Superset mode reads it with (`mnemiq.adapters.pg_functions`): its functions by name, its
+    builtins, what an unqualified call reaches, its virtual columns, and the operators, casts, domain checks, types and
+    operator families it runs that this engine does not trust."""
 
     dialect = "postgres"
+    # PostgreSQL resolves an unqualified call among every function of the name on the search path, `pg_catalog`'s
+    # included, an exact match of the argument types first, wherever it is: measured on PostgreSQL 16, `length(id)` with
+    # `id` an integer ran a user's `length(integer)` in `public`, `pg_catalog` having no `length(integer)`. So a user
+    # function can take a call written for a builtin, as on DuckDB, and every name the source defines is read.
+    binder_prefers_builtins = False
 
     def __init__(self, dsn: str) -> None:
         """Connected through the door every driver's connect error passes (`connection_strings_withheld`). The DSN is
@@ -100,6 +117,45 @@ class PostgresAdapter:
     def source_unavailable(self, exc: BaseException) -> bool:
         """The proof seam's question: did the source not answer, rather than answer no."""
         return unavailable_fault(exc)
+
+    def unsupported_release(self) -> str | None:
+        """None where the server runs PostgreSQL 14 or later (`MINIMUM_RELEASE`, read as `server_version_num`), whose
+        catalogue holds every column the inventory reads; else the release it runs, in words. Read now, as each of the
+        inventory's statements is; a failure raises."""
+        ((number, release),) = self.execute(SERVER_RELEASE)
+        return None if int(number) >= MINIMUM_RELEASE else f"PostgreSQL {release}"
+
+    def user_functions(self) -> list[str]:
+        return [name for (name,) in self._inventory("user_functions")]
+
+    def builtin_functions(self) -> list[str]:
+        return [name for (name,) in self._inventory("builtin_functions")]
+
+    def reachable_user_functions(self) -> list[str]:
+        return [name for (name,) in self._inventory("reachable_user_functions")]
+
+    def virtual_columns(self) -> list[tuple[str, str, str]]:
+        return [(table, column, expression) for table, column, expression, _ in self._inventory("virtual_columns")]
+
+    def unnamed_user_code(self) -> list[str]:
+        return [description for description, _, _ in self._without_jit(_INVENTORY["unnamed_user_code"].whole(""))]
+
+    def _inventory(self, method: str) -> list[tuple]:
+        """Every row of `method`'s statement, read now: a function made since the last decision reads as what it is.
+        A failure raises, so a source that could not say is never read as one defining nothing. No schema is put in
+        place: none of these statements names the configured one (`ON_SEARCH_PATH`, `LATER_RELATIONS`)."""
+        return self.execute(_INVENTORY[method].whole(""))
+
+    def _without_jit(self, sql: str) -> list[tuple]:
+        """Every row of `sql`, read in a transaction of its own with JIT compilation off, for the unnamed-code statement:
+        compiling a catalogue read costs more than running it (measured on PostgreSQL 16 with 8,500 functions, an
+        earlier form of the statement planned above `jit_above_cost`, spent 48 ms in JIT and ran in 14 ms without it).
+        This form plans far under that (about 5,000 there), and a larger catalogue's plan is not compiled either. The
+        other reads plan far under it too, and are sent without the transaction's round trips."""
+        with self._con.transaction(), self._con.cursor() as cur:
+            cur.execute("SET LOCAL jit = off")
+            cur.execute(sql)
+            return cur.fetchall()
 
     def execute_arrow(self, sql: str, timeout_s: float | None = None) -> pa.Table:
         with self._con.cursor() as cur:
