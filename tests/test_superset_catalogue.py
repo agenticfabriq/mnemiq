@@ -18,7 +18,7 @@ from sqlglot.executor import env as executor_env
 from sqlglot.executor import execute as run_sql
 
 from mnemiq.adapters.duckdb import DuckDBAdapter
-from mnemiq.adapters.pg import PostgresAdapter
+from mnemiq.adapters.pg import NAME_FOLD_SQL, PostgresAdapter
 from mnemiq.catalog import ColumnInfo, TableInfo
 from mnemiq.catalog import introspect as read_catalog
 from mnemiq.enrichment.profiling import _UNAGGREGATABLE, UNSUPPORTED, _unaggregatable, profile_table
@@ -276,6 +276,16 @@ def test_no_statement_touches_what_superset_blocks():
         assert _blocked(statement.select) == set(), method
         for sent in _sent_by(method):
             assert _blocked(sent, default_schema="sales") == set(), method
+
+
+def test_the_name_fold_statement_touches_nothing_superset_blocks():
+    """How the database folds an unquoted name is read from its encoding's width, by functions Superset lets a
+    statement call: the database's own name and its settings, which would say it too, Superset refuses."""
+    assert _blocked("SELECT current_database()") == {"current_database"}
+    assert _blocked(NAME_FOLD_SQL) == set()
+    assert {"GETDATABASEENCODING", "PG_CHAR_TO_ENCODING", "PG_ENCODING_MAX_LENGTH"} <= {
+        function.name.upper() for function in sqlglot.parse_one(NAME_FOLD_SQL, read="postgres").find_all(
+            exp.Anonymous)}
 
 
 @pytest.mark.parametrize("method", METHODS)

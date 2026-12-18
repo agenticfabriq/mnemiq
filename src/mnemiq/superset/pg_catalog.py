@@ -1,5 +1,5 @@
 """The catalogue of a Postgres database behind Superset: its tables, columns, foreign keys, views, functions and virtual
-columns, read from `pg_catalog` through statements Superset runs.
+columns, and how it folds an unquoted name, read from `pg_catalog` through statements Superset runs.
 
 Superset refuses, on a Postgres database, a statement that reads `information_schema` or calls `current_schema()` or
 `current_setting()` (`DISALLOWED_SQL_TABLES` and `DISALLOWED_SQL_FUNCTIONS` in `superset/config.py`). So every answer
@@ -24,8 +24,9 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 
+from mnemiq.adapters.pg import NAME_FOLD_COLUMN, NAME_FOLD_SQL, folds_ascii_only
 from mnemiq.adapters.pg_keys import DECLARED_KEYS, SCHEMA_PLACEHOLDER, CatalogueStatement, quoted
-from mnemiq.superset.payload import ResultCut, SupersetQueryFailed
+from mnemiq.superset.payload import ResultAsSent, ResultCut, SupersetQueryFailed
 
 # The rows asked for in a statement's first page.
 PAGE_ROWS = 500
@@ -91,11 +92,14 @@ _BY_CODE = re.compile(r"([\\{])")
 class PostgresCatalogue:
     """The catalogue of `schema` in the Postgres database `rows` reads, in the shapes and order `SourceAdapter` gives
     them. `rows` runs one statement and returns its rows as the database has them now, never from a cache, raising
-    `ResultCut` when the answer was too large to arrive whole."""
+    `ResultCut` when the answer was too large to arrive whole; `as_sent` runs one the same way and returns its result as
+    Superset sent it (`payload.read_execute_as_sent`), for the one read held to its values as sent."""
 
-    def __init__(self, rows: Callable[[str], list[tuple]], schema: str) -> None:
+    def __init__(self, rows: Callable[[str], list[tuple]], schema: str, *,
+                 as_sent: Callable[[str], ResultAsSent] | None = None) -> None:
         self._rows = rows
         self._schema = schema
+        self._as_sent = as_sent
 
     def statement(self, method: str, after: tuple | None = None) -> str:
         """`method`'s statement as it is sent, before its page size: the configured schema in place as a literal, then,
@@ -136,6 +140,29 @@ class PostgresCatalogue:
 
     def virtual_columns(self) -> list[tuple[str, str, str]]:
         return [(table, column, expression) for table, column, expression, _ in self._read("virtual_columns")]
+
+    def folds_names_ascii_only(self) -> bool:
+        """Whether the database folds only the ASCII letters of an unquoted name: its encoding's widest character takes
+        more than one byte (`adapters.pg.NAME_FOLD_SQL`, one row, read whole). Read from `as_sent`, the result as
+        Superset sent it, before a column's declared type converts a value (an `int64` column's 4.5 would read as 4):
+        the one column the statement names, in one row holding it alone, the count of rows Superset reports for every
+        result (`row_count`) saying one, and a whole number as sent (`adapters.pg.folds_ascii_only`). Raises
+        `SupersetQueryFailed` for any other answer, which says nothing about the fold, and where there is no `as_sent`
+        to read."""
+        if self._as_sent is None:
+            raise SupersetQueryFailed("the catalogue has no answer as Superset sent it to read the encoding's width "
+                                      "from")
+        sent = self._as_sent(NAME_FOLD_SQL)
+        columns, rows = sent.columns, sent.rows
+        if ([column.get("name") if isinstance(column, dict) else None for column in columns] != [NAME_FOLD_COLUMN]
+                or len(rows) != 1 or not isinstance(rows[0], dict) or list(rows[0]) != [NAME_FOLD_COLUMN]
+                or type(sent.row_count) is not int or sent.row_count != len(rows)):
+            raise SupersetQueryFailed("the server's encoding width came back in another shape than one row holding "
+                                      f"one value named {NAME_FOLD_COLUMN}")
+        try:
+            return folds_ascii_only([(rows[0][NAME_FOLD_COLUMN],)])
+        except ValueError as exc:
+            raise SupersetQueryFailed(str(exc)) from exc
 
     def _read(self, method: str) -> list[tuple]:
         """Every row of `method`'s statement, a page at a time, until a page holds fewer rows than it asked for.

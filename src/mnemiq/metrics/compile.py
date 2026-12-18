@@ -25,6 +25,7 @@ import sqlglot
 from sqlglot import exp
 
 from mnemiq.contract import Column
+from mnemiq.sql.identifiers import ascii_lower
 from mnemiq.metrics.request import CheckedRequest, Window
 
 DIALECTS = ("duckdb", "postgres", "oracle", "sqlite")
@@ -73,7 +74,8 @@ def compile_request(checked: CheckedRequest, columns: Sequence[Column], dialect:
             if key not in aliases:
                 alias = aliases[key] = f"t{len(aliases)}"
                 joins.append((step.to, alias, exp.and_(*(
-                    exp.EQ(this=exp.column(k.left, table=previous), expression=exp.column(k.right, table=alias))
+                    exp.EQ(this=exp.column(_stored(k.left, dialect), table=previous),
+                           expression=exp.column(_stored(k.right, dialect), table=alias))
                     for k in step.join_keys))))
             previous = aliases[key]
         return previous
@@ -82,15 +84,19 @@ def compile_request(checked: CheckedRequest, columns: Sequence[Column], dialect:
         node = sqlglot.parse_one(text, read=dialect)
         if node.find(exp.Select) is not None:
             raise UnsupportedExpression("an expression with a subquery is not compiled")
+        _collations_as_utf8_reads(node, dialect)
         for column in list(node.find_all(exp.Column)):
             column.set("table", exp.to_identifier(alias))
             column.set("db", None)
             column.set("catalog", None)
+            # A column the expression names bare past ASCII (`stätte_name`, `SUM(Beträge)`), as UTF8 reads it.
+            if isinstance(column.this, exp.Identifier) and (read := _as_utf8_reads(column.this, dialect)) is not None:
+                column.set("this", read)
         return node
 
     time_column = first.time_dimension
     time_type = types.get((base.lower(), time_column.lower()))
-    time_node = exp.column(time_column, table="t0")
+    time_node = exp.column(_stored(time_column, dialect), table="t0")
 
     selected: list[exp.Expression] = []
     grouped: list[exp.Expression] = []
@@ -102,10 +108,10 @@ def compile_request(checked: CheckedRequest, columns: Sequence[Column], dialect:
             offered = dimensions[by.dimension]
             node = qualified(offered.dimension.expression(), alias_of(offered.path))
             name = by.dimension
-        selected.append(exp.alias_(node, name))
+        selected.append(exp.alias_(node, _stored(name, dialect)))
         grouped.append(node.copy())
     for offered in checked.metrics:
-        selected.append(exp.alias_(qualified(offered.metric.measure.expr, "t0"), offered.metric.id))
+        selected.append(exp.alias_(qualified(offered.metric.measure.expr, "t0"), _stored(offered.metric.id, dialect)))
 
     conditions: list[exp.Expression] = []
     if first.metric.filter:
@@ -119,20 +125,79 @@ def compile_request(checked: CheckedRequest, columns: Sequence[Column], dialect:
     if request.window is not None:
         conditions += _window(time_node, request.window, time_type, dialect)
 
-    query = exp.select(*selected).from_(exp.to_table(base).as_("t0"))
+    query = exp.select(*selected).from_(_stored_table(base, dialect).as_("t0"))
     for table, alias, on in joins:
-        query = query.join(exp.to_table(table).as_(alias), on=on)
+        query = query.join(_stored_table(table, dialect).as_(alias), on=on)
     if conditions:
         query = query.where(exp.and_(*conditions))
     if grouped:
         query = query.group_by(*grouped)
     if request.order is not None:
         # The breakdown after the metric, so rows that tie on it come in one order every time.
-        query = query.order_by(exp.Ordered(this=exp.column(request.order.metric),
+        query = query.order_by(exp.Ordered(this=exp.column(_stored(request.order.metric, dialect)),
                                            desc=request.order.direction == "desc"), *(node.copy() for node in grouped))
     if request.limit is not None:
         query = query.limit(request.limit)
     return query.sql(dialect=dialect)
+
+
+def _past_ascii(name: str) -> bool:
+    return any(c > "\x7f" for c in name)
+
+
+def _as_utf8_reads(identifier: exp.Identifier, dialect: str) -> exp.Identifier | None:
+    """On PostgreSQL, a name written bare that holds a character past ASCII, quoted as a server that folds ASCII letters
+    alone (UTF8) reads the bare name: `ascii_lower` of it. So it binds there exactly as the bare name does, and a
+    server whose encoding takes one byte per character, or one not known, reads it the same, where the deciders refuse
+    the bare name. None for every other name: a quoted one, which reads as written on every server; one of ASCII alone;
+    and every name on another engine."""
+    if dialect != "postgres" or identifier.quoted or not _past_ascii(identifier.name):
+        return None
+    return exp.to_identifier(ascii_lower(identifier.name), quoted=True)
+
+
+def _collations_as_utf8_reads(node: exp.Expression, dialect: str) -> None:
+    """On PostgreSQL, each collation `node` names bare (`x COLLATE dé`), whose name the server folds as any name and
+    sqlglot holds as a word, written as UTF8 reads it (`_as_utf8_reads`): past ASCII, quoted as its fold
+    (`COLLATE "dé"`). A quoted one is as written. One named with its schema (`public.dé`) sqlglot holds as a column, and
+    it is qualified with the table's alias as main qualifies it (`t0.dé`), its part past ASCII quoted with the columns'
+    (`t0."dé"`), so it is decided as main decides it. Nothing on another engine, where the text is as before."""
+    if dialect != "postgres":
+        return
+    for collate in list(node.find_all(exp.Collate)):
+        name = collate.expression
+        if isinstance(name, exp.Var) and _past_ascii(name.name):
+            collate.set("expression", exp.to_identifier(ascii_lower(name.name), quoted=True))
+
+
+def _stored(name: str, dialect: str) -> str | exp.Identifier:
+    """A name the query writes (a join key, the time column, an output's name and the ORDER BY that names it), for
+    sqlglot's builders, which write a name bare where it is a plain word starting with an ASCII letter or an underscore
+    (`geprüft_am`), and quote any other as it is spelled (`"Übersicht_ID"`). A name the builder would write bare is
+    written as UTF8 reads it (`_as_utf8_reads`): on PostgreSQL, quoted as its fold where it holds a character past
+    ASCII. Every other name is handed on as it was, for the builder to spell as before: one it quotes reads as spelled
+    on every server already, and its fold would name another column."""
+    read = _as_utf8_reads(exp.to_identifier(name), dialect)
+    return name if read is None else read
+
+
+def _stored_table(name: str, dialect: str) -> exp.Table:
+    """A stored table's name as a table, split at its dots as before: on PostgreSQL each unquoted part holding a
+    character past ASCII and no ASCII capital, whose bare word a server folding ASCII alone reads as itself, written
+    quoted; every other part, and every part on another engine, the node sqlglot reads it as, as before. A part with an
+    ASCII capital (`Prüfung`) stays bare: a table is held to the name it is written as (`not_read_as_written`), and the
+    bare `Prüfung` is refused there, where its quoted fold `"prüfung"` would name another table, a twin the metric's
+    source is not; on a server whose encoding takes one byte per character it is refused as not known. A name of ASCII
+    alone (`Sales$History`) is untouched."""
+    table = exp.to_table(name)
+    if dialect != "postgres":
+        return table
+    for part in ("catalog", "db", "this"):
+        identifier = table.args.get(part)
+        if (isinstance(identifier, exp.Identifier) and not identifier.quoted and _past_ascii(identifier.name)
+                and ascii_lower(identifier.name) == identifier.name):
+            table.set(part, exp.to_identifier(identifier.name, quoted=True))
+    return table
 
 
 def _is_text(data_type: str | None) -> bool:

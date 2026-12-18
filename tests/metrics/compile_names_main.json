@@ -1,0 +1,132 @@
+{
+ "time column Übersicht_ID": {
+  "duckdb": "SELECT t1.label AS station, t0.\"Übersicht_ID\" AS \"Übersicht_ID\", COUNT(*) AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE t0.\"Übersicht_ID\" >= CAST('2026-10-01' AS DATE) AND t0.\"Übersicht_ID\" < CAST('2026-11-01' AS DATE) GROUP BY t1.label, t0.\"Übersicht_ID\"",
+  "sqlite": "SELECT t1.label AS station, t0.\"Übersicht_ID\" AS \"Übersicht_ID\", COUNT(*) AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE t0.\"Übersicht_ID\" >= '2026-10-01' AND t0.\"Übersicht_ID\" < '2026-11-01' GROUP BY t1.label, t0.\"Übersicht_ID\"",
+  "oracle": "SELECT t1.label AS station, t0.\"Übersicht_ID\" AS \"Übersicht_ID\", COUNT(*) AS checks FROM prüfung t0 JOIN stätte t1 ON t0.stätte_id = t1.stätte_id WHERE t0.\"Übersicht_ID\" >= TO_DATE('2026-10-01', 'YYYY-MM-DD') AND t0.\"Übersicht_ID\" < TO_DATE('2026-11-01', 'YYYY-MM-DD') GROUP BY t1.label, t0.\"Übersicht_ID\"",
+  "postgres": "SELECT t1.label AS station, t0.\"Übersicht_ID\" AS \"Übersicht_ID\", COUNT(*) AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE t0.\"Übersicht_ID\" >= CAST('2026-10-01' AS DATE) AND t0.\"Übersicht_ID\" < CAST('2026-11-01' AS DATE) GROUP BY t1.label, t0.\"Übersicht_ID\"",
+  "decided": [
+   "Approved",
+   null
+  ]
+ },
+ "time column Übersicht_ID beside a granted twin Übersicht_id": {
+  "duckdb": "SELECT t1.label AS station, t0.\"Übersicht_ID\" AS \"Übersicht_ID\", COUNT(*) AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE t0.\"Übersicht_ID\" >= CAST('2026-10-01' AS DATE) AND t0.\"Übersicht_ID\" < CAST('2026-11-01' AS DATE) GROUP BY t1.label, t0.\"Übersicht_ID\"",
+  "sqlite": "SELECT t1.label AS station, t0.\"Übersicht_ID\" AS \"Übersicht_ID\", COUNT(*) AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE t0.\"Übersicht_ID\" >= '2026-10-01' AND t0.\"Übersicht_ID\" < '2026-11-01' GROUP BY t1.label, t0.\"Übersicht_ID\"",
+  "oracle": "SELECT t1.label AS station, t0.\"Übersicht_ID\" AS \"Übersicht_ID\", COUNT(*) AS checks FROM prüfung t0 JOIN stätte t1 ON t0.stätte_id = t1.stätte_id WHERE t0.\"Übersicht_ID\" >= TO_DATE('2026-10-01', 'YYYY-MM-DD') AND t0.\"Übersicht_ID\" < TO_DATE('2026-11-01', 'YYYY-MM-DD') GROUP BY t1.label, t0.\"Übersicht_ID\"",
+  "postgres": "SELECT t1.label AS station, t0.\"Übersicht_ID\" AS \"Übersicht_ID\", COUNT(*) AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE t0.\"Übersicht_ID\" >= CAST('2026-10-01' AS DATE) AND t0.\"Übersicht_ID\" < CAST('2026-11-01' AS DATE) GROUP BY t1.label, t0.\"Übersicht_ID\"",
+  "decided": [
+   "Approved",
+   null
+  ]
+ },
+ "join key Ärea_ID": {
+  "duckdb": "SELECT t1.label AS station, t0.geprüft_am AS geprüft_am, COUNT(*) AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.\"Ärea_ID\" = t1.\"Ärea_ID\" WHERE t0.geprüft_am >= CAST('2026-10-01' AS DATE) AND t0.geprüft_am < CAST('2026-11-01' AS DATE) GROUP BY t1.label, t0.geprüft_am",
+  "sqlite": "SELECT t1.label AS station, t0.geprüft_am AS geprüft_am, COUNT(*) AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.\"Ärea_ID\" = t1.\"Ärea_ID\" WHERE t0.geprüft_am >= '2026-10-01' AND t0.geprüft_am < '2026-11-01' GROUP BY t1.label, t0.geprüft_am",
+  "oracle": "SELECT t1.label AS station, t0.geprüft_am AS geprüft_am, COUNT(*) AS checks FROM prüfung t0 JOIN stätte t1 ON t0.\"Ärea_ID\" = t1.\"Ärea_ID\" WHERE t0.geprüft_am >= TO_DATE('2026-10-01', 'YYYY-MM-DD') AND t0.geprüft_am < TO_DATE('2026-11-01', 'YYYY-MM-DD') GROUP BY t1.label, t0.geprüft_am",
+  "postgres": "SELECT t1.label AS station, t0.geprüft_am AS geprüft_am, COUNT(*) AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.\"Ärea_ID\" = t1.\"Ärea_ID\" WHERE t0.geprüft_am >= CAST('2026-10-01' AS DATE) AND t0.geprüft_am < CAST('2026-11-01' AS DATE) GROUP BY t1.label, t0.geprüft_am",
+  "decided": [
+   "Approved",
+   null
+  ]
+ },
+ "output names Énergie_Art and Ümsatz_N": {
+  "duckdb": "SELECT t1.label AS \"Énergie_Art\", t0.geprüft_am AS geprüft_am, COUNT(*) AS \"Ümsatz_N\" FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE t0.geprüft_am >= CAST('2026-10-01' AS DATE) AND t0.geprüft_am < CAST('2026-11-01' AS DATE) GROUP BY t1.label, t0.geprüft_am ORDER BY \"Ümsatz_N\" DESC, t1.label, t0.geprüft_am",
+  "sqlite": "SELECT t1.label AS \"Énergie_Art\", t0.geprüft_am AS geprüft_am, COUNT(*) AS \"Ümsatz_N\" FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE t0.geprüft_am >= '2026-10-01' AND t0.geprüft_am < '2026-11-01' GROUP BY t1.label, t0.geprüft_am ORDER BY \"Ümsatz_N\" DESC, t1.label, t0.geprüft_am",
+  "oracle": "SELECT t1.label AS \"Énergie_Art\", t0.geprüft_am AS geprüft_am, COUNT(*) AS \"Ümsatz_N\" FROM prüfung t0 JOIN stätte t1 ON t0.stätte_id = t1.stätte_id WHERE t0.geprüft_am >= TO_DATE('2026-10-01', 'YYYY-MM-DD') AND t0.geprüft_am < TO_DATE('2026-11-01', 'YYYY-MM-DD') GROUP BY t1.label, t0.geprüft_am ORDER BY \"Ümsatz_N\" DESC NULLS LAST, t1.label, t0.geprüft_am",
+  "postgres": "SELECT t1.label AS \"Énergie_Art\", t0.geprüft_am AS geprüft_am, COUNT(*) AS \"Ümsatz_N\" FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE t0.geprüft_am >= CAST('2026-10-01' AS DATE) AND t0.geprüft_am < CAST('2026-11-01' AS DATE) GROUP BY t1.label, t0.geprüft_am ORDER BY \"Ümsatz_N\" DESC NULLS LAST, t1.label, t0.geprüft_am",
+  "decided": [
+   "Approved",
+   null
+  ]
+ },
+ "stored ärea_datum spelled ärea_Datum": {
+  "duckdb": "SELECT t1.label AS station, t0.\"ärea_Datum\" AS \"ärea_Datum\", COUNT(*) AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE t0.\"ärea_Datum\" >= CAST('2026-10-01' AS DATE) AND t0.\"ärea_Datum\" < CAST('2026-11-01' AS DATE) GROUP BY t1.label, t0.\"ärea_Datum\"",
+  "sqlite": "SELECT t1.label AS station, t0.\"ärea_Datum\" AS \"ärea_Datum\", COUNT(*) AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE t0.\"ärea_Datum\" >= '2026-10-01' AND t0.\"ärea_Datum\" < '2026-11-01' GROUP BY t1.label, t0.\"ärea_Datum\"",
+  "oracle": "SELECT t1.label AS station, t0.\"ärea_Datum\" AS \"ärea_Datum\", COUNT(*) AS checks FROM prüfung t0 JOIN stätte t1 ON t0.stätte_id = t1.stätte_id WHERE t0.\"ärea_Datum\" >= TO_DATE('2026-10-01', 'YYYY-MM-DD') AND t0.\"ärea_Datum\" < TO_DATE('2026-11-01', 'YYYY-MM-DD') GROUP BY t1.label, t0.\"ärea_Datum\"",
+  "postgres": "SELECT t1.label AS station, t0.\"ärea_Datum\" AS \"ärea_Datum\", COUNT(*) AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE t0.\"ärea_Datum\" >= CAST('2026-10-01' AS DATE) AND t0.\"ärea_Datum\" < CAST('2026-11-01' AS DATE) GROUP BY t1.label, t0.\"ärea_Datum\"",
+  "decided": [
+   "Refusal",
+   "unknown_column"
+  ]
+ },
+ "expressions past ASCII": {
+  "duckdb": "SELECT t1.stätte_name AS station, t1.région AS région, t0.geprüft_am AS geprüft_am, SUM(t0.beträge) AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE (t0.größe > 0) AND t1.stätte_name IN ('A', 'B') AND t0.geprüft_am >= CAST('2026-10-01' AS DATE) AND t0.geprüft_am < CAST('2026-11-01' AS DATE) GROUP BY t1.stätte_name, t1.région, t0.geprüft_am",
+  "sqlite": "SELECT t1.stätte_name AS station, t1.région AS région, t0.geprüft_am AS geprüft_am, SUM(t0.beträge) AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE (t0.größe > 0) AND t1.stätte_name IN ('A', 'B') AND t0.geprüft_am >= '2026-10-01' AND t0.geprüft_am < '2026-11-01' GROUP BY t1.stätte_name, t1.région, t0.geprüft_am",
+  "oracle": "SELECT t1.stätte_name AS station, t1.région AS région, t0.geprüft_am AS geprüft_am, SUM(t0.beträge) AS checks FROM prüfung t0 JOIN stätte t1 ON t0.stätte_id = t1.stätte_id WHERE (t0.größe > 0) AND t1.stätte_name IN ('A', 'B') AND t0.geprüft_am >= TO_DATE('2026-10-01', 'YYYY-MM-DD') AND t0.geprüft_am < TO_DATE('2026-11-01', 'YYYY-MM-DD') GROUP BY t1.stätte_name, t1.région, t0.geprüft_am",
+  "postgres": "SELECT t1.stätte_name AS station, t1.région AS région, t0.geprüft_am AS geprüft_am, SUM(t0.beträge) AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE (t0.größe > 0) AND t1.stätte_name IN ('A', 'B') AND t0.geprüft_am >= CAST('2026-10-01' AS DATE) AND t0.geprüft_am < CAST('2026-11-01' AS DATE) GROUP BY t1.stätte_name, t1.région, t0.geprüft_am",
+  "decided": [
+   "Approved",
+   null
+  ]
+ },
+ "expressions with an ASCII capital": {
+  "duckdb": "SELECT t1.Stätte_name AS station, t0.geprüft_am AS geprüft_am, SUM(t0.Beträge) AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE (t0.Größe > 0) AND t1.Stätte_name IN ('A') AND t0.geprüft_am >= CAST('2026-10-01' AS DATE) AND t0.geprüft_am < CAST('2026-11-01' AS DATE) GROUP BY t1.Stätte_name, t0.geprüft_am",
+  "sqlite": "SELECT t1.Stätte_name AS station, t0.geprüft_am AS geprüft_am, SUM(t0.Beträge) AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE (t0.Größe > 0) AND t1.Stätte_name IN ('A') AND t0.geprüft_am >= '2026-10-01' AND t0.geprüft_am < '2026-11-01' GROUP BY t1.Stätte_name, t0.geprüft_am",
+  "oracle": "SELECT t1.Stätte_name AS station, t0.geprüft_am AS geprüft_am, SUM(t0.Beträge) AS checks FROM prüfung t0 JOIN stätte t1 ON t0.stätte_id = t1.stätte_id WHERE (t0.Größe > 0) AND t1.Stätte_name IN ('A') AND t0.geprüft_am >= TO_DATE('2026-10-01', 'YYYY-MM-DD') AND t0.geprüft_am < TO_DATE('2026-11-01', 'YYYY-MM-DD') GROUP BY t1.Stätte_name, t0.geprüft_am",
+  "postgres": "SELECT t1.Stätte_name AS station, t0.geprüft_am AS geprüft_am, SUM(t0.Beträge) AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE (t0.Größe > 0) AND t1.Stätte_name IN ('A') AND t0.geprüft_am >= CAST('2026-10-01' AS DATE) AND t0.geprüft_am < CAST('2026-11-01' AS DATE) GROUP BY t1.Stätte_name, t0.geprüft_am",
+  "decided": [
+   "Approved",
+   null
+  ]
+ },
+ "an expression with a capital past ASCII": {
+  "duckdb": "SELECT t1.ÄREA AS station, t0.geprüft_am AS geprüft_am, COUNT(*) AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE t0.geprüft_am >= CAST('2026-10-01' AS DATE) AND t0.geprüft_am < CAST('2026-11-01' AS DATE) GROUP BY t1.ÄREA, t0.geprüft_am",
+  "sqlite": "SELECT t1.ÄREA AS station, t0.geprüft_am AS geprüft_am, COUNT(*) AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE t0.geprüft_am >= '2026-10-01' AND t0.geprüft_am < '2026-11-01' GROUP BY t1.ÄREA, t0.geprüft_am",
+  "oracle": "SELECT t1.ÄREA AS station, t0.geprüft_am AS geprüft_am, COUNT(*) AS checks FROM prüfung t0 JOIN stätte t1 ON t0.stätte_id = t1.stätte_id WHERE t0.geprüft_am >= TO_DATE('2026-10-01', 'YYYY-MM-DD') AND t0.geprüft_am < TO_DATE('2026-11-01', 'YYYY-MM-DD') GROUP BY t1.ÄREA, t0.geprüft_am",
+  "postgres": "SELECT t1.ÄREA AS station, t0.geprüft_am AS geprüft_am, COUNT(*) AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE t0.geprüft_am >= CAST('2026-10-01' AS DATE) AND t0.geprüft_am < CAST('2026-11-01' AS DATE) GROUP BY t1.ÄREA, t0.geprüft_am",
+  "decided": [
+   "Approved",
+   null
+  ]
+ },
+ "expressions quoted": {
+  "duckdb": "SELECT t1.\"Stätte_Name\" AS station, t0.geprüft_am AS geprüft_am, SUM(t0.\"Beträge\") AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE t1.\"Stätte_Name\" IN ('A') AND t0.geprüft_am >= CAST('2026-10-01' AS DATE) AND t0.geprüft_am < CAST('2026-11-01' AS DATE) GROUP BY t1.\"Stätte_Name\", t0.geprüft_am",
+  "sqlite": "SELECT t1.\"Stätte_Name\" AS station, t0.geprüft_am AS geprüft_am, SUM(t0.\"Beträge\") AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE t1.\"Stätte_Name\" IN ('A') AND t0.geprüft_am >= '2026-10-01' AND t0.geprüft_am < '2026-11-01' GROUP BY t1.\"Stätte_Name\", t0.geprüft_am",
+  "oracle": "SELECT t1.\"Stätte_Name\" AS station, t0.geprüft_am AS geprüft_am, SUM(t0.\"Beträge\") AS checks FROM prüfung t0 JOIN stätte t1 ON t0.stätte_id = t1.stätte_id WHERE t1.\"Stätte_Name\" IN ('A') AND t0.geprüft_am >= TO_DATE('2026-10-01', 'YYYY-MM-DD') AND t0.geprüft_am < TO_DATE('2026-11-01', 'YYYY-MM-DD') GROUP BY t1.\"Stätte_Name\", t0.geprüft_am",
+  "postgres": "SELECT t1.\"Stätte_Name\" AS station, t0.geprüft_am AS geprüft_am, SUM(t0.\"Beträge\") AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE t1.\"Stätte_Name\" IN ('A') AND t0.geprüft_am >= CAST('2026-10-01' AS DATE) AND t0.geprüft_am < CAST('2026-11-01' AS DATE) GROUP BY t1.\"Stätte_Name\", t0.geprüft_am",
+  "decided": [
+   "Approved",
+   null
+  ]
+ },
+ "a collation past ASCII in a dimension and a metric filter": {
+  "duckdb": "SELECT t1.stätte_name COLLATE Äc AS station, t0.geprüft_am AS geprüft_am, COUNT(*) AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE (t0.région COLLATE ÄC < 'b') AND t1.stätte_name COLLATE Äc IN ('A') AND t0.geprüft_am >= CAST('2026-10-01' AS DATE) AND t0.geprüft_am < CAST('2026-11-01' AS DATE) GROUP BY t1.stätte_name COLLATE Äc, t0.geprüft_am",
+  "sqlite": "SELECT t1.stätte_name COLLATE Äc AS station, t0.geprüft_am AS geprüft_am, COUNT(*) AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE (t0.région COLLATE ÄC < 'b') AND t1.stätte_name COLLATE Äc IN ('A') AND t0.geprüft_am >= '2026-10-01' AND t0.geprüft_am < '2026-11-01' GROUP BY t1.stätte_name COLLATE Äc, t0.geprüft_am",
+  "oracle": "SELECT t1.stätte_name COLLATE Äc AS station, t0.geprüft_am AS geprüft_am, COUNT(*) AS checks FROM prüfung t0 JOIN stätte t1 ON t0.stätte_id = t1.stätte_id WHERE (t0.région COLLATE ÄC < 'b') AND t1.stätte_name COLLATE Äc IN ('A') AND t0.geprüft_am >= TO_DATE('2026-10-01', 'YYYY-MM-DD') AND t0.geprüft_am < TO_DATE('2026-11-01', 'YYYY-MM-DD') GROUP BY t1.stätte_name COLLATE Äc, t0.geprüft_am",
+  "postgres": "SELECT t1.stätte_name COLLATE Äc AS station, t0.geprüft_am AS geprüft_am, COUNT(*) AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE (t0.région COLLATE ÄC < 'b') AND t1.stätte_name COLLATE Äc IN ('A') AND t0.geprüft_am >= CAST('2026-10-01' AS DATE) AND t0.geprüft_am < CAST('2026-11-01' AS DATE) GROUP BY t1.stätte_name COLLATE Äc, t0.geprüft_am",
+  "decided": [
+   "Approved",
+   null
+  ]
+ },
+ "collations quoted": {
+  "duckdb": "SELECT t1.stätte_name COLLATE \"Äc\" AS station, t0.geprüft_am AS geprüft_am, COUNT(*) AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE (t0.région COLLATE \"C\" < 'b') AND t0.geprüft_am >= CAST('2026-10-01' AS DATE) AND t0.geprüft_am < CAST('2026-11-01' AS DATE) GROUP BY t1.stätte_name COLLATE \"Äc\", t0.geprüft_am",
+  "sqlite": "SELECT t1.stätte_name COLLATE \"Äc\" AS station, t0.geprüft_am AS geprüft_am, COUNT(*) AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE (t0.région COLLATE \"C\" < 'b') AND t0.geprüft_am >= '2026-10-01' AND t0.geprüft_am < '2026-11-01' GROUP BY t1.stätte_name COLLATE \"Äc\", t0.geprüft_am",
+  "oracle": "SELECT t1.stätte_name COLLATE \"Äc\" AS station, t0.geprüft_am AS geprüft_am, COUNT(*) AS checks FROM prüfung t0 JOIN stätte t1 ON t0.stätte_id = t1.stätte_id WHERE (t0.région COLLATE \"C\" < 'b') AND t0.geprüft_am >= TO_DATE('2026-10-01', 'YYYY-MM-DD') AND t0.geprüft_am < TO_DATE('2026-11-01', 'YYYY-MM-DD') GROUP BY t1.stätte_name COLLATE \"Äc\", t0.geprüft_am",
+  "postgres": "SELECT t1.stätte_name COLLATE \"Äc\" AS station, t0.geprüft_am AS geprüft_am, COUNT(*) AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE (t0.région COLLATE \"C\" < 'b') AND t0.geprüft_am >= CAST('2026-10-01' AS DATE) AND t0.geprüft_am < CAST('2026-11-01' AS DATE) GROUP BY t1.stätte_name COLLATE \"Äc\", t0.geprüft_am",
+  "decided": [
+   "Approved",
+   null
+  ]
+ },
+ "a qualified collation named as a column, ASCII": {
+  "duckdb": "SELECT t1.label AS station, t0.geprüft_am AS geprüft_am, COUNT(*) AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE (t0.région COLLATE t0.label < 'b') AND t0.geprüft_am >= CAST('2026-10-01' AS DATE) AND t0.geprüft_am < CAST('2026-11-01' AS DATE) GROUP BY t1.label, t0.geprüft_am",
+  "sqlite": "SELECT t1.label AS station, t0.geprüft_am AS geprüft_am, COUNT(*) AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE (t0.région COLLATE t0.label < 'b') AND t0.geprüft_am >= '2026-10-01' AND t0.geprüft_am < '2026-11-01' GROUP BY t1.label, t0.geprüft_am",
+  "oracle": "SELECT t1.label AS station, t0.geprüft_am AS geprüft_am, COUNT(*) AS checks FROM prüfung t0 JOIN stätte t1 ON t0.stätte_id = t1.stätte_id WHERE (t0.région COLLATE t0.label < 'b') AND t0.geprüft_am >= TO_DATE('2026-10-01', 'YYYY-MM-DD') AND t0.geprüft_am < TO_DATE('2026-11-01', 'YYYY-MM-DD') GROUP BY t1.label, t0.geprüft_am",
+  "postgres": "SELECT t1.label AS station, t0.geprüft_am AS geprüft_am, COUNT(*) AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE (t0.région COLLATE t0.label < 'b') AND t0.geprüft_am >= CAST('2026-10-01' AS DATE) AND t0.geprüft_am < CAST('2026-11-01' AS DATE) GROUP BY t1.label, t0.geprüft_am",
+  "decided": [
+   "Approved",
+   null
+  ]
+ },
+ "a qualified collation named as a column, past ASCII": {
+  "duckdb": "SELECT t1.label AS station, t0.geprüft_am AS geprüft_am, COUNT(*) AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE (t0.région COLLATE t0.région < 'b') AND t0.geprüft_am >= CAST('2026-10-01' AS DATE) AND t0.geprüft_am < CAST('2026-11-01' AS DATE) GROUP BY t1.label, t0.geprüft_am",
+  "sqlite": "SELECT t1.label AS station, t0.geprüft_am AS geprüft_am, COUNT(*) AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE (t0.région COLLATE t0.région < 'b') AND t0.geprüft_am >= '2026-10-01' AND t0.geprüft_am < '2026-11-01' GROUP BY t1.label, t0.geprüft_am",
+  "oracle": "SELECT t1.label AS station, t0.geprüft_am AS geprüft_am, COUNT(*) AS checks FROM prüfung t0 JOIN stätte t1 ON t0.stätte_id = t1.stätte_id WHERE (t0.région COLLATE t0.région < 'b') AND t0.geprüft_am >= TO_DATE('2026-10-01', 'YYYY-MM-DD') AND t0.geprüft_am < TO_DATE('2026-11-01', 'YYYY-MM-DD') GROUP BY t1.label, t0.geprüft_am",
+  "postgres": "SELECT t1.label AS station, t0.geprüft_am AS geprüft_am, COUNT(*) AS checks FROM prüfung AS t0 JOIN stätte AS t1 ON t0.stätte_id = t1.stätte_id WHERE (t0.région COLLATE t0.région < 'b') AND t0.geprüft_am >= CAST('2026-10-01' AS DATE) AND t0.geprüft_am < CAST('2026-11-01' AS DATE) GROUP BY t1.label, t0.geprüft_am",
+  "decided": [
+   "Approved",
+   null
+  ]
+ }
+}

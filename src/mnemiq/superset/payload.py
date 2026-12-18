@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from dataclasses import dataclass
 from datetime import datetime
 
 import pyarrow as pa
@@ -64,6 +65,24 @@ class SupersetQueryFailed(RuntimeError):
 
 def read_execute_response(payload: dict) -> pa.Table:
     """The table a successful `execute_sql` payload carries, or the exception the payload means."""
+    sent = read_execute_as_sent(payload)
+    return table_from_payload(sent.columns, sent.rows)
+
+
+@dataclass(frozen=True)
+class ResultAsSent:
+    """A successful `execute_sql` result as Superset sent it, before any value takes its column's type: its columns,
+    its rows, and the count of rows it reports (`row_count`), None where it reports none."""
+
+    columns: list[dict]
+    rows: list[dict]
+    row_count: object = None
+
+
+def read_execute_as_sent(payload: dict) -> ResultAsSent:
+    """The result a successful `execute_sql` payload carries, as Superset sent it (`ResultAsSent`), before any value
+    takes its column's type (`table_from_payload`, which reads an `int64` column's 4.5 as 4); or the exception the
+    payload means, as `read_execute_response` raises it."""
     check_execute_response(payload)
     if payload.get("_response_truncated"):
         raise ResultCut(_CUT)
@@ -71,7 +90,7 @@ def read_execute_response(payload: dict) -> pa.Table:
     if columns is None or rows is None:
         # Superset's answer to statements none of which returns rows: no SELECT among them.
         raise SupersetQueryFailed("the statement returned no result set; send one SELECT")
-    return table_from_payload(columns, rows)
+    return ResultAsSent(columns, rows, payload.get("row_count"))
 
 
 def read_execute_prefix(payload: dict) -> pa.Table:

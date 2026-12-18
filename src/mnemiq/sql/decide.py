@@ -38,6 +38,7 @@ from mnemiq.sql.day_bounds import close_day_bounds
 from mnemiq.sql.fanout_check import KeyFacts, check_fanout
 from mnemiq.sql.guard import (MAX_ROWS, NULL_ORDER_WRITTEN, ROW_CAP, WROTE_LIMIT, check_shape,
                               live_columns_for_bare_words, niladic_names, qualify_bound)
+from mnemiq.sql.identifiers import read_names_as_the_server
 from mnemiq.sql.lambdas import check_lambdas, check_rendered, check_words
 from mnemiq.sql.lint import lint
 from mnemiq.sql.marks import carry, marked, parse_one
@@ -349,6 +350,7 @@ def decide_as_rendered(asked: exp.Expression, dialect: str, target: str, visible
 
 
 @bounded
+@read_names_as_the_server
 def decide(
     sql: str,
     visible: dict[str, set[str]],
