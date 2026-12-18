@@ -389,8 +389,10 @@ def test_the_same_question_twice_runs_twice(runtime, fake):
     second = runtime.ask("q", IDENTITY, delegation=DelegatedToken(TOKEN))
     assert not first.cached and not second.cached
     assert [call.request["sql"] for call in _answer_statements(fake)] == [first.trace.target_sql] * 2
+    from mnemiq.superset.pg_catalog import CATALOGUE_SQL
+
     user_functions = [call for call in fake.calls if call.request.get("force_refresh")
-                      and "NOT IN ('pg_catalog', 'information_schema')" in call.request["sql"]]
+                      and call.request["sql"].startswith(CATALOGUE_SQL["user_functions"].select + " ORDER BY ")]
     assert len(user_functions) == 2
 
 

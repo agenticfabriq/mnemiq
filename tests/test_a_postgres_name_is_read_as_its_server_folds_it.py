@@ -51,7 +51,7 @@ from mnemiq.superset.adapter import SupersetSqlAdapter
 from mnemiq.superset.client import SupersetUnavailable
 from mnemiq.superset.payload import ResultCut, SupersetQueryFailed
 from tests.pg_server import server_dsn
-from tests.superset_fake import RecordingClient
+from tests.superset_fake import RecordingClient, as_rc2_answers
 
 REPAIR = "Write the name quoted"
 WHY = ("PostgreSQL folds an unquoted name's characters past ASCII by the database's locale where its encoding takes one "
@@ -692,14 +692,19 @@ def test_superset_mode_holds_the_width_to_one_whole_number_as_superset_sent_it(c
 def test_superset_mode_holds_the_width_to_the_row_count_superset_reports(row_count):
     """An answer delivering one row whose count of rows says another number, no whole number, or nothing (Superset
     reports the count of every result) is not shown to be whole: no answer, refused as the source not answering, and
-    asked again at the next decision."""
+    asked again at the next decision. Every answer is built as Superset 7.0.0rc2 builds it (`as_rc2_answers`, which
+    gives the count where a handler leaves it out), the width's then given its count or left without one."""
     def answer(request):
         if request["sql"] == NAME_FOLD_SQL:
-            sent = {"success": True, "columns": [{"name": "widest", "type": "int64"}], "rows": [{"widest": 4}]}
-            return sent if row_count == "absent" else {**sent, "row_count": row_count}
-        return {"success": True, "columns": [], "rows": []}
+            sent = as_rc2_answers(request, {"success": True, "columns": [{"name": "widest", "type": "int64"}],
+                                            "rows": [{"widest": 4}]})
+            if row_count == "absent":
+                return {key: value for key, value in sent.items() if key != "row_count"}
+            return {**sent, "row_count": row_count}
+        return as_rc2_answers(request, {"success": True, "columns": [], "rows": []})
 
-    adapter = SupersetSqlAdapter(RecordingClient(answer), database_id=7, schema="public", dialect="postgres")
+    adapter = SupersetSqlAdapter(RecordingClient(answer, as_rc2=False), database_id=7, schema="public",
+                                 dialect="postgres")
     with pytest.raises(SupersetQueryFailed):
         adapter.folds_names_ascii_only()
     for _ in range(2):
@@ -714,6 +719,65 @@ def test_superset_mode_reads_a_width_whose_row_count_agrees():
 
     adapter = SupersetSqlAdapter(RecordingClient(answer), database_id=7, schema="public", dialect="postgres")
     assert adapter.folds_names_ascii_only() is True
+
+
+# rc2's own rendering of the width read, the statement it runs and answers as `statements[].executed_sql`
+# (`SQLStatement(NAME_FOLD_SQL, engine="postgresql").format()` in Superset 7.0.0rc2, with its sqlglot 30.18.0).
+_WIDTH_AS_RC2_RUNS = ("SELECT\n  pg_catalog.pg_encoding_max_length(pg_catalog.pg_char_to_encoding("
+                      "pg_catalog.getdatabaseencoding())) AS widest")
+
+
+def _width_answer(**account) -> dict:
+    """Superset's answer to the width read, as Superset 7.0.0rc2 builds one for a server whose widest character takes
+    four bytes, its account of the one statement it ran (`statements`) changed by `account`."""
+    statement = {"original_sql": NAME_FOLD_SQL, "executed_sql": _WIDTH_AS_RC2_RUNS, "row_count": 1, "data": None}
+    return {"success": True, "columns": [{"name": "widest", "type": "int64"}], "rows": [{"widest": 4}],
+            "row_count": 1, "statements": [{**statement, **account}]}
+
+
+_WIDTH_NOT_TAKEN_WHOLE = {
+    "no account of the statement run": {"statements": None},
+    "an account of two statements": {"statements": [_width_answer()["statements"][0]] * 2},
+    "an account naming no statement run": {"statements": [{**_width_answer()["statements"][0], "executed_sql": " "}]},
+    "another statement run": {"statements": [_width_answer(executed_sql="SELECT 4 AS widest")["statements"][0]]},
+    "the statement run under a limit of its own": {
+        "statements": [_width_answer(executed_sql=f"{_WIDTH_AS_RC2_RUNS} LIMIT 1")["statements"][0]]},
+    "the statement's count of two": {"statements": [_width_answer(row_count=2)["statements"][0]]},
+    "the statement's count missing": {"statements": [{"original_sql": NAME_FOLD_SQL,
+                                                      "executed_sql": _WIDTH_AS_RC2_RUNS, "data": None}]},
+}
+
+
+def test_superset_mode_reads_the_width_from_the_answer_rc2_builds():
+    def answer(request):
+        assert request["sql"] == NAME_FOLD_SQL, request
+        return _width_answer()
+
+    adapter = SupersetSqlAdapter(RecordingClient(answer, as_rc2=False), database_id=7, schema="public",
+                                 dialect="postgres")
+    assert adapter.folds_names_ascii_only() is True
+
+
+@pytest.mark.parametrize("change", list(_WIDTH_NOT_TAKEN_WHOLE.values()), ids=list(_WIDTH_NOT_TAKEN_WHOLE))
+def test_superset_mode_takes_the_width_only_whole_as_every_catalogue_read(change):
+    """The width read is a catalogue read, and is taken only whole as every other one is (`_taken_whole`): with
+    Superset's account of the one statement it ran, that statement the one sent, and its count of rows the rows
+    delivered. An answer with the width as sent but anything else in that account is no answer: refused as the source
+    not answering, and asked again at the next decision."""
+    def answer(request):
+        if request["sql"] == NAME_FOLD_SQL:
+            sent = _width_answer()
+            return {key: value for key, value in sent.items() if key != "statements"} if change["statements"] is None \
+                else {**sent, **change}
+        return as_rc2_answers(request, {"success": True, "columns": [], "rows": []})
+
+    adapter = SupersetSqlAdapter(RecordingClient(answer, as_rc2=False), database_id=7, schema="public",
+                                 dialect="postgres")
+    with pytest.raises(SupersetQueryFailed, match="cannot be read whole"):
+        adapter.folds_names_ascii_only()
+    for _ in range(2):
+        _refused_as_the_source_not_answering(_decided("SELECT v FROM Ärea_t", adapter=adapter), "SupersetQueryFailed")
+    assert sum(call.request["sql"] == NAME_FOLD_SQL for call in adapter.client.calls) == 3
 
 
 def test_superset_mode_keeps_a_cut_width_answer_as_cut():

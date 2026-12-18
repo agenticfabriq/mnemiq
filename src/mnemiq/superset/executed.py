@@ -42,7 +42,7 @@ from mnemiq.sql.marks import parse
 from mnemiq.sql.scope import base_tables
 from mnemiq.superset.names import RefusedStatement
 
-__all__ = ["check_executed", "check_tables_read", "executed_sql", "physical_reads", "rule_key"]
+__all__ = ["check_executed", "check_tables_read", "check_unruled", "executed_sql", "physical_reads", "rule_key"]
 
 # The longest piece of a statement a refusal quotes.
 _QUOTED = 160
@@ -127,6 +127,26 @@ def check_executed(sent: str, executed: str, *, rules: Mapping[str, bool | None]
         if told is not False and id(table) not in walk.wrapped:
             raise RefusedStatement(_unruled(_named(table, dialect), told))
     _qualifiers(walk, ran, dialect)
+
+
+def check_unruled(sent: str, executed: str, *, dialect: str) -> list[str]:
+    """Return the names of the columns `sent` answers with, in their order, when `executed`, the statement Superset ran
+    for `sent`, is `sent` as mnemiq read it, node for node, with no table read under a row rule; raise
+    `RefusedStatement` saying which, where Superset put a table mnemiq reads in a rule's wrap, and where it ran anything
+    else. What a catalogue read is held to: a read of `pg_catalog` that a rule narrows answers with rows missing, and
+    nothing in the rows says so (`SupersetSqlAdapter._catalogue_rows`), which then holds the answer's columns to the
+    names returned. Both statements are read in `dialect`."""
+    decided = _statement(sent, dialect, unread=_UNSENT)
+    ran = _statement(executed, dialect, unread=_UNREAD)
+    reads = base_tables(decided, dialect)
+    walk = _Walk({id(table) for table in reads}, None)
+    if not walk.alike(decided, ran, root=True):
+        raise RefusedStatement(_different(walk.at, dialect))
+    for table in reads:
+        if id(table) in walk.wrapped:
+            raise RefusedStatement(f"Superset ran {_named(table, dialect)} under a row rule, so the rows it answered "
+                                   "may not be all of that table's")
+    return list(decided.named_selects)
 
 
 def _unruled(named: str, told: bool | None) -> str:

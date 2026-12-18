@@ -1989,6 +1989,14 @@ def check_unmodelled_calls(
     (`oracle_called_names`), asked of the source with its calls; and each such type (`oracle_type_names`) is refused
     unless a source asked about it by name says the schema defines no such type and no synonym of it reaches code of a
     user's.
+
+    On a PostgreSQL target an operator named with its schema, `OPERATOR(other.+)`, is refused unless the schema is
+    `pg_catalog` (`_names_pg_catalog`): it runs that schema's operator wherever the search path leads, and the source's
+    answer below speaks only for the operators on the search path. On a DuckDB target every `OPERATOR(...)` is refused:
+    DuckDB reads `a OPERATOR(other.+) b` as a call of a function named `other`, which a macro of that name answers
+    (measured on DuckDB 1.5.4), and the statement spells no such call. And a source that runs code of its own no call
+    names (`FunctionInventory.unnamed_code`: an operator, a cast, a domain's check, a type's own functions or an
+    operator family's that this engine does not trust) answers nothing.
     """
     placing = inventory is not None and inventory.asked_names is not None and inventory.places_qualified
     try:
@@ -2011,8 +2019,18 @@ def check_unmodelled_calls(
             ),
             subject=name,
         )
+    operators = [node for node in ast.find_all(exp.Operator) if isinstance(node, exp.Operator)]
+    if operators and dialects and _executes_on_postgres(dialects[-1]):
+        for node in operators:
+            operator = str(node.args.get("operator") or "")
+            if not _names_pg_catalog(operator):
+                return _operator_off_pg_catalog(operator)
+    if operators and dialects and _executes_on_duckdb(dialects[-1]):
+        return _operator_on_duckdb(str(operators[0].args.get("operator") or ""))
 
     inventory = inventory if inventory is not None else FunctionInventory.never_asked()
+    if inventory.unsupported_release:
+        return _release_unsupported(inventory.unsupported_release)
     if inventory.asked and not inventory.available:
         # Asked and could not answer, which is not the same as answering "none" -- and the
         # empty `names` an `unavailable` inventory carries would otherwise fall through every
@@ -2020,8 +2038,10 @@ def check_unmodelled_calls(
         # guard written to use it: measured, a raising `user_functions()` on a source holding a
         # `median` macro left `SELECT median(id) FROM claim` approved.
         if inventory.unanswered:
-            return source_not_answering("which functions it defines", inventory.reason)
+            return source_not_answering(inventory.unanswered_question, inventory.reason)
         return _cannot_resolve(inventory)
+    if inventory.unnamed_code:
+        return _runs_unnamed_code(sorted(inventory.unnamed_code)[0])
     # On an Oracle target, a call carrying a qualifier runs what the qualifier names, whatever builtin shares its bare
     # name: only a source asked about the call can place it (`places_qualified`, below). With no inventory, or one
     # answering for the whole source, nothing placed it, so it is refused before anything below can clear it.
@@ -2110,6 +2130,95 @@ def check_unmodelled_calls(
 
 def _executes_on_oracle(dialect) -> bool:
     return isinstance(dialect, str) and dialect.lower() == "oracle"
+
+
+def _executes_on_postgres(dialect) -> bool:
+    return isinstance(dialect, str) and dialect.lower() in ("postgres", "postgresql")
+
+
+def _executes_on_duckdb(dialect) -> bool:
+    return isinstance(dialect, str) and dialect.lower() == "duckdb"
+
+
+def _names_pg_catalog(operator: str) -> bool:
+    """Whether `OPERATOR(<operator>)`, as the statement is sent, runs an operator `pg_catalog` holds, where nothing but
+    a superuser makes one: an operator with no schema, which PostgreSQL resolves on the search path as it resolves a
+    bare symbol, `pg_catalog` searched first; or one whose schema is `pg_catalog`, unquoted in any case of its letters,
+    which PostgreSQL folds to lower case, or quoted as stored. A symbol holds no dot, so the schema is all before the
+    one dot there is; two dots or more name no schema here."""
+    if "." not in operator:
+        return True
+    schema, _, symbol = operator.partition(".")
+    schema, symbol = schema.strip(), symbol.strip()
+    if not symbol or "." in symbol or '"' in symbol:
+        return False
+    return schema == '"pg_catalog"' or (schema.isascii() and schema.lower() == "pg_catalog")
+
+
+def _operator_off_pg_catalog(operator: str) -> Refusal:
+    """The refusal of an operator named with a schema other than `pg_catalog`."""
+    return Refusal(
+        code=RefusalCode.UNMODELLED_CALL,
+        message=(
+            f"OPERATOR({operator}) runs an operator of a schema other than pg_catalog, which this engine cannot "
+            "model, so it cannot confirm what the query reads. Write the operator itself, without OPERATOR(), or "
+            "answer using only the listed tables and columns and standard SQL functions."
+        ),
+        subject=operator,
+    )
+
+
+def _operator_on_duckdb(operator: str) -> Refusal:
+    """The refusal of `OPERATOR(...)` on DuckDB, which runs it as a call of the function its qualifier names."""
+    return Refusal(
+        code=RefusalCode.UNMODELLED_CALL,
+        message=(
+            f"OPERATOR({operator}) is read by DuckDB as a call of a function, which this engine cannot model, so it "
+            "cannot confirm what the query reads. Write the operator itself, without OPERATOR(), or "
+            "answer using only the listed tables and columns and standard SQL functions."
+        ),
+        subject=operator,
+    )
+
+
+def _runs_unnamed_code(code: str) -> Refusal:
+    """The refusal of every statement against a source running code of its own that no call names (`unnamed_code`),
+    saying what was checked (`mnemiq.adapters.pg_functions.unnamed_user_code`). The source's own configuration, which no
+    attempt changes, as for a name defined like a builtin (`_cannot_resolve`)."""
+    return Refusal(
+        code=RefusalCode.UNRESOLVABLE_CALLS,
+        message=(
+            f"This source has the {code}, which PostgreSQL runs for a query whose values call for it, with no function "
+            "named, and which this engine does not trust. It trusts an operator, a cast, a domain's check, a type's "
+            "own functions, and an operator family's support functions and the operators it holds, only where every "
+            "function and operator each runs, an operator's estimators, negator and commutator included, and every "
+            "function and operator those depend on, is PostgreSQL's own, made when the cluster was initialized, or a "
+            "superuser's: a function written in C or internal, not an aggregate, or one whose whole body, kept as "
+            "text, applies one operator, named with its schema, to its two arguments, trusted as that operator is. "
+            "Anything else made later that they depend on must be a type, cast, schema, collation or their extension; "
+            "an operator made later must be a superuser's, and a cast made later must be between two types a "
+            "superuser owns. Not trusted behind any of them: any other function written in SQL or PL/pgSQL; "
+            "PostgreSQL's own functions that run a statement given as text or read a relation named by an argument, "
+            "under any name; an aggregate other than PostgreSQL's own; a table or a view. So this engine cannot "
+            "confirm what this query executes against it. No query can be decided against this source."
+        ),
+        subject=code,
+    )
+
+
+def _release_unsupported(release: str) -> Refusal:
+    """The refusal of every statement against a PostgreSQL source on a release older than this engine reads
+    (`FunctionInventory.unsupported_release`): the operator's to change, which no rewrite of the statement mends."""
+    return Refusal(
+        code=RefusalCode.UNRESOLVABLE_CALLS,
+        message=(
+            f"This source runs {release}, and this engine needs PostgreSQL 14 or later: it reads what a query runs on "
+            "PostgreSQL, the functions, operators, casts, domain checks and types a statement reaches, from catalogue "
+            "columns release 14 added. So it cannot confirm what this query executes against it. No query can be "
+            "decided against this source until it runs PostgreSQL 14 or later."
+        ),
+        subject=release,
+    )
 
 
 def _unplaced(name: str) -> Refusal:
@@ -2329,7 +2438,7 @@ def _cannot_resolve(inventory: FunctionInventory, *, unreadable: bool = False) -
         return Refusal(
             code=RefusalCode.UNRESOLVABLE_CALLS,
             message=(
-                "This source could not say which functions it defines, so this engine cannot "
+                f"This source could not say {inventory.unanswered_question}, so this engine cannot "
                 "confirm what this query executes against it."
             ),
             repairable_override=True,

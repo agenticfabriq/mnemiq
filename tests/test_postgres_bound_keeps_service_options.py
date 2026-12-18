@@ -8,9 +8,10 @@ rebuilt a service's options from the server's account of them (`pg_settings`, so
 `current_setting('role')`), and that account is incomplete: `pg_settings` hides every custom
 setting -- `-c app.tenant_id=42` was in effect and not listed, measured -- so a bounded service
 lost the value a row policy may read (#140's review). There is no complete account to be had from
-the server, and the service file may sit in libpq's compiled-in directory, so a service without
-options in its DSN is now left unbounded, with a warning. A DSN's own options and PGOPTIONS are
-known exactly and carried verbatim.
+the server, and the service file may sit in libpq's compiled-in directory, so `bounded_dsn` leaves a service
+without options in its DSN unbounded, with a warning. A DSN's own options and PGOPTIONS are known exactly and carried
+verbatim; and an attachment now gives a service's DSN the options libpq itself applied for the service, read on a
+connection of its own (`search_path_pinned`), so the bound reaches it as any DSN's.
 
 The federated adapter had no translation of the server's cancellation, so a source's timeout
 reached the model as "The source rejected this query" rather than the runner's timed-out guidance.
@@ -160,11 +161,13 @@ class _Con:
         return (self.limit,)
 
 
-def _attach(monkeypatch, dsn, limit):
+def _attach(monkeypatch, dsn, limit, options="-c app.tenant_id=42"):
     import mnemiq.adapters.duckdb as module
     from mnemiq.adapters.duckdb import DuckDBAdapter
 
     con = _Con(limit)
+    # the options libpq applied for the service, read on the probe's connection, as `search_path_pinned` reads them
+    monkeypatch.setattr(module, "_search_path_of", lambda dsn: ("public", options))
     monkeypatch.setattr(module, "connect_duckdb", lambda **kw: con)
     monkeypatch.setattr(module, "load_extension", lambda *a, **kw: None)
     monkeypatch.setattr(module, "lock_configuration", lambda *a, **kw: None)
@@ -172,10 +175,14 @@ def _attach(monkeypatch, dsn, limit):
     return [s for s in con.sql if s.startswith(("ATTACH", "DETACH"))]
 
 
-def test_attach_never_rebuilds_a_service_from_what_the_server_reports(monkeypatch):
-    """The join: a service with no limit of its own is attached once, as configured."""
+def test_attach_bounds_a_service_by_the_options_libpq_applied_for_it(monkeypatch):
+    """The join: the service's options, as libpq applied them on a connection of its own (not the server's account of
+    them, which hides a custom setting), reach the DSN with the search path, so the service is bounded as any DSN with
+    options: the bound first, then its own options verbatim, the custom setting included, then the path."""
     attaches = _attach(monkeypatch, "service=prod", "0")
-    assert len(attaches) == 1 and "statement_timeout" not in attaches[0], attaches
+    assert len(attaches) == 3 and attaches[1] == "DETACH src", attaches
+    assert ("options=''-c statement_timeout=30000 -c app.tenant_id=42 "
+            "-c search_path=pg_catalog,\\\\ pg_temp,\\\\ public''") in attaches[2], attaches
 
 
 def test_a_service_bounded_by_its_own_options_raises_no_warning(monkeypatch, caplog):
@@ -223,7 +230,8 @@ _SETTINGS = ("SELECT * FROM postgres_query('src', 'SELECT current_setting(''sear
 @pytest.mark.skipif(not os.getenv("MNEMIQ_PG_DSN"), reason="no Postgres configured")
 def test_a_live_service_keeps_every_setting_it_applies(tmp_path, monkeypatch):
     """Live: the measurement that found it, as a test. A service with a custom setting -- one
-    `pg_settings` never lists -- keeps it, and its search_path, and is not bounded by us."""
+    `pg_settings` never lists -- keeps it, and its search_path after pg_catalog, and is bounded: its options are read
+    as libpq applied them (`search_path_pinned`) and carried verbatim."""
     from psycopg.conninfo import conninfo_to_dict
 
     from mnemiq.adapters.duckdb import DuckDBAdapter
@@ -235,12 +243,13 @@ def test_a_live_service_keeps_every_setting_it_applies(tmp_path, monkeypatch):
     (tmp_path / "pg_service.conf").write_text("\n".join(lines) + "\n")
     monkeypatch.setenv("PGSERVICEFILE", str(tmp_path / "pg_service.conf"))
     adapter = DuckDBAdapter.postgres("service=live", statement_timeout_s=30)
-    assert adapter.execute(_SETTINGS) == [("from_service", "42", "0")]
+    assert adapter.execute(_SETTINGS) == [("pg_catalog, pg_temp, from_service", "42", "30s")]
 
 
 @pytest.mark.skipif(not os.getenv("MNEMIQ_PG_DSN"), reason="no Postgres configured")
 def test_a_live_dsn_keeps_its_custom_setting_and_gains_the_bound():
-    """Live: the verbatim carry, through DuckDB's own libpq."""
+    """Live: the verbatim carry, through DuckDB's own libpq; the path the options set follows pg_catalog, which every
+    attachment's connection searches first (`search_path_pinned`)."""
     from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
     from mnemiq.adapters.duckdb import DuckDBAdapter
@@ -248,7 +257,7 @@ def test_a_live_dsn_keeps_its_custom_setting_and_gains_the_bound():
     params = conninfo_to_dict(os.environ["MNEMIQ_PG_DSN"])
     params["options"] = "-c search_path=from_dsn -c app.tenant_id=42"
     adapter = DuckDBAdapter.postgres(make_conninfo(**params), statement_timeout_s=30)
-    assert adapter.execute(_SETTINGS) == [("from_dsn", "42", "30s")]
+    assert adapter.execute(_SETTINGS) == [("pg_catalog, pg_temp, from_dsn", "42", "30s")]
 
 
 @pytest.mark.skipif(not os.getenv("MNEMIQ_PG_DSN"), reason="no Postgres configured")

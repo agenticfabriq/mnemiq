@@ -4,7 +4,7 @@ import logging
 
 from mnemiq.catalog import KEY_SUFFIXES, TableInfo, is_key_like
 from mnemiq.contract import JoinKey, Relationship
-from mnemiq.enrichment.profiling import ColumnStats, profile_column, unharvested
+from mnemiq.enrichment.profiling import ColumnStats, profile_column, source_count, unharvested
 
 logger = logging.getLogger(__name__)
 
@@ -124,7 +124,7 @@ def infer_relationships(adapter, catalog: list[TableInfo], *, harvest_values: bo
                 in_parent = _comparable(f'p."{col.name}"', dialect, numbers=numbers)
                 in_child = _comparable(f'c."{col.name}"', dialect, numbers=numbers)
                 orphans = adapter.execute(
-                    f'SELECT count(*) FROM "{child.name}" c '
+                    f'SELECT {source_count(adapter)}(*) FROM "{child.name}" c '
                     f'WHERE c."{col.name}" IS NOT NULL AND NOT EXISTS ('
                     f'  SELECT 1 FROM "{parent.name}" p '
                     f'  WHERE {in_parent} = {in_child})'
@@ -137,9 +137,9 @@ def infer_relationships(adapter, catalog: list[TableInfo], *, harvest_values: bo
                 # a join that raises on the keys (text it cannot read as a number) fails the check, said as above.
                 if orphans == 0:
                     fanned = adapter.execute(
-                        f'SELECT count(*) FROM (SELECT d.v FROM (SELECT DISTINCT c."{col.name}" AS v '
+                        f'SELECT {source_count(adapter)}(*) FROM (SELECT d.v FROM (SELECT DISTINCT c."{col.name}" AS v '
                         f'FROM "{child.name}" c WHERE c."{col.name}" IS NOT NULL) d '
-                        f'JOIN "{parent.name}" p ON p."{col.name}" = d.v GROUP BY d.v HAVING count(*) > 1) f'
+                        f'JOIN "{parent.name}" p ON p."{col.name}" = d.v GROUP BY d.v HAVING {source_count(adapter)}(*) > 1) f'
                     )[0][0]
                     if fanned:
                         continue  # a child value meets two parents: a join here would fan out

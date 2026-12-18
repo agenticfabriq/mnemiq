@@ -82,6 +82,11 @@ class FunctionInventory:
     # no rewrite of the statement mends. False for a fault the adapter does not know, which keeps
     # the retry M98 gives a catalogue call that raised (M180).
     unanswered: bool = False
+    # What the source was asked and could not answer, in the words a refusal puts after "could not say": its functions
+    # (`FUNCTIONS_ASKED`), the code it runs that no call names (`UNNAMED_ASKED`), or on PostgreSQL its builtins
+    # (`BUILTINS_ASKED`) or what an unqualified call reaches (`REACHABLE_ASKED`), so the refusal names the read that
+    # failed. Read only where `available` is False.
+    unanswered_question: str = "which functions it defines"
     # Whether this answer also covers what a VIEW BODY on this source may invoke. It does not,
     # for a Postgres attachment: measured, `SELECT median(1)` binds to DuckDB's aggregate and a
     # Postgres UDF is unreachable from a generated query, but reading a Postgres view whose body
@@ -177,6 +182,21 @@ class FunctionInventory:
     # schema. Every control reads them in `names`; only the refusal's sentence reads this, which a source's own
     # function would make false.
     oracle_code: frozenset[str] = field(default_factory=frozenset)
+    # The source's own code a statement runs without naming it, each as the source describes it: on PostgreSQL an
+    # operator on the search path, a cast, a domain's check, a type or an operator family, that this engine does not
+    # trust (`unnamed_user_code` in `mnemiq.adapters.pg_functions`). PostgreSQL runs the operator a symbol resolves to,
+    # the cast a value's types call for, an implicit one included, a domain's check on a value cast to it, and a type's
+    # and an operator family's own functions as a value is read, estimated or sorted, with no name in the statement for
+    # `called_names` to read. Nor is an operator's symbol safe where no builtin shares it, as a function's name would be
+    # (`may_shadow_a_builtin`): sqlglot writes `<<->>`, which `pg_catalog` does not define (measured on PostgreSQL 16),
+    # so a statement can spell a user's `<<->>` that no builtin's name intersects. So any of it condemns the whole
+    # source. Read right after `names`: a source that could not say is `unavailable`, naming this read
+    # (`UNNAMED_ASKED`); an adapter without the method reports none, which is every adapter but PostgreSQL's.
+    unnamed_code: frozenset[str] = field(default_factory=frozenset)
+    # The release a PostgreSQL source runs, in words, where it is older than this engine reads (`MINIMUM_RELEASE` in
+    # `mnemiq.adapters.pg_functions`): asked before anything else, and then nothing else is (`available` is False).
+    # Empty for every other source.
+    unsupported_release: str = ""
 
     def __post_init__(self) -> None:
         # Normalised HERE, not only in `of()`. A dataclass hands out its plain constructor
@@ -204,6 +224,10 @@ class FunctionInventory:
             oracle_code = [oracle_code]
         # Only a name this answer defines: the sentence is never the reason a call is refused.
         object.__setattr__(self, "oracle_code", frozenset(fold_name(n) for n in oracle_code) & self.names)
+        unnamed = self.unnamed_code
+        if isinstance(unnamed, str):
+            unnamed = [unnamed]
+        object.__setattr__(self, "unnamed_code", frozenset(unnamed))  # descriptions, kept as the source wrote them
         asked = self.asked_names
         if asked is not None:
             if isinstance(asked, str):
@@ -239,9 +263,10 @@ class FunctionInventory:
         return cls(names or (), **kw)
 
     @classmethod
-    def unavailable(cls, reason: str = "", *, unanswered: bool = False) -> "FunctionInventory":
-        """Asked and could not answer. Denies certification, never an answer."""
-        return cls(available=False, asked=True, reason=reason, unanswered=unanswered)
+    def unavailable(cls, reason: str = "", *, unanswered: bool = False,
+                    question: str = "which functions it defines") -> "FunctionInventory":
+        """Asked and could not answer `question` (`unanswered_question`). Denies certification, never an answer."""
+        return cls(available=False, asked=True, reason=reason, unanswered=unanswered, unanswered_question=question)
 
     @classmethod
     def never_asked(cls) -> "FunctionInventory":
@@ -334,6 +359,16 @@ def inventory_from(adapter, called=None) -> FunctionInventory:
         return _inventory_for_names(adapter, called)
     if adapter is None or not hasattr(adapter, "user_functions"):
         return FunctionInventory.never_asked()
+    # On PostgreSQL the release first: the reads below need columns release 14 added, and a source on an earlier one
+    # is declined saying so, not as one whose catalogue failed.
+    if _every_read_required(adapter) and hasattr(adapter, "unsupported_release"):
+        try:
+            release = adapter.unsupported_release()
+        except Exception as exc:
+            return _unanswered(adapter, exc, question=RELEASE_ASKED)
+        if release:
+            return FunctionInventory(available=False, asked=True, reason="unsupported release",
+                                     unanswered_question=RELEASE_ASKED, unsupported_release=release)
     try:
         names = adapter.user_functions()
         # SAME try, so one outage decides one way. Both are live dictionary reads carrying the
@@ -344,19 +379,55 @@ def inventory_from(adapter, called=None) -> FunctionInventory:
         # The TYPE, not the message. A source's exception text is made of the caller's schema
         # and can carry a DSN, and this reason reaches an audit record (M94).
         return _unanswered(adapter, exc)
-    builtins, builtins_asked = _builtins_from(adapter)
+    try:
+        unnamed = _unnamed_from(adapter)
+    except Exception as exc:
+        # Decided as the read above is, unavailable, but saying which read failed: a source whose functions were
+        # listed and whose operators could not be (Superset refusing `pg_operator` to a person) is not one that
+        # could not say which functions it defines.
+        return _unanswered(adapter, exc, question=UNNAMED_ASKED)
+    # On PostgreSQL every read is required: a source that could not list its builtins, or what an unqualified call
+    # reaches, is decided as one that could not list its functions, naming the read (`_every_read_required`).
+    required = _every_read_required(adapter)
+    try:
+        builtins, builtins_asked = _builtins_from(adapter, required=required)
+    except Exception as exc:
+        return _unanswered(adapter, exc, question=BUILTINS_ASKED)
+    try:
+        reachable = _reachable_from(adapter, required=required)
+    except Exception as exc:
+        return _unanswered(adapter, exc, question=REACHABLE_ASKED)
     return FunctionInventory.of(
         names,
         covers_view_bodies=getattr(adapter, "functions_cover_view_bodies", False),
         builtins=builtins,
         builtins_asked=builtins_asked,
-        reachable=_reachable_from(adapter),
+        reachable=reachable,
         binder_prefers_builtins=getattr(adapter, "binder_prefers_builtins", False),
         unresolvable=unresolvable,
+        unnamed_code=unnamed,
     )
 
 
-def _unanswered(adapter, exc: Exception) -> FunctionInventory:
+# What a source is asked, in the words a refusal puts after "could not say" (`FunctionInventory.unanswered_question`).
+FUNCTIONS_ASKED = "which functions it defines"
+UNNAMED_ASKED = ("which of its operators, casts, domain checks, types and operator families run code this engine "
+                 "does not trust")
+BUILTINS_ASKED = "which names are its builtins"
+RELEASE_ASKED = "which PostgreSQL release it runs"
+REACHABLE_ASKED = "which of its functions a call naming no schema reaches"
+
+
+def _every_read_required(adapter) -> bool:
+    """Whether a failure of any of the function inventory's reads makes the source's answer unavailable: on PostgreSQL,
+    the direct adapter's and Superset mode's alike, where the builtins and what an unqualified call reaches are read by
+    the same statements as the functions, and a read that failed says the source could not be read as it was asked.
+    Elsewhere the two are optional (`_builtins_from`, `_reachable_from`), as they always were."""
+    dialect = getattr(adapter, "dialect", None)
+    return isinstance(dialect, str) and dialect.lower() in ("postgres", "postgresql")
+
+
+def _unanswered(adapter, exc: Exception, question: str = FUNCTIONS_ASKED) -> FunctionInventory:
     """The inventory a catalogue call that raised gives: unavailable, and unanswered where the
     adapter reads the fault as the source not answering (M180). A source down before the decider
     starts fails here first, and read as a fault worth retrying it cost three model calls (eight
@@ -367,8 +438,8 @@ def _unanswered(adapter, exc: Exception) -> FunctionInventory:
     down = source_did_not_answer(adapter, exc)
     if down:
         # The operator's record, as at the proof: the reason kept on the inventory is the type.
-        logger.warning("The source could not be asked which functions it defines: %s", exc)
-    return FunctionInventory.unavailable(type(exc).__name__, unanswered=down)
+        logger.warning("The source could not be asked %s: %s", question, exc)
+    return FunctionInventory.unavailable(type(exc).__name__, unanswered=down, question=question)
 
 
 def _answers_by_name(adapter) -> bool:
@@ -428,17 +499,21 @@ def _expression_dialect(adapter) -> str | None:
     return getattr(adapter, "dialect", None)
 
 
-def _reachable_from(adapter) -> frozenset[str] | None:
+def _reachable_from(adapter, *, required: bool = False) -> frozenset[str] | None:
     """Which of the source's own functions answer to an unqualified call, or None if unasked.
 
     Optional like `builtin_functions`, and it costs precision rather than soundness in the same
     direction: without it every user function counts as reachable, which is where this started.
+    Where `required` (`_every_read_required`), a failure RAISES, for `inventory_from` to read as
+    unavailable.
     """
     if adapter is None or not hasattr(adapter, "reachable_user_functions"):
         return None
     try:
         return frozenset(n.lower() for n in adapter.reachable_user_functions())
     except Exception:
+        if required:
+            raise
         return None
 
 
@@ -466,8 +541,22 @@ def _unresolvable_from(adapter) -> frozenset[str]:
     return frozenset(n.lower() for n in adapter.unresolvable_aliases())
 
 
-def _builtins_from(adapter) -> tuple[frozenset[str] | None, bool]:
-    """The source's own builtin catalogue and whether the question was put at all.
+def _unnamed_from(adapter) -> frozenset[str]:
+    """The source's own code a statement runs without naming it (`FunctionInventory.unnamed_code`). RAISES where the
+    source cannot say, as `_unresolvable_from` does, and `inventory_from` reads that as unavailable. Absence means
+    none, the answer every adapter gave before: on DuckDB a macro an operator reaches is a name a binder substitutes,
+    which `may_shadow_a_builtin` reads.
+
+    Not asked by the narrow answer (`_inventory_for_names`), which is given only where the binder prefers a builtin,
+    Oracle alone, and no Oracle adapter has the method."""
+    if adapter is None or not hasattr(adapter, "unnamed_user_code"):
+        return frozenset()
+    return frozenset(adapter.unnamed_user_code())
+
+
+def _builtins_from(adapter, *, required: bool = False) -> tuple[frozenset[str] | None, bool]:
+    """The source's own builtin catalogue and whether the question was put at all. Where `required`
+    (`_every_read_required`), a failure RAISES, for `inventory_from` to read as unavailable.
 
     Separate from `user_functions` because a consumer that never asks still gets the
     conservative answer out of `may_shadow_a_builtin` -- soundness does not depend on it. What
@@ -482,6 +571,8 @@ def _builtins_from(adapter) -> tuple[frozenset[str] | None, bool]:
     try:
         return frozenset(n.lower() for n in adapter.builtin_functions()), True
     except Exception:
+        if required:
+            raise
         # No reason string, unlike the `user_functions` failure -- that one changes what the
         # inventory MEANS, while this lands on the default the field already has. The fact that
         # it was ASKED is kept, though: it is the difference between an adapter that has not
@@ -603,6 +694,8 @@ def calls_are_confirmable(inventory: FunctionInventory, *, in_view_body: bool,
     confirmed. A name the answer was not asked about, or no `called` at all, is unconfirmed.
     """
     licensed = inventory.certain_for_view_bodies if in_view_body else inventory.certain
+    if inventory.unnamed_code:
+        return False  # code no call names runs wherever the operator or the cast is reached
     if inventory.asked_names is None:
         return licensed and not inventory.names
     if called is None or not inventory.answers_for(called):

@@ -14,9 +14,9 @@ import pyarrow as pa
 
 from mnemiq.adapters.base import (STRICTNESS, NoConnectionInTime, QueryCancelled, QueryTimedOut, SourceNotReached,
                                   SourceStoppedAnswering, TableKind, TargetFacts)
-from mnemiq.adapters.pg_keys import DECLARED_KEYS, schema_literal
+from mnemiq.adapters.pg_keys import DECLARED_KEYS, EQ, pg_catalog_operator, schema_literal
 from mnemiq.duckdb_extensions import connect_duckdb, load_extension, lock_configuration, statement_cursor
-from mnemiq.redact import connection_strings_withheld
+from mnemiq.redact import connection_strings_withheld, shown_as
 
 logger = logging.getLogger(__name__)
 
@@ -50,17 +50,22 @@ def _quoted(identifier: str) -> str:
 _PG_SCHEMAS = "SELECT nspname FROM pg_catalog.pg_namespace"
 
 # Views for a Postgres source, read through `postgres_query` as declared keys are: DuckDB's proxy
-# reports every attached-Postgres view as a BASE TABLE, so asking it finds nothing at all.
+# reports every attached-Postgres view as a BASE TABLE, so asking it finds nothing at all. Every
+# relation, function and operator named with `pg_catalog`, as every catalogue statement mnemiq sends
+# to Postgres is (`mnemiq.adapters.pg_keys`): measured, on a database whose search path an ordinary
+# role put ahead of `pg_catalog`, its `public.pg_get_viewdef(oid, boolean)` answered for every view.
 _PG_VIEW_QUERY = (
-    "SELECT c.relname, pg_get_viewdef(c.oid, true) "
-    "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
-    "WHERE c.relkind = 'v' AND n.nspname = 'public' ORDER BY c.relname"
+    "SELECT c.relname, pg_catalog.pg_get_viewdef(c.oid, true) "
+    f"FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid {EQ} c.relnamespace "
+    f"WHERE c.relkind {EQ} 'v' AND n.nspname {EQ} 'public' ORDER BY c.relname"
 )
+# The source's own statement timeout, read once a bounded attachment is made (`_attach_postgres`).
+_PG_STATEMENT_TIMEOUT = f"SELECT setting FROM pg_catalog.pg_settings WHERE name {EQ} 'statement_timeout'"
 
 
 # The relation kinds DuckDB's scanner lists, and so binds a name to: a table, view, materialized view, foreign table or
 # partitioned table.
-_PG_SCANNED_KINDS = "('r', 'v', 'm', 'f', 'p')"
+_PG_SCANNED_KINDS = "(" + " OR ".join(f"c.relkind {EQ} '{kind}'" for kind in "rvmfp") + ")"
 
 
 def _target_facts_statement(schema: str, tables: Sequence[str]) -> str:
@@ -73,22 +78,28 @@ def _target_facts_statement(schema: str, tables: Sequence[str]) -> str:
     else one differing in the case of ASCII letters alone, measured), so every relation it could write is among the
     rows and none it could not. Both sides are lowered in the "C" collation, which folds ASCII letters alone: a
     catalogue name's own, where the name asked, a text, would otherwise be lowered in the database's default
-    collation, which in a UTF-8 locale folds other letters too ("Ä" to "ä", measured)."""
+    collation, which in a UTF-8 locale folds other letters too ("Ä" to "ä", measured).
+
+    Every function, operator, type and collation named with `pg_catalog` (`mnemiq.adapters.pg_keys`): measured, an
+    ordinary role's `public.lower(name)` took `lower(c.relname COLLATE "C")` from `pg_catalog`'s `lower(text)` by exact
+    match, and the statement then matched no relation at all. And each name is given to `lower` as text, its own
+    argument type, so the call is an exact match of it."""
     asked = ", ".join(schema_literal(table) for table in tables)
+    folded = 'pg_catalog.lower(CAST({} AS pg_catalog.text) COLLATE pg_catalog."C")'.format
     # Each column named: `postgres_query` refuses a result holding two of one name, as two bare EXISTS are (measured).
-    return ("SELECT asked.name AS name, c.relkind::text AS relkind, "
-            "EXISTS (SELECT 1 FROM pg_catalog.pg_inherits AS i WHERE i.inhparent = c.oid) AS inherited, "
-            "EXISTS (SELECT 1 FROM pg_catalog.pg_trigger AS t WHERE t.tgrelid = c.oid "
-            "AND (t.tgtype::int & 68) = 68) AS insert_trigger, "
-            "EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite AS r WHERE r.ev_class = c.oid AND r.ev_type = '3') "
+    return ("SELECT asked.name AS name, CAST(c.relkind AS pg_catalog.text) AS relkind, "
+            f"EXISTS (SELECT 1 FROM pg_catalog.pg_inherits AS i WHERE i.inhparent {EQ} c.oid) AS inherited, "
+            f"EXISTS (SELECT 1 FROM pg_catalog.pg_trigger AS t WHERE t.tgrelid {EQ} c.oid "
+            f"AND (CAST(t.tgtype AS integer) {pg_catalog_operator('&')} 68) {EQ} 68) AS insert_trigger, "
+            f"EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite AS r WHERE r.ev_class {EQ} c.oid AND r.ev_type {EQ} '3') "
             "AS insert_rule, "
-            "EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite AS r WHERE r.ev_class = c.oid AND r.ev_type = '2') "
+            f"EXISTS (SELECT 1 FROM pg_catalog.pg_rewrite AS r WHERE r.ev_class {EQ} c.oid AND r.ev_type {EQ} '2') "
             "AS update_rule "
-            f"FROM unnest(ARRAY[{asked}]::text[]) AS asked(name) "
-            'JOIN pg_catalog.pg_class AS c ON lower(c.relname COLLATE "C") = lower(asked.name COLLATE "C") '
-            "JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace "
-            f'WHERE lower(n.nspname COLLATE "C") = lower({schema_literal(schema)} COLLATE "C") '
-            f"AND c.relkind IN {_PG_SCANNED_KINDS}")
+            f"FROM pg_catalog.unnest(CAST(ARRAY[{asked}] AS pg_catalog.text[])) AS asked(name) "
+            f"JOIN pg_catalog.pg_class AS c ON {folded('c.relname')} {EQ} {folded('asked.name')} "
+            f"JOIN pg_catalog.pg_namespace AS n ON n.oid {EQ} c.relnamespace "
+            f"WHERE {folded('n.nspname')} {EQ} {folded(schema_literal(schema))} "
+            f"AND {_PG_SCANNED_KINDS}")
 
 
 def _kind_of(relkind: str, inherited: bool, insert_trigger: bool) -> TableKind:
@@ -194,6 +205,12 @@ class UnparseableDSN(ValueError):
     """A Postgres DSN libpq's parser cannot read. Its message never quotes the DSN."""
 
 
+class UnpinnedSearchPath(UnparseableDSN):
+    """A Postgres DSN whose connections this engine can neither set to search `pg_catalog` first nor show to do so
+    already (`search_path_pinned`): a configuration error, met by every door that meets `UnparseableDSN`. Its message
+    never quotes the DSN."""
+
+
 def bounded_dsn(dsn: str, statement_timeout_s: float | None) -> str:
     """`dsn` with a server-side `statement_timeout` every connection made from it carries (M152).
 
@@ -208,7 +225,8 @@ def bounded_dsn(dsn: str, statement_timeout_s: float | None) -> str:
     behind it, VERBATIM, and only where they are known exactly: the DSN's own `options`, an
     empty one included, else PGOPTIONS, which libpq reads only when neither the DSN nor a service
     supplies options. A connection SERVICE without options in the DSN is left unbounded, with a
-    warning, and so is a `servicefile=` DSN.
+    warning, and so is a `servicefile=` DSN; `attach_postgres` gives a service's DSN the options libpq itself applied
+    for the service before it gets here (`search_path_pinned`), so an attached service arrives with options.
     Its options come from a file this engine cannot reliably find (libpq's compiled-in directory,
     for one), and the server cannot report them either: `pg_settings` hides `role` and every
     custom setting -- measured on Postgres 16, `-c app.tenant_id=42` in effect and not listed. A
@@ -292,6 +310,113 @@ def connect_bounded(dsn: str, statement_timeout_s: float | None) -> str:
     except ValueError:  # not a number libpq reads: ours stands in its place
         pass
     return make_conninfo(dsn, connect_timeout=str(bound))
+
+
+# The search path a connection has, every name in the statement `pg_catalog`'s, so it resolves nothing on that path.
+_SEARCH_PATH_PROBE = "SELECT pg_catalog.current_setting('search_path')"
+
+
+# What PostgreSQL splits a startup option's arguments at (`pg_split_opts`, by `isspace`), unless a backslash escapes it.
+_OPTION_SEPARATORS = " \t\n\r\v\f"
+
+
+def _option_value(text: str) -> str:
+    """`text` as one argument of libpq's `options`: each backslash doubled, and each whitespace character escaped."""
+    escaped = text.replace("\\", "\\\\")
+    for separator in _OPTION_SEPARATORS:
+        escaped = escaped.replace(separator, "\\" + separator)
+    return escaped
+
+
+def search_path_pinned(dsn: str) -> str:
+    """`dsn` with every connection made from it searching `pg_catalog` first, whatever search path the database, the
+    role or the connection's options set, so a function or operator that `pg_catalog` and another schema both define
+    for the same argument types, and a type both define, resolves to `pg_catalog`'s.
+
+    The path a connection would have is read first, on a connection of its own (`_search_path_of`), and set again with
+    `pg_catalog` in front as a startup option, which outranks a database's and a role's settings: `-c
+    search_path=pg_catalog, pg_temp, <that path>`, last in the connection's options, so that a path set earlier in them
+    does not undo it. The connection's temporary schema is named right after `pg_catalog`: where a path does not name
+    it, PostgreSQL searches it first of all for a type or a table, ahead of `pg_catalog` (never for a function or an
+    operator), so a temporary type named like one of `pg_catalog`'s would take its name. The path keeps every other
+    schema it had, in its order, and only the places of `pg_catalog` and the temporary schema can change; PostgreSQL
+    searches a schema named twice once, where it is first named. Every name DuckDB and this engine read and write a
+    source by is qualified with its schema.
+
+    The options it follows are the connection's own: the DSN's, or PGOPTIONS, carried as `bounded_dsn` carries them, and
+    where the DSN names a connection service and sets no options of its own, those libpq applied for the service, read
+    from the connection that read the path (`ConnectionInfo.get_parameters`). The DSN's options replace a service's, so
+    the service's own are carried, then the pin. Where a plain DSN's path cannot be read, the probe's connection
+    failing, `UnpinnedSearchPath` is raised, and the source is not attached: attached without it, its connections
+    would search `pg_catalog` and their temporary schema alone, dropping the schemas the path names: a view's
+    definition read through them would name each table with its schema, and a function written in SQL that a
+    statement runs looks each name in its body up on that path. So it is where a service's options cannot be read, the
+    service not defined or the probe's connection failing, and for a `servicefile=` DSN, which this engine's parser
+    cannot read."""
+    parsed = _as_libpq_reads(dsn)
+    if parsed is None or "servicefile" in parsed:
+        raise UnpinnedSearchPath(
+            "the Postgres DSN names a service file (`servicefile=`), which this engine cannot read, so it cannot set "
+            "its connections to search pg_catalog first; name the connection settings in the DSN, or a service with "
+            "`service=` and the file with PGSERVICEFILE")
+    if (parsed.get("service") or os.environ.get("PGSERVICE")) and "options" not in parsed:
+        try:
+            setting, existing = _search_path_of(dsn)
+        except Exception as exc:  # noqa: BLE001 -- said below in words of our own
+            # libpq's own words for a service its service file does not define, before it connects anywhere: its
+            # English text, so a libpq that translates its messages has the service declined by the sentence below,
+            # which says the connection failed, rather than this one.
+            undefined = "definition of service" in str(exc)
+        else:
+            return _with_pin(dsn, setting, existing)
+        if undefined:
+            raise UnpinnedSearchPath(
+                "the Postgres connection names a service that the connection service file libpq reads does not "
+                "define (PGSERVICEFILE, else the default file), so its options cannot be read; define the service "
+                "there, or name the connection settings in the DSN")
+        raise UnpinnedSearchPath(
+            "the Postgres connection names a service, and this engine could not read the options libpq applies for "
+            "it, which a connection of its own reads before the source is attached: that connection failed, the "
+            "source refusing it or not answering it. So it cannot set the source's connections to search pg_catalog "
+            "first without replacing the service's options; give the DSN options of its own, or start once the "
+            "source accepts the connection")
+    try:
+        setting = _search_path_of(dsn)[0]
+    except Exception:  # noqa: BLE001 -- said below in words of our own, outside this block, so its text is not chained
+        setting = None
+    if setting is None:
+        raise UnpinnedSearchPath(
+            f"this engine could not read the search path a connection to the Postgres source at {shown_as(dsn)} gets, "
+            "which a connection of its own reads before the source is attached: that connection failed, the source "
+            "refusing it or not answering it. So it does not attach the source with pg_catalog alone on the path in "
+            "place of the schemas the path names; start once the source accepts the connection")
+    return _with_pin(dsn, setting, parsed["options"] if "options" in parsed else os.environ.get("PGOPTIONS"))
+
+
+# What the pin puts ahead of a connection's own search path: `pg_catalog`, then the connection's temporary schema.
+_PINNED_FIRST = "pg_catalog, pg_temp"
+
+
+def _with_pin(dsn: str, setting: str, existing: str | None) -> str:
+    """`dsn` with `existing`, the options its connections apply, then `-c search_path=pg_catalog, pg_temp,
+    <setting>`."""
+    from psycopg.conninfo import make_conninfo
+
+    setting = setting.strip()
+    path = f"{_PINNED_FIRST}, {setting}" if setting not in ("", '""') else _PINNED_FIRST
+    pin = f"-c search_path={_option_value(path)}"
+    return make_conninfo(dsn, options=f"{existing} {pin}" if existing else pin)
+
+
+def _search_path_of(dsn: str) -> tuple[str, str | None]:
+    """The search path a connection made from `dsn` has (`_SEARCH_PATH_PROBE`), and the options libpq applied to it:
+    the DSN's, a connection service's, or PGOPTIONS, None for none."""
+    import psycopg
+
+    with psycopg.connect(dsn, autocommit=True) as probe:
+        (setting,) = probe.execute(_SEARCH_PATH_PROBE).fetchone()
+        options = probe.info.get_parameters().get("options")
+    return setting, options
 
 
 def parse_dsn(dsn: str) -> dict:
@@ -410,33 +535,38 @@ UNBOUNDED = _Unbounded()
 
 def attach_postgres(con, target: str, catalog: str, clause: str,
                     statement_timeout_s: float | None, pool_max: int) -> None:
-    """ATTACH a Postgres source, its pool sized at `pool_max` (`bound_pool`), and bounded server-side at
-    `statement_timeout_s` unless the source already bounds it tighter (M152).
+    """ATTACH a Postgres source, its pool sized at `pool_max` (`bound_pool`), every connection searching `pg_catalog`
+    first (`search_path_pinned`), and bounded server-side at `statement_timeout_s` unless the source already bounds it
+    tighter (M152).
 
     Startup options override a role's `ALTER ROLE ... SET statement_timeout` -- measured: a role
     limited to 2 s read 30s once our option was on its connection -- so the bound is not applied
     blind. The source is attached as configured and its effective limit read; it is re-attached
     with `bounded_dsn`'s DSN only where that limit is off or looser, or cannot be read. The limit
-    is read first, so a service whose own options carry a tight enough limit raises no warning.
+    is read first, so a source whose own options carry a tight enough limit keeps it. A connection service's own
+    options reach the DSN with the search path (`search_path_pinned`), so it is bounded as any DSN with options is.
 
     Through `source_faults`, with both strings it attaches by: a connect that fails here, or a statement DuckDB cannot
     parse (whose excerpt is a window of the ATTACH, connection string and all), raises with the string withheld.
     """
     known = [target]  # and each bounded string, once made: each is what an ATTACH below can quote
     with source_faults(con, known, statement_excerpts=True, clear_frames=True):
-        if statement_timeout_s:
-            _as_libpq_reads(target)  # first: an unparseable DSN fails before any connection
+        _as_libpq_reads(target)  # first: an unparseable DSN fails before any connection
         attached = connect_bounded(target, statement_timeout_s)  # every connection's connect bounded, from the first
         if attached != target:
             known.append(attached)
+        # Every connection searches pg_catalog first, from the first one DuckDB opens (`search_path_pinned`).
+        pinned = search_path_pinned(attached)
+        if pinned != attached:
+            known.append(pinned)
+        attached = pinned
         bound_pool(con, pool_max)
         con.execute(f"ATTACH {attach_literal(attached)} AS {catalog} {clause}")
         if not statement_timeout_s:
             return
-        probe = "SELECT setting FROM pg_settings WHERE name = 'statement_timeout'"
         try:
             (setting,) = con.execute(f"SELECT * FROM postgres_query({attach_literal(catalog)}, "
-                                     f"{attach_literal(probe)})").fetchone()
+                                     f"{attach_literal(_PG_STATEMENT_TIMEOUT)})").fetchone()
             if 0 < int(setting) <= statement_timeout_s * 1000:
                 return  # the source's own limit is tighter; ours would only raise it
         except Exception:  # noqa: BLE001 -- unreadable: the DSN alone decides

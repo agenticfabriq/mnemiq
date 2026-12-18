@@ -260,14 +260,14 @@ def test_the_shape_alone_withholds_a_quote_led_oracle_string_the_driver_quotes(t
     assert str(raised.value).startswith("DPY-4000") and WITHHELD in str(raised.value)
 
 
-def test_an_unparseable_uri_attached_with_no_limit_is_withheld_whole():
-    # A `%` in a URI password that was not percent-encoded: libpq's diagnosis quotes the password, and nothing parses
-    # the string before the scanner where no statement limit is set.
+def test_an_unparseable_uri_attached_with_no_limit_is_refused_quoting_none_of_it():
+    # A `%` in a URI password that was not percent-encoded: libpq's diagnosis quotes the password. Every DSN is read
+    # before the scanner is given it, its connections' search path set from it, so this one is refused first.
     port = _closed_port()
-    with pytest.raises(duckdb.IOException) as raised:
+    with pytest.raises(UnparseableDSN) as raised:
         DuckDBAdapter.postgres(f"postgresql://svc:{PASSWORD}%ZZ@127.0.0.1:{port}/claims")
     assert not _carried(_texts(raised.value), {"password": PASSWORD})
-    assert str(raised.value) == f'IO Error: Unable to connect to Postgres at "<{WITHHELD}, with the rest of this message>'
+    assert "could not be parsed" in str(raised.value)
 
 
 def test_a_drivers_own_payload_is_rewritten_and_keeps_its_code():
@@ -324,9 +324,19 @@ def _refused_dsn(**extra) -> tuple[str, int]:
     return " ".join(f"{k}={v}" for k, v in parts.items()), port
 
 
+def _path_read(monkeypatch) -> None:
+    """The search path a connection gets read as `public` without a connection, so an attach goes on to the scanner's
+    connect: a source that refuses the connection reading it is declined before it is attached
+    (`test_an_attach_whose_path_cannot_be_read_is_declined_quoting_none_of_it`)."""
+    import mnemiq.adapters.duckdb as duckdb_module
+
+    monkeypatch.setattr(duckdb_module, "_search_path_of", lambda dsn: ("public", None))
+
+
 @pytest.mark.parametrize("statement_timeout_s", [None, 30.0], ids=["unbounded", "bounded"])
-def test_an_attach_refused_names_the_source_without_its_string(caplog, statement_timeout_s):
+def test_an_attach_refused_names_the_source_without_its_string(caplog, monkeypatch, statement_timeout_s):
     caplog.set_level(logging.DEBUG)
+    _path_read(monkeypatch)
     dsn, port = _refused_dsn()
     with pytest.raises(duckdb.IOException) as raised:
         DuckDBAdapter.postgres(dsn, statement_timeout_s=statement_timeout_s)
@@ -335,10 +345,11 @@ def test_an_attach_refused_names_the_source_without_its_string(caplog, statement
     assert "Connection refused" in str(raised.value) and unavailable_fault(raised.value)
 
 
-def test_every_door_that_attaches_withholds_the_string(caplog, tmp_path):
+def test_every_door_that_attaches_withholds_the_string(caplog, monkeypatch, tmp_path):
     caplog.set_level(logging.DEBUG)
     from mnemiq.adapters.resolve import adapter_for
 
+    _path_read(monkeypatch)
     dsn, port = _refused_dsn()
     spec = SourceSpec(id="claims", kind="postgres", target=dsn, catalog="src", schema="public")
     raised = []
@@ -354,19 +365,36 @@ def test_every_door_that_attaches_withholds_the_string(caplog, tmp_path):
     assert all(f"port={port} dbname=claims>" in str(exc) for exc in raised)
 
 
-def test_an_unparseable_string_the_scanner_is_given_is_withheld_with_the_parsers_words():
-    # Without a statement time limit nothing parses the string before the scanner does, and libpq quotes the piece of
-    # it that stopped the parse: here the password's second half.
+@pytest.mark.parametrize("statement_timeout_s", [None, 30.0], ids=["unbounded", "bounded"])
+def test_an_attach_whose_path_cannot_be_read_is_declined_quoting_none_of_it(caplog, statement_timeout_s):
+    """The connection that reads the search path a connection gets is refused: the source is declined before the
+    scanner is given its string, and nothing of the string, nor libpq's words for the refused connection, which name
+    its user, is carried."""
+    from mnemiq.adapters.duckdb import UnpinnedSearchPath
+
+    caplog.set_level(logging.DEBUG)
+    dsn, port = _refused_dsn()
+    with pytest.raises(UnpinnedSearchPath) as raised:
+        DuckDBAdapter.postgres(dsn, statement_timeout_s=statement_timeout_s)
+    assert not _carried(_texts(raised.value) + _logged(caplog), {"password": PASSWORD, "user field": "svc"})
+    assert "search path" in str(raised.value) and "refusing it or not answering it" in str(raised.value)
+    # Named by where it is, as the scanner's connect error names it.
+    assert f"<{WITHHELD}: host=127.0.0.1 port={port} dbname=claims>" in str(raised.value)
+
+
+def test_an_unparseable_string_is_refused_before_the_scanner_quoting_none_of_it():
+    # libpq quotes the piece of the string that stopped the parse: here the password's second half. Every DSN is read
+    # before the scanner is given it, with or without a statement time limit.
     port = _closed_port()
-    with pytest.raises(duckdb.IOException) as raised:
+    with pytest.raises(UnparseableDSN) as raised:
         DuckDBAdapter.postgres(f"host=127.0.0.1 port={port} password=abc {PASSWORD} dbname=claims")
     assert not _carried(_texts(raised.value), {"password": PASSWORD})
-    assert WITHHELD in str(raised.value)
 
 
-def test_an_attach_statement_that_cannot_be_parsed_shows_no_excerpt_of_it(tmp_path):
+def test_an_attach_statement_that_cannot_be_parsed_shows_no_excerpt_of_it(monkeypatch, tmp_path):
     # A manifest's catalog name the parser refuses: DuckDB's excerpt is a window of the ATTACH, connection string and
     # all. A long password last in the string puts the window's start inside it, past its `password=`.
+    _path_read(monkeypatch)
     port = _closed_port()
     long_password = "x" * 60 + PASSWORD
     dsn = f"host=127.0.0.1 port={port} user=svc dbname=claims password={long_password}"
@@ -506,7 +534,7 @@ def _a_local_holds(frames: list, secret: str) -> bool:
 
 
 @pytest.mark.parametrize("path", ["native-refused", "native-unparseable", "scanner-refused", "scanner-unparseable",
-                                  "oracle", "oracle-acquire", "copy-script"])
+                                  "scanner-path-unread", "oracle", "oracle-acquire", "copy-script"])
 def test_the_frames_below_the_door_keep_no_local_holding_the_string(path, monkeypatch):
     # A tool that captures a traceback's frame locals reads them: the driver's copy of the string is let go.
     port = _closed_port()
@@ -554,11 +582,17 @@ def test_the_frames_below_the_door_keep_no_local_holding_the_string(path, monkey
         return connect(SourceSpec(id="ora", kind="oracle", target=oracle, catalog="ora", schema="SCOTT"),
                        Settings(oracle_user="scott", oracle_password=PASSWORD))
 
+    def scanner_refused():
+        _path_read(monkeypatch)
+        return DuckDBAdapter.postgres(refused, statement_timeout_s=30.0)
+
     attempt, holder, driver_frames = {
         "native-refused": (lambda: native(refused), "pg.py:__init__", True),
         "native-unparseable": (lambda: native(unparseable), "pg.py:__init__", True),
-        "scanner-refused": (lambda: DuckDBAdapter.postgres(refused, statement_timeout_s=30.0),
-                            "duckdb.py:attach_postgres", False),  # DuckDB raises from C++: no frame below
+        "scanner-refused": (scanner_refused, "duckdb.py:attach_postgres", False),  # DuckDB raises from C++: no frame
+        # The connection reading the search path refused: raised from the frame that holds the string, below the door.
+        "scanner-path-unread": (lambda: DuckDBAdapter.postgres(refused, statement_timeout_s=30.0),
+                                "duckdb.py:attach_postgres", True),
         "scanner-unparseable": (lambda: DuckDBAdapter.postgres(unparseable, statement_timeout_s=30.0),
                                 "duckdb.py:attach_postgres", True),
         "oracle": (oracle_adapter, "oracle.py:__init__", True),
@@ -821,12 +855,27 @@ def _check(source: _Source, caplog, outcome, *also: str) -> None:
 QUERY = "SELECT count(*) FROM claim WHERE part = 'p1'"
 
 
-def test_the_attach(failing, caplog):
+def test_the_attach(failing, caplog, monkeypatch):
+    source, cause = failing
+    caplog.set_level(logging.DEBUG)
+    _path_read(monkeypatch)
+    cause()
+    outcome = _outcome(lambda: _attached(source))
+    assert isinstance(outcome, duckdb.IOException) and unavailable_fault(outcome)
+    _check(source, caplog, outcome)
+    assert source.placeholder in str(outcome)
+
+
+def test_the_attach_whose_path_cannot_be_read(failing, caplog):
+    """The connection reading the search path a connection gets meets the cause first: the source is declined before
+    the scanner is given its string, carrying none of it, and named by where it is."""
+    from mnemiq.adapters.duckdb import UnpinnedSearchPath
+
     source, cause = failing
     caplog.set_level(logging.DEBUG)
     cause()
     outcome = _outcome(lambda: _attached(source))
-    assert isinstance(outcome, duckdb.IOException) and unavailable_fault(outcome)
+    assert isinstance(outcome, UnpinnedSearchPath), outcome
     _check(source, caplog, outcome)
     assert source.placeholder in str(outcome)
 

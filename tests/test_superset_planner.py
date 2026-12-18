@@ -57,6 +57,7 @@ from mnemiq.superset.planner import (
     plan_to_json,
     with_made_datasets,
 )
+from tests.superset_fake import as_rc2_answers
 from tests.superset_shared import CHANGED_OR_REFUSED_BY_RC2, KEPT_BY_RC2
 
 K = MeasureKind
@@ -86,7 +87,8 @@ TABLE_RULES = TOOL_PREFIX + "table_rules"
 
 class Tools:
     """Stands in for the request's Superset client: each tool answered by a handler of the call's request, and every
-    call recorded. A tool with no handler is a call the test did not expect."""
+    call recorded. A tool with no handler is a call the test did not expect. An `execute_sql` answer is sent as
+    Superset 7.0.0rc2 builds one, with its account of the statement it ran (`as_rc2_answers`)."""
 
     def __init__(self, handlers: dict) -> None:
         self.handlers = dict(handlers)
@@ -99,7 +101,7 @@ class Tools:
         answer = self.handlers[tool](request)
         if isinstance(answer, Exception):
             raise answer
-        return answer
+        return as_rc2_answers(request, answer) if tool == "execute_sql" else answer
 
     def tools(self) -> list[str]:
         return [tool for tool, _ in self.calls]
@@ -2053,6 +2055,13 @@ def test_a_plan_whose_far_sides_need_no_count_asks_nothing():
     assert _rule_asks(tools) == [] and _unique_probes(tools) == []
 
 
+def _as_superset_ran_it(request: dict) -> dict:
+    """No rows, and the statement itself as the one Superset ran (`statements[].executed_sql`): Superset 7.0.0rc2's
+    answer where no row rule applies to a table the statement reads."""
+    return {**EMPTY, "statements": [{"original_sql": request["sql"], "executed_sql": request["sql"], "row_count": 0,
+                                     "data": None}]}
+
+
 @pytest.mark.parametrize("rules", [
     SupersetToolError("Internal error in table_rules: An unexpected error occurred."),
     {"tables": []},
@@ -2065,8 +2074,9 @@ def test_a_plan_whose_far_sides_need_no_count_asks_nothing():
 def test_a_row_rule_mnemiq_cannot_tell_of_stops_the_probe(rules):
     """Where mnemiq cannot tell whether a row rule applies to the builder on the far table (the call fails, an
     extension older than the tool among such calls, or its answer does not say), it does not probe: the made dataset
-    goes back for the repair saying why."""
-    tools = _tools(datasets=[_dataset(31, "customers")], rules=rules)
+    goes back for the repair saying why. Superset says how it ran each statement, as 7.0.0rc2 does, so the catalogue
+    reads the measure's decision takes, which the same extension cannot tell of either, are shown read whole."""
+    tools = _tools(datasets=[_dataset(31, "customers")], rules=rules, execute=_as_superset_ran_it)
     refused = _shop(LLMPlanner(ScriptedModel([json.dumps(ORDERS_BY_REGION)] * 2)), tools,
                     snapshot=CUSTOMER_KEY_UNPROFILED)
     assert isinstance(refused, PlanRefused), refused

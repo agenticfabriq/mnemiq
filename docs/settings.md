@@ -422,9 +422,28 @@ scan finds no connection while it runs is not applied; but it had been sent, so 
 sending it again: what it set off outside its transaction, a trigger's call out or a sequence's advance, may have
 happened.
 
+**Every connection to a Postgres source attached through DuckDB searches `pg_catalog` first**, whatever search path the
+database, the role or the connection's options set, so a function or operator that `pg_catalog` and another schema
+both define for the same argument types, and a type both define, resolves to `pg_catalog`'s, in DuckDB's own reads of
+the source's catalogue as in the statements it sends. The connection's own temporary schema comes right after
+`pg_catalog`: a path that does not name it has PostgreSQL search it first of all for a type or a table, so a temporary
+type named like one of `pg_catalog`'s would take its name. Before it attaches the source, mnemiq reads on a connection
+of its own the search path a connection gets, and sets it again with `pg_catalog` and the temporary schema (`pg_temp`)
+in front as a startup option, after the connection's own options, so every other schema on the path stays where it was
+relative to the others. Those options are the DSN's `options`, or `PGOPTIONS`; for a source named by a connection
+service (`service=` or `PGSERVICE`) with no `options` in its DSN, the options libpq applied for the service, read on
+that connection and carried verbatim, so the service keeps its own settings and is bounded at the statement time limit
+as any DSN with options is. A source whose search path cannot be read, because the source refuses or does not answer
+that connection, a service whose options cannot be read, because the service file does not define it or the source
+refuses or does not answer that connection, and a DSN naming a `servicefile`, which mnemiq cannot read, are declined
+when mnemiq starts, with a message saying which (name the file with `PGSERVICEFILE` instead): attached without its
+path, a source's connections would search `pg_catalog` and the temporary schema alone, in place of the schemas its path
+names.
+
 **A source that cannot be connected to** is named in errors by where it is, never by its connection string:
-`<connection string withheld: host=… port=… dbname=…>` for a PostgreSQL DSN libpq's parser reads. A connection string
-it cannot read, and every Oracle connect string the driver quotes, is withheld with the rest of that message. No
+`<connection string withheld: host=… port=… dbname=…>` for a PostgreSQL DSN libpq's parser reads. A PostgreSQL DSN it
+cannot read is declined before any connection is made, quoting none of it, and every Oracle connect string the driver
+quotes is withheld with the rest of that message. No
 connection string or password reaches an error's text, any exception in its chain, an attribute one of them keeps, a
 log line, a refusal, an answer or a record; and where a connection is made, the driver's own traceback frames are
 cleared of their locals. mnemiq still holds each source's connection string in memory, as any client of a database

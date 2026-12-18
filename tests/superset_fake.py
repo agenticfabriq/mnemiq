@@ -13,6 +13,10 @@ or one the test refuses. Runs on mcp 1.x and 2.x.
 
 `RecordingClient` stands in for the client instead, without a wire, where a test needs only what mnemiq sends and what
 it makes of the answer.
+
+Both send a successful `execute_sql` answer as Superset 7.0.0rc2 builds one (`as_rc2_answers`): with its account of the
+one statement it ran, the count of rows and, for a result with no row, the statement's columns, where the handler gave
+none of them. `as_rc2=False` sends each answer as the handler gives it, for a test of an answer rc2 would not send.
 """
 
 from __future__ import annotations
@@ -67,10 +71,12 @@ class Sent:
 
 class RecordingClient:
     """Stands in for `SupersetMcp`: records each call, and answers it with `answer`, a payload to return or an
-    exception to raise, or a function of the call's request that returns or raises one."""
+    exception to raise, or a function of the call's request that returns or raises one; an `execute_sql` answer as
+    rc2 builds it (`as_rc2_answers`) unless `as_rc2` is False."""
 
-    def __init__(self, answer: dict | Exception | Callable[[dict], dict]) -> None:
+    def __init__(self, answer: dict | Exception | Callable[[dict], dict], *, as_rc2: bool = True) -> None:
         self.answer = answer
+        self.as_rc2 = as_rc2
         self.calls: list[Sent] = []
 
     def call(self, tool: str, request: dict, *, timeout_s: float | None = None) -> dict:
@@ -78,7 +84,31 @@ class RecordingClient:
         answer = self.answer(request) if callable(self.answer) else self.answer
         if isinstance(answer, Exception):
             raise answer
-        return answer
+        return as_rc2_answers(request, answer) if tool == "execute_sql" and self.as_rc2 else answer
+
+
+def as_rc2_answers(request: dict, payload):
+    """`payload`, a handler's answer to `execute_sql`'s `request`, as Superset 7.0.0rc2 sends a successful one
+    (`_convert_to_response` in `superset/mcp_service/sql_lab/tool/execute_sql.py`), where the handler left these out:
+    its account of the one statement it ran (`statements[].executed_sql`), here the statement as sent, with its count of
+    rows; the count of rows delivered (`row_count`); and, for a result with no row and no columns, the statement's own
+    columns, as a DataFrame of no row names them. An error, a dry run, an answer cut to size, an answer with no result
+    set, and an answer giving any of these keep what they give."""
+    if (not isinstance(payload, dict) or payload.get("success") is not True or request.get("dry_run")
+            or payload.get("_response_truncated") or not isinstance(payload.get("rows"), list)
+            or not isinstance(request.get("sql"), str)):
+        return payload
+    answer, rows, sql = dict(payload), payload["rows"], request["sql"]
+    if not rows and not answer.get("columns"):
+        try:
+            names = sqlglot.parse_one(sql, read="postgres").named_selects
+        except sqlglot.errors.SqlglotError:
+            names = []
+        answer["columns"] = [{"name": name, "type": "object"} for name in names]
+    answer.setdefault("row_count", len(rows))
+    answer.setdefault("statements", [{"original_sql": sql, "executed_sql": sql, "row_count": len(rows),
+                                      "data": None}])
+    return answer
 
 
 def dry_run_as_sent(request: dict) -> dict:
@@ -211,10 +241,13 @@ class FakeSuperset:
     off. `bare_errors=True` sends an error result's text without the `Error: ` Superset puts before it.
     `extension=False` is a Superset without the extension: every `extensions.*` call answers as rc2 does for a tool it
     does not have, with the text its `GlobalErrorHandlerMiddleware` (`superset/mcp_service/middleware.py`) puts in the
-    place of the not-found error, which names the tool and an error id and says nothing of a missing tool."""
+    place of the not-found error, which names the tool and an error id and says nothing of a missing tool.
+    `as_rc2=False` sends each `execute_sql` answer as its handler gives it (`as_rc2_answers`)."""
 
-    def __init__(self, *, structured_output: bool = True, bare_errors: bool = False, extension: bool = True) -> None:
+    def __init__(self, *, structured_output: bool = True, bare_errors: bool = False, extension: bool = True,
+                 as_rc2: bool = True) -> None:
         self.calls: list[Call] = []
+        self._as_rc2 = as_rc2
         self.url: str | None = None
         self._structured = structured_output
         self._bare_errors = bare_errors
@@ -279,6 +312,8 @@ class FakeSuperset:
             outcome = await anyio.to_thread.run_sync(handler, request, authorization)
         if isinstance(outcome, Exception):
             return CallToolResult(content=[TextContent(type="text", text=self.error_text(str(outcome)))], isError=True)
+        if tool == "execute_sql" and self._as_rc2:
+            outcome = as_rc2_answers(request, outcome)
         structured = outcome if self._structured and isinstance(outcome, dict) else None
         return CallToolResult(content=[TextContent(type="text", text=json.dumps(outcome))],
                               structuredContent=structured)
