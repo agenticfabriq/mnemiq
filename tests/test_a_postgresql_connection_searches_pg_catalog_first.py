@@ -176,6 +176,8 @@ class _RecordingCon:
         return self
 
     def fetchone(self):
+        if "pg_experimental_filter_pushdown" in self.sql[-1]:  # read back as DuckDB answers once it is off
+            return (False,)
         if "current_setting('threads')" in self.sql[-1]:
             return (8,)
         if "current_database()" in self.sql[-1]:

@@ -158,6 +158,8 @@ class _Con:
         return self
 
     def fetchone(self):
+        if "pg_experimental_filter_pushdown" in self.sql[-1]:  # read back as DuckDB answers once it is off
+            return (False,)
         return (self.limit,)
 
 

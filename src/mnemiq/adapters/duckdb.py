@@ -40,6 +40,27 @@ class ReservedSchema(ValueError):
     """A DuckDB-file source names the schema mnemiq keeps its own records of a copy in, as if it held the tables."""
 
 
+# The ATTACH types mnemiq attaches a source by, spelled as it spells them. A Postgres source is attached by
+# `attach_postgres` alone, which turns DuckDB's filter pushdown off first; DuckDB knows that scanner by other names
+# too (POSTGRES_SCANNER), which would attach it by the plain ATTACH with pushdown on, so any other spelling of any
+# type is refused rather than read as one of these.
+ATTACH_TYPES = frozenset({"DUCKDB", "POSTGRES", "SQLITE"})
+
+
+class UnsupportedAttachType(ValueError):
+    """An ATTACH type not in `ATTACH_TYPES`, as spelled: refused before DuckDB is opened or the source connected to."""
+
+
+def attach_type_allowed(attach_type: str) -> str:
+    """`attach_type`, where it is one of `ATTACH_TYPES` exactly as spelled there; else `UnsupportedAttachType`, naming
+    it."""
+    if attach_type not in ATTACH_TYPES:
+        raise UnsupportedAttachType(
+            f"attach type {attach_type!r} is not one mnemiq attaches a source by; use one of "
+            f"{', '.join(sorted(ATTACH_TYPES))}, spelled so")
+    return attach_type
+
+
 def _quoted(identifier: str) -> str:
     """`identifier` as a DuckDB quoted identifier, an embedded double quote doubled."""
     return '"' + identifier.replace('"', '""') + '"'
@@ -209,6 +230,50 @@ class UnpinnedSearchPath(UnparseableDSN):
     """A Postgres DSN whose connections this engine can neither set to search `pg_catalog` first nor show to do so
     already (`search_path_pinned`): a configuration error, met by every door that meets `UnparseableDSN`. Its message
     never quotes the DSN."""
+
+
+class FiltersNotWithheld(UnparseableDSN):
+    """DuckDB would not turn its filter pushdown off, or would not show it off once turned off (`withhold_filters`) --
+    off is what keeps a read's filter from a Postgres source -- so the source is not attached: a configuration error,
+    met by every door that meets `UnparseableDSN`, as `UnpinnedSearchPath` is. Its message quotes neither a DSN nor
+    DuckDB's own words."""
+
+
+# DuckDB's setting for whether its PostgreSQL scanner sends a read's filter to PostgreSQL, on by default (DuckDB 1.5.4).
+# On, PostgreSQL receives `"vc" = 'a' COLLATE "C"` for `vc = 'a'`, `"vc" IN ('a', 'b')`, a LIKE's prefix as `>=` and
+# `<`, and resolves each operator on the connection's search path, where an exact match of the argument types anywhere on
+# it is taken before a builtin that needs a value converted, pg_catalog searched first or not: measured on PostgreSQL
+# 16, an ordinary role's `= (varchar, varchar)` in public took `"vc" = 'a'` from pg_catalog's `= (text, text)` and ran
+# as the attachment's role -- on a read, on the scan an UPDATE or DELETE makes, and, made while a statement ran, in the
+# statement's later scans, each a statement of its own that PostgreSQL resolves when it arrives. Off, none of a read's
+# filters reaches PostgreSQL (measured in its own statement log), and DuckDB filters the rows itself; the ctid range a
+# scan reads its part of a table by is not one of them, compared by pg_catalog's own `tid` operators, exact matches the
+# pinned path resolves there.
+FILTER_PUSHDOWN = "pg_experimental_filter_pushdown"
+
+
+def withhold_filters(con) -> None:
+    """Turn DuckDB's filter pushdown off for every PostgreSQL source `con`'s database attaches (`FILTER_PUSHDOWN`), for
+    every cursor of it: a setting of the database, so `SET GLOBAL` (a plain `SET` is the connection's own, measured,
+    and a cursor starts without it). Then read it back, and raise `FiltersNotWithheld` where DuckDB refuses the setting
+    (a release that names it otherwise, the scanner not loaded) or does not read it as off: a source is never attached
+    with its filters in a state this engine has not seen. An interrupt, or DuckDB or Python running out of memory
+    (`duckdb.InterruptException`, `duckdb.OutOfMemoryException`, which the engine reads as passing elsewhere too, and
+    `MemoryError`), is no refusal of the setting: it leaves as it came, for its caller to read. Run before the ATTACH,
+    and before `lock_configuration`, which locks the configuration on a local-only deployment alone and there refuses
+    any later `SET` of it; elsewhere neither decider approves such a statement."""
+    try:
+        con.execute(f"SET GLOBAL {FILTER_PUSHDOWN} = false")
+        (value,) = con.execute(f"SELECT current_setting('{FILTER_PUSHDOWN}')").fetchone()
+    except (duckdb.InterruptException, duckdb.OutOfMemoryException, MemoryError):
+        raise
+    except Exception:  # noqa: BLE001 -- refused below, in words of our own
+        value = None
+    if value is not False:
+        raise FiltersNotWithheld(
+            f"DuckDB did not turn its setting `{FILTER_PUSHDOWN}` off, and only off does it keep a read's filter from "
+            "a Postgres source, so the source is not attached; run mnemiq with a DuckDB release whose PostgreSQL "
+            "scanner has the setting, as the one uv.lock pins does")
 
 
 def bounded_dsn(dsn: str, statement_timeout_s: float | None) -> str:
@@ -536,8 +601,9 @@ UNBOUNDED = _Unbounded()
 def attach_postgres(con, target: str, catalog: str, clause: str,
                     statement_timeout_s: float | None, pool_max: int) -> None:
     """ATTACH a Postgres source, its pool sized at `pool_max` (`bound_pool`), every connection searching `pg_catalog`
-    first (`search_path_pinned`), and bounded server-side at `statement_timeout_s` unless the source already bounds it
-    tighter (M152).
+    first (`search_path_pinned`), sent no filter of a read (`withhold_filters`, first, before any connection is made),
+    and bounded server-side at `statement_timeout_s` unless the source already bounds it tighter (M152). Every Postgres
+    source either adapter attaches is attached here.
 
     Startup options override a role's `ALTER ROLE ... SET statement_timeout` -- measured: a role
     limited to 2 s read 30s once our option was on its connection -- so the bound is not applied
@@ -552,6 +618,7 @@ def attach_postgres(con, target: str, catalog: str, clause: str,
     known = [target]  # and each bounded string, once made: each is what an ATTACH below can quote
     with source_faults(con, known, statement_excerpts=True, clear_frames=True):
         _as_libpq_reads(target)  # first: an unparseable DSN fails before any connection
+        withhold_filters(con)  # and a database that would send a filter attaches nothing
         attached = connect_bounded(target, statement_timeout_s)  # every connection's connect bounded, from the first
         if attached != target:
             known.append(attached)
@@ -780,7 +847,8 @@ class DuckDBAdapter:
         statement_timeout_s: float | None = None,
         pg_pool_max: int | None = None,
     ) -> None:
-        if attach_type.upper() == "DUCKDB" and table_schema.casefold() == KEYS_SCHEMA:
+        attach_type = attach_type_allowed(attach_type)  # first: an ATTACH type mnemiq does not use opens nothing
+        if attach_type == "DUCKDB" and table_schema.casefold() == KEYS_SCHEMA:
             # Refused before the file is opened: every reader of the source's tables reads the configured schema, so
             # naming this one would enrich the copy's declared keys, source and state as tables of the source.
             raise ReservedSchema(
@@ -789,7 +857,7 @@ class DuckDBAdapter:
         self._catalog = catalog
         self._table_schema = table_schema
         self._fk_via_postgres = fk_via_postgres
-        self._attach_type = attach_type.upper()
+        self._attach_type = attach_type
         self._con = connect_duckdb(local_only=local_only)
         # A DuckDB file needs no extension: the engine already speaks its own format. INSTALLing a
         # nonexistent "duckdb" extension would fail, so the empty string means "nothing to load".

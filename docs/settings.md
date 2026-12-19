@@ -440,6 +440,23 @@ when mnemiq starts, with a message saying which (name the file with `PGSERVICEFI
 path, a source's connections would search `pg_catalog` and the temporary schema alone, in place of the schemas its path
 names.
 
+**DuckDB sends a Postgres source no filter.** DuckDB's PostgreSQL scanner can send PostgreSQL the filter of a read
+(`WHERE "vc" = 'a'`, `IN`, a LIKE's prefix), and PostgreSQL would resolve its operators on the connection's search path,
+where an exact match of the argument types anywhere on the path comes before a builtin that converts a value,
+`pg_catalog` searched first or not. So mnemiq turns DuckDB's `pg_experimental_filter_pushdown` off for every Postgres
+source it attaches, alone or in a federation, read-only or writable, before the source is attached and before a
+local-only deployment locks DuckDB's configuration. None of a read's filters then reaches PostgreSQL, and DuckDB
+filters the rows itself. (The range of row positions (ctid) a scan reads its part of a table by, for any table whose
+statistics count a page, is not one of them: it is compared by `pg_catalog`'s own operators.) So a row the read's
+filter excludes is still read, and each column the read takes from it must decode: a read that answered with the
+filter sent can fail instead, as one taking an array column does where a row its filter excludes holds an array with
+another number of dimensions than DuckDB reads the column with. And a filtered read copies every row of the table it
+reads unless it stops early, at a `LIMIT`; a read DuckDB answers without reading the table, as with a constant false
+filter or `LIMIT 0`, copies nothing. Measured on PostgreSQL 16 on one machine, a read of one row in a hundred of
+a 2,600,000-row table (19,118 pages) copied all 2,600,000 rows in 0.26 s, where with the filter sent it copied 26,000
+in 0.03 s. A DuckDB that refuses the setting, or does not show it off once set, has the source declined when mnemiq
+starts, before any connection to it is made.
+
 **A source that cannot be connected to** is named in errors by where it is, never by its connection string:
 `<connection string withheld: host=… port=… dbname=…>` for a PostgreSQL DSN libpq's parser reads. A PostgreSQL DSN it
 cannot read is declined before any connection is made, quoting none of it, and every Oracle connect string the driver
