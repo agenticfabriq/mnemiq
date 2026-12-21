@@ -45,13 +45,19 @@ logger = logging.getLogger(__name__)
 # so each snapshot reads the values it was keyed by (M392).
 _DDL = """
 CREATE TABLE IF NOT EXISTS value_index (
-  source_id   TEXT,
-  object_id   TEXT,
-  column_name TEXT,
-  value_text  TEXT,
-  generation  TEXT
+  source_id     TEXT,
+  object_id     TEXT,
+  column_name   TEXT,
+  value_text    TEXT,
+  generation    TEXT,
+  origin_source TEXT,
+  origin_object TEXT
 )
 """
+# `origin_source` and `origin_object`: on a federated build's copy (source `federated`), the member source it was copied
+# from and that member's own object id, so a copy is replaced, and a sensitive column's copies purged, by its owner,
+# whatever the catalogs are or were called (M458). NULL on every other row, and on a copy an older build wrote.
+_COLUMNS_ADDED = (("generation", "TEXT"), ("origin_source", "TEXT"), ("origin_object", "TEXT"))
 
 
 def ensure_value_index(con, *, own_transaction: bool = True) -> None:
@@ -68,7 +74,8 @@ def ensure_value_index(con, *, own_transaction: bool = True) -> None:
     columns = {name for (name,) in con.execute(
         "SELECT column_name FROM information_schema.columns WHERE table_name = 'value_index' "
         "AND table_schema = current_schema() AND table_catalog = current_database()").fetchall()}
-    if "generation" in columns:
+    missing = [(name, kind) for name, kind in _COLUMNS_ADDED if name not in columns]
+    if not missing:
         return
     if not columns:
         con.execute(_DDL)
@@ -79,8 +86,10 @@ def ensure_value_index(con, *, own_transaction: bool = True) -> None:
     if own:
         con.execute("BEGIN TRANSACTION")
     try:
-        con.execute("ALTER TABLE value_index ADD COLUMN generation TEXT")
-        for (source_id,) in con.execute("SELECT DISTINCT source_id FROM value_index").fetchall():
+        for name, kind in missing:
+            con.execute(f"ALTER TABLE value_index ADD COLUMN {name} {kind}")
+        labelled = "generation" not in columns
+        for (source_id,) in (con.execute("SELECT DISTINCT source_id FROM value_index").fetchall() if labelled else []):
             version = current_version(con, source_id)
             digest = load_snapshot(con, version).value_index_digest if version is not None else None
             if digest is not None:
@@ -262,11 +271,21 @@ def save_with_values(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, rows, *
         if sensitive:
             con.executemany("DELETE FROM value_index WHERE source_id = ? AND object_id = ? AND column_name = ?",
                             [[snapshot.source_id, object_id, name] for object_id, name in sensitive])
-            if federated_catalog is not None:
-                # And the copies a federated build made of them under this source's catalog (M458).
-                con.executemany("DELETE FROM value_index WHERE source_id = 'federated' AND object_id = ? "
-                                "AND column_name = ?",
-                                [[f"{federated_catalog}.{object_id}", name] for object_id, name in sensitive])
+            if snapshot.source_id != "federated":
+                # And the copies a federated build made of them (M458): by owner, whatever the catalog is called now. A
+                # copy an older build wrote has none: matched by this source's catalog when `enrich` runs in a
+                # federation, else by the column on any catalog (privacy first; the next build stamps or replaces it).
+                con.executemany("DELETE FROM value_index WHERE source_id = 'federated' AND origin_source = ? "
+                                "AND origin_object = ? AND column_name = ?",
+                                [[snapshot.source_id, object_id, name] for object_id, name in sensitive])
+                if federated_catalog is not None:
+                    con.executemany("DELETE FROM value_index WHERE source_id = 'federated' AND origin_source IS NULL "
+                                    "AND object_id = ? AND column_name = ?",
+                                    [[f"{federated_catalog}.{object_id}", name] for object_id, name in sensitive])
+                else:
+                    con.executemany("DELETE FROM value_index WHERE source_id = 'federated' AND origin_source IS NULL "
+                                    "AND column_name = ? AND ends_with(object_id, '.' || ?)",
+                                    [[name, object_id] for object_id, name in sensitive])
         con.execute("COMMIT")
     except BaseException:
         con.execute("ROLLBACK")

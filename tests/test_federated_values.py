@@ -198,12 +198,91 @@ def test_a_snapshot_without_a_digest_is_copied_when_nothing_federated_would_be_l
     assert _federated(con) == {("pg.depot", "city", "old")}
 
 
-def test_a_source_named_federated_is_refused_before_anything_changes(con):
+def test_federated_is_refused_as_a_source_id():
+    """The merged copies live under that source: a member of that name would have its own rows taken for copies."""
+    with pytest.raises(ValueError, match="federated"):
+        _spec("federated", "pg")
+
+
+def test_a_snapshot_of_the_source_federated_is_refused_by_the_build_before_anything_changes(con):
     rows = [("depot", "city", "Oslo")]
     member = _member(con, "federated", "v1", rows)
     with pytest.raises(ValueError, match="federated"):
-        federated_build.build_federated_snapshot(con, [(_spec("federated", "pg"), member)], object())
+        federated_build.build_federated_snapshot(con, [(_spec("a", "pg"), member)], object())
     assert ValueIndex(con, source_id="federated").at(member.value_index_digest).contains("depot", "city", "Oslo")
+
+
+def _rows(con) -> list[tuple]:
+    """Every federated row with its owner, duplicates kept."""
+    return sorted(con.execute("SELECT object_id, column_name, value_text, origin_source, origin_object FROM value_index "
+                              "WHERE source_id = 'federated'").fetchall(), key=repr)
+
+
+def test_each_copy_records_its_owner(con):
+    _federate_value_index(con, [(_spec("a", "pg"), _member(con, "a", "v1", [("SHOP.ORDERS", "city", "Oslo")]))])
+    assert _rows(con) == [("pg.SHOP.ORDERS", "city", "Oslo", "a", "SHOP.ORDERS")]
+
+
+def test_a_nested_catalog_whose_rows_an_older_build_moved_never_keeps_its_neighbours_withdrawn_value(con):
+    """Catalog `a` writes `a.b.T` from its object `b.T`; catalog `a.b` holds no whole generation of its own. Across a
+    value change and an unchanged retry, `a`'s copy is replaced by owner: no withdrawn value, no duplicate."""
+    ab = (_spec("ab", "a.b"), Snapshot(version="ab1", source_id="ab", created_at="t", value_index_digest="d-moved"))
+    _federate_value_index(con, [(_spec("a", "a"), _member(con, "a", "a1", [("b.T", "code", "old")])), ab])
+    changed = [(_spec("a", "a"), _member(con, "a", "a2", [("b.T", "code", "new")])), ab]
+    _federate_value_index(con, changed)
+    _federate_value_index(con, changed)
+    assert _rows(con) == [("a.b.T", "code", "new", "a", "b.T")]
+
+
+@pytest.mark.parametrize("catalog", ["q", None])
+def test_a_column_newly_classified_sensitive_leaves_its_copies_after_a_rename_or_a_one_source_enrich(con, catalog):
+    """The copies are found by their owner, not by the catalog the save is told (renamed to `q`) or not told (an enrich
+    of one source against a store built as a federation)."""
+    from mnemiq.semantic.values import keyed_by_values, save_with_values
+
+    _federate_value_index(con, [(_spec("a", "p"), _member(con, "a", "v1", [("T", "city", "Oslo"), ("T", "zone", "z1")]))])
+    sensitive = Column(id="T.city", object_id="T", name="city", data_type="VARCHAR", pii_level="pii")
+    rows = [("T", "zone", "z1")]
+    save_with_values(con, keyed_by_values(Snapshot(version="v2", source_id="a", created_at="t", columns=[sensitive]),
+                                          rows), rows, federated_catalog=catalog)
+    assert _rows(con) == [("p.T", "zone", "z1", "a", "T")]
+
+
+def test_a_whole_generation_never_copies_a_column_its_snapshot_classifies_sensitive(con):
+    rows = [("T", "city", "Oslo"), ("T", "zone", "z1")]
+    member = _member(con, "a", "v1", rows).model_copy(update={"columns": [
+        Column(id="T.city", object_id="T", name="city", data_type="VARCHAR", pii_level="pii")]})
+    _federate_value_index(con, [(_spec("a", "p"), member)])
+    assert _rows(con) == [("p.T", "zone", "z1", "a", "T")]
+
+
+def test_a_snapshot_without_a_digest_keeps_its_copies_when_both_exist(con, caplog):
+    con.execute("INSERT INTO value_index (source_id, object_id, column_name, value_text) VALUES "
+                "('a', 'depot', 'city', 'member'), ('federated', 'pg.depot', 'city', 'copied')")
+    with caplog.at_level(logging.WARNING, logger="mnemiq.store.federated_build"):
+        _federate_value_index(con, [(_spec("a", "pg"), Snapshot(version="v1", source_id="a", created_at="t"))])
+    assert [r[:3] for r in _rows(con)] == [("pg.depot", "city", "copied")]
+    assert any("'a'" in r.getMessage() for r in caplog.records), caplog.text
+
+
+def test_an_ownerless_row_one_member_fits_is_kept_and_stamped_with_it(con):
+    con.execute("INSERT INTO value_index (source_id, object_id, column_name, value_text) "
+                "VALUES ('federated', 'pg.SHOP.T', 'code', 'moved')")
+    _federate_value_index(con, [(_spec("a", "pg"), Snapshot(version="v1", source_id="a", created_at="t",
+                                                            value_index_digest="d-moved"))])
+    assert _rows(con) == [("pg.SHOP.T", "code", "moved", "a", "SHOP.T")]
+
+
+@pytest.mark.parametrize("inner_whole", [True, False])
+def test_an_ownerless_row_several_members_fit_goes_only_when_each_holds_its_whole_generation(con, inner_whole):
+    con.execute("INSERT INTO value_index (source_id, object_id, column_name, value_text) "
+                "VALUES ('federated', 'a.b.T', 'code', 'moved')")
+    outer = (_spec("a", "a"), _member(con, "a", "a1", [("b.T", "code", "fresh")]))
+    inner = (_spec("ab", "a.b"), _member(con, "ab", "ab1", [("T", "code", "inner")]) if inner_whole else
+             Snapshot(version="ab1", source_id="ab", created_at="t", value_index_digest="d-moved"))
+    _federate_value_index(con, [outer, inner])
+    values = sorted(r[2] for r in _rows(con))
+    assert values == (["fresh", "inner"] if inner_whole else ["fresh", "moved"])
 
 
 @pytest.mark.parametrize("catalog", ["p_g", "p%g"])
@@ -238,5 +317,8 @@ def test_enrich_in_a_federation_hands_the_save_its_sources_catalog(tmp_path, mon
         return real(con, snapshot, rows, **kwargs)
 
     monkeypatch.setattr(values, "save_with_values", recording)
-    assert _cmd_enrich(settings.model_copy(update={"sources_path": str(manifest), "source_id": "depot"})) == 0
-    assert told == ["dep"]
+    assert _cmd_enrich(settings.model_copy(update={"sources_path": str(manifest), "source_id": "other"})) == 0
+    assert told == ["oth"], "the catalog of the source enriched, the second in the manifest"
+    told.clear()
+    assert _cmd_enrich(settings) == 0  # one source: no federation, no catalog
+    assert told == [None]

@@ -65,49 +65,79 @@ def build_federated_snapshot(
 def _federate_value_index(con, pairs: list[tuple[SourceSpec, Snapshot]]) -> None:
     """Each member's values under the source `federated`, replaced from its current generation, in one transaction (M458).
 
-    Copied, never moved: a member keeps its own rows, so an unchanged member is copied again by the next build. Each
-    `federated` row belongs to the member whose catalog is the longest its object id starts with, followed by a dot (a
-    catalog may hold a dot, and `starts_with` reads a catalog's `_` or `%` as itself); a row no member owns (a member
-    dropped from the federation) is deleted. Copies are labelled NULL, the merged snapshot's generation (it carries no
-    digest). A member enriched through Superset's own connection harvests none, so its rows are deleted; any other
-    member with no rows for its generation, other than the empty harvest's, keeps its rows (an older build moved them
-    away, or its snapshot predates digests) and is named, to re-enrich it: never wiped unless re-enriched."""
-    from mnemiq.semantic.values import ensure_value_index, value_index_digest
+    Copied, never moved: a member keeps its own rows. Each copy records its owner (`origin_source`, `origin_object`), and
+    is replaced by it, whatever the catalogs are called. A member is replaced when it holds the whole generation its
+    snapshot names (`_holds_its_generation`), or was enriched through Superset's own connection, which harvests none; any
+    other keeps its copies, less every column its snapshot classifies sensitive, and is named, to re-enrich it: never
+    wiped unless re-enriched. A copy an older build wrote has no owner: the member whose catalog prefixes it owns it, and
+    it is stamped with that member when kept; one that several members' catalogs prefix goes only when each of them is
+    replaced, and none goes that no member's catalog prefixes. Copies leave out every column a snapshot classifies
+    sensitive; every deletion comes before any copy."""
+    from mnemiq.semantic.values import ensure_value_index, sensitive_columns, value_index_digest
     from mnemiq.superset.settings import SUPERSET_SOURCE_JOB
 
     ensure_value_index(con)
     empty = value_index_digest([])
-    catalogs = sorted({spec.catalog for spec, _snap in pairs}, key=len, reverse=True)
+    members = {spec.id: (spec, snap) for spec, snap in pairs}
+    sensitive = {spec.id: set(sensitive_columns(snap)) for spec, snap in pairs}
 
-    def owner(object_id: str) -> str | None:
-        return next((catalog for catalog in catalogs if object_id.startswith(catalog + ".")), None)
+    def candidates(object_id: str) -> list[tuple[str, str]]:
+        """(member, its object id) for each member whose catalog prefixes `object_id`, followed by a dot."""
+        return [(spec.id, object_id[len(spec.catalog) + 1:]) for spec, _snap in pairs
+                if object_id.startswith(spec.catalog + ".")]
 
     con.execute("BEGIN TRANSACTION")
     try:
-        owned: dict[str | None, list[str]] = {}
-        for (object_id,) in con.execute(
-                "SELECT DISTINCT object_id FROM value_index WHERE source_id = 'federated'").fetchall():
-            owned.setdefault(owner(object_id), []).append(object_id)
-        _delete_federated(con, owned.pop(None, []))
-        copies = []
-        for spec, snap in pairs:  # every deletion first, then every copy: two members may spell one id alike
-            mine = owned.get(spec.catalog, [])
+        held = con.execute("SELECT DISTINCT object_id, column_name, origin_source, origin_object FROM value_index "
+                           "WHERE source_id = 'federated'").fetchall()
+        owned = {member: False for member in members}
+        for object_id, _column, origin, _object in held:
+            for member in ([origin] if origin is not None else [m for m, _o in candidates(object_id)]):
+                if member in owned:
+                    owned[member] = True
+        replaced = set()
+        for spec, snap in pairs:
             if any(job.id == SUPERSET_SOURCE_JOB for job in snap.jobs):
                 logger.warning("source %r was enriched through Superset, which harvests no values: its federated values "
                                "are removed", spec.id)
-                _delete_federated(con, mine)
-                continue
-            if not _holds_its_generation(con, snap, has_copies=bool(mine), empty=empty):
+                replaced.add(spec.id)
+            elif _holds_its_generation(con, snap, has_copies=owned[spec.id], empty=empty):
+                replaced.add(spec.id)
+            else:
                 logger.warning("source %r does not hold the whole of the values its snapshot %s names (an older build "
                                "moved them, or the snapshot predates value digests): its federated values are kept as "
                                "they are, less any column it classifies sensitive; re-enrich it to refresh them",
                                spec.id, snap.version)
-                _delete_sensitive_copies(con, spec, snap)
+        gone, stamped, shared = [], [], 0
+        for object_id, column, origin, origin_object in held:
+            key = [object_id, column, origin, origin_object]
+            if origin is not None:
+                if origin not in members or origin in replaced or (origin_object, column) in sensitive[origin]:
+                    gone.append(key)
                 continue
-            _delete_federated(con, mine)
-            copies.append((spec, snap))
-        for spec, snap in copies:
-            _copy_member(con, spec, snap)
+            fits = candidates(object_id)
+            if not fits or any((obj, column) in sensitive[m] for m, obj in fits) or all(m in replaced for m, _o in fits):
+                gone.append(key)
+            elif len(fits) == 1:
+                stamped.append([fits[0][0], fits[0][1], object_id, column])
+            else:
+                shared += 1
+        if gone:  # DuckDB's executemany refuses an empty list
+            con.executemany("DELETE FROM value_index WHERE source_id = 'federated' AND object_id = ? AND column_name = ? "
+                            "AND origin_source IS NOT DISTINCT FROM ? AND origin_object IS NOT DISTINCT FROM ?", gone)
+        if stamped:
+            con.executemany("UPDATE value_index SET origin_source = ?, origin_object = ? WHERE source_id = 'federated' "
+                            "AND object_id = ? AND column_name = ? AND origin_source IS NULL", stamped)
+        if shared:
+            logger.warning("%d federated value column(s) an older build wrote are spelled alike under more than one "
+                           "member's catalog and are kept, until each of those members holds its whole generation", shared)
+        for spec, snap in pairs:
+            if spec.id in replaced and not any(job.id == SUPERSET_SOURCE_JOB for job in snap.jobs):
+                _copy_member(con, spec, snap)
+                if sensitive[spec.id]:
+                    con.executemany("DELETE FROM value_index WHERE source_id = 'federated' AND origin_source = ? "
+                                    "AND origin_object = ? AND column_name = ?",
+                                    [[spec.id, obj, name] for obj, name in sensitive[spec.id]])
         con.execute("COMMIT")
     except BaseException:
         con.execute("ROLLBACK")
@@ -130,29 +160,14 @@ def _holds_its_generation(con, snap: Snapshot, *, has_copies: bool, empty: str) 
     return value_index_digest(rows) == snap.value_index_digest or (snap.value_index_digest == empty and not rows)
 
 
-def _delete_sensitive_copies(con, spec: SourceSpec, snap: Snapshot) -> None:
-    """The copies of each column `snap` classifies sensitive, under `spec`'s catalog: kept rows never keep those."""
-    from mnemiq.semantic.values import sensitive_columns
-
-    columns = sensitive_columns(snap)
-    if columns:
-        con.executemany("DELETE FROM value_index WHERE source_id = 'federated' AND object_id = ? AND column_name = ?",
-                        [[f"{spec.catalog}.{object_id}", name] for object_id, name in columns])
-
-
-def _delete_federated(con, object_ids: list[str]) -> None:
-    if object_ids:
-        con.executemany("DELETE FROM value_index WHERE source_id = 'federated' AND object_id = ?",
-                        [[object_id] for object_id in object_ids])
-
-
 def _copy_member(con, spec: SourceSpec, snap: Snapshot) -> None:
-    """`snap`'s generation of its source's rows, as `federated` rows qualified by `spec`'s catalog."""
+    """`snap`'s generation of its source's rows, as `federated` rows qualified by `spec`'s catalog, each recording its
+    owner: the member and its own object id."""
     con.execute(
-        "INSERT INTO value_index (source_id, object_id, column_name, value_text, generation) "
-        "SELECT 'federated', ? || '.' || object_id, column_name, value_text, NULL FROM value_index "
-        "WHERE source_id = ? AND generation IS NOT DISTINCT FROM ?",
-        [spec.catalog, snap.source_id, snap.value_index_digest],
+        "INSERT INTO value_index (source_id, object_id, column_name, value_text, generation, origin_source, "
+        "origin_object) SELECT 'federated', ? || '.' || object_id, column_name, value_text, NULL, ?, object_id "
+        "FROM value_index WHERE source_id = ? AND generation IS NOT DISTINCT FROM ?",
+        [spec.catalog, spec.id, snap.source_id, snap.value_index_digest],
     )
 
 

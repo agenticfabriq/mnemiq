@@ -217,8 +217,8 @@ def test_a_federated_build_copies_each_members_current_generation_only(tmp_path)
     con = init_store(str(tmp_path / "s.duckdb"))
     ValueIndex(con)  # the table, as any reader leaves it
     current = value_index_digest([("depot", "city", "city-99")])  # a whole generation, as an enrich writes one
-    con.execute("INSERT INTO value_index VALUES ('depot', 'depot', 'city', 'city-03', 'd-previous'), "
-                "('depot', 'depot', 'city', 'city-99', ?)", [current])
+    con.execute("INSERT INTO value_index (source_id, object_id, column_name, value_text, generation) VALUES "
+                "('depot', 'depot', 'city', 'city-03', 'd-previous'), ('depot', 'depot', 'city', 'city-99', ?)", [current])
     member = Snapshot(version="v2", source_id="depot", created_at="t", value_index_digest=current)
     spec = SourceSpec(id="depot", kind="sqlite", target="x", catalog="depot", schema="main")
     _federate_value_index(con, [(spec, member)])

@@ -252,6 +252,13 @@ class SourceSpec:
     # Under "statistics", the tables still profiled exactly: names or shell patterns, as `tables`.
     exact_tables: tuple[str, ...] = ()
 
+    def __post_init__(self) -> None:
+        # Reserved: a federated build keeps the merged copies of every member's values under this source id, so a
+        # source of that name would have its own rows taken for copies (M458). Refused before anything is written.
+        if self.id == "federated":
+            raise ValueError("'federated' is reserved as a source id (the merged store keeps its copies under it): "
+                             "name the source otherwise")
+
 
 # Every key a source entry may carry. Any other is refused: an unknown key used to be ignored
 # without a word, so a misspelled "profile" fell back to exact profiling, which on a production
