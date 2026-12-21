@@ -271,13 +271,14 @@ def save_with_values(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, rows) -
                             [[snapshot.source_id, object_id, name] for object_id, name in sensitive])
             if snapshot.source_id != "federated":
                 # And the copies a federated build made of them (M458): by owner, whatever catalog they sit under. A
-                # copy an older build wrote has no owner (nor one an owner without its object): matched by the column on
+                # copy an older build wrote has no owner (nor one missing either half of one): matched by the column on
                 # any catalog, since the source's catalog then is not known now. Privacy first: such a copy of a
                 # same-named column of another member's table goes too, until that member is re-enriched.
                 con.executemany("DELETE FROM value_index WHERE source_id = 'federated' AND origin_source = ? "
                                 "AND origin_object = ? AND column_name = ?",
                                 [[snapshot.source_id, object_id, name] for object_id, name in sensitive])
-                con.executemany("DELETE FROM value_index WHERE source_id = 'federated' AND origin_object IS NULL "
+                con.executemany("DELETE FROM value_index WHERE source_id = 'federated' "
+                                "AND (origin_source IS NULL OR origin_object IS NULL) "
                                 "AND column_name = ? AND ends_with(object_id, '.' || ?)",
                                 [[name, object_id] for object_id, name in sensitive])
         con.execute("COMMIT")

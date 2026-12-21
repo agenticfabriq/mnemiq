@@ -279,20 +279,20 @@ def test_a_kept_owned_copy_loses_a_column_its_member_now_classifies_sensitive(co
     assert _rows(con) == [("p.T", "zone", "z1", "a", "T")]
 
 
-@pytest.mark.parametrize("owner", [(None, None), ("a", None)])
+@pytest.mark.parametrize("owner", [(None, None), ("a", None), (None, "T")])
 def test_an_ownerless_sensitive_copy_leaves_at_the_save_under_any_catalog(con, owner):
     """Written by an older build (no owner, or an owner without its object), under the catalog `p` the member has since
     left: the save, told no catalog or the new one, removes it all the same."""
     from mnemiq.semantic.values import keyed_by_values, save_with_values
 
     con.execute("INSERT INTO value_index (source_id, object_id, column_name, value_text, origin_source, origin_object) "
-                "VALUES ('federated', 'p.T', 'city', 'Oslo', ?, ?), ('federated', 'p.T', 'zone', 'z1', ?, ?)",
-                [*owner, *owner])
+                "VALUES ('federated', 'p.T', 'city', 'Oslo', ?, ?), ('federated', 'p.T', 'zone', 'z1', ?, ?), "
+                "('federated', 'p.U', 'city', 'Rome', NULL, NULL)", [*owner, *owner])
     sensitive = Column(id="T.city", object_id="T", name="city", data_type="VARCHAR", pii_level="pii")
     rows = [("T", "zone", "z1")]
     save_with_values(con, keyed_by_values(Snapshot(version="v2", source_id="a", created_at="t", columns=[sensitive]),
                                           rows), rows)
-    assert [r[:3] for r in _rows(con)] == [("p.T", "zone", "z1")]
+    assert [r[:3] for r in _rows(con)] == [("p.T", "zone", "z1"), ("p.U", "city", "Rome")], "only T's city goes"
 
 
 def test_a_partly_owned_copy_is_read_as_ownerless_by_the_build(con):
@@ -336,3 +336,52 @@ def test_a_catalog_is_matched_as_written_never_as_a_pattern(con, catalog):
     member = Snapshot(version="v1", source_id="u", created_at="t", value_index_digest="d-moved")
     _federate_value_index(con, [(_spec("u", catalog), member)])
     assert _federated(con) == {(f"{catalog}.depot", "city", "kept")}
+
+
+def test_a_partly_owned_copy_never_counts_as_the_named_sources_own(con):
+    """A copy naming A as its source, without its object, under B's catalog: B, with no digest and a value of its own, may
+    be copied only where no copies exist to lose, and this copy is one of B's candidates, so B's copy is kept."""
+    con.execute("INSERT INTO value_index (source_id, object_id, column_name, value_text, origin_source, origin_object) "
+                "VALUES ('federated', 'q.T', 'city', 'federated-only', 'a', NULL), ('b', 'T', 'city', 'local', NULL, NULL)")
+    a = Snapshot(version="a1", source_id="a", created_at="t", value_index_digest="d-moved")
+    _federate_value_index(con, [(_spec("a", "p"), a), (_spec("b", "q"), Snapshot(version="b1", source_id="b",
+                                                                                     created_at="t"))])
+    assert ("q.T", "city", "federated-only", "a", None) in _rows(con)
+
+
+def _manifest(tmp_path, entries):
+    import json
+
+    from mnemiq.config import Settings
+
+    path = tmp_path / "sources.json"
+    path.write_text(json.dumps([{"id": sid, "kind": "sqlite", "target": "x", "catalog": catalog, "schema": "main"}
+                                for sid, catalog in entries]))
+    return Settings(sources_path=str(path))
+
+
+@pytest.mark.parametrize("entries", [
+    [("a", "p"), ("a", "q")],          # one source twice
+    [("a", "p"), ("b", "p")],          # one catalog twice
+    [("a", "p"), ("b", "p.b")],        # nested: `p.b.T` is `p` with `b.T` and `p.b` with `T`
+    [("b", "p.b"), ("a", "p")],
+])
+def test_a_manifest_whose_sources_or_catalogs_could_be_read_as_each_other_is_refused(tmp_path, entries):
+    with pytest.raises(ValueError, match="source|catalog"):
+        _manifest(tmp_path, entries).source_specs()
+
+
+def test_a_manifest_of_distinct_sources_and_catalogs_is_read(tmp_path):
+    assert [s.catalog for s in _manifest(tmp_path, [("a", "p"), ("b", "pb"), ("c", "p_b")]).source_specs()] == [
+        "p", "pb", "p_b"]
+
+
+def test_the_build_refuses_nested_catalogs_before_anything_changes(con):
+    rows = [("T", "city", "Oslo")]
+    member = _member(con, "a", "v1", rows)
+    con.execute("INSERT INTO value_index (source_id, object_id, column_name, value_text) "
+                "VALUES ('federated', 'p.T', 'city', 'kept')")
+    with pytest.raises(ValueError, match="catalog"):
+        federated_build.build_federated_snapshot(
+            con, [(_spec("a", "p"), member), (_spec("b", "p.b"), _member(con, "b", "w1", []))], object())
+    assert _federated(con) == {("p.T", "city", "kept")}

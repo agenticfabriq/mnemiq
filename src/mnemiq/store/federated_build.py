@@ -4,7 +4,7 @@ import logging
 
 import duckdb
 
-from mnemiq.config import Settings, SourceSpec
+from mnemiq.config import Settings, SourceSpec, refuse_ambiguous_sources
 from mnemiq.contract import Snapshot
 from mnemiq.llm.embeddings import Embedder
 from mnemiq.semantic.cards import build_cards
@@ -29,6 +29,7 @@ def build_federated_snapshot(
         # name would have its own rows taken for copies, and replaced (M458).
         raise ValueError("a source named 'federated' cannot be a member of a federation: the merged store keeps its "
                          "copies under that name; rename the source in the manifest")
+    refuse_ambiguous_sources([spec for spec, _snap in pairs])  # as the manifest is, for a caller that built no settings
     fed = merge_snapshots(pairs)
     # Refuse a width mismatch BEFORE the per-source DELETE below, not after: that DELETE runs
     # and autocommits on its own, one statement per table, so a refusal raised only once

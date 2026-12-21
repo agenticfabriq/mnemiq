@@ -260,6 +260,23 @@ class SourceSpec:
                              "name the source otherwise")
 
 
+def refuse_ambiguous_sources(specs: list[SourceSpec]) -> list[SourceSpec]:
+    """`specs`, refused where two could be read as each other in a federated store, before anything is written (M458):
+    one source id twice, one catalog twice, or nested catalogs (`p` and `p.b`), under which `p` with object `b.T` and
+    `p.b` with object `T` are both `p.b.T`, one id for two members' cards and values."""
+    ids = [spec.id for spec in specs]
+    if (twice := sorted({sid for sid in ids if ids.count(sid) > 1})):
+        raise ValueError(f"source id {twice[0]!r} is named more than once in the manifest: name each source once")
+    catalogs = [spec.catalog for spec in specs]
+    for catalog in catalogs:
+        if catalogs.count(catalog) > 1:
+            raise ValueError(f"catalog {catalog!r} is given to more than one source: give each its own")
+        if (inner := next((other for other in catalogs if other.startswith(catalog + ".")), None)) is not None:
+            raise ValueError(f"catalog {inner!r} starts with catalog {catalog!r} and a dot, so their objects' names in a "
+                             f"federated store can be read as each other's: rename one")
+    return specs
+
+
 # Every key a source entry may carry. Any other is refused: an unknown key used to be ignored
 # without a word, so a misspelled "profile" fell back to exact profiling, which on a production
 # database reads every table in full many times.
@@ -785,9 +802,9 @@ class Settings(BaseSettings):
         if self.sources_path:
             with open(self.sources_path) as fh:
                 raw = json.load(fh)
-            return [SourceSpec(id=d["id"], kind=d["kind"], target=d["target"],
-                               catalog=d["catalog"], schema=d["schema"],
-                               tables=_manifest_tables(d), **_manifest_profile(d)) for d in raw]
+            return refuse_ambiguous_sources([
+                SourceSpec(id=d["id"], kind=d["kind"], target=d["target"], catalog=d["catalog"], schema=d["schema"],
+                           tables=_manifest_tables(d), **_manifest_profile(d)) for d in raw])
         return [SourceSpec(id=self.source_id or "acme", kind="postgres",
                            target=self.pg_dsn or "", catalog="src", schema="public")]
 

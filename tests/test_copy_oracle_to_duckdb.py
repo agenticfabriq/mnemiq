@@ -825,7 +825,7 @@ def test_the_only_oracle_source_is_chosen_and_another_is_refused(deployment, tmp
     deployment.manifest.write_text(json.dumps([other, _SOURCE]))
     assert deployment(_shop()) == 0
     assert deployment(_shop(), "--source-id", "local") == 2
-    deployment.manifest.write_text(json.dumps([_SOURCE, {**_SOURCE, "id": "plant2"}]))
+    deployment.manifest.write_text(json.dumps([_SOURCE, {**_SOURCE, "id": "plant2", "catalog": "plant2"}]))
     assert deployment(_shop()) == 2, "two Oracle sources and no --source-id"
 
 
