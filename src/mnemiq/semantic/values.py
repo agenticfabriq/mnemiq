@@ -234,9 +234,18 @@ def keyed_by_values(snapshot: Snapshot, rows) -> Snapshot:
     return keyed.model_copy(update={"version": content_version(keyed)})
 
 
-def save_with_values(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, rows) -> SavedValues:
+def sensitive_columns(snapshot: Snapshot) -> list[tuple[str, str]]:
+    """(object, column) of each column `snapshot` classifies sensitive, by name or by its personal-data level: the
+    columns no value generation may hold."""
+    return [(column.object_id, column.name) for column in snapshot.columns
+            if is_sensitive_name(column.name) or column.pii_levels() & SENSITIVE_PII]
+
+
+def save_with_values(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, rows, *,
+                     federated_catalog: str | None = None) -> SavedValues:
     """Save `snapshot`, write `rows` as its generation, and prune the source to its current and previous generations, in
-    one transaction: a run that stops part way leaves the store as it was, never a snapshot keyed by values the index
+    one transaction (with `federated_catalog`, the source's catalog in a federation, a column it classifies sensitive
+    also leaves the federated copies): a run that stops part way leaves the store as it was, never a snapshot keyed by values the index
     does not hold. Every path that saves an enriched snapshot with its values goes through here: `mnemiq enrich`, which
     `scripts/enrich_acme.py` runs."""
     from mnemiq.store.snapshot_store import save_snapshot
@@ -249,17 +258,15 @@ def save_with_values(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, rows) -
         pruned = prune_value_index(con, snapshot.source_id)
         # A column this snapshot classifies sensitive leaves every generation, the previous one included, as it left the
         # store's only one before generations: privacy over a previous snapshot's value checks on it.
-        sensitive = [[snapshot.source_id, column.object_id, column.name] for column in snapshot.columns
-                     if is_sensitive_name(column.name) or column.pii_levels() & SENSITIVE_PII]
+        sensitive = sensitive_columns(snapshot)
         if sensitive:
             con.executemany("DELETE FROM value_index WHERE source_id = ? AND object_id = ? AND column_name = ?",
-                            sensitive)
-            # And the copies a federated build made of them (M458). The member's catalog is not known here, so any copy
-            # of that column on a table id ending with the member's goes too, until the next build copies it back.
-            if snapshot.source_id != "federated":
-                con.executemany("DELETE FROM value_index WHERE source_id = 'federated' AND column_name = ? "
-                                "AND ends_with(object_id, '.' || ?)", [[name, object_id] for _sid, object_id, name in
-                                                                         sensitive])
+                            [[snapshot.source_id, object_id, name] for object_id, name in sensitive])
+            if federated_catalog is not None:
+                # And the copies a federated build made of them under this source's catalog (M458).
+                con.executemany("DELETE FROM value_index WHERE source_id = 'federated' AND object_id = ? "
+                                "AND column_name = ?",
+                                [[f"{federated_catalog}.{object_id}", name] for object_id, name in sensitive])
         con.execute("COMMIT")
     except BaseException:
         con.execute("ROLLBACK")

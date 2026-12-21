@@ -23,6 +23,12 @@ def build_federated_snapshot(
 ) -> tuple[int, int]:
     """Merge N per-source snapshots into one qualified snapshot and index it once. Also re-key
     value_index.object_id to the qualified form so value grounding still resolves."""
+    named = sorted({spec.id for spec, _snap in pairs} | {snap.source_id for _spec, snap in pairs})
+    if "federated" in named:
+        # Refused before anything changes: the merged store keeps its copies under that source, so a member of that
+        # name would have its own rows taken for copies, and replaced (M458).
+        raise ValueError("a source named 'federated' cannot be a member of a federation: the merged store keeps its "
+                         "copies under that name; rename the source in the manifest")
     fed = merge_snapshots(pairs)
     # Refuse a width mismatch BEFORE the per-source DELETE below, not after: that DELETE runs
     # and autocommits on its own, one statement per table, so a refusal raised only once
@@ -83,25 +89,55 @@ def _federate_value_index(con, pairs: list[tuple[SourceSpec, Snapshot]]) -> None
                 "SELECT DISTINCT object_id FROM value_index WHERE source_id = 'federated'").fetchall():
             owned.setdefault(owner(object_id), []).append(object_id)
         _delete_federated(con, owned.pop(None, []))
-        for spec, snap in pairs:
-            through_superset = any(job.id == SUPERSET_SOURCE_JOB for job in snap.jobs)
-            held = con.execute("SELECT 1 FROM value_index WHERE source_id = ? AND generation IS NOT DISTINCT FROM ? "
-                               "LIMIT 1", [snap.source_id, snap.value_index_digest]).fetchone() is not None
-            if through_superset:
+        copies = []
+        for spec, snap in pairs:  # every deletion first, then every copy: two members may spell one id alike
+            mine = owned.get(spec.catalog, [])
+            if any(job.id == SUPERSET_SOURCE_JOB for job in snap.jobs):
                 logger.warning("source %r was enriched through Superset, which harvests no values: its federated values "
                                "are removed", spec.id)
-            elif not held and snap.value_index_digest != empty:
-                logger.warning("source %r holds none of the values its snapshot %s names (an older build moved them, or "
-                               "the snapshot predates value digests): its federated values are kept as they are; "
-                               "re-enrich it to refresh them", spec.id, snap.version)
+                _delete_federated(con, mine)
                 continue
-            _delete_federated(con, owned.get(spec.catalog, []))
-            if held and not through_superset:
-                _copy_member(con, spec, snap)
+            if not _holds_its_generation(con, snap, has_copies=bool(mine), empty=empty):
+                logger.warning("source %r does not hold the whole of the values its snapshot %s names (an older build "
+                               "moved them, or the snapshot predates value digests): its federated values are kept as "
+                               "they are, less any column it classifies sensitive; re-enrich it to refresh them",
+                               spec.id, snap.version)
+                _delete_sensitive_copies(con, spec, snap)
+                continue
+            _delete_federated(con, mine)
+            copies.append((spec, snap))
+        for spec, snap in copies:
+            _copy_member(con, spec, snap)
         con.execute("COMMIT")
     except BaseException:
         con.execute("ROLLBACK")
         raise
+
+
+def _holds_its_generation(con, snap: Snapshot, *, has_copies: bool, empty: str) -> bool:
+    """Whether `snap`'s source holds the whole generation its snapshot names, so its copies can be replaced from it.
+
+    With a digest, the rows held for it digest to it: an older build may have moved some of them and left others (it
+    skipped ids already starting with the catalog), so their being there is not enough. Without one (a snapshot from
+    before digests), nothing can confirm them: copied only where no copies exist to lose."""
+    from mnemiq.semantic.values import value_index_digest
+
+    rows = con.execute("SELECT object_id, column_name, value_text FROM value_index "
+                       "WHERE source_id = ? AND generation IS NOT DISTINCT FROM ?",
+                       [snap.source_id, snap.value_index_digest]).fetchall()
+    if snap.value_index_digest is None:
+        return bool(rows) and not has_copies
+    return value_index_digest(rows) == snap.value_index_digest or (snap.value_index_digest == empty and not rows)
+
+
+def _delete_sensitive_copies(con, spec: SourceSpec, snap: Snapshot) -> None:
+    """The copies of each column `snap` classifies sensitive, under `spec`'s catalog: kept rows never keep those."""
+    from mnemiq.semantic.values import sensitive_columns
+
+    columns = sensitive_columns(snap)
+    if columns:
+        con.executemany("DELETE FROM value_index WHERE source_id = 'federated' AND object_id = ? AND column_name = ?",
+                        [[f"{spec.catalog}.{object_id}", name] for object_id, name in columns])
 
 
 def _delete_federated(con, object_ids: list[str]) -> None:

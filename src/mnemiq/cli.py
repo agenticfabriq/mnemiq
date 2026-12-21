@@ -788,7 +788,9 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
         n_values, pruned = 0, []
     else:
         snap = keyed_by_values(snap, harvested)
-        n_values, pruned = save_with_values(con, snap, harvested)  # the rows the version was keyed by
+        # The rows the version was keyed by; in a federation, the source's catalog, for the copies a build made of them.
+        n_values, pruned = save_with_values(con, snap, harvested, federated_catalog=(
+            spec.catalog if len(settings.source_specs()) > 1 else None))
     n_concepts = 0
     if _onto is not None:
         from mnemiq.semantic.ontology_index import build_ontology_index
