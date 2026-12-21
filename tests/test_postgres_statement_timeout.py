@@ -123,6 +123,8 @@ class _RecordingCon:
         return self
 
     def fetchone(self):  # the probe: the source's own statement_timeout from pg_settings
+        if "pg_experimental_filter_pushdown" in self.sql[-1]:  # read back as DuckDB answers once it is off
+            return (False,)
         if "current_setting('threads')" in self.sql[-1]:  # DuckDB's threads, which size a pool left unset
             return (8,)
         if "current_database()" in self.sql[-1]:  # where a federation's calls are bound, as DuckDB starts one
