@@ -7,7 +7,7 @@ import logging
 import sys
 
 from mnemiq.agent.modes import MODES
-from mnemiq.config import Settings
+from mnemiq.config import ManifestError, Settings
 from mnemiq.contract.seams import disclosure_sentence
 from mnemiq.contract import IdentityContext
 from mnemiq.profiles import UnknownProfile
@@ -897,6 +897,9 @@ def _say_pruned(settings: Settings, con, source_id: str, pruned) -> None:
 
 
 def _cmd_build(settings: Settings) -> int:
+    # The manifest read once, now, before the store is opened: refused before anything is written, and never read again
+    # part way through a build, where an edit could change the sources between the indexes and publication.
+    settings = settings.pin_sources()
     from mnemiq.llm.embeddings import LLMEmbedder
     from mnemiq.semantic.store import build_example_index, build_index
     from mnemiq.store.bootstrap import init_store
@@ -1197,6 +1200,14 @@ def main(argv: list[str] | None = None) -> int:
     except RuntimeError as exc:
         print(str(exc), file=sys.stderr)
         return 2
+    try:
+        return _run_command(args, settings)
+    except ManifestError as exc:  # a manifest the engine cannot read as written: a sentence, never a traceback
+        print(f"the sources manifest is refused: {exc}", file=sys.stderr)
+        return 2
+
+
+def _run_command(args, settings: Settings) -> int:
     if args.command == "enrich":
         return _cmd_enrich(settings, add=args.add, for_superset=args.for_superset)
     if args.command == "build":

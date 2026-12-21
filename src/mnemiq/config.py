@@ -233,6 +233,12 @@ def verity_url_problem(url: str) -> str | None:
     return None
 
 
+class ManifestError(ValueError):
+    """A sources manifest (or the single source the settings name) the engine cannot read as written: said in a
+    sentence and refused before anything is written. A `ValueError`, as the manifest's refusals always were; the
+    commands catch it and exit with their refusal code rather than a traceback."""
+
+
 @dataclass(frozen=True)
 class SourceSpec:
     id: str
@@ -256,24 +262,31 @@ class SourceSpec:
         # Reserved: a federated build keeps the merged copies of every member's values under this source id, so a
         # source of that name would have its own rows taken for copies (M458). Refused before anything is written.
         if self.id == "federated":
-            raise ValueError("'federated' is reserved as a source id (the merged store keeps its copies under it): "
+            raise ManifestError("'federated' is reserved as a source id (the merged store keeps its copies under it): "
                              "name the source otherwise")
 
 
 def refuse_ambiguous_sources(specs: list[SourceSpec]) -> list[SourceSpec]:
     """`specs`, refused where two could be read as each other in a federated store, before anything is written (M458):
-    one source id twice, one catalog twice, or nested catalogs (`p` and `p.b`), under which `p` with object `b.T` and
-    `p.b` with object `T` are both `p.b.T`, one id for two members' cards and values."""
+    one source id twice, a source of a federation without a catalog, one catalog twice in any case (DuckDB reads an
+    attach name without regard to case), or nested catalogs (`p` and `p.b`), under which `p` with object `b.T` and
+    `p.b` with object `T` are both `p.b.T`, one name for two members' cards and values. A lone source is no federation:
+    its adapter names a missing catalog `src`."""
+    if len(specs) < 2:
+        return specs
     ids = [spec.id for spec in specs]
     if (twice := sorted({sid for sid in ids if ids.count(sid) > 1})):
-        raise ValueError(f"source id {twice[0]!r} is named more than once in the manifest: name each source once")
-    catalogs = [spec.catalog for spec in specs]
-    for catalog in catalogs:
-        if catalogs.count(catalog) > 1:
-            raise ValueError(f"catalog {catalog!r} is given to more than one source: give each its own")
-        if (inner := next((other for other in catalogs if other.startswith(catalog + ".")), None)) is not None:
-            raise ValueError(f"catalog {inner!r} starts with catalog {catalog!r} and a dot, so their objects' names in a "
-                             f"federated store can be read as each other's: rename one")
+        raise ManifestError(f"source id {twice[0]!r} is named more than once in the manifest: name each source once")
+    if (bare := next((spec.id for spec in specs if not spec.catalog), None)) is not None:
+        raise ManifestError(f"source {bare!r} gives no catalog, which each source of a federation needs: give it one")
+    folded = [(spec.catalog, spec.catalog.lower()) for spec in specs]
+    for catalog, fold in folded:
+        if sum(other == fold for _name, other in folded) > 1:
+            raise ManifestError(f"catalog {catalog!r} is given to more than one source (catalogs are read without regard "
+                                "to case): give each its own")
+        if (inner := next((name for name, other in folded if other.startswith(fold + ".")), None)) is not None:
+            raise ManifestError(f"catalog {inner!r} starts with catalog {catalog!r} and a dot, so their objects' names "
+                                "in a federated store can be read as each other's: rename one")
     return specs
 
 
@@ -293,7 +306,7 @@ def _manifest_names(entry: dict, key: str) -> tuple[str, ...]:
         return ()
     if (not isinstance(names, list) or not names
             or not all(isinstance(t, str) and t.strip() for t in names)):
-        raise ValueError(
+        raise ManifestError(
             f"source {entry.get('id')!r}: \"{key}\" must be a non-empty list of table names or "
             f"patterns, got {names!r}")
     return tuple(t.strip() for t in names)
@@ -309,20 +322,20 @@ def _manifest_profile(entry: dict) -> dict:
     source = entry.get("id")
     unknown = sorted(set(entry) - MANIFEST_KEYS)
     if unknown:
-        raise ValueError(
+        raise ManifestError(
             f"source {source!r}: unknown key{'s' if len(unknown) > 1 else ''} "
             f"{', '.join(repr(k) for k in unknown)}; a source entry takes "
             + ", ".join(f'"{k}"' for k in sorted(MANIFEST_KEYS)))
     profile = entry.get("profile", "")
     if "profile" in entry and profile not in ("exact", "statistics"):
-        raise ValueError(
+        raise ManifestError(
             f'source {source!r}: "profile" must be "exact" or "statistics", got {profile!r}')
     if profile == "statistics" and entry.get("kind") != "oracle":
-        raise ValueError(
+        raise ManifestError(
             f'source {source!r}: "profile": "statistics" reads Oracle\'s optimizer statistics, and '
             f'this source is {entry.get("kind")!r}; leave "profile" out, or set it to "exact"')
     if "exact_tables" in entry and profile != "statistics":
-        raise ValueError(
+        raise ManifestError(
             f'source {source!r}: "exact_tables" names the tables a source profiled from its '
             f'statistics still counts exactly; it needs "profile": "statistics"')
     return {"profile": profile, "exact_tables": _manifest_names(entry, "exact_tables")}
@@ -801,7 +814,18 @@ class Settings(BaseSettings):
             return list(self._pinned_specs[1])
         if self.sources_path:
             with open(self.sources_path) as fh:
-                raw = json.load(fh)
+                try:
+                    raw = json.load(fh)
+                except json.JSONDecodeError as exc:
+                    raise ManifestError(f"the sources manifest {self.sources_path} is not JSON: {exc}") from None
+            required = ("id", "kind", "target", "catalog", "schema")
+            if not isinstance(raw, list) or not all(isinstance(d, dict) for d in raw):
+                raise ManifestError(f"the sources manifest {self.sources_path} is not a list of source entries")
+            for d in raw:
+                if (lacking := [key for key in required if key not in d]):
+                    raise ManifestError(f"source {d.get('id')!r} of the manifest {self.sources_path} lacks "
+                                        f"{', '.join(repr(k) for k in lacking)}: each entry takes "
+                                        + ", ".join(f'"{k}"' for k in required))
             return refuse_ambiguous_sources([
                 SourceSpec(id=d["id"], kind=d["kind"], target=d["target"], catalog=d["catalog"], schema=d["schema"],
                            tables=_manifest_tables(d), **_manifest_profile(d)) for d in raw])

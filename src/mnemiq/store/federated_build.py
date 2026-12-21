@@ -30,6 +30,11 @@ def build_federated_snapshot(
         raise ValueError("a source named 'federated' cannot be a member of a federation: the merged store keeps its "
                          "copies under that name; rename the source in the manifest")
     refuse_ambiguous_sources([spec for spec, _snap in pairs])  # as the manifest is, for a caller that built no settings
+    if (mismatched := next((spec.id for spec, snap in pairs if spec.id != snap.source_id), None)) is not None:
+        # A copy reads its rows by the snapshot's source and records the spec's as its owner: paired apart, one source's
+        # values would be another's.
+        raise ValueError(f"source {mismatched!r} is paired with a snapshot of another source: pair each source with its "
+                         "own snapshot")
     fed = merge_snapshots(pairs)
     # Refuse a width mismatch BEFORE the per-source DELETE below, not after: that DELETE runs
     # and autocommits on its own, one statement per table, so a refusal raised only once

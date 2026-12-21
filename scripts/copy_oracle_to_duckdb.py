@@ -56,7 +56,7 @@ import duckdb
 import pyarrow as pa
 
 from mnemiq.adapters.duckdb import COPY_STATE_TABLE, KEYS_SCHEMA, KEYS_TABLE
-from mnemiq.config import Settings, SourceSpec
+from mnemiq.config import ManifestError, Settings, SourceSpec
 from mnemiq.duckdb_extensions import connect_duckdb
 
 REFUSED = 2
@@ -705,7 +705,7 @@ def main(argv: list[str] | None = None) -> int:
             return _run(duck, created, spec, args, out, settings, source)
         finally:
             duck.close()
-    except _Refused as refusal:
+    except (_Refused, ManifestError) as refusal:  # a manifest the engine cannot read as written is refused the same way
         print(f"copy_oracle_to_duckdb: {refusal}", file=sys.stderr)
         return REFUSED
 
