@@ -250,11 +250,9 @@ def sensitive_columns(snapshot: Snapshot) -> list[tuple[str, str]]:
             if is_sensitive_name(column.name) or column.pii_levels() & SENSITIVE_PII]
 
 
-def save_with_values(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, rows, *,
-                     federated_catalog: str | None = None) -> SavedValues:
+def save_with_values(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, rows) -> SavedValues:
     """Save `snapshot`, write `rows` as its generation, and prune the source to its current and previous generations, in
-    one transaction (with `federated_catalog`, the source's catalog in a federation, a column it classifies sensitive
-    also leaves the federated copies): a run that stops part way leaves the store as it was, never a snapshot keyed by values the index
+    one transaction (a column it classifies sensitive also leaves the federated copies): a run that stops part way leaves the store as it was, never a snapshot keyed by values the index
     does not hold. Every path that saves an enriched snapshot with its values goes through here: `mnemiq enrich`, which
     `scripts/enrich_acme.py` runs."""
     from mnemiq.store.snapshot_store import save_snapshot
@@ -272,20 +270,16 @@ def save_with_values(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, rows, *
             con.executemany("DELETE FROM value_index WHERE source_id = ? AND object_id = ? AND column_name = ?",
                             [[snapshot.source_id, object_id, name] for object_id, name in sensitive])
             if snapshot.source_id != "federated":
-                # And the copies a federated build made of them (M458): by owner, whatever the catalog is called now. A
-                # copy an older build wrote has none: matched by this source's catalog when `enrich` runs in a
-                # federation, else by the column on any catalog (privacy first; the next build stamps or replaces it).
+                # And the copies a federated build made of them (M458): by owner, whatever catalog they sit under. A
+                # copy an older build wrote has no owner (nor one an owner without its object): matched by the column on
+                # any catalog, since the source's catalog then is not known now. Privacy first: such a copy of a
+                # same-named column of another member's table goes too, until that member is re-enriched.
                 con.executemany("DELETE FROM value_index WHERE source_id = 'federated' AND origin_source = ? "
                                 "AND origin_object = ? AND column_name = ?",
                                 [[snapshot.source_id, object_id, name] for object_id, name in sensitive])
-                if federated_catalog is not None:
-                    con.executemany("DELETE FROM value_index WHERE source_id = 'federated' AND origin_source IS NULL "
-                                    "AND object_id = ? AND column_name = ?",
-                                    [[f"{federated_catalog}.{object_id}", name] for object_id, name in sensitive])
-                else:
-                    con.executemany("DELETE FROM value_index WHERE source_id = 'federated' AND origin_source IS NULL "
-                                    "AND column_name = ? AND ends_with(object_id, '.' || ?)",
-                                    [[name, object_id] for object_id, name in sensitive])
+                con.executemany("DELETE FROM value_index WHERE source_id = 'federated' AND origin_object IS NULL "
+                                "AND column_name = ? AND ends_with(object_id, '.' || ?)",
+                                [[name, object_id] for object_id, name in sensitive])
         con.execute("COMMIT")
     except BaseException:
         con.execute("ROLLBACK")

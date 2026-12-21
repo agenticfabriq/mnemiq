@@ -137,22 +137,6 @@ def test_a_build_that_fails_part_way_leaves_the_federations_values_as_they_were(
     assert _federated(con) == {("pg.depot", "city", "old"), ("ops.shop", "region", "north")}
 
 
-def test_a_column_a_member_newly_classifies_sensitive_leaves_only_its_own_federated_copies(con):
-    """The save knows the member's catalog in a federation (`enrich` runs one source), so only that member's copies of
-    the column go: another member's same-named table and column keep theirs."""
-    from mnemiq.semantic.values import keyed_by_values, save_with_values
-
-    con.execute("INSERT INTO value_index (source_id, object_id, column_name, value_text) VALUES "
-                "('federated', 'pg.SHOP.ORDERS', 'city', 'Oslo'), ('federated', 'pg.SHOP.ORDERS', 'zone', 'z1'), "
-                "('federated', 'ops.SHOP.ORDERS', 'city', 'Rome')")
-    sensitive = Column(id="SHOP.ORDERS.city", object_id="SHOP.ORDERS", name="city", data_type="VARCHAR",
-                       pii_level="pii")
-    rows = [("SHOP.ORDERS", "zone", "z1")]
-    save_with_values(con, keyed_by_values(Snapshot(version="v1", source_id="a", created_at="t", columns=[sensitive]),
-                                          rows), rows, federated_catalog="pg")
-    assert _federated(con) == {("pg.SHOP.ORDERS", "zone", "z1"), ("ops.SHOP.ORDERS", "city", "Rome")}
-
-
 def test_rows_kept_from_an_older_build_lose_a_column_the_member_now_classifies_sensitive(con):
     """The old builder left a column's values under `federated` that the member's snapshot now classifies sensitive;
     keeping the member's rows keeps the rest, never that column."""
@@ -234,17 +218,15 @@ def test_a_nested_catalog_whose_rows_an_older_build_moved_never_keeps_its_neighb
     assert _rows(con) == [("a.b.T", "code", "new", "a", "b.T")]
 
 
-@pytest.mark.parametrize("catalog", ["q", None])
-def test_a_column_newly_classified_sensitive_leaves_its_copies_after_a_rename_or_a_one_source_enrich(con, catalog):
-    """The copies are found by their owner, not by the catalog the save is told (renamed to `q`) or not told (an enrich
-    of one source against a store built as a federation)."""
+def test_a_column_newly_classified_sensitive_leaves_its_copies_by_their_owner(con):
+    """The copies are found by their owner, whatever catalog they sit under or the source has since been given."""
     from mnemiq.semantic.values import keyed_by_values, save_with_values
 
     _federate_value_index(con, [(_spec("a", "p"), _member(con, "a", "v1", [("T", "city", "Oslo"), ("T", "zone", "z1")]))])
     sensitive = Column(id="T.city", object_id="T", name="city", data_type="VARCHAR", pii_level="pii")
     rows = [("T", "zone", "z1")]
     save_with_values(con, keyed_by_values(Snapshot(version="v2", source_id="a", created_at="t", columns=[sensitive]),
-                                          rows), rows, federated_catalog=catalog)
+                                          rows), rows)
     assert _rows(con) == [("p.T", "zone", "z1", "a", "T")]
 
 
@@ -265,12 +247,72 @@ def test_a_snapshot_without_a_digest_keeps_its_copies_when_both_exist(con, caplo
     assert any("'a'" in r.getMessage() for r in caplog.records), caplog.text
 
 
-def test_an_ownerless_row_one_member_fits_is_kept_and_stamped_with_it(con):
+def test_an_ownerless_row_one_member_fits_is_kept_as_it_is(con):
+    """Never stamped with an owner: the catalog that fits it today need not be the one that wrote it (catalogs can be
+    reassigned), so it stays owner-less until its member is replaced."""
     con.execute("INSERT INTO value_index (source_id, object_id, column_name, value_text) "
                 "VALUES ('federated', 'pg.SHOP.T', 'code', 'moved')")
     _federate_value_index(con, [(_spec("a", "pg"), Snapshot(version="v1", source_id="a", created_at="t",
                                                             value_index_digest="d-moved"))])
-    assert _rows(con) == [("pg.SHOP.T", "code", "moved", "a", "SHOP.T")]
+    assert _rows(con) == [("pg.SHOP.T", "code", "moved", None, None)]
+
+
+def test_a_kept_copy_follows_its_owner_to_its_new_catalog(con):
+    """A, holding no whole generation, keeps its copies; its catalog moves from `p` to `q` and B takes `p`. A's copy is
+    read at `q.T`, never at `p.T` beside B's, across a rebuild and an unchanged retry."""
+    a_moved = Snapshot(version="a1", source_id="a", created_at="t", value_index_digest="d-moved")
+    con.execute("INSERT INTO value_index (source_id, object_id, column_name, value_text, origin_source, origin_object) "
+                "VALUES ('federated', 'p.T', 'city', 'from-a', 'a', 'T')")
+    pairs = [(_spec("a", "q"), a_moved), (_spec("b", "p"), _member(con, "b", "b1", [("T", "city", "from-b")]))]
+    for _build in range(2):
+        _federate_value_index(con, pairs)
+        reader = ValueIndex(con, source_id="federated").at(None)
+        assert reader.values("q.T", "city") == ["from-a"] and reader.values("p.T", "city") == ["from-b"]
+
+
+def test_a_kept_owned_copy_loses_a_column_its_member_now_classifies_sensitive(con):
+    con.execute("INSERT INTO value_index (source_id, object_id, column_name, value_text, origin_source, origin_object) "
+                "VALUES ('federated', 'p.T', 'city', 'Oslo', 'a', 'T'), ('federated', 'p.T', 'zone', 'z1', 'a', 'T')")
+    member = Snapshot(version="a2", source_id="a", created_at="t", value_index_digest="d-moved", columns=[
+        Column(id="T.city", object_id="T", name="city", data_type="VARCHAR", pii_level="pii")])
+    _federate_value_index(con, [(_spec("a", "p"), member)])
+    assert _rows(con) == [("p.T", "zone", "z1", "a", "T")]
+
+
+@pytest.mark.parametrize("owner", [(None, None), ("a", None)])
+def test_an_ownerless_sensitive_copy_leaves_at_the_save_under_any_catalog(con, owner):
+    """Written by an older build (no owner, or an owner without its object), under the catalog `p` the member has since
+    left: the save, told no catalog or the new one, removes it all the same."""
+    from mnemiq.semantic.values import keyed_by_values, save_with_values
+
+    con.execute("INSERT INTO value_index (source_id, object_id, column_name, value_text, origin_source, origin_object) "
+                "VALUES ('federated', 'p.T', 'city', 'Oslo', ?, ?), ('federated', 'p.T', 'zone', 'z1', ?, ?)",
+                [*owner, *owner])
+    sensitive = Column(id="T.city", object_id="T", name="city", data_type="VARCHAR", pii_level="pii")
+    rows = [("T", "zone", "z1")]
+    save_with_values(con, keyed_by_values(Snapshot(version="v2", source_id="a", created_at="t", columns=[sensitive]),
+                                          rows), rows)
+    assert [r[:3] for r in _rows(con)] == [("p.T", "zone", "z1")]
+
+
+def test_a_partly_owned_copy_is_read_as_ownerless_by_the_build(con):
+    con.execute("INSERT INTO value_index (source_id, object_id, column_name, value_text, origin_source, origin_object) "
+                "VALUES ('federated', 'p.T', 'city', 'Oslo', 'a', NULL)")
+    member = Snapshot(version="a2", source_id="a", created_at="t", value_index_digest="d-moved", columns=[
+        Column(id="T.city", object_id="T", name="city", data_type="VARCHAR", pii_level="pii")])
+    _federate_value_index(con, [(_spec("a", "p"), member)])
+    assert _rows(con) == []
+
+
+def test_ownerless_rows_several_members_fit_are_counted_in_one_warning(con, caplog):
+    con.execute("INSERT INTO value_index (source_id, object_id, column_name, value_text) "
+                "VALUES ('federated', 'a.b.T', 'code', 'x'), ('federated', 'a.b.T', 'zone', 'y')")
+    moved = {sid: Snapshot(version=f"{sid}1", source_id=sid, created_at="t", value_index_digest="d-moved")
+             for sid in ("a", "ab")}
+    with caplog.at_level(logging.WARNING, logger="mnemiq.store.federated_build"):
+        _federate_value_index(con, [(_spec("a", "a"), moved["a"]), (_spec("ab", "a.b"), moved["ab"])])
+    shared = [r.getMessage() for r in caplog.records if "more than one member" in r.getMessage()]
+    assert len(shared) == 1 and shared[0].startswith("2 "), shared
 
 
 @pytest.mark.parametrize("inner_whole", [True, False])
@@ -294,31 +336,3 @@ def test_a_catalog_is_matched_as_written_never_as_a_pattern(con, catalog):
     member = Snapshot(version="v1", source_id="u", created_at="t", value_index_digest="d-moved")
     _federate_value_index(con, [(_spec("u", catalog), member)])
     assert _federated(con) == {(f"{catalog}.depot", "city", "kept")}
-
-
-def test_enrich_in_a_federation_hands_the_save_its_sources_catalog(tmp_path, monkeypatch):
-    """The join: `mnemiq enrich` runs one source of a federation, and the save is told that source's catalog, so a column
-    it classifies sensitive leaves that source's federated copies and no other's."""
-    import json
-
-    import mnemiq.semantic.values as values
-    from mnemiq.cli import _cmd_enrich
-    from test_value_index_in_the_version import make_depot
-
-    path, settings = make_depot(tmp_path, monkeypatch)
-    manifest = tmp_path / "two.json"
-    manifest.write_text(json.dumps([
-        {"id": "depot", "kind": "sqlite", "target": str(path), "catalog": "dep", "schema": "main"},
-        {"id": "other", "kind": "sqlite", "target": str(path), "catalog": "oth", "schema": "main"}]))
-    told, real = [], values.save_with_values
-
-    def recording(con, snapshot, rows, **kwargs):
-        told.append(kwargs.get("federated_catalog"))
-        return real(con, snapshot, rows, **kwargs)
-
-    monkeypatch.setattr(values, "save_with_values", recording)
-    assert _cmd_enrich(settings.model_copy(update={"sources_path": str(manifest), "source_id": "other"})) == 0
-    assert told == ["oth"], "the catalog of the source enriched, the second in the manifest"
-    told.clear()
-    assert _cmd_enrich(settings) == 0  # one source: no federation, no catalog
-    assert told == [None]

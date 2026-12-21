@@ -69,9 +69,9 @@ def _federate_value_index(con, pairs: list[tuple[SourceSpec, Snapshot]]) -> None
     is replaced by it, whatever the catalogs are called. A member is replaced when it holds the whole generation its
     snapshot names (`_holds_its_generation`), or was enriched through Superset's own connection, which harvests none; any
     other keeps its copies, less every column its snapshot classifies sensitive, and is named, to re-enrich it: never
-    wiped unless re-enriched. A copy an older build wrote has no owner: the member whose catalog prefixes it owns it, and
-    it is stamped with that member when kept; one that several members' catalogs prefix goes only when each of them is
-    replaced, and none goes that no member's catalog prefixes. Copies leave out every column a snapshot classifies
+    wiped unless re-enriched; a kept copy is moved to its owner's current catalog. A copy an older build wrote has no owner
+    (nor one an owner without its object): it goes when no member's catalog prefixes it, when one that does classifies
+    it sensitive, or when every one that does is replaced, and is never stamped with an owner. Copies leave out every column a snapshot classifies
     sensitive; every deletion comes before any copy."""
     from mnemiq.semantic.values import ensure_value_index, sensitive_columns, value_index_digest
     from mnemiq.superset.settings import SUPERSET_SOURCE_JOB
@@ -91,8 +91,9 @@ def _federate_value_index(con, pairs: list[tuple[SourceSpec, Snapshot]]) -> None
         held = con.execute("SELECT DISTINCT object_id, column_name, origin_source, origin_object FROM value_index "
                            "WHERE source_id = 'federated'").fetchall()
         owned = {member: False for member in members}
-        for object_id, _column, origin, _object in held:
-            for member in ([origin] if origin is not None else [m for m, _o in candidates(object_id)]):
+        for object_id, _column, origin, origin_object in held:
+            owner = origin if origin_object is not None else None  # an owner without its object is no owner
+            for member in ([owner] if owner is not None else [m for m, _o in candidates(object_id)]):
                 if member in owned:
                     owned[member] = True
         replaced = set()
@@ -108,26 +109,30 @@ def _federate_value_index(con, pairs: list[tuple[SourceSpec, Snapshot]]) -> None
                                "moved them, or the snapshot predates value digests): its federated values are kept as "
                                "they are, less any column it classifies sensitive; re-enrich it to refresh them",
                                spec.id, snap.version)
-        gone, stamped, shared = [], [], 0
+        gone, shared = [], 0
         for object_id, column, origin, origin_object in held:
             key = [object_id, column, origin, origin_object]
-            if origin is not None:
+            if origin is not None and origin_object is not None:
                 if origin not in members or origin in replaced or (origin_object, column) in sensitive[origin]:
                     gone.append(key)
                 continue
+            # No owner (an older build wrote it): never stamped with one, since the catalog that fits it today need not
+            # be the one that wrote it (catalogs can be reassigned); it goes once every member it could be is replaced.
             fits = candidates(object_id)
             if not fits or any((obj, column) in sensitive[m] for m, obj in fits) or all(m in replaced for m, _o in fits):
                 gone.append(key)
-            elif len(fits) == 1:
-                stamped.append([fits[0][0], fits[0][1], object_id, column])
-            else:
+            elif len(fits) > 1:
                 shared += 1
         if gone:  # DuckDB's executemany refuses an empty list
             con.executemany("DELETE FROM value_index WHERE source_id = 'federated' AND object_id = ? AND column_name = ? "
                             "AND origin_source IS NOT DISTINCT FROM ? AND origin_object IS NOT DISTINCT FROM ?", gone)
-        if stamped:
-            con.executemany("UPDATE value_index SET origin_source = ?, origin_object = ? WHERE source_id = 'federated' "
-                            "AND object_id = ? AND column_name = ? AND origin_source IS NULL", stamped)
+        kept = [[spec.catalog, spec.id, spec.catalog] for spec, _snap in pairs if spec.id not in replaced]
+        if kept:
+            # A kept copy is read at its owner's catalog now: the manifest may have moved it, and another member taken
+            # the old one, whose table the copy would otherwise be read as.
+            con.executemany("UPDATE value_index SET object_id = ? || '.' || origin_object WHERE source_id = 'federated' "
+                            "AND origin_source = ? AND origin_object IS NOT NULL "
+                            "AND object_id <> ? || '.' || origin_object", kept)
         if shared:
             logger.warning("%d federated value column(s) an older build wrote are spelled alike under more than one "
                            "member's catalog and are kept, until each of those members holds its whole generation", shared)
