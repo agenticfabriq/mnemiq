@@ -15,6 +15,7 @@ from mnemiq.adapters.base import QueryCancelled, QueryTimedOut
 from mnemiq.adapters.dictionary import ColumnStatistics, DictionaryFacts, HistogramEndpoint, TableSize
 from mnemiq.redact import connection_strings_withheld
 from mnemiq.sql.functions import CalledFunctions, split_qualified
+from mnemiq.sql.quoting import identifier
 
 logger = logging.getLogger(__name__)
 
@@ -234,7 +235,8 @@ class OracleAdapter:
             return
         cur = connection.cursor()
         try:
-            cur.execute(f'ALTER SESSION SET CURRENT_SCHEMA = "{self._session_schema}"')
+            # Written as `identifier` writes a name: one Oracle cannot hold, a double quote in it, is refused, not sent.
+            cur.execute(f"ALTER SESSION SET CURRENT_SCHEMA = {identifier(self._session_schema, 'oracle')}")
         finally:
             cur.close()
 

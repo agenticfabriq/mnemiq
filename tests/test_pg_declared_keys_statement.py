@@ -191,6 +191,31 @@ def test_a_schema_the_literal_cannot_carry_is_a_read_not_made(caplog):
     assert "(ValueError)" in record.getMessage()
 
 
+def test_the_literal_helper_refuses_a_backslash_whoever_calls_it():
+    """Doubling each quote is a Postgres string literal's whole escape only where no backslash is read as an escape,
+    and a server with `standard_conforming_strings` off reads one so. So `quoted` refuses a backslash itself, for every
+    caller, saying why and not what the text was; the schema literal is the helper's."""
+    for write in (pg_keys.quoted, pg_keys.schema_literal):
+        with pytest.raises(ValueError) as refused:
+            write("warehouse\\")
+        assert "backslash" in str(refused.value) and "warehouse" not in str(refused.value)
+
+
+def test_each_caller_of_the_literal_helper_still_writes_its_literal():
+    """Each caller gives the helper text with no backslash in it: the schema and table names the direct adapter reads
+    the catalogue for, the release check's constant names, and the Superset catalogue's `_text`, which writes a
+    backslash as `pg_catalog.chr(92)` and the text either side through the helper."""
+    from mnemiq.adapters.pg_functions import RELEASE_COLUMNS_MISSING
+    from mnemiq.superset.pg_catalog import _text
+
+    assert pg_keys.schema_literal("it's") == "'it''s'"
+    assert DECLARED_KEYS.in_schema("it's").count("'it''s'") == 1
+    for name in ("'pg_proc.prosqlbody'", "'prosqlbody'", "'pg_type.typsubscript'", "'typsubscript'"):
+        assert name in RELEASE_COLUMNS_MISSING.select, name
+    joined = f" {pg_keys.pg_catalog_operator('||')} "
+    assert _text("o'b\\c") == "(" + joined.join(["'o''b'", "pg_catalog.chr(92)", "'c'"]) + ")"
+
+
 def test_a_statement_holding_the_quote_tag_is_not_sent(caplog):
     """The statement goes to `postgres_query` in a dollar-quoted string, which the quote's tag would end early. A stored
     schema name holding the tag makes such a statement, and it is refused rather than sent. The control: a schema

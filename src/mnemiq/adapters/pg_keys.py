@@ -99,17 +99,19 @@ DECLARED_KEYS = CatalogueStatement(
 
 
 def quoted(text: str) -> str:
-    """`text` as a Postgres string literal, each `'` in it doubled."""
+    """`text` as a Postgres string literal, each `'` in it doubled: the literal's whole escape, on every server.
+
+    A backslash is refused, whoever calls. Where a server has `standard_conforming_strings` off, a backslash in a
+    literal escapes the character after it, so a doubled quote would not be the whole escape there; and the escape
+    string that reads the same either way, `E'...'`, does not survive Superset, which runs a statement as its SQL parser
+    writes it back, and that writes the escape string's doubled backslashes as single ones. A caller with text that can
+    hold one writes it otherwise, as the Superset catalogue's `_text` writes it as `pg_catalog.chr(92)`."""
+    if "\\" in text:
+        raise ValueError("a backslash cannot be written in a Postgres string literal here: a server with "
+                         "standard_conforming_strings off reads it as an escape")
     return "'" + text.replace("'", "''") + "'"
 
 
 def schema_literal(text: str) -> str:
-    """`text` as a Postgres string literal: quoted, each `'` in it doubled.
-
-    A backslash is refused. Where a server has `standard_conforming_strings` off, a backslash in a literal escapes the
-    character after it, so a doubled quote could end the literal; and the escape string that reads the same either way,
-    `E'...'`, does not survive Superset, which runs a statement as its SQL parser writes it back, and that writes the
-    escape string's doubled backslashes as single ones."""
-    if "\\" in text:
-        raise ValueError(f"a schema name holding a backslash cannot be written as a literal here: {text!r}")
+    """`text`, a schema or table name, as a Postgres string literal: as `quoted` writes it, refusing a backslash."""
     return quoted(text)

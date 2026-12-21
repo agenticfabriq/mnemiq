@@ -37,7 +37,7 @@ from __future__ import annotations
 from collections.abc import Callable
 
 from mnemiq.adapters.pg_keys import (
-    EQ, GT, NE, SCHEMA_PLACEHOLDER, CatalogueStatement, oid_constant, pg_catalog_operator)
+    EQ, GT, NE, SCHEMA_PLACEHOLDER, CatalogueStatement, oid_constant, pg_catalog_operator, quoted)
 
 GE = pg_catalog_operator(">=")
 
@@ -133,8 +133,8 @@ _ADDED_IN_14 = (("pg_proc.prosqlbody", _PG_PROC, "prosqlbody"), ("pg_type.typsub
 # The outer WHERE holds no condition of its own: a page after the first ANDs its continuation onto it.
 RELEASE_COLUMNS_MISSING = CatalogueStatement(
     "SELECT m.missing FROM (" + " UNION ALL ".join(
-        f"SELECT '{named}' AS missing WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute AS a WHERE a.attrelid "
-        f"{EQ} CAST({relation} AS pg_catalog.oid) AND a.attname {EQ} '{column}' AND NOT a.attisdropped)"
+        f"SELECT {quoted(named)} AS missing WHERE NOT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute AS a WHERE "
+        f"a.attrelid {EQ} CAST({relation} AS pg_catalog.oid) AND a.attname {EQ} {quoted(column)} AND NOT a.attisdropped)"
         for named, relation, column in _ADDED_IN_14) + ") AS m WHERE TRUE", ("m.missing",), (0,))
 
 

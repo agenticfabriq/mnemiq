@@ -428,6 +428,25 @@ def test_a_partial_failure_keeps_its_table_even_when_the_cause_is_systemic():
     assert stats["A"].distinct_count == 2 and stats["B"].distinct_count is None
 
 
+def test_a_refused_name_does_not_make_a_siblings_systemic_failure_its_own():
+    """A column whose name the dialect cannot hold (a double quote, on Oracle) is its own failure, as a type that
+    cannot be counted is, and costs its table nothing. It does not speak for the column beside it: where that one fails
+    for a systemic cause and nothing was measured, the table still fails, with that column's error, not the refusal."""
+    class _SiblingCapacityFailure(_Recorder):
+        def execute(self, sql):
+            self.sql.append(sql)
+            if "count(DISTINCT" in sql:
+                raise _OraError(1652, "unable to extend temp segment")
+            if sql.lstrip().upper().startswith("SELECT COUNT(*) FROM"):
+                return [(3,)]
+            return [(2, 3)]
+
+    source = _SiblingCapacityFailure(dialect="oracle")
+    with pytest.raises(_OraError, match="ORA-01652"):
+        profile_table(source, _table(('A"B', "NUMBER"), ("X", "NUMBER")))
+    assert [sql for sql in source.sql if '"A' in sql] == [], "nothing is sent for the refused name"
+
+
 def test_a_dialect_with_no_known_codes_treats_every_failure_as_systemic():
     """No entry means nothing is recognised as a type error, so everything raises -- the same
     conservative default as before, and never a weak inference."""

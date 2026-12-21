@@ -12,6 +12,7 @@ import duckdb
 from mnemiq.catalog import is_key_like, is_sensitive_name
 from mnemiq.contract import Snapshot
 from mnemiq.semantic.textmatch import similarity
+from mnemiq.sql.quoting import named
 from mnemiq.store.bootstrap import store_cursor
 
 # Personal-data levels the semantic pass assigns -- never indexed. Mirrors
@@ -155,9 +156,10 @@ def harvest_values(adapter, snapshot: Snapshot, max_distinct: int = 200) -> list
             continue
         table = physical.get(column.object_id, column.object_id)
         try:
+            col, from_ = named(adapter, column.name), named(adapter, table)
             values = adapter.execute(
-                f'SELECT DISTINCT "{column.name}" FROM "{table}" '
-                f'WHERE "{column.name}" IS NOT NULL'
+                f'SELECT DISTINCT {col} FROM {from_} '
+                f'WHERE {col} IS NOT NULL'
             )
         except Exception:
             continue  # fail-soft: one unreadable column never sinks enrichment

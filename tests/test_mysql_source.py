@@ -698,6 +698,27 @@ def test_a_server_with_both_settings_is_accepted():
     MySQLSource._check_settings("ANSI_QUOTES", "1")
 
 
+def test_a_database_name_holding_a_backslash_is_refused_before_a_catalogue_read_is_sent():
+    """The configured database name is written into each catalogue read as a MySQL string literal, its quotes doubled.
+    MySQL reads a backslash in a literal as an escape, so a name holding one is refused there, saying why and not what
+    the name was, and no read is sent; a name holding a quote is written with the quote doubled."""
+    a = adapter(Blocking())
+    sent = []
+    a._rows = lambda sql: sent.append(sql) or []
+    a._db = "warehouse\\"
+    for read in (a.introspect, a.list_columns, a.foreign_keys, a.view_definitions, a.user_functions,
+                 a.virtual_columns):
+        with pytest.raises(ValueError) as refused:
+            read()
+        assert "backslash" in str(refused.value) and "warehouse" not in str(refused.value)
+    assert sent == []
+
+    a._db = "o'brien"
+    assert a.introspect() == []
+    (statement,) = sent
+    assert "table_schema = 'o''brien' AND" in statement, statement
+
+
 def test_a_kill_connection_that_cannot_open_says_so_without_the_password(monkeypatch):
     class Refuses:
         def execute(self, sql):

@@ -7,6 +7,7 @@ from mnemiq.contract import CodedValue, Snapshot
 from mnemiq.enrichment.pipeline import content_version
 from mnemiq.enrichment.profiling import source_count
 from mnemiq.enrichment.statistics import estimated_tables
+from mnemiq.sql.quoting import named
 
 logger = logging.getLogger(__name__)
 
@@ -30,9 +31,10 @@ def _columns_by_table(snapshot: Snapshot) -> dict[str, list]:
 
 def _is_functional(adapter, table: str, c: str, d: str) -> bool:
     """Each non-null C value maps to exactly one D value."""
+    code, label, from_ = named(adapter, c), named(adapter, d), named(adapter, table)
     rows = adapter.execute(
-        f'SELECT "{c}", {source_count(adapter)}(DISTINCT "{d}") FROM "{table}" '
-        f'WHERE "{c}" IS NOT NULL GROUP BY "{c}"'
+        f'SELECT {code}, {source_count(adapter)}(DISTINCT {label}) FROM {from_} '
+        f'WHERE {code} IS NOT NULL GROUP BY {code}'
     )
     return bool(rows) and all(r[1] == 1 for r in rows)
 
@@ -64,9 +66,10 @@ def ground_from_correlated(adapter, snapshot: Snapshot) -> dict[str, dict[str, s
                 continue  # zero or ambiguous -> ground nothing
             d = functional[0]
             try:
+                code, label, from_ = named(adapter, col.name), named(adapter, d), named(adapter, table)
                 pairs = adapter.execute(
-                    f'SELECT DISTINCT "{col.name}", "{d}" FROM "{table}" '
-                    f'WHERE "{col.name}" IS NOT NULL AND "{d}" IS NOT NULL'
+                    f'SELECT DISTINCT {code}, {label} FROM {from_} '
+                    f'WHERE {code} IS NOT NULL AND {label} IS NOT NULL'
                 )
             except Exception as exc:
                 logger.warning("correlated grounding failed for %s.%s: %s", table, col.name, exc)
@@ -109,10 +112,12 @@ def ground_from_lookup(adapter, snapshot: Snapshot) -> dict[str, dict[str, str]]
                 continue  # no clear label, or ambiguous -> skip
             label = labels[0]
             try:
+                right, shown, left = named(adapter, jk.right), named(adapter, label), named(adapter, jk.left)
+                child_table, lookup_table = named(adapter, rel.from_), named(adapter, rel.to)
                 pairs = adapter.execute(
-                    f'SELECT DISTINCT u."{jk.right}", u."{label}" '
-                    f'FROM "{rel.from_}" t JOIN "{rel.to}" u ON t."{jk.left}" = u."{jk.right}" '
-                    f'WHERE t."{jk.left}" IS NOT NULL'
+                    f'SELECT DISTINCT u.{right}, u.{shown} '
+                    f'FROM {child_table} t JOIN {lookup_table} u ON t.{left} = u.{right} '
+                    f'WHERE t.{left} IS NOT NULL'
                 )
             except Exception as exc:
                 logger.warning("lookup grounding failed for %s.%s: %s", rel.from_, jk.left, exc)

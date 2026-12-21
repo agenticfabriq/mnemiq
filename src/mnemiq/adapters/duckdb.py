@@ -17,6 +17,7 @@ from mnemiq.adapters.base import (STRICTNESS, NoConnectionInTime, QueryCancelled
 from mnemiq.adapters.pg_keys import DECLARED_KEYS, EQ, pg_catalog_operator, schema_literal
 from mnemiq.duckdb_extensions import connect_duckdb, load_extension, lock_configuration, statement_cursor
 from mnemiq.redact import connection_strings_withheld, shown_as
+from mnemiq.sql.quoting import identifier
 
 logger = logging.getLogger(__name__)
 
@@ -61,9 +62,10 @@ def attach_type_allowed(attach_type: str) -> str:
     return attach_type
 
 
-def _quoted(identifier: str) -> str:
-    """`identifier` as a DuckDB quoted identifier, an embedded double quote doubled."""
-    return '"' + identifier.replace('"', '""') + '"'
+def _quoted(name: str) -> str:
+    """`name`, a catalog, schema or table name mnemiq did not write, as a DuckDB quoted identifier
+    (`mnemiq.sql.quoting.identifier`): an embedded double quote doubled."""
+    return identifier(name, "duckdb")
 
 
 # Every schema name a Postgres database stores. The configured schema is matched against them on
@@ -1214,9 +1216,7 @@ class DuckDBAdapter:
         if self._fk_via_postgres:  # the source is Postgres, reached through the attachment
             try:
                 with self._cursor() as cur:
-                    rows = cur.execute(
-                        f"SELECT * FROM postgres_query('{self._catalog}', $q${_PG_VIEW_QUERY}$q$)"
-                    ).fetchall()
+                    rows = cur.execute(f"SELECT * FROM {_postgres_query(self._catalog, _PG_VIEW_QUERY)}").fetchall()
             except Exception as exc:  # the caller records `discover:views` failed
                 if unavailable_fault(exc):
                     # The source not answering -- a connect refused, no connection in time -- raised as every read
@@ -1229,7 +1229,7 @@ class DuckDBAdapter:
             with self._cursor() as cur:
                 rows = cur.execute(
                     "SELECT view_name, sql FROM duckdb_views() WHERE NOT internal "
-                    f"AND schema_name = '{self._table_schema}' ORDER BY view_name"
+                    "AND schema_name = ? ORDER BY view_name", [self._table_schema]
                 ).fetchall()
         except Exception as exc:  # the caller records `discover:views` failed
             if unavailable_fault(exc):

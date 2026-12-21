@@ -7,6 +7,7 @@ from pathlib import Path
 import pyarrow as pa
 
 from mnemiq.adapters.base import QueryTimedOut
+from mnemiq.sql.quoting import identifier
 
 
 def _column(values) -> pa.Array:
@@ -79,8 +80,10 @@ class SQLiteAdapter:
         out: list[tuple[str, str, str, str, str]] = []
         for table in self.introspect():
             # PRAGMA foreign_key_list: (id, seq, table(parent), from(child col), to(parent col), ...)
-            # `id` is per-constraint (shared by a composite's columns).
-            for row in self._con.execute(f'PRAGMA foreign_key_list("{table}")').fetchall():
+            # `id` is per-constraint (shared by a composite's columns). The table written as a name (`identifier`),
+            # whatever it holds; the PRAGMA, not its table-valued form, which a table named
+            # `pragma_foreign_key_list` in the source shadows for every table (measured on SQLite 3.50).
+            for row in self._con.execute(f"PRAGMA foreign_key_list({identifier(table, 'sqlite')})").fetchall():
                 fk_id, parent, from_col, to_col = row[0], row[2], row[3], row[4]
                 out.append((table, from_col, parent, to_col, f"{table}:{fk_id}"))
         return out

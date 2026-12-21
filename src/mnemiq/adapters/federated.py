@@ -29,11 +29,13 @@ from mnemiq.duckdb_extensions import (
     load_extension,
     lock_configuration,
 )
+from mnemiq.sql.quoting import identifier
 
 
 def _identifier(name: str) -> str:
-    """`name` as a DuckDB quoted identifier, an embedded double quote doubled."""
-    return '"' + name.replace('"', '""') + '"'
+    """`name`, a configured catalog or schema, as a DuckDB quoted identifier (`mnemiq.sql.quoting.identifier`): an
+    embedded double quote doubled."""
+    return identifier(name, "duckdb")
 
 
 _EXT = {"postgres": (SOURCE_EXTENSIONS["postgres"], "POSTGRES"),
