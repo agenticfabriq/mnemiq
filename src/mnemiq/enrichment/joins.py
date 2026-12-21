@@ -5,6 +5,7 @@ import logging
 from mnemiq.catalog import KEY_SUFFIXES, TableInfo, is_key_like
 from mnemiq.contract import JoinKey, Relationship
 from mnemiq.enrichment.profiling import ColumnStats, profile_column, source_count, unharvested
+from mnemiq.sql.quoting import named
 
 logger = logging.getLogger(__name__)
 
@@ -121,12 +122,13 @@ def infer_relationships(adapter, catalog: list[TableInfo], *, harvest_values: bo
                 # parent", not a broken reference.
                 dialect = getattr(adapter, "dialect", "duckdb")
                 numbers = _numeric(_declared_type(parent.name, col.name)) and _numeric(col.data_type)
-                in_parent = _comparable(f'p."{col.name}"', dialect, numbers=numbers)
-                in_child = _comparable(f'c."{col.name}"', dialect, numbers=numbers)
+                key, child_table, parent_table = (named(adapter, n) for n in (col.name, child.name, parent.name))
+                in_parent = _comparable(f'p.{key}', dialect, numbers=numbers)
+                in_child = _comparable(f'c.{key}', dialect, numbers=numbers)
                 orphans = adapter.execute(
-                    f'SELECT {source_count(adapter)}(*) FROM "{child.name}" c '
-                    f'WHERE c."{col.name}" IS NOT NULL AND NOT EXISTS ('
-                    f'  SELECT 1 FROM "{parent.name}" p '
+                    f'SELECT {source_count(adapter)}(*) FROM {child_table} c '
+                    f'WHERE c.{key} IS NOT NULL AND NOT EXISTS ('
+                    f'  SELECT 1 FROM {parent_table} p '
                     f'  WHERE {in_parent} = {in_child})'
                 )[0][0]
                 # The parent was counted unique in its own type and collation, and the join may compare in another
@@ -137,9 +139,9 @@ def infer_relationships(adapter, catalog: list[TableInfo], *, harvest_values: bo
                 # a join that raises on the keys (text it cannot read as a number) fails the check, said as above.
                 if orphans == 0:
                     fanned = adapter.execute(
-                        f'SELECT {source_count(adapter)}(*) FROM (SELECT d.v FROM (SELECT DISTINCT c."{col.name}" AS v '
-                        f'FROM "{child.name}" c WHERE c."{col.name}" IS NOT NULL) d '
-                        f'JOIN "{parent.name}" p ON p."{col.name}" = d.v GROUP BY d.v HAVING {source_count(adapter)}(*) > 1) f'
+                        f'SELECT {source_count(adapter)}(*) FROM (SELECT d.v FROM (SELECT DISTINCT c.{key} AS v '
+                        f'FROM {child_table} c WHERE c.{key} IS NOT NULL) d '
+                        f'JOIN {parent_table} p ON p.{key} = d.v GROUP BY d.v HAVING {source_count(adapter)}(*) > 1) f'
                     )[0][0]
                     if fanned:
                         continue  # a child value meets two parents: a join here would fan out

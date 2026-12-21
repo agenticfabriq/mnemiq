@@ -8,6 +8,7 @@ import sqlglot
 from mnemiq.adapters.base import QueryTimedOut
 from mnemiq.adapters.base import SourceAdapter
 from mnemiq.catalog import TableInfo, is_key_like, is_sensitive_name
+from mnemiq.sql.quoting import UnwritableName, named
 
 # Column types no aggregate may touch. Oracle raises ORA-22849, "Type CLOB is not supported for
 # this function or operator", for **`count(col)` as well as `count(DISTINCT col)`** -- measured
@@ -131,9 +132,10 @@ def _top_k(adapter: SourceAdapter, table: str, column: str, k: int) -> list[tupl
     # BY clause ... as 'group_by_position_enabled' is FALSE' -- and sqlglot does not rewrite an
     # ordinal into a name, so transpiling alone left this broken: it fixed `LIMIT` and 26 tables
     # still failed on the ordinal. Naming the column needs no dialect knowledge at all.
+    col, from_ = named(adapter, column), named(adapter, table)
     query = (
-        f'SELECT "{column}", {source_count(adapter)}(*) AS c FROM "{table}" WHERE "{column}" IS NOT NULL '
-        f'GROUP BY "{column}" ORDER BY c DESC, "{column}" LIMIT {k}'
+        f'SELECT {col}, {source_count(adapter)}(*) AS c FROM {from_} WHERE {col} IS NOT NULL '
+        f'GROUP BY {col} ORDER BY c DESC, {col} LIMIT {k}'
     )
     dialect = getattr(adapter, "dialect", "duckdb")
     if dialect != "duckdb":
@@ -158,14 +160,16 @@ def profile_column(adapter: SourceAdapter, table: str, column: str, k: int = 10,
     Callers that cannot supply a type get today's behaviour exactly: the column is queried.
     """
     count = source_count(adapter)
+    from_ = named(adapter, table)
     if data_type is not None and _base_type(data_type) in _unaggregatable(adapter):
         # No query at all. Unknown counts make `is_key_of` false, which is the conservative and
         # correct answer -- a column whose values cannot be counted cannot be shown to be a key.
         return ColumnStats(table=table, column=column,
-                           row_count=adapter.execute(f'SELECT {count}(*) FROM "{table}"')[0][0],
+                           row_count=adapter.execute(f'SELECT {count}(*) FROM {from_}')[0][0],
                            distinct_count=None, null_count=None)
+    col = named(adapter, column)
     row_count, distinct_count, non_null = adapter.execute(
-        f'SELECT {count}(*), {count}(DISTINCT "{column}"), {count}("{column}") FROM "{table}"'
+        f'SELECT {count}(*), {count}(DISTINCT {col}), {count}({col}) FROM {from_}'
     )[0]
     return ColumnStats(
         table=table,
@@ -200,6 +204,8 @@ def profile_table(
     # know exists; its absence is what makes the engine answer as though the field is not there.
     blocked = _unaggregatable(adapter)
     count = source_count(adapter)
+    # Before any statement: a table whose name the source's dialect cannot hold is refused whole, and nothing is sent.
+    from_ = named(adapter, table.name)
     cols = [c.name for c in table.columns if _base_type(c.data_type) not in blocked]
     skipped = [c.name for c in table.columns if _base_type(c.data_type) in blocked]
 
@@ -207,11 +213,13 @@ def profile_table(
     # column -> (measurement, cause). Absent means measured.
     why: dict[str, tuple[str, str]] = {}
     if cols:
-        selects = [f"{count}(*)"]
-        for c in cols:
-            selects += [f'{count}(DISTINCT "{c}")', f'{count}("{c}")']
         try:
-            row = adapter.execute(f'SELECT {", ".join(selects)} FROM "{table.name}"')[0]
+            # Built inside the `try`: a column whose name the dialect cannot hold fails the batch, and the column by
+            # column fallback below records that column alone as failed.
+            selects = [f"{count}(*)"]
+            for c in cols:
+                selects += [f'{count}(DISTINCT {named(adapter, c)})', f'{count}({named(adapter, c)})']
+            row = adapter.execute(f'SELECT {", ".join(selects)} FROM {from_}')[0]
             row_count = row[0]
             for i, c in enumerate(cols):
                 measured[c] = (row[1 + 2 * i], row[2 + 2 * i])
@@ -236,12 +244,13 @@ def profile_table(
             #
             # So on failure, measure column by column. A column that will not count costs ITSELF
             # and nothing else, whatever the reason and whatever Oracle calls it.
-            row_count = adapter.execute(f'SELECT {count}(*) FROM "{table.name}"')[0][0]
+            row_count = adapter.execute(f'SELECT {count}(*) FROM {from_}')[0][0]
             failures: list[Exception] = []
             for c in cols:
                 try:
+                    col = named(adapter, c)
                     measured[c] = adapter.execute(
-                        f'SELECT {count}(DISTINCT "{c}"), {count}("{c}") FROM "{table.name}"')[0]
+                        f'SELECT {count}(DISTINCT {col}), {count}({col}) FROM {from_}')[0]
                 except QueryTimedOut:
                     raise  # as above: the table, not the column
                 except Exception as col_exc:
@@ -255,7 +264,9 @@ def profile_table(
                               str(col_exc).strip().splitlines()[0])
                     failures.append(col_exc)
             nothing_measured = all(v == (None, None) for v in measured.values())
-            systemic = next((e for e in failures if not _is_type_error(adapter, e)), None)
+            # A name the dialect cannot hold is the column's own, like a type it cannot count: never the table's.
+            systemic = next((e for e in failures
+                             if not _is_type_error(adapter, e) and not isinstance(e, UnwritableName)), None)
             if nothing_measured and systemic is not None:
                 # Not the column's type, so not the column's fault: capacity, permission, or a
                 # cause this does not recognise. Carrying unknowns here would report a table that
@@ -268,19 +279,20 @@ def profile_table(
                 # than the tidiness of refusing them, and the failure is in the log either way.
                 raise systemic
             if all(v == (None, None) for v in measured.values()):
-                # Every failure was a recognised TYPE error, so the table is kept with all of its
-                # columns unmeasured. That is a real state -- a table whose every column is a LOB
-                # or an object type -- and it is why the earlier "all of them failed, therefore
-                # systemic" rule was wrong: for a table of ONE column those are the same fact, so
-                # a single CLOB was carried while a single `ADDR_T` was excluded, the denylist
-                # deciding survival again.
+                # Every failure was a recognised TYPE error or a name the dialect cannot hold, so
+                # the table is kept with all of its columns unmeasured. That is a real state -- a
+                # table whose every column is a LOB or an object type -- and it is why the earlier
+                # "all of them failed, therefore systemic" rule was wrong: for a table of ONE column
+                # those are the same fact, so a single CLOB was carried while a single `ADDR_T` was
+                # excluded, the denylist deciding survival again. A refused name is the column's own
+                # in the same way: nothing was sent for it.
                 logger.warning("no column of %r could be counted; all %d carried with unknown "
-                               "stats, every failure a known column-type error", table.name,
-                               len(measured))
+                               "stats, every failure a known column-type error or a name the "
+                               "dialect cannot hold", table.name, len(measured))
     else:
         # Every column is unaggregatable, so there is nothing to count them WITH; the row count
         # still is, and it is what tells a reader the table is not empty.
-        row_count = adapter.execute(f'SELECT {count}(*) FROM "{table.name}"')[0][0]
+        row_count = adapter.execute(f'SELECT {count}(*) FROM {from_}')[0][0]
 
     stats: list[ColumnStats] = []
     for name in skipped:
@@ -371,16 +383,18 @@ def _profile_partitions(adapter: SourceAdapter, table: TableInfo, stats: list[Co
         others = [c for c in repeating if c != part.column]
         if not others:
             continue
-        counts = ", ".join(f'{count}(DISTINCT "{c}"), {count}("{c}")' for c in others)
         try:
+            # Built inside the `try`: a name the dialect cannot hold costs this partition and nothing else.
+            counts = ", ".join(f'{count}(DISTINCT {named(adapter, c)}), {count}({named(adapter, c)})' for c in others)
+            col, from_ = named(adapter, part.column), named(adapter, table.name)
             if kind == "flag":
                 rows = adapter.execute(
-                    f'SELECT "{part.column}", {count}(*), {counts} FROM "{table.name}" '
-                    f'WHERE "{part.column}" IS NOT NULL GROUP BY "{part.column}"')
+                    f'SELECT {col}, {count}(*), {counts} FROM {from_} '
+                    f'WHERE {col} IS NOT NULL GROUP BY {col}')
                 groups = [(partition_label(row[0]), row[1:]) for row in rows]
             else:
                 rows = adapter.execute(
-                    f'SELECT {count}(*), {counts} FROM "{table.name}" WHERE "{part.column}" IS NULL')
+                    f'SELECT {count}(*), {counts} FROM {from_} WHERE {col} IS NULL')
                 groups = [("IS NULL", rows[0])]
             within: dict[str, list[str]] = {}
             for label, (size, *row) in groups:

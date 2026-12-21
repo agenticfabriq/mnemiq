@@ -76,7 +76,7 @@ VIEW_DIALECT = "postgres"
 
 # The characters a value a page continues from is never written with as itself, each written as `chr(<code>)` instead:
 # a backslash, which escapes the character after it in a literal where a server has `standard_conforming_strings` off
-# (see `schema_literal` in `mnemiq.adapters.pg_keys`), and an opening brace, which starts each of the template markers
+# (see `quoted` in `mnemiq.adapters.pg_keys`), and an opening brace, which starts each of the template markers
 # Superset reads, `{{`, `{%` and `{#`.
 _BY_CODE = re.compile(r"([\\{])")
 # `pg_catalog`'s text concatenation, which joins the parts `_text` writes.
