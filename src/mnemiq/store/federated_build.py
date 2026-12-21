@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import logging
+
 import duckdb
 
 from mnemiq.config import Settings, SourceSpec
@@ -10,6 +12,8 @@ from mnemiq.semantic.embedding_width import refuse_if_mismatched
 from mnemiq.semantic.federation import merge_snapshots
 from mnemiq.semantic.store import build_example_index, build_index
 from mnemiq.store.snapshot_store import current_version, load_snapshot
+
+logger = logging.getLogger(__name__)
 
 
 def build_federated_snapshot(
@@ -48,22 +52,72 @@ def build_federated_snapshot(
             pass
     n = build_index(con, fed, embedder)
     n_ex = build_example_index(con, fed, embedder)
-    _requalify_value_index(con, pairs)
+    _federate_value_index(con, pairs)
     return n, n_ex
 
 
-def _requalify_value_index(con, pairs: list[tuple[SourceSpec, Snapshot]]) -> None:
-    """Each member's generation for the snapshot federated, moved under the source `federated` and labelled NULL, the
-    generation of the merged snapshot (it carries no digest): a member's other generations stay its own (M392)."""
-    from mnemiq.semantic.values import ensure_value_index
+def _federate_value_index(con, pairs: list[tuple[SourceSpec, Snapshot]]) -> None:
+    """Each member's values under the source `federated`, replaced from its current generation, in one transaction (M458).
+
+    Copied, never moved: a member keeps its own rows, so an unchanged member is copied again by the next build. Each
+    `federated` row belongs to the member whose catalog is the longest its object id starts with, followed by a dot (a
+    catalog may hold a dot, and `starts_with` reads a catalog's `_` or `%` as itself); a row no member owns (a member
+    dropped from the federation) is deleted. Copies are labelled NULL, the merged snapshot's generation (it carries no
+    digest). A member enriched through Superset's own connection harvests none, so its rows are deleted; any other
+    member with no rows for its generation, other than the empty harvest's, keeps its rows (an older build moved them
+    away, or its snapshot predates digests) and is named, to re-enrich it: never wiped unless re-enriched."""
+    from mnemiq.semantic.values import ensure_value_index, value_index_digest
+    from mnemiq.superset.settings import SUPERSET_SOURCE_JOB
 
     ensure_value_index(con)
-    for spec, snap in pairs:
-        con.execute(
-            "UPDATE value_index SET object_id = ? || '.' || object_id, source_id = 'federated', generation = NULL "
-            "WHERE source_id = ? AND object_id NOT LIKE ? AND generation IS NOT DISTINCT FROM ?",
-            [spec.catalog, snap.source_id, f"{spec.catalog}.%", snap.value_index_digest],
-        )
+    empty = value_index_digest([])
+    catalogs = sorted({spec.catalog for spec, _snap in pairs}, key=len, reverse=True)
+
+    def owner(object_id: str) -> str | None:
+        return next((catalog for catalog in catalogs if object_id.startswith(catalog + ".")), None)
+
+    con.execute("BEGIN TRANSACTION")
+    try:
+        owned: dict[str | None, list[str]] = {}
+        for (object_id,) in con.execute(
+                "SELECT DISTINCT object_id FROM value_index WHERE source_id = 'federated'").fetchall():
+            owned.setdefault(owner(object_id), []).append(object_id)
+        _delete_federated(con, owned.pop(None, []))
+        for spec, snap in pairs:
+            through_superset = any(job.id == SUPERSET_SOURCE_JOB for job in snap.jobs)
+            held = con.execute("SELECT 1 FROM value_index WHERE source_id = ? AND generation IS NOT DISTINCT FROM ? "
+                               "LIMIT 1", [snap.source_id, snap.value_index_digest]).fetchone() is not None
+            if through_superset:
+                logger.warning("source %r was enriched through Superset, which harvests no values: its federated values "
+                               "are removed", spec.id)
+            elif not held and snap.value_index_digest != empty:
+                logger.warning("source %r holds none of the values its snapshot %s names (an older build moved them, or "
+                               "the snapshot predates value digests): its federated values are kept as they are; "
+                               "re-enrich it to refresh them", spec.id, snap.version)
+                continue
+            _delete_federated(con, owned.get(spec.catalog, []))
+            if held and not through_superset:
+                _copy_member(con, spec, snap)
+        con.execute("COMMIT")
+    except BaseException:
+        con.execute("ROLLBACK")
+        raise
+
+
+def _delete_federated(con, object_ids: list[str]) -> None:
+    if object_ids:
+        con.executemany("DELETE FROM value_index WHERE source_id = 'federated' AND object_id = ?",
+                        [[object_id] for object_id in object_ids])
+
+
+def _copy_member(con, spec: SourceSpec, snap: Snapshot) -> None:
+    """`snap`'s generation of its source's rows, as `federated` rows qualified by `spec`'s catalog."""
+    con.execute(
+        "INSERT INTO value_index (source_id, object_id, column_name, value_text, generation) "
+        "SELECT 'federated', ? || '.' || object_id, column_name, value_text, NULL FROM value_index "
+        "WHERE source_id = ? AND generation IS NOT DISTINCT FROM ?",
+        [spec.catalog, snap.source_id, snap.value_index_digest],
+    )
 
 
 def build_federated(settings: Settings, con, embedder: Embedder) -> tuple[int, int]:

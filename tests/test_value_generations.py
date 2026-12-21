@@ -210,8 +210,8 @@ def test_the_agent_reads_the_generation_of_the_snapshot_it_answers(monkeypatch, 
     assert seen and all(getattr(values, "generation", None) == "d-served" for values in seen), seen
 
 
-def test_a_federated_build_moves_each_members_current_generation_only(tmp_path):
-    from mnemiq.store.federated_build import _requalify_value_index
+def test_a_federated_build_copies_each_members_current_generation_only(tmp_path):
+    from mnemiq.store.federated_build import _federate_value_index
     from mnemiq.config import SourceSpec
 
     con = init_store(str(tmp_path / "s.duckdb"))
@@ -220,7 +220,7 @@ def test_a_federated_build_moves_each_members_current_generation_only(tmp_path):
                 "('depot', 'depot', 'city', 'city-99', 'd-current')")
     member = Snapshot(version="v2", source_id="depot", created_at="t", value_index_digest="d-current")
     spec = SourceSpec(id="depot", kind="sqlite", target="x", catalog="depot", schema="main")
-    _requalify_value_index(con, [(spec, member)])
+    _federate_value_index(con, [(spec, member)])
     federated = ValueIndex(con, source_id="federated").at(None)
     assert federated.contains("depot.depot", "city", "city-99")
     assert not federated.contains("depot.depot", "city", "city-03")

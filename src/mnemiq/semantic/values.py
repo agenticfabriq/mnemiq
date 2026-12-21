@@ -254,6 +254,12 @@ def save_with_values(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, rows) -
         if sensitive:
             con.executemany("DELETE FROM value_index WHERE source_id = ? AND object_id = ? AND column_name = ?",
                             sensitive)
+            # And the copies a federated build made of them (M458). The member's catalog is not known here, so any copy
+            # of that column on a table id ending with the member's goes too, until the next build copies it back.
+            if snapshot.source_id != "federated":
+                con.executemany("DELETE FROM value_index WHERE source_id = 'federated' AND column_name = ? "
+                                "AND ends_with(object_id, '.' || ?)", [[name, object_id] for _sid, object_id, name in
+                                                                         sensitive])
         con.execute("COMMIT")
     except BaseException:
         con.execute("ROLLBACK")
