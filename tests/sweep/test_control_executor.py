@@ -211,3 +211,34 @@ def test_a_native_control_whose_manifest_cannot_be_read_is_refused_in_a_sentence
                                    control=_control(str(answers_file(tmp_path, gold_for=2)), None)))
     with pytest.raises(SweepConfigError, match="cannot be opened to grade the control 'other'"):
         grade_control(cfg, cfg.control[0])
+
+
+def test_grading_reads_each_deployments_manifest_once(tmp_path, monkeypatch):
+    """The executor, the gold's adapter and the control's file come from one reading of the deployment's manifest: read
+    again, an edit between the reads could grade the gold and the control against different files, or escape the
+    refusal the first reading is made under."""
+    import mnemiq.config as config
+
+    cfg = load_config(write_config(tmp_path, control=_control(_answers(tmp_path, SQLITE_ONLY), None)))
+    reads, real = [], config.json.load
+
+    def counting(fh, *args, **kwargs):
+        reads.append(fh.name)
+        return real(fh, *args, **kwargs)
+
+    monkeypatch.setattr(config.json, "load", counting)
+    grade_control(cfg, cfg.control[0])
+    assert reads and len(reads) == len(set(reads)), reads
+
+
+def test_a_deployment_manifest_refused_while_grading_is_said_as_the_sweeps_refusal(tmp_path, monkeypatch):
+    from mnemiq.config import ManifestError, Settings
+
+    cfg = load_config(write_config(tmp_path, control=_control(_answers(tmp_path, SQLITE_ONLY), None)))
+
+    def refused(self):
+        raise ManifestError("catalog 'P' is given to more than one source")
+
+    monkeypatch.setattr(Settings, "pin_sources", refused)
+    with pytest.raises(SweepConfigError, match="catalog 'P'"):
+        grade_control(cfg, cfg.control[0])

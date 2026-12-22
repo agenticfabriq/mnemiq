@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import string
 from dataclasses import dataclass, field
 from urllib.parse import unquote, unquote_plus, urlsplit
 
@@ -266,10 +267,14 @@ class SourceSpec:
                              "name the source otherwise")
 
 
+# DuckDB folds an unquoted attach name's ASCII letters alone: `Ä` and `ä` are two catalogs to it, `Sales` and `sales` one.
+_ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+
+
 def refuse_ambiguous_sources(specs: list[SourceSpec]) -> list[SourceSpec]:
     """`specs`, refused where two could be read as each other in a federated store, before anything is written (M458):
     one source id twice, a source of a federation without a catalog, one catalog twice in any case (DuckDB reads an
-    attach name without regard to case), or nested catalogs (`p` and `p.b`), under which `p` with object `b.T` and
+    attach name without regard to ASCII case), or nested catalogs (`p` and `p.b`), under which `p` with object `b.T` and
     `p.b` with object `T` are both `p.b.T`, one name for two members' cards and values. A lone source is no federation:
     its adapter names a missing catalog `src`."""
     if len(specs) < 2:
@@ -277,13 +282,17 @@ def refuse_ambiguous_sources(specs: list[SourceSpec]) -> list[SourceSpec]:
     ids = [spec.id for spec in specs]
     if (twice := sorted({sid for sid in ids if ids.count(sid) > 1})):
         raise ManifestError(f"source id {twice[0]!r} is named more than once in the manifest: name each source once")
-    if (bare := next((spec.id for spec in specs if not spec.catalog), None)) is not None:
+    if (bare := next((spec.id for spec in specs if not isinstance(spec.catalog, str) or not spec.catalog), None)):
         raise ManifestError(f"source {bare!r} gives no catalog, which each source of a federation needs: give it one")
-    folded = [(spec.catalog, spec.catalog.lower()) for spec in specs]
+    if (spaced := next((spec.catalog for spec in specs if spec.catalog != spec.catalog.strip()), None)) is not None:
+        # DuckDB reads `AS  sales` as `sales`: a catalog stored with spaces is not the name it is attached under.
+        raise ManifestError(f"catalog {spaced!r} begins or ends with a space, which its attach name would not keep: "
+                            "remove it")
+    folded = [(spec.catalog, spec.catalog.translate(_ASCII_LOWER)) for spec in specs]
     for catalog, fold in folded:
         if sum(other == fold for _name, other in folded) > 1:
             raise ManifestError(f"catalog {catalog!r} is given to more than one source (catalogs are read without regard "
-                                "to case): give each its own")
+                                "to ASCII case): give each its own")
         if (inner := next((name for name, other in folded if other.startswith(fold + ".")), None)) is not None:
             raise ManifestError(f"catalog {inner!r} starts with catalog {catalog!r} and a dot, so their objects' names "
                                 "in a federated store can be read as each other's: rename one")
@@ -801,6 +810,8 @@ class Settings(BaseSettings):
         """A copy whose sources are read once, now, and never again while the settings naming them stay the same: what
         a server is built from. Its adapter is built once, so its reloads read the same list, and a manifest edited
         under it takes effect on a restart, never as another source's snapshot read for the adapter it started with."""
+        if self._pinned_specs is not None and self._pinned_specs[0] == self._sources_named():
+            return self  # already read once for these sources: read again, an edit since would change them part way
         pinned = self.model_copy()
         pinned._pinned_specs = None  # read for these settings, never inherited from the ones copied
         pinned._pinned_specs = (pinned._sources_named(), pinned.source_specs())
@@ -813,19 +824,29 @@ class Settings(BaseSettings):
         if self._pinned_specs is not None and self._pinned_specs[0] == self._sources_named():
             return list(self._pinned_specs[1])
         if self.sources_path:
-            with open(self.sources_path) as fh:
-                try:
+            try:
+                with open(self.sources_path, encoding="utf-8") as fh:
                     raw = json.load(fh)
-                except json.JSONDecodeError as exc:
-                    raise ManifestError(f"the sources manifest {self.sources_path} is not JSON: {exc}") from None
+            except json.JSONDecodeError as exc:
+                raise ManifestError(f"the sources manifest {self.sources_path} is not JSON: {exc.msg}, line "
+                                    f"{exc.lineno}") from None
+            except (OSError, UnicodeDecodeError) as exc:  # its words, never its contents
+                raise ManifestError(f"the sources manifest {self.sources_path} cannot be read "
+                                    f"({type(exc).__name__})") from None
             required = ("id", "kind", "target", "catalog", "schema")
             if not isinstance(raw, list) or not all(isinstance(d, dict) for d in raw):
                 raise ManifestError(f"the sources manifest {self.sources_path} is not a list of source entries")
+            if not raw:
+                raise ManifestError(f"the sources manifest {self.sources_path} names no source")
             for d in raw:
                 if (lacking := [key for key in required if key not in d]):
                     raise ManifestError(f"source {d.get('id')!r} of the manifest {self.sources_path} lacks "
                                         f"{', '.join(repr(k) for k in lacking)}: each entry takes "
                                         + ", ".join(repr(k) for k in required))
+                if (wrong := [key for key in ("id", "kind", "target") if not isinstance(d[key], str) or not d[key]]
+                        + [key for key in ("catalog", "schema") if d[key] is not None and not isinstance(d[key], str)]):
+                    raise ManifestError(f"source {d.get('id')!r} of the manifest {self.sources_path}: "
+                                        f"{', '.join(repr(k) for k in wrong)} must be text")
             return refuse_ambiguous_sources([
                 SourceSpec(id=d["id"], kind=d["kind"], target=d["target"], catalog=d["catalog"], schema=d["schema"],
                            tables=_manifest_tables(d), **_manifest_profile(d)) for d in raw])

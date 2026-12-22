@@ -262,7 +262,9 @@ def grade_control(cfg: SweepConfig, control: Control) -> list[dict]:
         if db_id not in decided:
             settings = deployment_settings(cfg, db_id)
             where = f"the deployment for {db_id!r}" if db_id is not None else "the deployment"
-            # reading the manifest can fail before any source opens: refused in the same sentence as a failed open
+            # reading the manifest can fail before any source opens: refused in the same sentence as a failed open. Read
+            # once, here: the gold's adapter and the control's file are taken from this one reading.
+            settings = _opened(settings.pin_sources, settings, where, control)
             decided[db_id] = (settings, where, _opened(partial(control_runs_on, control, settings, where), settings,
                                                        where, control))
     gold_adapters: dict[str | None, object] = {}

@@ -19,7 +19,7 @@ from mnemiq.adapters.resolve import SourceUnconfigured, UnknownSourceKind
 from mnemiq.adapters.scoped import TablesNotFound
 from mnemiq.agent.modes import MODES
 from mnemiq.agent.route import UnknownMode, offered_modes
-from mnemiq.config import Settings
+from mnemiq.config import ManifestError, Settings
 from mnemiq.contract import IdentityContext
 from mnemiq.duckdb_extensions import ExtensionNotInstalled, ExtensionsNotReady
 from mnemiq.profiles import ProfileFileError, UnknownProfile
@@ -134,6 +134,8 @@ class _DeploymentMode(UnknownMode):
 def _client_message(exc: Exception, modes: list[str] | None = None) -> str:
     """What the client is told for `exc`. `modes` are the modes the runtime serving this call offers, which a
     mistyped mode is told; every registered mode when None."""
+    if isinstance(exc, ManifestError):
+        return "This deployment's sources manifest is refused: the operator's server log says why."
     if isinstance(exc, SnapshotMissing) and isinstance(exc.__cause__, (SourceUnconfigured, UnknownSourceKind)):
         return ("This deployment's source is not configured: the operator's server log names what "
                 "is missing.")
@@ -171,7 +173,7 @@ def _client_message(exc: Exception, modes: list[str] | None = None) -> str:
 
 
 _SETUP = (SnapshotMissing, SourceUnconfigured, ExtensionNotInstalled, ExtensionsNotReady,
-          UnknownMode, UnknownProfile, UnfederatableSource, DriverMissing, TablesNotFound)
+          UnknownMode, UnknownProfile, UnfederatableSource, DriverMissing, TablesNotFound, ManifestError)
 
 
 def build_mcp(runtime: Runtime | Callable[[], Runtime],

@@ -1011,6 +1011,8 @@ def _cmd_check_search(settings: Settings, args) -> int:
 
     try:
         rt = build_runtime(settings)
+    except ManifestError:
+        raise  # refused in a sentence by `main`, with its exit code
     except (SnapshotMissing, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
@@ -1127,6 +1129,8 @@ def _cmd_metrics(settings: Settings) -> int:
     try:
         con = init_store(settings.store_path, local_only=settings.local_only)
         source_id = load_current_snapshot(settings, con)[0].source_id
+    except ManifestError:
+        raise  # refused in a sentence by `main`, never read as an unknown source
     except SnapshotMissing:
         source_id = settings.source_id or "unknown"
         # Quiet ONLY when the metrics are local. "Nothing enriched, so nothing recorded" was the
@@ -1195,12 +1199,15 @@ def main(argv: list[str] | None = None) -> int:
     # stack trace they have to read past to find the same message.
     # A Verity endpoint holding a user or password is refused here too: no request to it could succeed.
     try:
-        settings.assert_verity_urls()
-        settings.assert_local_only(also=_COMMAND_EXTENSIONS.get(args.command, ()))
-    except RuntimeError as exc:
-        print(str(exc), file=sys.stderr)
-        return 2
-    try:
+        # The sources read once, here, before any preflight: every command then reads this one reading, so a manifest
+        # edited part way never has the preflight check one deployment and the command run another.
+        settings = settings.pin_sources()
+        try:
+            settings.assert_verity_urls()
+            settings.assert_local_only(also=_COMMAND_EXTENSIONS.get(args.command, ()))
+        except RuntimeError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
         return _run_command(args, settings)
     except ManifestError as exc:  # a manifest the engine cannot read as written: a sentence, never a traceback
         print(f"the sources manifest is refused: {exc}", file=sys.stderr)
