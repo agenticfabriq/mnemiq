@@ -825,7 +825,7 @@ class Settings(BaseSettings):
                 if (lacking := [key for key in required if key not in d]):
                     raise ManifestError(f"source {d.get('id')!r} of the manifest {self.sources_path} lacks "
                                         f"{', '.join(repr(k) for k in lacking)}: each entry takes "
-                                        + ", ".join(f'"{k}"' for k in required))
+                                        + ", ".join(repr(k) for k in required))
             return refuse_ambiguous_sources([
                 SourceSpec(id=d["id"], kind=d["kind"], target=d["target"], catalog=d["catalog"], schema=d["schema"],
                            tables=_manifest_tables(d), **_manifest_profile(d)) for d in raw])
