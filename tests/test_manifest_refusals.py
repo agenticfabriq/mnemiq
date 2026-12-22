@@ -1,8 +1,8 @@
 """A sources manifest the engine cannot read as written is refused with a sentence, before anything is written.
 
 The federated store names each member's objects `<catalog>.<object>`, so two sources whose catalogs could be read as
-each other (the same name in any case, or one nested in another) would share names; a source id named twice, or
-`federated`, would have one member's rows taken for another's. Each is refused where the manifest is read
+each other (the same name in any case) would share names, and a catalog that is not a plain name is not the name it is
+attached by; a source id named twice, or `federated`, would have one member's rows taken for another's. Each is refused where the manifest is read
 (`ManifestError`, a `ValueError` like the manifest's other refusals), and each command says so in a sentence and exits
 with its refusal code, never a traceback.
 """
@@ -95,7 +95,7 @@ def test_each_command_refuses_an_ambiguous_manifest_in_a_sentence(tmp_path, monk
     monkeypatch.setenv("MNEMIQ_SOURCE_ID", "a")
     assert main([command]) == 2
     err = capsys.readouterr().err
-    assert "catalog 'p.b' starts with catalog 'p'" in err and "Traceback" not in err, err
+    assert "catalog 'p.b' is not a plain name" in err and "Traceback" not in err, err
 
 
 def test_the_oracle_copy_refuses_an_ambiguous_manifest_with_its_refusal_code(tmp_path, monkeypatch, capsys):
@@ -107,10 +107,9 @@ def test_the_oracle_copy_refuses_an_ambiguous_manifest_with_its_refusal_code(tmp
     assert "catalog" in err and "Traceback" not in err, err
 
 
-def test_catalogs_alike_under_either_folding_are_refused():
-    """DuckDB folds an attach name's ASCII letters alone, so `\u00c4` and `\u00e4` are two catalogs to it, but the
-    federated adapter's column inventory folds them in full and would read them as one: refused, as the conservative
-    reading of the two."""
+def test_catalogs_that_differ_only_in_a_non_ascii_letters_case_are_refused():
+    """DuckDB folds an attach name's ASCII letters alone, so `\u00c4` and `\u00e4` would be two catalogs to it, and one
+    to the federated adapter's column inventory, which folds in full: refused as names that are not plain."""
     from mnemiq.config import SourceSpec, refuse_ambiguous_sources
 
     specs = [SourceSpec(id=sid, kind="sqlite", target="x", catalog=catalog, schema="main")
@@ -132,7 +131,7 @@ def test_an_unreadable_manifest_is_a_manifest_error_that_shows_no_contents(tmp_p
         Settings(sources_path=str(tmp_path)).source_specs()  # a directory
 
 
-def test_a_federation_built_from_catalogs_ascii_folding_alone_would_nest_is_refused_before_anything_changes(tmp_path):
+def test_a_federation_built_from_catalogs_that_are_not_plain_names_is_refused_before_anything_changes(tmp_path):
     from mnemiq.config import SourceSpec
     from mnemiq.contract import Snapshot
     from mnemiq.semantic.values import ValueIndex
@@ -277,9 +276,22 @@ def test_a_federation_member_without_a_schema_is_refused_and_a_lone_source_keeps
         Settings(sources_path=_manifest(tmp_path, [lone, _entry("b", "q")])).source_specs()
 
 
-def test_a_lone_sources_catalog_with_spaces_is_refused(tmp_path):
-    with pytest.raises(ManifestError, match="space"):
-        Settings(sources_path=_manifest(tmp_path, [_entry("a", " sales ")])).source_specs()
+@pytest.mark.parametrize("catalog", [" sales ", '"Sales"', "p.b", "plant-2", "caf\u00e9", "cafe\u0301", "\u039f\u03a3",
+                                     "select", "memory"])
+def test_a_catalog_duckdb_would_not_attach_by_that_plain_name_is_refused_for_a_lone_source_too(tmp_path, catalog):
+    """The adapters write a catalog into ATTACH unquoted, so only a plain ASCII name is read as written: a quoted,
+    dotted or spaced spelling is parsed into another name, two normalization forms of one word attach as two, and a
+    reserved word or a name DuckDB keeps for itself does not attach at all."""
+    with pytest.raises(ManifestError, match="catalog"):
+        Settings(sources_path=_manifest(tmp_path, [_entry("a", catalog)])).source_specs()
+
+
+def test_a_plain_catalog_name_is_accepted():
+    from mnemiq.config import SourceSpec, refuse_ambiguous_sources
+
+    specs = [SourceSpec(id=sid, kind="sqlite", target="x", catalog=catalog, schema="main")
+             for sid, catalog in (("a", "Sales_2"), ("b", "_plant"))]
+    assert refuse_ambiguous_sources(specs) == specs
 
 
 def test_metrics_and_check_search_pass_a_manifest_refusal_up(tmp_path, monkeypatch):
@@ -301,44 +313,6 @@ def test_metrics_and_check_search_pass_a_manifest_refusal_up(tmp_path, monkeypat
         cli._cmd_check_search(settings, argparse.Namespace(questions="q.json", names=False, out=None))
 
 
-def test_the_measurement_and_the_ablation_read_the_manifest_once_for_every_arm(tmp_path, monkeypatch):
-    import mnemiq.config as config
-    import mnemiq.eval.ablation as ablation
-    from mnemiq.eval.measurement import run_measurement
-
-    path = _manifest(tmp_path, [_entry("a", "p")])
-    reads, real = [], config.json.load
-
-    def counting(fh, *args, **kwargs):
-        reads.append(fh.name)
-        return real(fh, *args, **kwargs)
-
-    monkeypatch.setattr(config.json, "load", counting)
-
-    class Stop(Exception):
-        pass
-
-    def enrich(settings):
-        settings.source_specs()
-        raise Stop
-
-    with pytest.raises(Stop):
-        run_measurement(Settings(sources_path=path), [], store_dir=tmp_path / "m", without_url="x", with_url="y",
-                        authz_path="authz.json", enrich=enrich)
-    assert reads == [path], reads
-    reads.clear()
-
-    def arm(name, settings, *args, **kwargs):
-        settings.source_specs()
-        raise Stop
-
-    monkeypatch.setattr(ablation, "run_arm", arm)
-    with pytest.raises(Stop):
-        ablation.run_ablation(Settings(sources_path=path), [], store_dir=tmp_path / "a", records_url="x",
-                              traces_url=None, authz_path="authz.json")
-    assert reads == [path], reads
-
-
 def test_the_acme_eval_builds_its_adapters_from_its_dsn_and_runs_without_a_readable_manifest(tmp_path, monkeypatch):
     import mnemiq.eval.run as run
     from mnemiq.cli import main
@@ -347,3 +321,136 @@ def test_the_acme_eval_builds_its_adapters_from_its_dsn_and_runs_without_a_reada
     monkeypatch.setattr(run, "run_acme", lambda settings, **kwargs: ran.append(kwargs) or 0)
     monkeypatch.setenv("MNEMIQ_SOURCES_PATH", str(tmp_path / "missing.json"))
     assert main(["eval", "--golden", str(tmp_path / "golden.json")]) == 0 and len(ran) == 1
+
+
+@pytest.mark.parametrize("field,value", [("tables", {"secret": "SENTINEL-VALUE"}),
+                                         ("profile", {"secret": "SENTINEL-VALUE"}),
+                                         ("exact_tables", {"secret": "SENTINEL-VALUE"})])
+def test_a_malformed_optional_field_is_named_by_place_and_never_printed(tmp_path, field, value):
+    entry = {**_entry("a", "p", "oracle"), field: value}
+    if field == "exact_tables":
+        entry["profile"] = "statistics"
+    with pytest.raises(ManifestError) as refused:
+        Settings(sources_path=_manifest(tmp_path, [entry])).source_specs()
+    assert "SENTINEL" not in str(refused.value) and "entry 1" in str(refused.value) and field in str(refused.value)
+
+
+def test_the_oracle_copy_refuses_a_source_without_a_schema_with_its_refusal_code(tmp_path, monkeypatch, capsys):
+    import scripts.copy_oracle_to_duckdb as copy
+
+    monkeypatch.setenv("MNEMIQ_ORACLE_USER", "reader")
+    monkeypatch.setenv("MNEMIQ_ORACLE_PASSWORD", "unused")
+    entry = {**_entry("a", None, "oracle"), "schema": None}
+    out = tmp_path / "copy.duckdb"
+    assert copy.main(["--sources", _manifest(tmp_path, [entry]), "--out", str(out)]) == copy.REFUSED
+    err = capsys.readouterr().err
+    assert "schema" in err and "Traceback" not in err, err
+    assert not out.exists()
+
+
+def test_local_only_checks_no_source_scanner_for_a_command_that_reads_no_source(tmp_path, monkeypatch):
+    import mnemiq.duckdb_extensions as extensions
+
+    checked = []
+    monkeypatch.setattr(extensions, "check_extensions", lambda names: checked.append(sorted(names)) or sorted(names))
+    settings = Settings(sources_path=_manifest(tmp_path, [_entry("a", "p")]), local_only=True, llm_base_url=None,
+                        embed_base_url=None, verify_base_url=None)
+    settings.assert_local_only(sources=False)
+    settings.assert_local_only()
+    assert "sqlite" not in checked[0] and "sqlite" in checked[1], checked
+
+
+@pytest.mark.parametrize("command,reads_sources", [(["feedback", "--question", "q", "--sql", "SELECT 1"], False),
+                                                    (["eval"], False), (["serve"], False), (["metrics"], True)])
+def test_main_checks_source_scanners_only_for_a_command_that_reads_sources(monkeypatch, command, reads_sources):
+    import mnemiq.cli as cli
+
+    seen = []
+
+    def preflight(self, *, also=(), sources=True):
+        seen.append(sources)
+        raise RuntimeError("stopped after the preflight")
+
+    monkeypatch.setattr(Settings, "assert_local_only", preflight)
+    monkeypatch.setattr(Settings, "pin_sources", lambda self: self)
+    assert cli.main(command) == 2 and seen == [reads_sources]
+
+
+def test_the_stdio_server_tells_a_client_its_manifest_is_refused_and_reads_it_again_once_repaired(tmp_path):
+    """Through the factory `serve` hands the server: a refused manifest is told at the call, and the next call reads the
+    repaired file (here a deployment with no snapshot yet, which is told as that)."""
+    import anyio
+
+    from mnemiq.contract import IdentityContext
+    from mnemiq.mcp.server import _mcp_classes, build_mcp
+    from mnemiq.runtime import build_runtime
+
+    path = tmp_path / "sources.json"
+    path.write_text("[]")
+    settings = Settings(sources_path=str(path), store_path=str(tmp_path / "store.duckdb"))
+    server = build_mcp(lambda: build_runtime(settings), IdentityContext(principal_id="p", tenant_id="t"))
+    _, tool_error = _mcp_classes()
+
+    def told() -> str:
+        async def call():
+            await server.call_tool("get_schema", {})
+
+        try:
+            anyio.run(call)
+        except tool_error as exc:
+            return str(exc)
+        raise AssertionError("the call succeeded")
+
+    assert "sources manifest is refused" in told()
+    _manifest(tmp_path, [_entry("a", "p")])
+    assert "no snapshot" in told()
+
+
+def test_the_measurement_reads_the_manifest_once_though_it_changes_after_the_first_arm(tmp_path):
+    from mnemiq.eval.measurement import MeasurementRefused, run_measurement
+
+    path = _manifest(tmp_path, [_entry("a", "p")])
+    seen = []
+
+    def enrich(settings):
+        seen.append(settings.source_specs()[0].id)
+        _manifest(tmp_path, [_entry("b", "p")])  # edited while the run is under way
+        return 0
+
+    with pytest.raises(MeasurementRefused, match="'a'"):  # the arms after enrich still read source 'a'
+        run_measurement(Settings(sources_path=path), [], store_dir=tmp_path / "m", without_url="x", with_url="y",
+                        authz_path="authz.json", enrich=enrich)
+    assert seen == ["a"]
+
+
+def test_the_ablation_reads_the_manifest_once_though_it_changes_after_the_first_arm(tmp_path, monkeypatch):
+    import mnemiq.eval.ablation as ablation
+
+    path = _manifest(tmp_path, [_entry("a", "p")])
+    seen = []
+
+    class Stop(Exception):
+        pass
+
+    def arm(name, settings, cases):
+        seen.append(settings.source_specs()[0].id)
+        if len(seen) == 2:
+            raise Stop
+        _manifest(tmp_path, [_entry("b", "p")])  # edited between the arms
+        return object()
+
+    monkeypatch.setattr(ablation, "run_arm", arm)
+    with pytest.raises(Stop):
+        ablation.run_ablation(Settings(sources_path=path), [], store_dir=tmp_path / "a", records_url="x",
+                              traces_url=None, authz_path="authz.json")
+    assert seen == ["a", "a"]
+
+
+def test_one_catalog_given_to_two_sources_in_any_case_is_named_as_that():
+    """DuckDB would refuse the second attach too, but as a name it cannot attach: the sentence says what is wrong."""
+    from mnemiq.config import SourceSpec, refuse_ambiguous_sources
+
+    specs = [SourceSpec(id=sid, kind="sqlite", target="x", catalog=catalog, schema="main")
+             for sid, catalog in (("a", "Sales"), ("b", "sales"))]
+    with pytest.raises(ManifestError, match="more than one source"):
+        refuse_ambiguous_sources(specs)

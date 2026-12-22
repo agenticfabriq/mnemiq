@@ -1174,12 +1174,15 @@ def _cmd_serve(settings: Settings) -> int:
     return 0
 
 
-# Commands the sources are not pinned for at startup. Listed by name, so a new command is pinned until it is placed
-# here: one that needs no manifest then fails in a sentence rather than one that does reading it more than once.
+# Commands the sources are not pinned for at startup, and whose startup check loads no source scanner. Listed by name,
+# so a new command is pinned until it is placed here: one that needs no manifest then fails in a sentence rather than
+# one that does reading it more than once.
 _UNPINNED = frozenset({
     "feedback",  # writes a golden case and an example from its arguments: it reads no source
     "eval",  # builds its adapters from the DSN it is given
-    "serve",  # a server reads its sources when it builds its runtime, at the first call, so it starts without them
+    # A server reads its sources where it builds its runtime: over stdio at the first tool call, over HTTP at startup
+    # and, if that fails, at a later request. Either way it starts, and the runtime loads its own scanners.
+    "serve",
 })
 
 
@@ -1215,7 +1218,8 @@ def main(argv: list[str] | None = None) -> int:
             settings = settings.pin_sources()
         try:
             settings.assert_verity_urls()
-            settings.assert_local_only(also=_COMMAND_EXTENSIONS.get(args.command, ()))
+            settings.assert_local_only(also=_COMMAND_EXTENSIONS.get(args.command, ()),
+                                       sources=args.command not in _UNPINNED)
         except RuntimeError as exc:
             print(str(exc), file=sys.stderr)
             return 2

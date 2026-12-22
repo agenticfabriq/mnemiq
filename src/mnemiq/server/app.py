@@ -7,11 +7,14 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import threading
+import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -27,6 +30,60 @@ from mnemiq.server.superset_conversations import mount_superset_conversations
 from mnemiq.server.v1_refusals import NotPermitted, refused, unknown_profile
 
 logger = logging.getLogger(__name__)
+
+# Between two attempts to build a runtime that could not be built: each attempt reads the manifest and opens the store,
+# and a request in between is refused without one.
+_RETRY_AFTER_S = 5.0
+# What a request is told while the runtime is not built: never the reason, which names the deployment's files and
+# sources, and which /healthz, open to anyone, does not tell either. The server log has it.
+_UNREADY = ("mnemiq is not ready to answer: its runtime could not be built, and the operator's server log says why. "
+            "It is built again at a later request.")
+
+
+class DeferredRuntime:
+    """The runtime of an HTTP server whose startup could not build one (a refused manifest, no snapshot yet, a missing
+    extension): built at a later request that needs it, at most once each `_RETRY_AFTER_S`, and kept once built.
+    Until then `/healthz` says it is not ready and each API request is refused (`_UNREADY`). Its `settings` are the
+    startup settings until it is built, which is what a route reads as it is mounted."""
+
+    def __init__(self, settings, build, on_built=None):
+        self._startup_settings = settings
+        self._build = build
+        self._on_built = on_built
+        self._runtime = None
+        self._failure: Exception | None = None
+        self._failed_at = 0.0
+        self._lock = threading.Lock()
+
+    @property
+    def settings(self):
+        return self._startup_settings if self._runtime is None else self._runtime.settings
+
+    def built(self):
+        """The runtime if it is built, else None: never builds it."""
+        return self._runtime
+
+    def get(self):
+        """The runtime, built now if it is not yet and the last attempt is `_RETRY_AFTER_S` old; else that attempt's
+        failure again."""
+        with self._lock:
+            if self._runtime is not None:
+                return self._runtime
+            if self._failure is not None and time.monotonic() - self._failed_at < _RETRY_AFTER_S:
+                raise self._failure.with_traceback(None)
+            try:
+                runtime = self._build()
+            except Exception as exc:
+                self._failure, self._failed_at = exc, time.monotonic()
+                logger.warning("mnemiq's runtime could not be built (%s): %s", type(exc).__name__, exc)
+                raise
+            self._runtime, self._failure = runtime, None
+        if self._on_built is not None:
+            self._on_built(runtime)
+        return runtime
+
+    def __getattr__(self, name):
+        return getattr(self.get(), name)
 
 # The built workbench lands inside the package so a wheel picks it up with no manifest
 # entry. It is gitignored: the repo carries the source, the build carries the bundle.
@@ -169,11 +226,27 @@ def build_app(
 
     @app.get("/healthz")
     def healthz() -> dict:
+        built = runtime.built() if isinstance(runtime, DeferredRuntime) else runtime
+        if built is None:
+            return {"ok": True, "ready": False}  # serving, without a runtime yet: never builds one
         # With a watcher, how long since it confirmed the published snapshot: a poll that hangs logs nothing, so this
         # is where its age shows.
-        status = getattr(runtime, "control_status", None)
+        status = getattr(built, "control_status", None)
         control = status() if callable(status) else None
         return {"ok": True} if control is None else {"ok": True, "control": control}
+
+    if isinstance(runtime, DeferredRuntime):
+        @app.middleware("http")
+        async def built_before_answering(request: Request, call_next):
+            # Every route under /v1 and /openai answers from the runtime, but /v1/whoami, which reads the caller alone;
+            # built here, before a route runs, so no answer or stream starts without one.
+            path = request.url.path
+            if runtime.built() is None and path.startswith(("/v1/", "/openai/")) and path != "/v1/whoami":
+                try:
+                    await run_in_threadpool(runtime.get)
+                except Exception:  # logged where it was raised
+                    return JSONResponse({"detail": _UNREADY}, status_code=503)
+            return await call_next(request)
 
     @app.get("/v1/whoami")
     def whoami(who: IdentityContext = Depends(caller)) -> dict:
@@ -282,27 +355,41 @@ def serve_http(settings, host: str, port: int) -> None:
         # In direct mode as well: a Superset database id set without the URL is refused there, rather than served
         # directly with mnemiq's own credential.
         check_superset_settings(settings, cfg)
+    from mnemiq.mcp.server import SETUP_FAILURES
+
+    identity_map = None
+    if cfg is not None and cfg.map_path:
+        from mnemiq.auth.identity_map import IdentityMap, IdentityMapUnavailable
+
+        try:
+            identity_map = IdentityMap.read(cfg.map_path, issuers=cfg.issuers,
+                                            groups_passthrough=bool(cfg.oidc and cfg.oidc.groups_claim),
+                                            oidc_issuer=cfg.oidc.issuer if cfg.oidc else None)
+        except IdentityMapUnavailable:
+            pass  # logged where it was read; every request is refused until it is fixed
     # A long-running server watches the published snapshot from a thread of its own, so no request reads the control
-    # database; the same process runs uvicorn below, with no forked workers.
-    runtime = build_runtime(settings).start_watcher()
+    # database; the same process runs uvicorn below, with no forked workers. Built here when it can be; when the
+    # deployment's setup is not ready (its manifest refused, no snapshot yet), the server starts without it and builds
+    # it at a later request (`DeferredRuntime`), so an operator repairs the deployment with no restart. Any other
+    # failure stops startup, as it always has.
+    deferred = DeferredRuntime(
+        settings, lambda: build_runtime(settings).start_watcher(),
+        on_built=None if identity_map is None else (
+            lambda built: identity_map.warn_undeclared_roles(getattr(built, "authz", None))))
+    try:
+        runtime = deferred.get()
+    except SETUP_FAILURES:
+        runtime = deferred
     doors = mcp_app = None
     if cfg is not None:
         from mnemiq.auth.doors import HttpDoors
-        from mnemiq.auth.identity_map import IdentityMap, IdentityMapUnavailable
 
         doors = HttpDoors(cfg)
         if cfg.mcp_http:
             from mnemiq.mcp.server import mcp_http_app
 
-            mcp_app = mcp_http_app(runtime, cfg)
-        if cfg.map_path:
-            try:
-                IdentityMap.read(cfg.map_path, issuers=cfg.issuers,
-                                 groups_passthrough=bool(cfg.oidc and cfg.oidc.groups_claim),
-                                 oidc_issuer=cfg.oidc.issuer if cfg.oidc else None,
-                                 ).warn_undeclared_roles(getattr(runtime, "authz", None))
-            except IdentityMapUnavailable:
-                pass  # logged where it was read; every request is refused until it is fixed
+            # Unbuilt, the MCP server is handed the factory, as over stdio: it lists its tools and tells each call why.
+            mcp_app = mcp_http_app(deferred.get if runtime is deferred else runtime, cfg)
     elif not _loopback(host):
         logger.warning("serving every caller on %s as the one identity in MNEMIQ_PRINCIPAL/MNEMIQ_ROLES; set "
                        "MNEMIQ_OIDC_ISSUER to take each request's identity from its own token", host)

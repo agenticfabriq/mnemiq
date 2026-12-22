@@ -690,6 +690,9 @@ def main(argv: list[str] | None = None) -> int:
         if not path:
             raise _Refused("no manifest: pass --sources or set MNEMIQ_SOURCES_PATH")
         spec = _choose_source(settings.model_copy(update={"sources_path": path}).source_specs(), args.source_id)
+        if not spec.schema:
+            raise _Refused(f"source {spec.id!r} gives no schema, which names the Oracle owner the copy reads: give it "
+                           "one")
         missing = [name for name, value in (("MNEMIQ_ORACLE_USER", settings.oracle_user),
                                             ("MNEMIQ_ORACLE_PASSWORD", settings.oracle_password)) if not value]
         if missing:

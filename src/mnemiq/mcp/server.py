@@ -174,6 +174,8 @@ def _client_message(exc: Exception, modes: list[str] | None = None) -> str:
 
 _SETUP = (SnapshotMissing, SourceUnconfigured, ExtensionNotInstalled, ExtensionsNotReady,
           UnknownMode, UnknownProfile, UnfederatableSource, DriverMissing, TablesNotFound, ManifestError)
+# The failures a server starts through without its runtime, building it again later (`server.app.DeferredRuntime`).
+SETUP_FAILURES = _SETUP
 
 
 def build_mcp(runtime: Runtime | Callable[[], Runtime],
