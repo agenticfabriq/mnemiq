@@ -25,6 +25,7 @@ from mnemiq.duckdb_extensions import ExtensionNotInstalled, ExtensionsNotReady
 from mnemiq.profiles import ProfileFileError, UnknownProfile
 from mnemiq.runtime import Runtime, SnapshotMissing, build_runtime
 from mnemiq.server.serialize import metric_uses, verified_state, write_payload
+from mnemiq.setup_failures import SETUP_FAILURES
 
 logger = logging.getLogger(__name__)
 
@@ -172,10 +173,7 @@ def _client_message(exc: Exception, modes: list[str] | None = None) -> str:
     return _INTERNAL
 
 
-_SETUP = (SnapshotMissing, SourceUnconfigured, ExtensionNotInstalled, ExtensionsNotReady,
-          UnknownMode, UnknownProfile, UnfederatableSource, DriverMissing, TablesNotFound, ManifestError)
-# The failures a server starts through without its runtime, building it again later (`server.app.DeferredRuntime`).
-SETUP_FAILURES = _SETUP
+_SETUP = SETUP_FAILURES
 
 
 def build_mcp(runtime: Runtime | Callable[[], Runtime],
@@ -203,6 +201,15 @@ def build_mcp(runtime: Runtime | Callable[[], Runtime],
                     raise _DeploymentMode(str(exc)) from exc
             return runtime
 
+    def as_caller(scope: str, call: Callable[[Runtime, IdentityContext], dict]) -> dict:
+        """`call` with the runtime and the caller, the caller judged first: one the tool refuses, lacking `scope`,
+        never starts a build of the runtime."""
+        def run() -> dict:
+            caller = who(scope)
+            return call(get_runtime(), caller)
+
+        return guarded(run)
+
     def guarded(call: Callable[[], dict]) -> dict:
         """Every tool's body, so a failure reaches the client the same way on mcp 1.x and 2.x: a
         setup failure the operator can act on as its composed instruction, anything else as
@@ -227,7 +234,7 @@ def build_mcp(runtime: Runtime | Callable[[], Runtime],
         mode: 'instant' (cheapest, no retries), 'thinking' (default, self-repairing), or
         'deep' (5 candidates + judge + agreement gate -- highest precision, ~6x cost).
         profile: a model and its settings this deployment offers you; unset uses its default."""
-        return guarded(lambda: _db_read(get_runtime(), who("db.read"), question, mode=mode, profile=profile))
+        return as_caller("db.read", lambda rt, caller: _db_read(rt, caller, question, mode=mode, profile=profile))
 
     @mcp.tool()
     def db_write(sql: str) -> dict:
@@ -235,12 +242,12 @@ def build_mcp(runtime: Runtime | Callable[[], Runtime],
         Refused by default: a write runs only when the identity has a write grant AND the
         deployment enabled writes. DDL and multi-statement input are never executed. Returns
         {approved, target, rows_affected, refusal, sql}; a governance plane records the result."""
-        return guarded(lambda: _db_write(get_runtime(), who("db.write"), sql))
+        return as_caller("db.write", lambda rt, caller: _db_write(rt, caller, sql))
 
     @mcp.tool()
     def get_schema() -> dict:
         """List the tables you are allowed to query."""
-        return guarded(lambda: _get_schema(get_runtime(), who("db.read")))
+        return as_caller("db.read", lambda rt, caller: _get_schema(rt, caller))
 
     return mcp
 

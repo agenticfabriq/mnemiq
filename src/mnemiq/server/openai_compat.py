@@ -390,10 +390,11 @@ def mount_openai(app: FastAPI, runtime, doors, *, heartbeat_s: float) -> bool:
         _catch_all(app, mounted=False)
         return False
 
-    from mnemiq.server.app import caller_dependency  # here: app.py imports this module
+    from mnemiq.server.app import built_first, caller_dependency  # here: app.py imports this module
 
-    # The door's refusals are HTTPExceptions, which `_install_handlers` answers in OpenAI's shape under the prefix.
-    caller, task_header = caller_dependency(doors, "openai"), doors.task_header
+    # The door's refusals are HTTPExceptions, which `_install_handlers` answers in OpenAI's shape under the prefix. The
+    # runtime is built after the caller is judged, when it is deferred (`built_first`).
+    caller, task_header = built_first(runtime, caller_dependency(doors, "openai")), doors.task_header
 
     @app.get(PREFIX + "/models", include_in_schema=False)
     def models(request: Request, who: IdentityContext = Depends(caller)) -> dict:

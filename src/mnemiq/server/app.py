@@ -14,7 +14,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Request
-from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -40,11 +39,45 @@ _UNREADY = ("mnemiq is not ready to answer: its runtime could not be built, and 
             "It is built again at a later request.")
 
 
+def _now() -> float:
+    return time.monotonic()
+
+
+def _drop_frames(exc: BaseException) -> None:
+    """`exc` and every exception it was raised from or during, without their tracebacks."""
+    pending, seen = [exc], set()
+    while pending:
+        each = pending.pop()
+        if each is None or id(each) in seen:
+            continue
+        seen.add(id(each))
+        each.__traceback__ = None
+        pending += [each.__cause__, each.__context__]
+
+
+def built_first(runtime, dependency):
+    """`dependency`, the door's judgement of the caller, then the runtime built if it is deferred: a caller the door
+    refuses keeps that refusal and starts no build, a path no route serves stays a 404, and no answer or stream starts
+    without a runtime. Bound to the route, not the path, so an app mounted under a prefix is held to it too."""
+    if not isinstance(runtime, DeferredRuntime):
+        return dependency
+
+    def ready(found=Depends(dependency)):
+        try:
+            runtime.get()
+        except Exception:  # logged where it was raised
+            raise HTTPException(status_code=503, detail=_UNREADY) from None
+        return found
+
+    return ready
+
+
 class DeferredRuntime:
     """The runtime of an HTTP server whose startup could not build one (a refused manifest, no snapshot yet, a missing
-    extension): built at a later request that needs it, at most once each `_RETRY_AFTER_S`, and kept once built.
-    Until then `/healthz` says it is not ready and each API request is refused (`_UNREADY`). Its `settings` are the
-    startup settings until it is built, which is what a route reads as it is mounted."""
+    extension): built for a later request that needs it (`built_first`), at most once each `_RETRY_AFTER_S`, and kept
+    once built. Until then `/healthz` says it is not ready. Its `settings` are the startup settings until it is built,
+    which is what a route reads as it is mounted. A failure is kept without the frames of the build that raised it, so
+    it holds nothing that build opened."""
 
     def __init__(self, settings, build, on_built=None):
         self._startup_settings = settings
@@ -69,14 +102,15 @@ class DeferredRuntime:
         with self._lock:
             if self._runtime is not None:
                 return self._runtime
-            if self._failure is not None and time.monotonic() - self._failed_at < _RETRY_AFTER_S:
+            if self._failure is not None and _now() - self._failed_at < _RETRY_AFTER_S:
                 raise self._failure.with_traceback(None)
             try:
                 runtime = self._build()
             except Exception as exc:
-                self._failure, self._failed_at = exc, time.monotonic()
                 logger.warning("mnemiq's runtime could not be built (%s): %s", type(exc).__name__, exc)
-                raise
+                _drop_frames(exc)
+                self._failure, self._failed_at = exc, _now()
+                raise exc  # from here: no frame of the build
             self._runtime, self._failure = runtime, None
         if self._on_built is not None:
             self._on_built(runtime)
@@ -223,6 +257,8 @@ def build_app(
 
         def asker(found=Depends(verified)) -> _Asker:
             return _Asker(found.identity, {"delegation": found.token}, found.scopes)
+    # Every route that reads the runtime asks through `asker`: built after the caller is judged, when it is deferred.
+    asker = built_first(runtime, asker)
 
     @app.get("/healthz")
     def healthz() -> dict:
@@ -234,19 +270,6 @@ def build_app(
         status = getattr(built, "control_status", None)
         control = status() if callable(status) else None
         return {"ok": True} if control is None else {"ok": True, "control": control}
-
-    if isinstance(runtime, DeferredRuntime):
-        @app.middleware("http")
-        async def built_before_answering(request: Request, call_next):
-            # Every route under /v1 and /openai answers from the runtime, but /v1/whoami, which reads the caller alone;
-            # built here, before a route runs, so no answer or stream starts without one.
-            path = request.url.path
-            if runtime.built() is None and path.startswith(("/v1/", "/openai/")) and path != "/v1/whoami":
-                try:
-                    await run_in_threadpool(runtime.get)
-                except Exception:  # logged where it was raised
-                    return JSONResponse({"detail": _UNREADY}, status_code=503)
-            return await call_next(request)
 
     @app.get("/v1/whoami")
     def whoami(who: IdentityContext = Depends(caller)) -> dict:
@@ -355,7 +378,7 @@ def serve_http(settings, host: str, port: int) -> None:
         # In direct mode as well: a Superset database id set without the URL is refused there, rather than served
         # directly with mnemiq's own credential.
         check_superset_settings(settings, cfg)
-    from mnemiq.mcp.server import SETUP_FAILURES
+    from mnemiq.setup_failures import SETUP_FAILURES
 
     identity_map = None
     if cfg is not None and cfg.map_path:

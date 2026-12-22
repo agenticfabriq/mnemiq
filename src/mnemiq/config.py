@@ -305,7 +305,9 @@ def _refuse_unattachable(catalogs: list[str]) -> None:
     manifest is read, rather than when a source is first opened, after a run may have removed what it replaces."""
     import duckdb
 
-    con = duckdb.connect()
+    from mnemiq.duckdb_extensions import connect_duckdb
+
+    con = connect_duckdb(local_only=True)  # it loads nothing: no extension is fetched for a dry run
     try:
         for catalog in catalogs:
             try:
@@ -698,7 +700,7 @@ class Settings(BaseSettings):
             checked.append(name)
         return offenders, checked
 
-    def assert_local_only(self, *, also: tuple[str, ...] = (), sources: bool = True) -> None:
+    def assert_local_only(self, *, also: tuple[str, ...] = (), sources: bool = True, extensions: bool = True) -> None:
         """Refuse to run when a chat, embedding, judge or Verity endpoint would carry data off
         the network.
 
@@ -773,14 +775,17 @@ class Settings(BaseSettings):
             kinds = {spec.kind for spec in self.source_specs()} if sources else set()
         except (OSError, ValueError, KeyError, TypeError):
             kinds = set()
-        # `also`: what the command loads beyond the deployment's sources (Codex's review of M107).
+        # `also`: what the command loads beyond the deployment's sources (Codex's review of M107). A server
+        # (`extensions=False`) loads every one as it builds its runtime, from the reading it is built with, where a
+        # missing one is a setup failure it starts through and retries (`runtime.build_runtime`).
         loaded = check_extensions(
             [*STORE_EXTENSIONS, *(SOURCE_EXTENSIONS[k] for k in sorted(kinds) if k in SOURCE_EXTENSIONS),
-             *also])
+             *also]) if extensions else None
         cleared = ", ".join(checked) if checked else "(no chat/embedding/judge/verity endpoint configured)"
+        shown = ("DuckDB extensions are loaded as the runtime is built, none downloaded" if loaded is None
+                 else f"DuckDB extensions loaded, none downloaded: {', '.join(sorted(loaded))}")
         print(
-            f"MNEMIQ_LOCAL_ONLY verified: {cleared}; DuckDB extensions loaded, none downloaded: "
-            f"{', '.join(sorted(loaded))} -- pg_dsn/control_dsn are not checked here",
+            f"MNEMIQ_LOCAL_ONLY verified: {cleared}; {shown} -- pg_dsn/control_dsn are not checked here",
             file=sys.stderr,
         )
 

@@ -1181,7 +1181,8 @@ _UNPINNED = frozenset({
     "feedback",  # writes a golden case and an example from its arguments: it reads no source
     "eval",  # builds its adapters from the DSN it is given
     # A server reads its sources where it builds its runtime: over stdio at the first tool call, over HTTP at startup
-    # and, if that fails, at a later request. Either way it starts, and the runtime loads its own scanners.
+    # and, if its setup is not ready, at a later request. Either way it starts, and the runtime checks its own
+    # extensions under MNEMIQ_LOCAL_ONLY.
     "serve",
 })
 
@@ -1219,7 +1220,9 @@ def main(argv: list[str] | None = None) -> int:
         try:
             settings.assert_verity_urls()
             settings.assert_local_only(also=_COMMAND_EXTENSIONS.get(args.command, ()),
-                                       sources=args.command not in _UNPINNED)
+                                       sources=args.command not in _UNPINNED,
+                                       # a server loads them as it builds its runtime, where it can retry
+                                       extensions=args.command != "serve")
         except RuntimeError as exc:
             print(str(exc), file=sys.stderr)
             return 2

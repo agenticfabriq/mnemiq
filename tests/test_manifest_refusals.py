@@ -360,50 +360,136 @@ def test_local_only_checks_no_source_scanner_for_a_command_that_reads_no_source(
     assert "sqlite" not in checked[0] and "sqlite" in checked[1], checked
 
 
-@pytest.mark.parametrize("command,reads_sources", [(["feedback", "--question", "q", "--sql", "SELECT 1"], False),
-                                                    (["eval"], False), (["serve"], False), (["metrics"], True)])
-def test_main_checks_source_scanners_only_for_a_command_that_reads_sources(monkeypatch, command, reads_sources):
+@pytest.mark.parametrize("command,checks", [(["feedback", "--question", "q", "--sql", "SELECT 1"], (False, True)),
+                                            (["eval"], (False, True)), (["serve"], (False, False)),
+                                            (["metrics"], (True, True))])
+def test_main_checks_source_scanners_only_for_a_command_that_reads_sources(monkeypatch, command, checks):
+    """(sources, extensions): a server leaves every extension to the build of its runtime."""
     import mnemiq.cli as cli
 
     seen = []
 
-    def preflight(self, *, also=(), sources=True):
-        seen.append(sources)
+    def preflight(self, *, also=(), sources=True, extensions=True):
+        seen.append((sources, extensions))
         raise RuntimeError("stopped after the preflight")
 
     monkeypatch.setattr(Settings, "assert_local_only", preflight)
     monkeypatch.setattr(Settings, "pin_sources", lambda self: self)
-    assert cli.main(command) == 2 and seen == [reads_sources]
+    assert cli.main(command) == 2 and seen == [checks]
 
 
-def test_the_stdio_server_tells_a_client_its_manifest_is_refused_and_reads_it_again_once_repaired(tmp_path):
-    """Through the factory `serve` hands the server: a refused manifest is told at the call, and the next call reads the
-    repaired file (here a deployment with no snapshot yet, which is told as that)."""
+def _mcp_told(server) -> str:
     import anyio
 
-    from mnemiq.contract import IdentityContext
-    from mnemiq.mcp.server import _mcp_classes, build_mcp
-    from mnemiq.runtime import build_runtime
+    from mnemiq.mcp.server import _mcp_classes
 
-    path = tmp_path / "sources.json"
-    path.write_text("[]")
-    settings = Settings(sources_path=str(path), store_path=str(tmp_path / "store.duckdb"))
-    server = build_mcp(lambda: build_runtime(settings), IdentityContext(principal_id="p", tenant_id="t"))
     _, tool_error = _mcp_classes()
 
-    def told() -> str:
-        async def call():
-            await server.call_tool("get_schema", {})
+    async def call():
+        await server.call_tool("get_schema", {})
 
-        try:
-            anyio.run(call)
-        except tool_error as exc:
-            return str(exc)
-        raise AssertionError("the call succeeded")
+    try:
+        anyio.run(call)
+    except tool_error as exc:
+        return str(exc)
+    raise AssertionError("the call succeeded")
 
-    assert "sources manifest is refused" in told()
+
+def test_the_stdio_server_tells_a_client_its_manifest_is_refused_and_reads_it_again_once_repaired(tmp_path,
+                                                                                                    monkeypatch):
+    """Through the factory `serve` itself hands the server: a refused manifest is told at the call, and the next call
+    reads the repaired file (here a deployment with no snapshot yet, which is told as that)."""
+    import mnemiq.mcp.server as mcp_server
+
+    real, servers = mcp_server.build_mcp, []
+
+    class _Started:
+        def __init__(self, server):
+            self.server = server
+
+        def run(self):
+            servers.append(self.server)
+
+    monkeypatch.setattr(mcp_server, "build_mcp", lambda runtime, identity, **kw: _Started(real(runtime, identity, **kw)))
+    path = tmp_path / "sources.json"
+    path.write_text("[]")
+    mcp_server.serve(Settings(sources_path=str(path), store_path=str(tmp_path / "store.duckdb")))
+    (server,) = servers
+    assert "sources manifest is refused" in _mcp_told(server)
     _manifest(tmp_path, [_entry("a", "p")])
-    assert "no snapshot" in told()
+    assert "no snapshot" in _mcp_told(server)
+
+
+def test_an_mcp_caller_without_the_tools_scope_is_refused_before_the_runtime_is_built():
+    from mnemiq.mcp.server import _mcp_classes, build_mcp
+
+    _, tool_error = _mcp_classes()
+    built = []
+
+    def who(scope):
+        raise tool_error(f"this token lacks the {scope} scope")
+
+    told = _mcp_told(build_mcp(lambda: built.append(1) or object(), who))
+    assert "lacks the db.read scope" in told and built == []
+
+
+def test_a_failed_runtime_build_closes_the_store_it_opened(tmp_path):
+    """While its failure is held (here by pytest, as a server's log or a retry would hold it), the store is free for
+    the `mnemiq enrich` or `mnemiq build` that repairs it."""
+    import subprocess
+    import sys
+
+    from mnemiq.runtime import SnapshotMissing, build_runtime
+
+    store = tmp_path / "store.duckdb"
+    with pytest.raises(SnapshotMissing) as failed:
+        build_runtime(Settings(store_path=str(store)))
+    opened = subprocess.run([sys.executable, "-c", "import duckdb, sys; duckdb.connect(sys.argv[1]).close()",
+                             str(store)], capture_output=True, text=True)
+    assert failed.value is not None and opened.returncode == 0, opened.stderr
+
+
+def test_a_deferred_runtime_keeps_no_frame_of_a_failed_build():
+    import weakref
+
+    from mnemiq.server.app import DeferredRuntime
+
+    held = []
+
+    class Opened:
+        pass
+
+    def build():
+        opened = Opened()
+        held.append(weakref.ref(opened))
+        raise ManifestError("refused")
+
+    deferred = DeferredRuntime(None, build)
+    try:
+        deferred.get()
+    except ManifestError:
+        pass
+    assert held[0]() is None
+
+
+def test_a_local_only_runtime_checks_the_extensions_of_its_own_reading_before_it_opens_the_store(tmp_path,
+                                                                                                monkeypatch):
+    import mnemiq.duckdb_extensions as extensions
+    from mnemiq.duckdb_extensions import ExtensionsNotReady
+    from mnemiq.runtime import build_runtime
+
+    checked = []
+
+    def check(names):
+        checked.append(sorted(names))
+        raise ExtensionsNotReady("not ready")
+
+    monkeypatch.setattr(extensions, "check_extensions", check)
+    store = tmp_path / "store.duckdb"
+    with pytest.raises(ExtensionsNotReady):
+        build_runtime(Settings(store_path=str(store), sources_path=_manifest(tmp_path, [_entry("a", "p")]),
+                               local_only=True))
+    assert checked and "sqlite" in checked[0] and not store.exists()
 
 
 def test_the_measurement_reads_the_manifest_once_though_it_changes_after_the_first_arm(tmp_path):
