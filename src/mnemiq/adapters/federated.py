@@ -81,30 +81,35 @@ class FederatedAdapter:
             # POSTGRES to the plain ATTACH, which a PostgreSQL scanner under another name would reach with pushdown on.
             attach_type_allowed(_EXT[spec.kind][1])
         self._con = connect_duckdb(local_only=local_only)
-        slots = pg_pool_max_for(self._con, pg_pool_max)
-        loaded: set[str] = set()
-        for spec in specs:
-            ext, attach_type = _EXT[spec.kind]
-            if ext not in loaded:
-                load_extension(self._con, ext, local_only=local_only)
-                loaded.add(ext)
-            clause = f"(TYPE {attach_type}, READ_ONLY)" if read_only else f"(TYPE {attach_type})"
-            # Each Postgres catalog bounded server-side, as the single-source path is (M152).
-            if attach_type == "POSTGRES":
-                try:
-                    attach_postgres(self._con, spec.target, spec.catalog, clause,
-                                    statement_timeout_s, slots)
-                except UnparseableDSN as exc:  # name the source, as the single-source door does
-                    raise UnparseableDSN(f"source {spec.id!r}: {exc}") from None
-            else:
-                self._con.execute(f"ATTACH {attach_literal(spec.target)} AS {spec.catalog} {clause}")
-        if any(spec.kind == "postgres" for spec in specs):
-            # One slot per call, each Postgres source's pool this size: a call holds one connection of each it reads.
-            self._admission = Admission(slots, statement_timeout_s)
-        # No single USE: every query is catalog-qualified (catalog.schema.table). So nothing sets
-        # this connection's own state, and each call's cursor (`statement_cursor`) needs none: it
-        # reads the attached catalogs as this connection does.
-        lock_configuration(self._con, local_only=local_only)
+        try:
+            slots = pg_pool_max_for(self._con, pg_pool_max)
+            loaded: set[str] = set()
+            for spec in specs:
+                ext, attach_type = _EXT[spec.kind]
+                if ext not in loaded:
+                    load_extension(self._con, ext, local_only=local_only)
+                    loaded.add(ext)
+                clause = f"(TYPE {attach_type}, READ_ONLY)" if read_only else f"(TYPE {attach_type})"
+                # Each Postgres catalog bounded server-side, as the single-source path is (M152).
+                if attach_type == "POSTGRES":
+                    try:
+                        attach_postgres(self._con, spec.target, spec.catalog, clause,
+                                        statement_timeout_s, slots)
+                    except UnparseableDSN as exc:  # name the source, as the single-source door does
+                        raise UnparseableDSN(f"source {spec.id!r}: {exc}") from None
+                else:
+                    self._con.execute(f"ATTACH {attach_literal(spec.target)} AS {spec.catalog} {clause}")
+            if any(spec.kind == "postgres" for spec in specs):
+                # One slot per call, each Postgres source's pool this size: a call holds one connection of each it reads.
+                self._admission = Admission(slots, statement_timeout_s)
+            # No single USE: every query is catalog-qualified (catalog.schema.table). So nothing sets
+            # this connection's own state, and each call's cursor (`statement_cursor`) needs none: it
+            # reads the attached catalogs as this connection does.
+            lock_configuration(self._con, local_only=local_only)
+        except BaseException:
+            # Closed here: a source attached before a later step failed would stay attached while the failure is held.
+            self._con.close()
+            raise
 
     def close(self) -> None:
         """Closes its DuckDB connection, and with it the source it attached: a runtime whose build failed after this

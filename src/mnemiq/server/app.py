@@ -44,28 +44,30 @@ def _now() -> float:
     return time.monotonic()
 
 
-def _drop_frames(exc: BaseException) -> None:
-    """`exc` and every exception it was raised from or during, without their tracebacks."""
-    pending, seen = [exc], set()
-    while pending:
-        each = pending.pop()
-        if each is None or id(each) in seen:
-            continue
-        seen.add(id(each))
-        each.__traceback__ = None
-        pending += [each.__cause__, each.__context__]
+class RuntimeBuildFailed(RuntimeError):
+    """A runtime build's failure repeated during the wait where the failure itself cannot be copied: its kind and
+    words."""
 
 
-def _fresh(kept: Exception) -> Exception:
-    """A copy of the failure `kept` for one caller: its kind, words and attributes, and its cause (which the MCP server's
-    message reads), made without calling its constructor and with no traceback. Each caller is raised its own, so the
-    kept one never travels and holds no caller's frame."""
-    kind = type(kept)
-    fresh = kind.__new__(kind, *kept.args)
-    fresh.args = kept.args
-    fresh.__dict__.update(kept.__dict__)
-    fresh.__cause__, fresh.__suppress_context__ = kept.__cause__, kept.__suppress_context__
-    return fresh
+def _copied(exc: BaseException) -> BaseException:
+    """A copy of `exc` with no traceback, its cause copied the same way (the MCP server's message reads the cause): its
+    kind, words and attributes, made without its constructor. One that cannot be made so, or would not say the same
+    words (a `UnicodeDecodeError`'s details are not its arguments; a pydantic `ValidationError` is not made from its
+    arguments), is a `RuntimeBuildFailed` carrying its kind and words."""
+    kind = type(exc)
+    try:
+        copy = kind.__new__(kind, *exc.args)
+        copy.args = exc.args
+        copy.__dict__.update(getattr(exc, "__dict__", {}))
+        same = str(copy) == str(exc)
+    except Exception:
+        same = False
+    if not same:
+        copy = RuntimeBuildFailed(f"{kind.__name__}: {exc}")
+    if exc.__cause__ is not None:
+        copy.__cause__ = _copied(exc.__cause__)
+    copy.__suppress_context__ = exc.__suppress_context__
+    return copy
 
 
 def _readiness(runtime):
@@ -101,8 +103,8 @@ class DeferredRuntime:
     """The runtime of an HTTP server whose startup could not build one (a refused manifest, no snapshot yet, a missing
     extension): built for a later request that needs it (`built_first`), at most once each `_RETRY_AFTER_S`, and kept
     once built. Until then `/healthz` says it is not ready. Its `settings` are the startup settings until it is built,
-    which is what a route reads as it is mounted. A failure is kept without the frames of the build that raised it, so
-    it holds nothing that build opened."""
+    which is what a route reads as it is mounted. A failure is kept as a copy without frames (`_copied`), so it holds
+    nothing the build opened and no caller's frame."""
 
     def __init__(self, settings, build, on_built=None):
         self._startup_settings = settings
@@ -127,23 +129,21 @@ class DeferredRuntime:
         with self._lock:
             if self._runtime is not None:
                 return self._runtime
-            if self._failure is not None and _now() - self._failed_at < _RETRY_AFTER_S:
-                raise _fresh(self._failure)
-            kept = None
-            try:
-                runtime = self._build()
-            except Exception as exc:
-                logger.warning("mnemiq's runtime could not be built (%s): %s", type(exc).__name__, exc)
-                _drop_frames(exc)
-                kept = self._failure = exc
-                self._failed_at = _now()
-            else:
+            kept = self._failure if self._failure is not None and _now() - self._failed_at < _RETRY_AFTER_S else None
+            if kept is None:
+                try:
+                    runtime = self._build()
+                except Exception as exc:
+                    # Its words, not the failure: a handler that keeps records (a test's capture, a memory handler)
+                    # would otherwise keep the failure and every frame it holds.
+                    logger.warning("mnemiq's runtime could not be built (%s): %s", type(exc).__name__, str(exc))
+                    # Kept as a copy with no frames, its cause copied too: the failure itself goes to this caller,
+                    # every detail of it, and the frames it holds (the build's, this caller's) are kept by no one.
+                    self._failure, self._failed_at = _copied(exc), _now()
+                    raise
                 self._runtime, self._failure = runtime, None
         if kept is not None:
-            # Raised outside the handler, so the kept failure is not the copy's context, and never raised itself: a
-            # raised exception gathers the frames it passes through, a caller's own among them. Read from `kept`, as
-            # another request may build the runtime and clear `_failure` once the lock is released.
-            raise _fresh(kept)
+            raise _copied(kept)  # each caller its own: the kept copy never travels, so it gathers no caller's frame
         if self._on_built is not None:
             self._on_built(runtime)
         return runtime

@@ -757,3 +757,122 @@ def test_the_control_databases_cache_and_answer_log_close_their_connections():
         opened = owner("postgresql://unused", connect=lambda: connection)
         opened.close()
         assert connection.closed and opened._con is None, owner.__name__
+
+
+def test_each_source_adapter_closes_its_connection_when_it_cannot_finish_opening(tmp_path, monkeypatch):
+    """Past a successful ATTACH: a schema that is not there (the lone DuckDB source), a second member DuckDB will not
+    attach (a federation). The connection is closed while the failure is still held."""
+    import sqlite3
+
+    import duckdb
+
+    import mnemiq.adapters.duckdb as duckdb_module
+    import mnemiq.adapters.federated as federated_module
+    from mnemiq.adapters.federated import FederatedAdapter
+    from mnemiq.adapters.resolve import adapter_for
+    from mnemiq.config import SourceSpec
+
+    opened = []
+    for module in (duckdb_module, federated_module):
+        real = module.connect_duckdb
+        monkeypatch.setattr(module, "connect_duckdb",
+                            lambda *a, _real=real, **k: opened.append(_real(*a, **k)) or opened[-1])
+    lone = tmp_path / "lone.duckdb"
+    duckdb.connect(str(lone)).execute("CREATE TABLE t (x INTEGER)").close()
+    member = tmp_path / "a.sqlite"
+    sqlite3.connect(member).execute("CREATE TABLE t (x INTEGER)").connection.commit()
+    attempts = [
+        lambda: adapter_for(SourceSpec(id="lone", kind="duckdb", target=str(lone), catalog="src", schema="nowhere"),
+                            Settings()),
+        # constructed directly, past the manifest's refusal: DuckDB will not attach a second catalog `a`
+        lambda: FederatedAdapter([SourceSpec(id="a", kind="sqlite", target=str(member), catalog="a", schema="main"),
+                                  SourceSpec(id="b", kind="sqlite", target=str(member), catalog="a",
+                                             schema="main")]),
+    ]
+    for attempt in attempts:
+        with pytest.raises(Exception) as failed:
+            attempt()
+        with pytest.raises(duckdb.ConnectionException):
+            opened[-1].execute("SELECT 1")
+        assert failed.value is not None
+
+
+def test_the_control_databases_cache_and_answer_log_close_a_connection_whose_setup_failed():
+    """Fail-soft as before (a later call connects again), with the connection that failed its setup closed rather
+    than dropped: CREATE for both, the answer log's ALTER too."""
+    from mnemiq.cache.postgres import PostgresCache
+    from mnemiq.observability.metrics import PostgresSink
+
+    class Connection:
+        def __init__(self, failing):
+            self.failing, self.closed = failing, False
+
+        def execute(self, sql, *args, **kwargs):
+            if any(word in sql for word in self.failing):
+                raise RuntimeError("permission denied")
+            return self
+
+        def fetchone(self):
+            return None
+
+        def fetchall(self):
+            return []
+
+        def close(self):
+            self.closed = True
+
+    for owner, failing in ((PostgresCache, ("CREATE",)), (PostgresSink, ("CREATE",)), (PostgresSink, ("ALTER",))):
+        made = []
+
+        def connect(failing=failing):
+            made.append(Connection(failing if not made else ()))
+            return made[-1]
+
+        opened = owner("postgresql://unused", connect=connect)
+        assert made[0].closed and opened._con is None, (owner.__name__, failing)
+        opened.get("k") if owner is PostgresCache else opened.recent("s", 1)
+        assert len(made) == 2 and opened._con is made[1], (owner.__name__, failing)
+
+
+def test_a_runtime_build_whose_answer_log_cannot_be_made_closes_the_cache_made_before_it(tmp_path, monkeypatch):
+    import mnemiq.observability.metrics as metrics_module
+
+    build_runtime, settings = _late_build(tmp_path, monkeypatch, fail=False)
+
+    class Refused(_Sink):
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("the answer log could not be made")
+
+    monkeypatch.setattr(metrics_module, "PostgresSink", Refused)
+    with pytest.raises(RuntimeError, match="answer log"):
+        build_runtime(settings)
+    assert sorted(_Closing.closed) == ["PostgresCache", "adapter"]
+
+
+@pytest.mark.parametrize("raised", ["undecodable", "unvalidated"])
+def test_a_deferred_runtime_tells_the_first_caller_its_failure_and_later_ones_its_words(monkeypatch, raised):
+    """The first caller gets the failure itself, every detail of it; one during the wait a copy that keeps its words,
+    or a failure of mnemiq's own carrying them where the failure cannot be copied (an undecodable profile file's
+    `UnicodeDecodeError`, whose details are not its arguments; a pydantic `ValidationError`, which cannot be made from
+    its arguments)."""
+    import pydantic
+
+    import mnemiq.server.app as server_app
+
+    class Shape(pydantic.BaseModel):
+        n: int
+
+    def build():
+        if raised == "undecodable":
+            b"\xff".decode("utf-8")
+        Shape(n="many")
+
+    monkeypatch.setattr(server_app, "_RETRY_AFTER_S", 3600)
+    deferred = server_app.DeferredRuntime(None, build)
+    with pytest.raises(Exception) as first:
+        deferred.get()
+    words = str(first.value)
+    assert words and (raised != "undecodable" or first.value.encoding == "utf-8")
+    with pytest.raises(Exception) as again:
+        deferred.get()
+    assert words in str(again.value), (words, str(again.value))

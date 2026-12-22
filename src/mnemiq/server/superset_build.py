@@ -364,9 +364,10 @@ def _refused_plan(plan: PlanRefused) -> dict:
                                                          for part in plan.parts]}}
 
 
-def _builder(asking, *, building: bool, reading: bool = False):
+def _judged(asking, *, building: bool, reading: bool = False):
     """The verified caller and their delegated token, or the refusal: no token (401), or, for a route that builds, a
-    token that lacks a write scope (403), and for one that reads a dashboard's charts, one that lacks a read scope."""
+    token that lacks a write scope (403), and for one that reads a dashboard's charts, one that lacks a read scope. For
+    a route that reads only mnemiq's own stores (its builds, its conversations): it builds no runtime."""
     delegation = asking.handed.get("delegation")
     if delegation is None:
         raise SupersetCredentialMissing(NO_DELEGATION)
@@ -374,11 +375,16 @@ def _builder(asking, *, building: bool, reading: bool = False):
         raise NotForBuilding(_NEEDED)
     if reading and not set(READ_SCOPES) <= asking.scopes:
         raise NotForBuilding(_NEEDED_TO_READ)
-    # Every scope judged: a deferred runtime is built only now (`server.app._readiness`), so a caller refused above
-    # starts no build. Every Superset route that reads the runtime judges its caller here first.
+    return asking.identity, delegation
+
+
+def _builder(asking, *, building: bool, reading: bool = False):
+    """`_judged`, then a deferred runtime built (`server.app._readiness`): only once every scope is judged, so a caller
+    refused there starts no build. Every Superset route that reads the runtime judges its caller here first."""
+    judged = _judged(asking, building=building, reading=reading)
     if (ready := getattr(asking, "ready", None)) is not None:
         ready()
-    return asking.identity, delegation
+    return judged
 
 
 def _refusal(exc: Exception, doors) -> HTTPException | None:
@@ -517,7 +523,7 @@ def mount_superset_build(app: FastAPI, runtime, doors, asker) -> BuildKit:
         offers to finish. With `dashboard_id`, only that dashboard's. Calls no Superset tool."""
 
         def work() -> dict:
-            who, _ = _builder(asking, building=False)
+            who, _ = _judged(asking, building=False)
             listed = kept().unfinished_builds(who.tenant_id, who.principal_id, dashboard_id=dashboard_id)
             return {"builds": [{"build_id": build.build_id, "goal": build.goal, "dashboard_id": build.dashboard_id,
                                 "status": build.status, "created_at": build.created_at,
@@ -530,7 +536,7 @@ def mount_superset_build(app: FastAPI, runtime, doors, asker) -> BuildKit:
     @app.get("/v1/superset/builds/{build_id}")
     def read(build_id: str, asking=Depends(asker)) -> dict:
         def work() -> dict:
-            who, _delegation = _builder(asking, building=False)
+            who, _delegation = _judged(asking, building=False)
             builds = kept()
             build = builds.load_build(who.tenant_id, build_id, who.principal_id)
             if build is None:

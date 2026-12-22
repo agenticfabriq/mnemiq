@@ -883,3 +883,52 @@ def test_results_show_the_rows_that_fit(served, fake, world, talks, monkeypatch)
     assert r.status_code == 200, r.text
     shown = r.json()
     assert shown["rows"] == [["West", 9876]] and shown["capped"] is True
+
+
+def test_confirm_judges_the_proposals_scopes_before_a_deferred_runtime_is_built_or_its_state_moves(
+        served, fake, world, store, talks, tmp_path, model, jwks, monkeypatch):
+    """A proposal made while the runtime was up, confirmed on a server whose runtime is not built: an asking-only
+    token gets its 403 and starts no build, a builder's is told the runtime is not ready, and either way the
+    proposal still waits for its confirm."""
+    from fastapi.testclient import TestClient
+
+    from mnemiq.config import ManifestError
+
+    client, runtime = served
+    _routing(runtime, Routed(Intent.BUILD_NEW, "policies by region"))
+    talk = _new(client)
+    proposal = _custom(_send(client, talk, "build a dashboard of policies by region"), "mnemiq.proposal")
+
+    attempts = []
+
+    def refused(settings):
+        attempts.append(settings)
+        raise ManifestError("refused")
+
+    monkeypatch.setattr(build_http.runtime_module, "build_runtime", refused)
+    monkeypatch.setattr(build_http.app_module, "_RETRY_AFTER_S", 0)
+    later: dict = {}
+    monkeypatch.setattr(build_http.app_module, "_run_uvicorn", lambda app, host, port: later.update(app=app))
+    build_http.app_module.serve_http(_settings(tmp_path, model, fake, jwks), host="127.0.0.1", port=8080)
+    unbuilt = TestClient(later["app"])
+    assert len(attempts) == 1  # at startup
+    # What reads mnemiq's own stores alone answers without a runtime, and starts no build.
+    assert unbuilt.get("/v1/superset/builds", headers=_bearer(_token())).status_code == 200
+    assert unbuilt.get(PREFIX, headers=_bearer(_token())).status_code == 200
+    assert _new(unbuilt) and len(attempts) == 1
+
+    # The message is never claimed: a claim set back after the refusal would end the same, but is a write a reader
+    # sees meanwhile, and one a server stopped between the two would leave.
+    claims = []
+    real_settle = talks.settle
+    monkeypatch.setattr(talks, "settle", lambda *args, **kwargs: claims.append(args) or real_settle(*args, **kwargs))
+
+    asking_only = _confirm(unbuilt, talk, proposal["index"], token=_token(scope=build_http.ASK_SCOPES),
+                           dashboard_id=None)
+    assert asking_only.status_code == 403 and len(attempts) == 1 and claims == [], asking_only.text
+    builder = _confirm(unbuilt, talk, proposal["index"], dashboard_id=None)
+    assert builder.status_code == 503 and len(attempts) == 2 and claims == [], builder.text
+    assert _read(unbuilt, talk)["messages"][proposal["index"]]["outcome"] == {"state": "proposed"}
+    # A message needs the runtime too, and is told it is not ready before any stream starts.
+    message = unbuilt.post(f"{PREFIX}/{talk}/messages", json={"text": "and by state"}, headers=_bearer(_token()))
+    assert message.status_code == 503 and len(attempts) == 3, message.text

@@ -24,6 +24,7 @@ from mnemiq.contract import IdentityContext
 from mnemiq.duckdb_extensions import ExtensionNotInstalled, ExtensionsNotReady
 from mnemiq.profiles import ProfileFileError, UnknownProfile
 from mnemiq.runtime import Runtime, SnapshotMissing, build_runtime
+from mnemiq.server.route_path import route_path as _route_path
 from mnemiq.server.serialize import metric_uses, verified_state, write_payload
 from mnemiq.setup_failures import SETUP_FAILURES
 
@@ -317,17 +318,6 @@ def _unscreened(paths, door: str) -> frozenset[str]:
                               f"only its door {door} and the protected-resource metadata; the routes {unknown} "
                               "would be served without the header rules. Pin an mcp release this server supports")
     return unscreened
-
-
-def _route_path(scope) -> str:
-    """The path Starlette routes by: a root path is stripped only where a slash follows it (Starlette's own
-    `get_route_path`, private to it, so restated here). Used only to recognise a route the screen skips."""
-    path, root = scope.get("path", ""), scope.get("root_path", "")
-    if not root or not path.startswith(root):
-        return path
-    if path == root:
-        return ""
-    return path[len(root):] if path[len(root)] == "/" else path
 
 
 class _HeaderScreen:

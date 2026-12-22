@@ -45,6 +45,7 @@ from mnemiq.server.superset_build import (
     PlanStale,
     _build,
     _builder,
+    _judged,
     _changed,
     _refusal,
     confirm_proposed_build,
@@ -283,8 +284,9 @@ def mount_superset_conversations(app: FastAPI, runtime, doors, asker, build: Bui
         return talks
 
     def mine(asking_, conversation_id: str):
-        """The asker and their conversation, or a 404 that says nothing of whose it is."""
-        who, _ = _builder(asking_, building=False)
+        """The asker and their conversation, or a 404 that says nothing of whose it is. Reads the conversation store
+        alone, so it builds no runtime: a route that goes on to need one judges its own scopes first (`_builder`)."""
+        who, _ = _judged(asking_, building=False)
         found = held().load(who.tenant_id, conversation_id, who.principal_id)
         if found is None:
             raise HTTPException(status_code=404, detail=NOT_YOURS)
@@ -359,7 +361,7 @@ def mount_superset_conversations(app: FastAPI, runtime, doors, asker, build: Bui
     def listed(before: Annotated[str | None, Query(max_length=200)] = None,
                limit: Annotated[int, Query(ge=1, le=MAX_LIST)] = LIST_LIMIT, asking_=Depends(asker)) -> dict:
         def work() -> dict:
-            who, _ = _builder(asking_, building=False)
+            who, _ = _judged(asking_, building=False)
             try:
                 found = held().list(who.tenant_id, who.principal_id, limit=limit, before=before)
             except ValueError:
@@ -373,7 +375,7 @@ def mount_superset_conversations(app: FastAPI, runtime, doors, asker, build: Bui
     @app.post(PREFIX, status_code=201)
     def start(asking_=Depends(asker)) -> dict:
         def work() -> dict:
-            who, _ = _builder(asking_, building=False)
+            who, _ = _judged(asking_, building=False)
             return {"conversation": _conversation(held().create(who.tenant_id, who.principal_id, ""))}
 
         return answered(work)
@@ -407,6 +409,7 @@ def mount_superset_conversations(app: FastAPI, runtime, doors, asker, build: Bui
 
         def ready():
             who, found = mine(asking_, conversation_id)
+            _builder(asking_, building=False)  # the runtime built, once whose conversation it is is settled
             return who, found, runtime.build_profile(body.profile, who)
 
         who, found, profile = answered(ready)
@@ -599,6 +602,9 @@ def mount_superset_conversations(app: FastAPI, runtime, doors, asker, build: Bui
         proposal = doc["proposal"]
         if proposal.get("dashboard_id") is not None and body.dashboard_id != proposal["dashboard_id"]:
             return _conflict(OPEN_IT)
+        # Its scopes judged and the runtime built before the message is claimed: a caller refused here, or a runtime
+        # not ready, leaves the proposal waiting for its confirm.
+        _builder(asking_, building=True)
         if not settle(who, conversation_id, index, {"state": "applying"}, "proposed"):
             return _conflict(ALREADY_DONE)
         builds = build.kept()

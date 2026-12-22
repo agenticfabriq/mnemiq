@@ -243,3 +243,20 @@ def test_an_openai_route_mounted_under_a_prefix_answers_a_deferred_runtime_in_op
     unready = TestClient(parent).get("/service/openai/v1/models", headers=_as())
     assert unready.status_code == 503 and unready.json()["error"]["message"] == server_app._UNREADY, unready.text
     assert len(built) == 1
+
+
+@pytest.mark.parametrize("root", ["/", "/open"])
+def test_an_openai_route_behind_a_proxy_that_stripped_its_prefix_answers_in_openais_shape(tmp_path, root):
+    """A root path the request's path does not continue with a slash (a proxy that already stripped it, or `/`) is not
+    stripped by Starlette's routing, so not by the error shape's reading either."""
+    from fastapi.testclient import TestClient
+
+    import mnemiq.server.app as server_app
+    from mnemiq.config import ManifestError
+    from tests.test_openai_compat import SETTINGS_IDENTITY, _as, _doors, _static
+
+    deferred, built = _deferred([ManifestError("refused")])
+    app = server_app.build_app(deferred, SETTINGS_IDENTITY, static_dir=_static(tmp_path), doors=_doors(tmp_path))
+    unready = TestClient(app, root_path=root).get("/openai/v1/models", headers=_as())
+    assert unready.status_code == 503 and unready.json()["error"]["message"] == server_app._UNREADY, unready.text
+    assert len(built) == 1
