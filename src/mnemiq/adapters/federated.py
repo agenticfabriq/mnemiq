@@ -10,6 +10,7 @@ from mnemiq.adapters.duckdb import (
     Admission,
     UnparseableDSN,
     admitted_cursor,
+    attach_type_allowed,
     attach_literal,
     attach_postgres,
     duckdb_builtin_functions,
@@ -28,11 +29,13 @@ from mnemiq.duckdb_extensions import (
     load_extension,
     lock_configuration,
 )
+from mnemiq.sql.quoting import identifier
 
 
 def _identifier(name: str) -> str:
-    """`name` as a DuckDB quoted identifier, an embedded double quote doubled."""
-    return '"' + name.replace('"', '""') + '"'
+    """`name`, a configured catalog or schema, as a DuckDB quoted identifier (`mnemiq.sql.quoting.identifier`): an
+    embedded double quote doubled."""
+    return identifier(name, "duckdb")
 
 
 _EXT = {"postgres": (SOURCE_EXTENSIONS["postgres"], "POSTGRES"),
@@ -45,8 +48,9 @@ class UnfederatableSource(ValueError):
 
 class FederatedAdapter:
     """DuckDB as the federated executor: ATTACH every source as its own catalog into ONE
-    connection; DuckDB's optimizer pushes predicates/projections into each source scanner and
-    performs the cross-source join. Plans are written and executed in duckdb (no transpile).
+    connection; DuckDB's optimizer pushes projections into each source scanner (a Postgres source is sent
+    no filter: `withhold_filters`) and performs the cross-source join. Plans are written and executed in duckdb (no
+    transpile).
     Used only when >=2 sources are configured; a single source keeps the DuckDBAdapter path."""
 
     dialect = "duckdb"
@@ -73,6 +77,9 @@ class FederatedAdapter:
                     f"federation supports {', '.join(sorted(_EXT))}. Configure it as the only "
                     "source, or reach it through a source DuckDB can attach."
                 )
+            # Its ATTACH type one mnemiq attaches by, as the single-source door requires: the loop below sends any but
+            # POSTGRES to the plain ATTACH, which a PostgreSQL scanner under another name would reach with pushdown on.
+            attach_type_allowed(_EXT[spec.kind][1])
         self._con = connect_duckdb(local_only=local_only)
         slots = pg_pool_max_for(self._con, pg_pool_max)
         loaded: set[str] = set()

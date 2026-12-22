@@ -438,6 +438,11 @@ class MySQLSource:
         return [tuple(text(v) for v in row) for row in zip(*cols, strict=True)] if cols else []
 
     def _lit(self, value: str) -> str:
+        """`value`, the configured database name, as a MySQL string literal, each `'` in it doubled. A backslash is
+        refused: MySQL reads one in a literal as an escape, so a doubled quote would not be the whole escape there."""
+        if "\\" in value:
+            raise ValueError("a backslash cannot be written in a MySQL string literal here: MySQL reads it as an "
+                             "escape")
         return "'" + value.replace("'", "''") + "'"
 
     # -- SourceAdapter -----------------------------------------------------------------------

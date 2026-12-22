@@ -10,6 +10,7 @@ from mnemiq.catalog import is_key_like, is_sensitive_name
 from mnemiq.contract import CodeScheme, Snapshot
 from mnemiq.ontology.records import ConceptScheme, OntologyRecords
 from mnemiq.semantic.textmatch import name_affinity
+from mnemiq.sql.quoting import named
 
 logger = logging.getLogger(__name__)
 
@@ -50,9 +51,10 @@ def _observed(adapter, snapshot: Snapshot, column) -> list[str]:
         return []
     physical = {sb.object_id: sb.source_object for sb in snapshot.source_bindings}
     table = physical.get(column.object_id, column.object_id)
-    query = (f'SELECT DISTINCT "{column.name}" FROM "{table}" '
-             f'WHERE "{column.name}" IS NOT NULL LIMIT {SAMPLE_LIMIT}')
     try:
+        col, from_ = named(adapter, column.name), named(adapter, table)
+        query = (f'SELECT DISTINCT {col} FROM {from_} '
+                 f'WHERE {col} IS NOT NULL LIMIT {SAMPLE_LIMIT}')
         # In the source's dialect, as profiling's `_top_k` writes its sample: Oracle refuses
         # `LIMIT` (ORA-03049), so raw, this probe failed on every column it reached there and a
         # large code system could never bind on Oracle.
