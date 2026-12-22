@@ -44,30 +44,21 @@ def _now() -> float:
     return time.monotonic()
 
 
-class RuntimeBuildFailed(RuntimeError):
-    """A runtime build's failure repeated during the wait where the failure itself cannot be copied: its kind and
-    words."""
-
-
-def _copied(exc: BaseException) -> BaseException:
-    """A copy of `exc` with no traceback, its cause copied the same way (the MCP server's message reads the cause): its
-    kind, words and attributes, made without its constructor. One that cannot be made so, or would not say the same
-    words (a `UnicodeDecodeError`'s details are not its arguments; a pydantic `ValidationError` is not made from its
-    arguments), is a `RuntimeBuildFailed` carrying its kind and words."""
-    kind = type(exc)
+def _described(exc: BaseException) -> tuple[str, str, str]:
+    """`exc`, a runtime build's failure, as plain values a server keeps while it waits: its kind, its words, and what an
+    MCP client is told for it. Never raises: a failure that cannot be described is kept as one that cannot."""
+    kind = type(exc).__name__
     try:
-        copy = kind.__new__(kind, *exc.args)
-        copy.args = exc.args
-        copy.__dict__.update(getattr(exc, "__dict__", {}))
-        same = str(copy) == str(exc)
+        words = str(exc)
     except Exception:
-        same = False
-    if not same:
-        copy = RuntimeBuildFailed(f"{kind.__name__}: {exc}")
-    if exc.__cause__ is not None:
-        copy.__cause__ = _copied(exc.__cause__)
-    copy.__suppress_context__ = exc.__suppress_context__
-    return copy
+        words = "(its words could not be read)"
+    try:
+        from mnemiq.mcp.server import told_of_a_failed_build
+
+        told = told_of_a_failed_build(exc)
+    except Exception:
+        told = "mnemiq could not complete this call: an internal error, recorded in the server log."
+    return kind, words, told
 
 
 def _readiness(runtime):
@@ -103,15 +94,15 @@ class DeferredRuntime:
     """The runtime of an HTTP server whose startup could not build one (a refused manifest, no snapshot yet, a missing
     extension): built for a later request that needs it (`built_first`), at most once each `_RETRY_AFTER_S`, and kept
     once built. Until then `/healthz` says it is not ready. Its `settings` are the startup settings until it is built,
-    which is what a route reads as it is mounted. A failure is kept as a copy without frames (`_copied`), so it holds
-    nothing the build opened and no caller's frame."""
+    which is what a route reads as it is mounted. A failure is kept as plain values (`_described`), so it holds nothing
+    the build opened and no caller's frame."""
 
     def __init__(self, settings, build, on_built=None):
         self._startup_settings = settings
         self._build = build
         self._on_built = on_built
         self._runtime = None
-        self._failure: Exception | None = None
+        self._failure: tuple[str, str, str] | None = None
         self._failed_at = 0.0
         self._lock = threading.Lock()
 
@@ -134,16 +125,18 @@ class DeferredRuntime:
                 try:
                     runtime = self._build()
                 except Exception as exc:
-                    # Its words, not the failure: a handler that keeps records (a test's capture, a memory handler)
-                    # would otherwise keep the failure and every frame it holds.
-                    logger.warning("mnemiq's runtime could not be built (%s): %s", type(exc).__name__, str(exc))
-                    # Kept as a copy with no frames, its cause copied too: the failure itself goes to this caller,
-                    # every detail of it, and the frames it holds (the build's, this caller's) are kept by no one.
-                    self._failure, self._failed_at = _copied(exc), _now()
+                    # When first, so the wait holds however describing the failure goes; then the failure as plain
+                    # values (`_described`), so nothing kept holds the build's frames, its cause or a driver's
+                    # state. The failure itself goes to this caller, every detail of it, and is kept by no one.
+                    self._failed_at = _now()
+                    self._failure = _described(exc)
+                    logger.warning("mnemiq's runtime could not be built (%s): %s", *self._failure[:2])
                     raise
                 self._runtime, self._failure = runtime, None
         if kept is not None:
-            raise _copied(kept)  # each caller its own: the kept copy never travels, so it gathers no caller's frame
+            from mnemiq.setup_failures import RuntimeBuildFailed
+
+            raise RuntimeBuildFailed(*kept)  # mnemiq's own failure, carrying the kept values: nothing of the build
         if self._on_built is not None:
             self._on_built(runtime)
         return runtime

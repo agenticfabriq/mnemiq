@@ -18,5 +18,18 @@ from mnemiq.duckdb_extensions import ExtensionNotInstalled, ExtensionsNotReady
 from mnemiq.profiles import UnknownProfile
 from mnemiq.runtime import SnapshotMissing
 
+
+
+class RuntimeBuildFailed(RuntimeError):
+    """A runtime build's failure told again while a server waits to build it again (`server.app.DeferredRuntime`): the
+    kind and words the failure had, and what an MCP client is told for it, `told`. Plain values only, so it holds
+    nothing of the build that failed: no frame, no cause, no driver's state."""
+
+    def __init__(self, kind: str, words: str, told: str) -> None:
+        super().__init__(f"{kind}: {words}")
+        self.kind, self.words, self.told = kind, words, told
+
+
 SETUP_FAILURES = (SnapshotMissing, SourceUnconfigured, ExtensionNotInstalled, ExtensionsNotReady,
-                  UnknownMode, UnknownProfile, UnfederatableSource, DriverMissing, TablesNotFound, ManifestError)
+                  UnknownMode, UnknownProfile, UnfederatableSource, DriverMissing, TablesNotFound, ManifestError,
+                  RuntimeBuildFailed)

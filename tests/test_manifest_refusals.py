@@ -515,7 +515,7 @@ def test_a_deferred_runtime_keeps_no_frame_of_a_caller_it_refused(monkeypatch):
         held.append(weakref.ref(caller))
         try:
             deferred.get()
-        except ManifestError:
+        except Exception:  # the failure itself, then mnemiq's own repeat of it
             pass
 
     ask()  # the build fails
@@ -523,7 +523,7 @@ def test_a_deferred_runtime_keeps_no_frame_of_a_caller_it_refused(monkeypatch):
     assert [ref() for ref in held] == [None, None]
 
 
-def test_a_deferred_runtime_repeats_a_failure_as_its_kind_and_cause_for_the_mcp_message():
+def test_a_deferred_runtime_repeats_a_failure_as_the_mcp_message_its_first_caller_was_told():
     from mnemiq.adapters.resolve import SourceUnconfigured
     from mnemiq.mcp.server import _client_message
     from mnemiq.runtime import SnapshotMissing
@@ -540,7 +540,7 @@ def test_a_deferred_runtime_repeats_a_failure_as_its_kind_and_cause_for_the_mcp_
     for _ in range(2):
         try:
             deferred.get()
-        except SnapshotMissing as exc:
+        except Exception as exc:  # the failure itself, then mnemiq's own repeat of it
             told.append(_client_message(exc))
     assert len(told) == 2 and all("source is not configured" in message for message in told), told
 
@@ -790,8 +790,10 @@ def test_each_source_adapter_closes_its_connection_when_it_cannot_finish_opening
                                              schema="main")]),
     ]
     for attempt in attempts:
+        before = len(opened)
         with pytest.raises(Exception) as failed:
             attempt()
+        assert len(opened) == before + 1, "each attempt opens a connection of its own before it fails"
         with pytest.raises(duckdb.ConnectionException):
             opened[-1].execute("SELECT 1")
         assert failed.value is not None
@@ -851,10 +853,9 @@ def test_a_runtime_build_whose_answer_log_cannot_be_made_closes_the_cache_made_b
 
 @pytest.mark.parametrize("raised", ["undecodable", "unvalidated"])
 def test_a_deferred_runtime_tells_the_first_caller_its_failure_and_later_ones_its_words(monkeypatch, raised):
-    """The first caller gets the failure itself, every detail of it; one during the wait a copy that keeps its words,
-    or a failure of mnemiq's own carrying them where the failure cannot be copied (an undecodable profile file's
-    `UnicodeDecodeError`, whose details are not its arguments; a pydantic `ValidationError`, which cannot be made from
-    its arguments)."""
+    """The first caller gets the failure itself; one during the wait mnemiq's own failure carrying its kind and words
+    (an undecodable profile file's `UnicodeDecodeError`, whose details are not its arguments; a pydantic
+    `ValidationError`, which is not made from its arguments). The build runs once."""
     import pydantic
 
     import mnemiq.server.app as server_app
@@ -862,17 +863,122 @@ def test_a_deferred_runtime_tells_the_first_caller_its_failure_and_later_ones_it
     class Shape(pydantic.BaseModel):
         n: int
 
+    raised_by_build, runs = [], []
+
     def build():
-        if raised == "undecodable":
-            b"\xff".decode("utf-8")
-        Shape(n="many")
+        runs.append(1)
+        try:
+            if raised == "undecodable":
+                b"\xff".decode("utf-8")
+            Shape(n="many")
+        except Exception as exc:
+            raised_by_build.append(exc)
+            raise
 
     monkeypatch.setattr(server_app, "_RETRY_AFTER_S", 3600)
     deferred = server_app.DeferredRuntime(None, build)
     with pytest.raises(Exception) as first:
         deferred.get()
-    words = str(first.value)
-    assert words and (raised != "undecodable" or first.value.encoding == "utf-8")
-    with pytest.raises(Exception) as again:
+    assert first.value is raised_by_build[0]
+    from mnemiq.setup_failures import RuntimeBuildFailed
+
+    with pytest.raises(RuntimeBuildFailed) as again:
         deferred.get()
-    assert words in str(again.value), (words, str(again.value))
+    assert str(raised_by_build[0]) in str(again.value) and type(raised_by_build[0]).__name__ in str(again.value)
+    assert runs == [1]
+
+
+@pytest.mark.parametrize("shape", ["unprintable", "cyclic"])
+def test_a_failure_that_cannot_be_described_still_waits_its_turn(monkeypatch, shape):
+    """A failure whose words cannot be read, or whose cause is itself, is still kept and waited out: the first caller
+    gets it as it was raised, and the next does not start the build again."""
+    import mnemiq.server.app as server_app
+
+    class Unprintable(Exception):
+        def __str__(self):
+            raise RuntimeError("no words")
+
+    raised_by_build, runs = [], []
+
+    def build():
+        runs.append(1)
+        failure = Unprintable() if shape == "unprintable" else ValueError("its own cause")
+        if shape == "cyclic":
+            failure.__cause__ = failure
+        raised_by_build.append(failure)
+        raise failure
+
+    monkeypatch.setattr(server_app, "_RETRY_AFTER_S", 3600)
+    deferred = server_app.DeferredRuntime(None, build)
+    with pytest.raises(Exception) as first:
+        deferred.get()
+    assert first.value is raised_by_build[0]
+    from mnemiq.setup_failures import RuntimeBuildFailed
+
+    with pytest.raises(RuntimeBuildFailed):
+        deferred.get()
+    assert runs == [1]
+
+
+def test_a_deferred_runtime_keeps_no_frame_of_a_failure_grouped_in_its_build():
+    import weakref
+
+    from mnemiq.server.app import DeferredRuntime
+
+    held = []
+
+    class Opened:
+        pass
+
+    def child():
+        opened = Opened()
+        held.append(weakref.ref(opened))
+        raise OSError("one source could not be read")
+
+    def build():
+        try:
+            child()
+        except OSError as exc:
+            raise ExceptionGroup("the sources could not be read", [exc]) from None
+
+    deferred = DeferredRuntime(None, build)
+    try:
+        deferred.get()
+    except ExceptionGroup:
+        pass
+    assert held[0]() is None
+
+
+@pytest.mark.parametrize("owner_name,call,failing", [("PostgresCache", "get", "SELECT"),
+                                                     ("PostgresCache", "put", "INSERT"),
+                                                     ("PostgresSink", "record", "INSERT"),
+                                                     ("PostgresSink", "recent", "SELECT")])
+def test_the_control_databases_cache_and_answer_log_close_a_connection_a_call_failed_on(owner_name, call, failing):
+    from mnemiq.cache.postgres import PostgresCache
+    from mnemiq.observability.metrics import AnswerRecord, PostgresSink
+
+    class Connection:
+        closed = False
+
+        def execute(self, sql, *args, **kwargs):
+            if sql.lstrip().upper().startswith(failing):
+                raise RuntimeError("the connection was lost")
+            return self
+
+        def fetchone(self):
+            return None
+
+        def fetchall(self):
+            return []
+
+        def close(self):
+            self.closed = True
+
+    connection = Connection()
+    owner = {"PostgresCache": PostgresCache, "PostgresSink": PostgresSink}[owner_name]
+    opened = owner("postgresql://unused", connect=lambda: connection)
+    arguments = {"get": ("k",), "put": ("k", b"v"), "record": ("s", AnswerRecord(deferred=False, cached=False,
+                                                                                  total_ms=1.0, mode="instant")),
+                 "recent": ("s", 1)}[call]
+    getattr(opened, call)(*arguments)
+    assert connection.closed and opened._con is None

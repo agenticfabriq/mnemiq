@@ -409,7 +409,11 @@ def mount_superset_conversations(app: FastAPI, runtime, doors, asker, build: Bui
 
         def ready():
             who, found = mine(asking_, conversation_id)
-            _builder(asking_, building=False)  # the runtime built, once whose conversation it is is settled
+            # The scopes the person's own choice needs (a build; a change to the dashboard on screen), judged before
+            # the runtime is built, so a caller who may not make that write is refused here and starts no build. Free
+            # text is read by the runtime first, and each write it routes to is judged where it acts.
+            onto = body.choose == "change" and body.dashboard_id is not None
+            _builder(asking_, building=body.choose == "build" or onto, reading=onto)
             return who, found, runtime.build_profile(body.profile, who)
 
         who, found, profile = answered(ready)
@@ -573,8 +577,12 @@ def mount_superset_conversations(app: FastAPI, runtime, doors, asker, build: Bui
             state = (doc.get("outcome") or {}).get("state")
             if state == "offered":
                 return chose(asking_, who, conversation_id, index, doc, body)
-            if state == "applying" and doc.get("kind") == "build" and recovered(who, conversation_id, index, doc):
-                state = "proposed"
+            if state == "applying" and doc.get("kind") == "build":
+                # Set right from the build store only for a caller who may confirm the build, once the runtime is
+                # built: a caller refused here writes nothing.
+                _builder(asking_, building=True)
+                if recovered(who, conversation_id, index, doc):
+                    state = "proposed"
             if state in _ANSWERED:
                 return _conflict(_ANSWERED[state])
             if state != "proposed":
@@ -666,6 +674,9 @@ def mount_superset_conversations(app: FastAPI, runtime, doors, asker, build: Bui
         """An offered dashboard's answer: this goal's charts proposed onto it, or a new dashboard proposed."""
         if body.choice is None:
             raise HTTPException(status_code=422, detail=CHOOSE_AN_OFFER)
+        # Its scopes judged and the runtime built before the offer is claimed: a caller refused here, or a runtime
+        # not ready, leaves the offer as it was.
+        _builder(asking_, building=True)
         if not settle(who, conversation_id, index, {"state": "chosen"}, "offered"):
             return _conflict(ALREADY_DONE)
         onto = doc["offer"]["dashboard_id"] if body.choice == "add" else None

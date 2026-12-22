@@ -257,7 +257,8 @@ def test_build_runtime_constructs_an_emitter_when_verity_is_configured(monkeypat
 
     import mnemiq.runtime as rt
 
-    source = inspect.getsource(rt.build_runtime)
+    # The build's body: `build_runtime` wraps it to close what a build that fails opened.
+    source = inspect.getsource(rt._build_runtime)
     assert "trace_sink=trace_sink" in source, (
         "build_runtime does not pass trace_sink to Runtime -- the emitter has no caller and every "
         "answer emits nothing while its own tests pass"
@@ -271,7 +272,8 @@ def test_the_emitter_is_off_unless_a_url_is_configured():
 
     import mnemiq.runtime as rt
 
-    source = inspect.getsource(rt.build_runtime)
+    # The build's body: `build_runtime` wraps it to close what a build that fails opened.
+    source = inspect.getsource(rt._build_runtime)
     assert "if settings.verity_traces_url:" in source, (
         "the emitter must be gated on configuration, not constructed unconditionally"
     )

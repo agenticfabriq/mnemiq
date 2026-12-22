@@ -885,19 +885,12 @@ def test_results_show_the_rows_that_fit(served, fake, world, talks, monkeypatch)
     assert shown["rows"] == [["West", 9876]] and shown["capped"] is True
 
 
-def test_confirm_judges_the_proposals_scopes_before_a_deferred_runtime_is_built_or_its_state_moves(
-        served, fake, world, store, talks, tmp_path, model, jwks, monkeypatch):
-    """A proposal made while the runtime was up, confirmed on a server whose runtime is not built: an asking-only
-    token gets its 403 and starts no build, a builder's is told the runtime is not ready, and either way the
-    proposal still waits for its confirm."""
+def _unbuilt(tmp_path, model, fake, jwks, talks, monkeypatch):
+    """A second server over the same stores, whose runtime cannot be built: its client, the build attempts it has made
+    (its startup's among them), and every claim made on the conversation store from now on."""
     from fastapi.testclient import TestClient
 
     from mnemiq.config import ManifestError
-
-    client, runtime = served
-    _routing(runtime, Routed(Intent.BUILD_NEW, "policies by region"))
-    talk = _new(client)
-    proposal = _custom(_send(client, talk, "build a dashboard of policies by region"), "mnemiq.proposal")
 
     attempts = []
 
@@ -910,25 +903,89 @@ def test_confirm_judges_the_proposals_scopes_before_a_deferred_runtime_is_built_
     later: dict = {}
     monkeypatch.setattr(build_http.app_module, "_run_uvicorn", lambda app, host, port: later.update(app=app))
     build_http.app_module.serve_http(_settings(tmp_path, model, fake, jwks), host="127.0.0.1", port=8080)
-    unbuilt = TestClient(later["app"])
-    assert len(attempts) == 1  # at startup
-    # What reads mnemiq's own stores alone answers without a runtime, and starts no build.
-    assert unbuilt.get("/v1/superset/builds", headers=_bearer(_token())).status_code == 200
-    assert unbuilt.get(PREFIX, headers=_bearer(_token())).status_code == 200
-    assert _new(unbuilt) and len(attempts) == 1
-
-    # The message is never claimed: a claim set back after the refusal would end the same, but is a write a reader
-    # sees meanwhile, and one a server stopped between the two would leave.
     claims = []
     real_settle = talks.settle
     monkeypatch.setattr(talks, "settle", lambda *args, **kwargs: claims.append(args) or real_settle(*args, **kwargs))
+    return TestClient(later["app"]), attempts, claims
 
-    asking_only = _confirm(unbuilt, talk, proposal["index"], token=_token(scope=build_http.ASK_SCOPES),
-                           dashboard_id=None)
-    assert asking_only.status_code == 403 and len(attempts) == 1 and claims == [], asking_only.text
-    builder = _confirm(unbuilt, talk, proposal["index"], dashboard_id=None)
-    assert builder.status_code == 503 and len(attempts) == 2 and claims == [], builder.text
+
+def _asking_only() -> str:
+    return _token(scope=build_http.ASK_SCOPES)
+
+
+def test_confirm_judges_the_proposals_scopes_before_a_deferred_runtime_is_built_or_the_message_is_claimed(
+        served, fake, world, store, talks, tmp_path, model, jwks, monkeypatch):
+    """A proposal made while the runtime was up, confirmed on a server whose runtime is not built: an asking-only
+    token gets its 403 and starts no build, a builder's is told the runtime is not ready, and neither claims the
+    message (a claim set back after the refusal ends the same, but is a write a reader sees meanwhile, and one a server
+    stopped between the two would leave). What reads mnemiq's own stores alone answers without a runtime."""
+    client, runtime = served
+    _routing(runtime, Routed(Intent.BUILD_NEW, "policies by region"))
+    talk = _new(client)
+    proposal = _custom(_send(client, talk, "build a dashboard of policies by region"), "mnemiq.proposal")
+    unbuilt, attempts, claims = _unbuilt(tmp_path, model, fake, jwks, talks, monkeypatch)
+    assert len(attempts) == 1  # at startup
+    assert unbuilt.get("/v1/superset/builds", headers=_bearer(_token())).status_code == 200
+    one = unbuilt.get(f"/v1/superset/builds/{proposal['build_id']}", headers=_bearer(_token()))
+    assert one.status_code == 200, one.text
+    assert unbuilt.get(PREFIX, headers=_bearer(_token())).status_code == 200
+    assert _new(unbuilt) and len(attempts) == 1
+
+    refused = _confirm(unbuilt, talk, proposal["index"], token=_asking_only(), dashboard_id=None)
+    assert refused.status_code == 403 and len(attempts) == 1 and claims == [], refused.text
+    unready = _confirm(unbuilt, talk, proposal["index"], dashboard_id=None)
+    assert unready.status_code == 503 and len(attempts) == 2 and claims == [], unready.text
     assert _read(unbuilt, talk)["messages"][proposal["index"]]["outcome"] == {"state": "proposed"}
     # A message needs the runtime too, and is told it is not ready before any stream starts.
     message = unbuilt.post(f"{PREFIX}/{talk}/messages", json={"text": "and by state"}, headers=_bearer(_token()))
     assert message.status_code == 503 and len(attempts) == 3, message.text
+
+
+def test_a_build_left_applying_is_recovered_only_for_a_caller_who_may_build_it(
+        served, fake, world, store, talks, tmp_path, model, jwks, monkeypatch):
+    """A message a stopped server left `applying` is set right from the build store when it is next confirmed: only
+    once the confirmer's scopes are judged and the runtime is built, so a refused caller writes nothing."""
+    client, runtime = served
+    _routing(runtime, Routed(Intent.BUILD_NEW, "policies by region"))
+    talk = _new(client)
+    proposal = _custom(_send(client, talk, "build a dashboard of policies by region"), "mnemiq.proposal")
+    tenant, principal = _whoami(client, _token())
+    assert talks.settle(tenant, talk, principal, proposal["index"], {"state": "applying"}, expect="proposed")
+    unbuilt, attempts, claims = _unbuilt(tmp_path, model, fake, jwks, talks, monkeypatch)
+    refused = _confirm(unbuilt, talk, proposal["index"], token=_asking_only(), dashboard_id=None)
+    assert refused.status_code == 403 and len(attempts) == 1 and claims == [], refused.text
+    unready = _confirm(unbuilt, talk, proposal["index"], dashboard_id=None)
+    assert unready.status_code == 503 and len(attempts) == 2 and claims == [], unready.text
+
+
+def test_an_offer_is_chosen_only_by_a_caller_who_may_build_once_the_runtime_is_built(
+        served, fake, world, store, talks, tmp_path, model, jwks, monkeypatch):
+    import dataclasses
+
+    client, runtime = served
+    _dashboard(world, 900, title="Policies at a glance")
+    offer = dataclasses.replace(ONE_BAR, reuse_candidates=(900,), reuse_reason="It already shows policies.")
+    _planned(runtime, FakePlanner([offer, ONE_BAR]))
+    _routing(runtime, Routed(Intent.BUILD_NEW, "policies by region"))
+    talk = _new(client)
+    offered = _custom(_send(client, talk, "build me policies by region"), "mnemiq.offer")
+    unbuilt, attempts, claims = _unbuilt(tmp_path, model, fake, jwks, talks, monkeypatch)
+    refused = _confirm(unbuilt, talk, offered["index"], token=_asking_only(), dashboard_id=None, choice="new")
+    assert refused.status_code == 403 and len(attempts) == 1 and claims == [], refused.text
+    unready = _confirm(unbuilt, talk, offered["index"], dashboard_id=None, choice="new")
+    assert unready.status_code == 503 and len(attempts) == 2 and claims == [], unready.text
+    assert _read(unbuilt, talk)["messages"][offered["index"]]["outcome"] == {"state": "offered"}
+
+
+@pytest.mark.parametrize("choice", [{"choose": "build"}, {"choose": "change", "dashboard_id": 900}])
+def test_a_chosen_write_is_judged_by_its_own_scopes_before_a_deferred_runtime_is_built(
+        served, fake, world, store, talks, tmp_path, model, jwks, monkeypatch, choice):
+    client, _runtime = served
+    talk = _new(client)
+    unbuilt, attempts, _claims = _unbuilt(tmp_path, model, fake, jwks, talks, monkeypatch)
+    refused = unbuilt.post(f"{PREFIX}/{talk}/messages", json={"text": "policies by region", **choice},
+                           headers=_bearer(_asking_only()))
+    assert refused.status_code == 403 and len(attempts) == 1, refused.text
+    unready = unbuilt.post(f"{PREFIX}/{talk}/messages", json={"text": "policies by region", **choice},
+                           headers=_bearer(_token()))
+    assert unready.status_code == 503 and len(attempts) == 2, unready.text

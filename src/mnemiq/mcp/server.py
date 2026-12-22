@@ -23,10 +23,10 @@ from mnemiq.config import ManifestError, Settings
 from mnemiq.contract import IdentityContext
 from mnemiq.duckdb_extensions import ExtensionNotInstalled, ExtensionsNotReady
 from mnemiq.profiles import ProfileFileError, UnknownProfile
-from mnemiq.runtime import Runtime, SnapshotMissing, build_runtime
+from mnemiq.runtime import Runtime, SnapshotMissing
 from mnemiq.server.route_path import route_path as _route_path
 from mnemiq.server.serialize import metric_uses, verified_state, write_payload
-from mnemiq.setup_failures import SETUP_FAILURES
+from mnemiq.setup_failures import SETUP_FAILURES, RuntimeBuildFailed
 
 logger = logging.getLogger(__name__)
 
@@ -133,9 +133,20 @@ class _DeploymentMode(UnknownMode):
     apart from a mistyped per-call `mode`, which is the caller's to fix."""
 
 
+def told_of_a_failed_build(exc: BaseException) -> str:
+    """What an MCP client is told for `exc`, the failure of a runtime's build: as `build_mcp` tells it, an unknown mode
+    being the deployment's own. A server keeps it beside the failure's kind and words (`server.app.DeferredRuntime`)."""
+    try:
+        return _client_message(_DeploymentMode(str(exc)) if isinstance(exc, UnknownMode) else exc)
+    except Exception:
+        return _INTERNAL
+
+
 def _client_message(exc: Exception, modes: list[str] | None = None) -> str:
     """What the client is told for `exc`. `modes` are the modes the runtime serving this call offers, which a
     mistyped mode is told; every registered mode when None."""
+    if isinstance(exc, RuntimeBuildFailed):  # a repeat of a failed build: what its first caller was told
+        return exc.told
     if isinstance(exc, ManifestError):
         return "This deployment's sources manifest is refused: the operator's server log says why."
     if isinstance(exc, SnapshotMissing) and isinstance(exc.__cause__, (SourceUnconfigured, UnknownSourceKind)):
@@ -387,4 +398,8 @@ def serve(settings: Settings) -> None:
     refuse_superset_mode(settings, "MCP over stdio")
     identity = _identity_from_settings(settings)
     # A long-running server: it watches the published snapshot, as `serve --http` does.
-    build_mcp(lambda: build_runtime(settings).start_watcher(), identity).run()  # stdio
+    # The engine's `build_runtime` read when the factory runs, never bound when this module is imported: importing it
+    # binds no name another module (or a test) may replace later.
+    from mnemiq import runtime as engine
+
+    build_mcp(lambda: engine.build_runtime(settings).start_watcher(), identity).run()  # stdio
