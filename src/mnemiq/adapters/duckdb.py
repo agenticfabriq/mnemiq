@@ -916,6 +916,11 @@ class DuckDBAdapter:
                    catalog=schema, table_schema="main", fk_via_postgres=False, read_only=read_only,
                    local_only=local_only)
 
+    def close(self) -> None:
+        """Closes its DuckDB connection, and with it the source it attached: a runtime whose build failed after this
+        adapter opened closes it (`runtime.build_runtime`), as does a sweep or an eval done with it."""
+        self._con.close()
+
     def introspect(self) -> list[str]:
         # Catalog and schema matched without regard to case, as DuckDB resolves identifiers, and by
         # parameter: configured as `MAIN` while DuckDB reports `main`, a case-sensitive predicate

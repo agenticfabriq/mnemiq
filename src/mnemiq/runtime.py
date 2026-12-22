@@ -2049,7 +2049,8 @@ def _build_runtime(settings: Settings, opened: list) -> Runtime:
         # own error mid-build. `serve`'s startup check leaves them to this, its build.
         from mnemiq import duckdb_extensions
 
-        kinds = sorted({spec.kind for spec in settings.source_specs()})
+        # Superset mode opens no source of its own, so it loads no scanner: its statements run through Superset.
+        kinds = [] if settings.superset_mode else sorted({spec.kind for spec in settings.source_specs()})
         duckdb_extensions.check_extensions(
             [*duckdb_extensions.STORE_EXTENSIONS,
              *(duckdb_extensions.SOURCE_EXTENSIONS[k] for k in kinds if k in duckdb_extensions.SOURCE_EXTENSIONS)])
@@ -2097,8 +2098,16 @@ def _build_runtime(settings: Settings, opened: list) -> Runtime:
         from mnemiq.cache.postgres import PostgresCache
         from mnemiq.observability.metrics import PostgresSink
 
-        cache = NullCache() if superset else TwoTierCache(L1Cache(), PostgresCache(settings.control_dsn))
+        # Each connection's owner is kept for closing the moment it exists: a later step of the build that fails
+        # closes them (`build_runtime`).
+        if superset:
+            cache = NullCache()
+        else:
+            shared = PostgresCache(settings.control_dsn)
+            opened.append(shared)
+            cache = TwoTierCache(L1Cache(), shared)
         sink = PostgresSink(settings.control_dsn)
+        opened.append(sink)
     else:
         from mnemiq.observability.metrics import NullSink
 

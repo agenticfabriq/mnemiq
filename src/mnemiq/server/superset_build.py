@@ -374,6 +374,10 @@ def _builder(asking, *, building: bool, reading: bool = False):
         raise NotForBuilding(_NEEDED)
     if reading and not set(READ_SCOPES) <= asking.scopes:
         raise NotForBuilding(_NEEDED_TO_READ)
+    # Every scope judged: a deferred runtime is built only now (`server.app._readiness`), so a caller refused above
+    # starts no build. Every Superset route that reads the runtime judges its caller here first.
+    if (ready := getattr(asking, "ready", None)) is not None:
+        ready()
     return asking.identity, delegation
 
 

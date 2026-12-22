@@ -357,7 +357,9 @@ def test_local_only_checks_no_source_scanner_for_a_command_that_reads_no_source(
                         embed_base_url=None, verify_base_url=None)
     settings.assert_local_only(sources=False)
     settings.assert_local_only()
-    assert "sqlite" not in checked[0] and "sqlite" in checked[1], checked
+    from mnemiq.duckdb_extensions import STORE_EXTENSIONS
+
+    assert checked == [sorted(STORE_EXTENSIONS), sorted([*STORE_EXTENSIONS, "sqlite"])], checked
 
 
 @pytest.mark.parametrize("command,checks", [(["feedback", "--question", "q", "--sql", "SELECT 1"], (False, True)),
@@ -420,17 +422,28 @@ def test_the_stdio_server_tells_a_client_its_manifest_is_refused_and_reads_it_ag
     assert "no snapshot" in _mcp_told(server)
 
 
-def test_an_mcp_caller_without_the_tools_scope_is_refused_before_the_runtime_is_built():
+@pytest.mark.parametrize("tool,arguments,scope", [("get_schema", {}, "db.read"),
+                                                 ("db_read", {"question": "q"}, "db.read"),
+                                                 ("db_write", {"sql": "UPDATE t SET x = 1"}, "db.write")])
+def test_an_mcp_caller_without_the_tools_scope_is_refused_before_the_runtime_is_built(tool, arguments, scope):
+    import anyio
+
     from mnemiq.mcp.server import _mcp_classes, build_mcp
 
     _, tool_error = _mcp_classes()
     built = []
 
-    def who(scope):
-        raise tool_error(f"this token lacks the {scope} scope")
+    def who(needed):
+        raise tool_error(f"this token lacks the {needed} scope")
 
-    told = _mcp_told(build_mcp(lambda: built.append(1) or object(), who))
-    assert "lacks the db.read scope" in told and built == []
+    server = build_mcp(lambda: built.append(1) or object(), who)
+
+    async def call():
+        await server.call_tool(tool, arguments)
+
+    with pytest.raises(tool_error, match=f"lacks the {scope} scope"):
+        anyio.run(call)
+    assert built == []
 
 
 def test_a_failed_runtime_build_closes_the_store_it_opened(tmp_path):
@@ -449,7 +462,7 @@ def test_a_failed_runtime_build_closes_the_store_it_opened(tmp_path):
     assert failed.value is not None and opened.returncode == 0, opened.stderr
 
 
-def test_a_deferred_runtime_keeps_no_frame_of_a_failed_build():
+def test_a_deferred_runtime_keeps_no_frame_of_a_failed_build_nor_of_the_failure_it_was_raised_from():
     import weakref
 
     from mnemiq.server.app import DeferredRuntime
@@ -459,17 +472,176 @@ def test_a_deferred_runtime_keeps_no_frame_of_a_failed_build():
     class Opened:
         pass
 
+    def inner():
+        opened = Opened()
+        held.append(weakref.ref(opened))
+        raise OSError("the store could not be read")
+
     def build():
         opened = Opened()
         held.append(weakref.ref(opened))
-        raise ManifestError("refused")
+        try:
+            inner()
+        except OSError as exc:
+            raise ManifestError("refused") from exc
 
     deferred = DeferredRuntime(None, build)
     try:
         deferred.get()
     except ManifestError:
         pass
-    assert held[0]() is None
+    assert [ref() for ref in held] == [None, None]
+
+
+def test_a_deferred_runtime_keeps_no_frame_of_a_caller_it_refused(monkeypatch):
+    """Each caller is raised a failure of its own: the one kept never travels, so it holds no caller (a Superset
+    caller's frame holds its delegated token), on the first failure or on one repeated during the wait."""
+    import weakref
+
+    import mnemiq.server.app as server_app
+
+    def refused():
+        raise ManifestError("refused")
+
+    monkeypatch.setattr(server_app, "_RETRY_AFTER_S", 3600)
+    deferred = server_app.DeferredRuntime(None, refused)
+    held = []
+
+    class Caller:
+        pass
+
+    def ask():
+        caller = Caller()
+        held.append(weakref.ref(caller))
+        try:
+            deferred.get()
+        except ManifestError:
+            pass
+
+    ask()  # the build fails
+    ask()  # the failure, repeated within the wait
+    assert [ref() for ref in held] == [None, None]
+
+
+def test_a_deferred_runtime_repeats_a_failure_as_its_kind_and_cause_for_the_mcp_message():
+    from mnemiq.adapters.resolve import SourceUnconfigured
+    from mnemiq.mcp.server import _client_message
+    from mnemiq.runtime import SnapshotMissing
+    from mnemiq.server.app import DeferredRuntime
+
+    def build():
+        try:
+            raise SourceUnconfigured("no target for source 'a'")
+        except SourceUnconfigured as exc:
+            raise SnapshotMissing("cannot open the source") from exc
+
+    deferred = DeferredRuntime(None, build)
+    told = []
+    for _ in range(2):
+        try:
+            deferred.get()
+        except SnapshotMissing as exc:
+            told.append(_client_message(exc))
+    assert len(told) == 2 and all("source is not configured" in message for message in told), told
+
+
+def test_init_store_closes_the_store_when_it_cannot_finish_opening_it(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+
+    import mnemiq.store.bootstrap as bootstrap
+
+    def unloadable(con, name, *, local_only):
+        raise OSError(f"{name} will not load")
+
+    monkeypatch.setattr(bootstrap, "load_extension", unloadable)
+    store = tmp_path / "store.duckdb"
+    with pytest.raises(OSError) as failed:
+        bootstrap.init_store(str(store))
+    opened = subprocess.run([sys.executable, "-c", "import duckdb, sys; duckdb.connect(sys.argv[1]).close()",
+                             str(store)], capture_output=True, text=True)
+    assert failed.value is not None and opened.returncode == 0, opened.stderr
+
+
+class _Closing:
+    """A connection's owner as `build_runtime` constructs one, counting its closes."""
+
+    closed: list[str] = []
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def close(self):
+        _Closing.closed.append(type(self).__name__)
+
+
+class _Cache(_Closing):
+    def get(self, key):
+        return None
+
+    def set(self, key, value, ttl_s=None):
+        pass
+
+
+class _Sink(_Closing):
+    def record(self, source_id, rec):
+        pass
+
+
+def _late_build(tmp_path, monkeypatch, *, fail: bool):
+    import mnemiq.cache.postgres as cache_module
+    import mnemiq.observability.metrics as metrics_module
+    import mnemiq.runtime as runtime_module
+    from mnemiq.adapters.duckdb import DuckDBAdapter
+    from tests.test_definition_codes import _boot
+    from tests.test_direct_doors_reload import _pointer
+
+    _Closing.closed = []
+    real_close = DuckDBAdapter.close
+    monkeypatch.setattr(DuckDBAdapter, "close", lambda self: (_Closing.closed.append("adapter"), real_close(self)))
+    monkeypatch.setattr(cache_module, "PostgresCache", type("PostgresCache", (_Cache,), {}))
+    monkeypatch.setattr(metrics_module, "PostgresSink", type("PostgresSink", (_Sink,), {}))
+    _pointer(monkeypatch, "v1")
+    if fail:
+        def late(*args, **kwargs):
+            raise RuntimeError("a late step of the build failed")
+
+        monkeypatch.setattr(runtime_module, "_warn_stale_codes", late)
+    settings = _boot(tmp_path, []).model_copy(update={"control_dsn": "postgresql://unused"})
+    return runtime_module.build_runtime, settings
+
+
+def test_a_runtime_build_that_fails_late_closes_each_connection_it_opened_once(tmp_path, monkeypatch):
+    build_runtime, settings = _late_build(tmp_path, monkeypatch, fail=True)
+    with pytest.raises(RuntimeError, match="late step") as failed:
+        build_runtime(settings)
+    assert failed.value is not None and sorted(_Closing.closed) == ["PostgresCache", "PostgresSink", "adapter"]
+
+
+def test_a_runtime_build_that_succeeds_keeps_every_connection_it_opened(tmp_path, monkeypatch):
+    build_runtime, settings = _late_build(tmp_path, monkeypatch, fail=False)
+    runtime = build_runtime(settings)
+    assert _Closing.closed == [] and runtime.con.execute("SELECT 1").fetchone() == (1,)
+
+
+def test_a_superset_runtime_checks_the_stores_extensions_and_no_source_scanner_under_local_only(tmp_path, monkeypatch):
+    """Superset mode opens no source of its own (its statements run through Superset), so the scanner of the source
+    `source_specs` would name is never loaded, and a deployment without it is not held unready for it."""
+    import mnemiq.duckdb_extensions as extensions
+    from mnemiq.duckdb_extensions import STORE_EXTENSIONS, ExtensionsNotReady
+    from mnemiq.runtime import build_runtime
+
+    checked = []
+
+    def check(names):
+        checked.append(sorted(names))
+        raise ExtensionsNotReady("not ready")
+
+    monkeypatch.setattr(extensions, "check_extensions", check)
+    with pytest.raises(ExtensionsNotReady):
+        build_runtime(Settings(store_path=str(tmp_path / "store.duckdb"), local_only=True,
+                               superset_mcp_url="http://127.0.0.1:9/mcp"))
+    assert checked == [sorted(STORE_EXTENSIONS)]
 
 
 def test_a_local_only_runtime_checks_the_extensions_of_its_own_reading_before_it_opens_the_store(tmp_path,
@@ -489,7 +661,9 @@ def test_a_local_only_runtime_checks_the_extensions_of_its_own_reading_before_it
     with pytest.raises(ExtensionsNotReady):
         build_runtime(Settings(store_path=str(store), sources_path=_manifest(tmp_path, [_entry("a", "p")]),
                                local_only=True))
-    assert checked and "sqlite" in checked[0] and not store.exists()
+    from mnemiq.duckdb_extensions import STORE_EXTENSIONS
+
+    assert checked == [sorted([*STORE_EXTENSIONS, "sqlite"])] and not store.exists()
 
 
 def test_the_measurement_reads_the_manifest_once_though_it_changes_after_the_first_arm(tmp_path):
@@ -540,3 +714,46 @@ def test_one_catalog_given_to_two_sources_in_any_case_is_named_as_that():
              for sid, catalog in (("a", "Sales"), ("b", "sales"))]
     with pytest.raises(ManifestError, match="more than one source"):
         refuse_ambiguous_sources(specs)
+
+
+def test_each_source_adapter_closes_its_duckdb_connection(tmp_path):
+    import duckdb
+
+    from mnemiq.adapters.federated import FederatedAdapter
+    from mnemiq.adapters.resolve import adapter_for
+    from mnemiq.config import SourceSpec
+
+    import sqlite3
+
+    lone = tmp_path / "lone.duckdb"
+    duckdb.connect(str(lone)).execute("CREATE TABLE t (x INTEGER)").close()
+    members = []
+    for name in ("a", "b"):
+        path = tmp_path / f"{name}.sqlite"
+        sqlite3.connect(path).execute("CREATE TABLE t (x INTEGER)").connection.commit()
+        members.append(SourceSpec(id=name, kind="sqlite", target=str(path), catalog=name, schema="main"))
+    single = SourceSpec(id="lone", kind="duckdb", target=str(lone), catalog="src", schema="main")
+    for adapter in (adapter_for(single, Settings()), FederatedAdapter(members)):
+        adapter.close()
+        with pytest.raises(duckdb.ConnectionException):
+            adapter._con.execute("SELECT 1")
+
+
+def test_the_control_databases_cache_and_answer_log_close_their_connections():
+    from mnemiq.cache.postgres import PostgresCache
+    from mnemiq.observability.metrics import PostgresSink
+
+    class Connection:
+        closed = False
+
+        def execute(self, *args, **kwargs):
+            return self
+
+        def close(self):
+            self.closed = True
+
+    for owner in (PostgresCache, PostgresSink):
+        connection = Connection()
+        opened = owner("postgresql://unused", connect=lambda: connection)
+        opened.close()
+        assert connection.closed and opened._con is None, owner.__name__

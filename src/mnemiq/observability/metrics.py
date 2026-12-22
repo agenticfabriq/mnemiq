@@ -119,6 +119,14 @@ class PostgresSink:
         with self._lock:
             self._ensure()
 
+    def close(self) -> None:
+        """Closes its connection to the control database, if it has one; a later call opens another. A runtime whose
+        build failed after constructing this closes it (`runtime.build_runtime`)."""
+        with self._lock:
+            con, self._con = self._con, None
+        if con is not None:
+            con.close()
+
     def _reconnect(self) -> None:
         try:
             self._con = self._connect()

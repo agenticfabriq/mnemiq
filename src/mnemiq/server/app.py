@@ -9,6 +9,7 @@ import ipaddress
 import logging
 import threading
 import time
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -55,18 +56,42 @@ def _drop_frames(exc: BaseException) -> None:
         pending += [each.__cause__, each.__context__]
 
 
-def built_first(runtime, dependency):
-    """`dependency`, the door's judgement of the caller, then the runtime built if it is deferred: a caller the door
-    refuses keeps that refusal and starts no build, a path no route serves stays a 404, and no answer or stream starts
-    without a runtime. Bound to the route, not the path, so an app mounted under a prefix is held to it too."""
-    if not isinstance(runtime, DeferredRuntime):
-        return dependency
+def _fresh(kept: Exception) -> Exception:
+    """A copy of the failure `kept` for one caller: its kind, words and attributes, and its cause (which the MCP server's
+    message reads), made without calling its constructor and with no traceback. Each caller is raised its own, so the
+    kept one never travels and holds no caller's frame."""
+    kind = type(kept)
+    fresh = kind.__new__(kind, *kept.args)
+    fresh.args = kept.args
+    fresh.__dict__.update(kept.__dict__)
+    fresh.__cause__, fresh.__suppress_context__ = kept.__cause__, kept.__suppress_context__
+    return fresh
 
-    def ready(found=Depends(dependency)):
+
+def _readiness(runtime):
+    """What a route calls once its caller and every scope it needs are judged: builds a deferred runtime, or refuses
+    with 503 and `_UNREADY`. None for a runtime already built at startup, which needs nothing."""
+    if not isinstance(runtime, DeferredRuntime):
+        return None
+
+    def ready() -> None:
         try:
             runtime.get()
         except Exception:  # logged where it was raised
             raise HTTPException(status_code=503, detail=_UNREADY) from None
+
+    return ready
+
+
+def built_first(runtime, dependency):
+    """`dependency`, the door's judgement of the caller, then the runtime built if it is deferred: a caller the door
+    refuses keeps that refusal and starts no build, a path no route serves stays a 404, and no answer or stream starts
+    without a runtime. Bound to the route, not the path, so an app mounted under a prefix is held to it too."""
+    if (built := _readiness(runtime)) is None:
+        return dependency
+
+    def ready(found=Depends(dependency)):
+        built()
         return found
 
     return ready
@@ -103,15 +128,22 @@ class DeferredRuntime:
             if self._runtime is not None:
                 return self._runtime
             if self._failure is not None and _now() - self._failed_at < _RETRY_AFTER_S:
-                raise self._failure.with_traceback(None)
+                raise _fresh(self._failure)
+            kept = None
             try:
                 runtime = self._build()
             except Exception as exc:
                 logger.warning("mnemiq's runtime could not be built (%s): %s", type(exc).__name__, exc)
                 _drop_frames(exc)
-                self._failure, self._failed_at = exc, _now()
-                raise exc  # from here: no frame of the build
-            self._runtime, self._failure = runtime, None
+                kept = self._failure = exc
+                self._failed_at = _now()
+            else:
+                self._runtime, self._failure = runtime, None
+        if kept is not None:
+            # Raised outside the handler, so the kept failure is not the copy's context, and never raised itself: a
+            # raised exception gathers the frames it passes through, a caller's own among them. Read from `kept`, as
+            # another request may build the runtime and clear `_failure` once the lock is released.
+            raise _fresh(kept)
         if self._on_built is not None:
             self._on_built(runtime)
         return runtime
@@ -206,6 +238,9 @@ class _Asker:
     identity: IdentityContext
     handed: dict
     scopes: frozenset[str] = frozenset()
+    # Called by a Superset route once it has judged the scopes it needs beyond this caller's (`superset_build._builder`):
+    # builds a deferred runtime there, so a caller the route refuses gets its refusal and starts no build.
+    ready: Callable[[], None] | None = None
 
 
 def build_app(
@@ -256,9 +291,10 @@ def build_app(
         verified = caller_dependency(doors, "v1", delegated=True)
 
         def asker(found=Depends(verified)) -> _Asker:
-            return _Asker(found.identity, {"delegation": found.token}, found.scopes)
-    # Every route that reads the runtime asks through `asker`: built after the caller is judged, when it is deferred.
-    asker = built_first(runtime, asker)
+            return _Asker(found.identity, {"delegation": found.token}, found.scopes, ready=_readiness(runtime))
+    # The /v1 routes below ask through `asked`, which builds a deferred runtime once the caller is judged; the Superset
+    # mounts through `asker`, whose `ready` each calls once it has judged its own scopes too.
+    asked = built_first(runtime, asker)
 
     @app.get("/healthz")
     def healthz() -> dict:
@@ -281,7 +317,7 @@ def build_app(
                 "end_session_url": doors.end_session_url if doors is not None else None}
 
     @app.post("/v1/ask")
-    def ask(body: AskBody, asking: _Asker = Depends(asker)) -> dict:
+    def ask(body: AskBody, asking: _Asker = Depends(asked)) -> dict:
         try:
             return answer_payload(
                 runtime.ask(body.question, asking.identity, mode=body.mode, history=body.history,
@@ -307,7 +343,7 @@ def build_app(
             raise answer from None
 
     @app.post("/v1/chat")
-    def chat(body: AskBody, asking: _Asker = Depends(asker)) -> StreamingResponse:
+    def chat(body: AskBody, asking: _Asker = Depends(asked)) -> StreamingResponse:
         # The caller is resolved before the stream starts, so a refusal is a plain 401, never an error frame.
         return StreamingResponse(
             chat_stream(runtime, asking.identity, body.question, body.mode,
@@ -317,7 +353,7 @@ def build_app(
         )
 
     @app.get("/v1/schema")
-    def schema(asking: _Asker = Depends(asker)) -> dict:
+    def schema(asking: _Asker = Depends(asked)) -> dict:
         # `scope` rather than `schema`: the opening screen's starters are access-scoped from the
         # same grant resolution as the cards, so the two cannot disagree (M32).
         try:

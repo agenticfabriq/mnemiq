@@ -205,7 +205,7 @@ def test_serve_http_under_local_only_starts_when_an_extension_is_not_ready(tmp_p
     served = {}
     monkeypatch.setattr(server_app, "_run_uvicorn", lambda app, host, port: served.update(app=app))
     assert cli.main(["serve", "--http"]) == 0
-    assert checked and "sqlite" in checked[-1]
+    assert checked == [sorted([*extensions.STORE_EXTENSIONS, "sqlite"])]
     assert TestClient(served["app"]).get("/healthz").json() == {"ok": True, "ready": False}
 
 
@@ -226,3 +226,20 @@ def test_the_openai_door_judges_its_caller_before_a_deferred_runtime_is_built(tm
     unready = client.get("/openai/v1/models", headers=_as())
     assert unready.status_code == 503 and len(built) == 1
     assert client.get("/openai/v1/models", headers=_as()).status_code == 200 and len(built) == 2
+
+
+def test_an_openai_route_mounted_under_a_prefix_answers_a_deferred_runtime_in_openais_shape(tmp_path, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    import mnemiq.server.app as server_app
+    from mnemiq.config import ManifestError
+    from tests.test_openai_compat import SETTINGS_IDENTITY, _as, _doors, _static
+
+    deferred, built = _deferred([ManifestError("refused")])
+    parent = FastAPI()
+    parent.mount("/service", server_app.build_app(deferred, SETTINGS_IDENTITY, static_dir=_static(tmp_path),
+                                                   doors=_doors(tmp_path)))
+    unready = TestClient(parent).get("/service/openai/v1/models", headers=_as())
+    assert unready.status_code == 503 and unready.json()["error"]["message"] == server_app._UNREADY, unready.text
+    assert len(built) == 1

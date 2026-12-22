@@ -106,6 +106,11 @@ class FederatedAdapter:
         # reads the attached catalogs as this connection does.
         lock_configuration(self._con, local_only=local_only)
 
+    def close(self) -> None:
+        """Closes its DuckDB connection, and with it the source it attached: a runtime whose build failed after this
+        adapter opened closes it (`runtime.build_runtime`), as does a sweep or an eval done with it."""
+        self._con.close()
+
     # The same three catalogue reads the single-source DuckDB path uses, on the same kind of
     # connection. Without them a federated deployment got `never_asked` and M43's residual fix
     # reached it not at all (M99) -- and the gap was invisible, because federation is DuckDB and

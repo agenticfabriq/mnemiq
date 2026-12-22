@@ -172,7 +172,11 @@ def _shaped(status: int, message: str, *, code=None, param=None, headers=None) -
 
 
 def _under_prefix(request: Request) -> bool:
-    path = request.url.path
+    # The path as this app's routes read it: an app mounted under a prefix sees the mount's prefix (`root_path`) in
+    # front of its own paths, which its routes are matched without.
+    path, mounted = request.scope.get("path", ""), request.scope.get("root_path", "")
+    if mounted and path.startswith(mounted):
+        path = path[len(mounted):]
     return path == PREFIX or path.startswith(PREFIX + "/")
 
 
