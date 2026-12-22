@@ -80,13 +80,14 @@ oracle = ["oracledb>=26.0.1,<27"]
 # Cortex REST call. The connector happens to pull both today, which is exactly the reliance the
 # paragraph above says not to take: a transitive dependency is not a promise.
 databricks = ["databricks-sdk>=0.30", "databricks-sql-connector>=3"]
-snowflake = ["snowflake-connector-python>=3", "cryptography>=42", "requests>=2.31"]
+snowflake = ["snowflake-connector-python>=3", "cryptography>=42", "requests>=2.31", "filelock>=4.3.0"]
 warehouse = [
     "databricks-sdk>=0.30",
     "databricks-sql-connector>=3",
     "snowflake-connector-python>=3",
     "cryptography>=42",
     "requests>=2.31",
+    "filelock>=4.3.0",
     "sqlglot>=25",
 ]
 ontology = [

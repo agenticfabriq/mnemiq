@@ -792,6 +792,7 @@ server = [
 ]
 snowflake = [
     { name = "cryptography" },
+    { name = "filelock" },
     { name = "requests" },
     { name = "snowflake-connector-python" },
 ]
@@ -799,6 +800,7 @@ warehouse = [
     { name = "cryptography" },
     { name = "databricks-sdk" },
     { name = "databricks-sql-connector" },
+    { name = "filelock" },
     { name = "requests" },
     { name = "snowflake-connector-python" },
     { name = "sqlglot" },
@@ -817,6 +819,8 @@ requires-dist = [
     { name = "duckdb", specifier = ">=1.2,<2" },
     { name = "fastapi", marker = "extra == 'dev'", specifier = ">=0.115" },
     { name = "fastapi", marker = "extra == 'server'", specifier = ">=0.115" },
+    { name = "filelock", marker = "extra == 'snowflake'", specifier = ">=4.3.0" },
+    { name = "filelock", marker = "extra == 'warehouse'", specifier = ">=4.3.0" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "mcp", specifier = ">=1.28,<2.4" },
     { name = "openai", specifier = ">=1.40" },
