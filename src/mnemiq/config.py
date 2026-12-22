@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import re
-import string
 from dataclasses import dataclass, field
 from urllib.parse import unquote, unquote_plus, urlsplit
 
@@ -267,35 +266,37 @@ class SourceSpec:
                              "name the source otherwise")
 
 
-# DuckDB folds an unquoted attach name's ASCII letters alone: `Ä` and `ä` are two catalogs to it, `Sales` and `sales` one.
-_ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
-
-
 def refuse_ambiguous_sources(specs: list[SourceSpec]) -> list[SourceSpec]:
     """`specs`, refused where two could be read as each other in a federated store, before anything is written (M458):
-    one source id twice, a source of a federation without a catalog, one catalog twice in any case (DuckDB reads an
-    attach name without regard to ASCII case), or nested catalogs (`p` and `p.b`), under which `p` with object `b.T` and
-    `p.b` with object `T` are both `p.b.T`, one name for two members' cards and values. A lone source is no federation:
-    its adapter names a missing catalog `src`."""
+    one source id twice, a source of a federation without a catalog or a schema, one catalog twice in any case, or
+    nested catalogs (`p` and `p.b`), under which `p` with object `b.T` and `p.b` with object `T` are both `p.b.T`, one
+    name for two members' cards and values. Case is read two ways, and catalogs alike under either are refused: DuckDB
+    folds an attach name's ASCII letters alone, and the federated adapter's column inventory folds them in full. A
+    catalog with surrounding spaces is refused for any source, since its attach name would not keep them. A lone source
+    is no federation: its adapter names a missing catalog `src`."""
+    if (spaced := next((spec.catalog for spec in specs
+                        if isinstance(spec.catalog, str) and spec.catalog != spec.catalog.strip()), None)) is not None:
+        # DuckDB reads `AS  sales` as `sales`: a catalog stored with spaces is not the name it is attached under.
+        raise ManifestError(f"catalog {spaced!r} begins or ends with a space, which its attach name would not keep: "
+                            "remove it")
     if len(specs) < 2:
         return specs
     ids = [spec.id for spec in specs]
     if (twice := sorted({sid for sid in ids if ids.count(sid) > 1})):
         raise ManifestError(f"source id {twice[0]!r} is named more than once in the manifest: name each source once")
-    if (bare := next((spec.id for spec in specs if not isinstance(spec.catalog, str) or not spec.catalog), None)):
-        raise ManifestError(f"source {bare!r} gives no catalog, which each source of a federation needs: give it one")
-    if (spaced := next((spec.catalog for spec in specs if spec.catalog != spec.catalog.strip()), None)) is not None:
-        # DuckDB reads `AS  sales` as `sales`: a catalog stored with spaces is not the name it is attached under.
-        raise ManifestError(f"catalog {spaced!r} begins or ends with a space, which its attach name would not keep: "
-                            "remove it")
-    folded = [(spec.catalog, spec.catalog.translate(_ASCII_LOWER)) for spec in specs]
-    for catalog, fold in folded:
-        if sum(other == fold for _name, other in folded) > 1:
-            raise ManifestError(f"catalog {catalog!r} is given to more than one source (catalogs are read without regard "
-                                "to ASCII case): give each its own")
-        if (inner := next((name for name, other in folded if other.startswith(fold + ".")), None)) is not None:
-            raise ManifestError(f"catalog {inner!r} starts with catalog {catalog!r} and a dot, so their objects' names "
-                                "in a federated store can be read as each other's: rename one")
+    for needed in ("catalog", "schema"):
+        if (bare := next((spec.id for spec in specs if not getattr(spec, needed)), None)) is not None:
+            raise ManifestError(f"source {bare!r} gives no {needed}, which each source of a federation needs: give it "
+                                "one")
+    # Full case folding reads alike every pair ASCII folding does, letter by letter, and more: compared under it alone.
+    folded = [(spec.catalog, spec.catalog.casefold()) for spec in specs]
+    for catalog, key in folded:
+        if sum(other == key for _name, other in folded) > 1:
+            raise ManifestError(f"catalog {catalog!r} is given to more than one source (catalogs are read without "
+                                "regard to case): give each its own")
+        if (inner := next((name for name, other in folded if other.startswith(key + ".")), None)) is not None:
+            raise ManifestError(f"catalog {inner!r} starts with catalog {catalog!r} and a dot, so their objects' "
+                                "names in a federated store can be read as each other's: rename one")
     return specs
 
 
@@ -838,14 +839,16 @@ class Settings(BaseSettings):
                 raise ManifestError(f"the sources manifest {self.sources_path} is not a list of source entries")
             if not raw:
                 raise ManifestError(f"the sources manifest {self.sources_path} names no source")
-            for d in raw:
+            # An entry is named by its place, never by a value not yet known to be text: a misplaced object's
+            # contents would otherwise be printed, logged and shown.
+            for n, d in enumerate(raw, start=1):
                 if (lacking := [key for key in required if key not in d]):
-                    raise ManifestError(f"source {d.get('id')!r} of the manifest {self.sources_path} lacks "
+                    raise ManifestError(f"entry {n} of the manifest {self.sources_path} lacks "
                                         f"{', '.join(repr(k) for k in lacking)}: each entry takes "
                                         + ", ".join(repr(k) for k in required))
                 if (wrong := [key for key in ("id", "kind", "target") if not isinstance(d[key], str) or not d[key]]
                         + [key for key in ("catalog", "schema") if d[key] is not None and not isinstance(d[key], str)]):
-                    raise ManifestError(f"source {d.get('id')!r} of the manifest {self.sources_path}: "
+                    raise ManifestError(f"entry {n} of the manifest {self.sources_path}: "
                                         f"{', '.join(repr(k) for k in wrong)} must be text")
             return refuse_ambiguous_sources([
                 SourceSpec(id=d["id"], kind=d["kind"], target=d["target"], catalog=d["catalog"], schema=d["schema"],

@@ -183,7 +183,9 @@ def run_measurement(base: Settings, cases: Sequence[EvaluationCase], *, store_di
         # With none, every answer is refused in both arms (`DenyAll`), and the batch reads as needed
         # by no question.
         raise MeasurementRefused("no access policy: every answer would be refused")
-    base.source_specs()  # a manifest refused before an earlier run's stores are removed, never after
+    # Read once, before an earlier run's stores are removed: a manifest is refused before anything is deleted, and
+    # every arm reads this one reading, never a file edited part way through the run.
+    base = base.pin_sources()
     store_dir.mkdir(parents=True, exist_ok=True)
     # A fresh run every time: a store or watermark left from an earlier run would let an arm answer
     # from that run's records (see `run_ablation`).

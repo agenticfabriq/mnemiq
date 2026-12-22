@@ -32,7 +32,7 @@ def test_one_source_without_a_catalog_is_read_as_before(tmp_path):
 
 
 @pytest.mark.parametrize("catalogs", [("Sales", "sales"), ("P", "p.b"), ("p", None), ("\u039f\u03a3", "\u039f\u03a3.B"),
-                                      ("sales", " sales"), ("p", 3)])
+                                      ("sales", " sales"), ("p", 3), ("stra\u00dfe", "STRASSE")])
 def test_a_federation_whose_catalogs_could_be_read_as_each_other_or_is_missing_one_is_refused(tmp_path, catalogs):
     entries = [_entry("a", catalogs[0]), _entry("b", catalogs[1])]
     with pytest.raises(ManifestError, match="catalog"):
@@ -107,13 +107,16 @@ def test_the_oracle_copy_refuses_an_ambiguous_manifest_with_its_refusal_code(tmp
     assert "catalog" in err and "Traceback" not in err, err
 
 
-def test_catalogs_are_folded_as_duckdb_folds_them_ascii_alone():
-    """DuckDB reads an attach name without regard to ASCII case alone: `\u00c4` and `\u00e4` are two catalogs to it."""
+def test_catalogs_alike_under_either_folding_are_refused():
+    """DuckDB folds an attach name's ASCII letters alone, so `\u00c4` and `\u00e4` are two catalogs to it, but the
+    federated adapter's column inventory folds them in full and would read them as one: refused, as the conservative
+    reading of the two."""
     from mnemiq.config import SourceSpec, refuse_ambiguous_sources
 
     specs = [SourceSpec(id=sid, kind="sqlite", target="x", catalog=catalog, schema="main")
              for sid, catalog in (("a", "\u00c4"), ("b", "\u00e4"))]
-    assert refuse_ambiguous_sources(specs) == specs
+    with pytest.raises(ManifestError, match="catalog"):
+        refuse_ambiguous_sources(specs)
 
 
 @pytest.mark.parametrize("content", ["[]", b"\xff\xfe not text"])
@@ -165,9 +168,7 @@ def test_settings_pinned_once_are_never_read_again(tmp_path, monkeypatch):
     assert reads == [path]
 
 
-@pytest.mark.parametrize("command", [["metrics"], ["check-search", "--questions", "questions.json"],
-                                     ["feedback", "--question", "q", "--sql", "SELECT 1",
-                                      "--golden", "{tmp}/golden.json", "--examples", "{tmp}/examples.json"]])
+@pytest.mark.parametrize("command", [["metrics"], ["check-search", "--questions", "questions.json"]])
 def test_every_command_refuses_a_manifest_it_cannot_read_before_it_opens_anything(tmp_path, monkeypatch, capsys,
                                                                                    command):
     import mnemiq.store.bootstrap as bootstrap
@@ -229,3 +230,120 @@ def test_the_mcp_server_tells_its_client_a_manifest_is_refused_without_its_detai
 
     text = _tool_error_from(ManifestError("/srv/secret-layout/sources.json: catalog 'P' is given twice"))
     assert "manifest" in text and "secret-layout" not in text, text
+
+
+def test_feedback_reads_no_source_and_runs_without_a_readable_manifest(tmp_path, monkeypatch):
+    from mnemiq.cli import main
+
+    monkeypatch.setenv("MNEMIQ_SOURCES_PATH", str(tmp_path / "missing.json"))
+    golden, examples = tmp_path / "golden.json", tmp_path / "examples.json"
+    golden.write_text("[]")
+    assert main(["feedback", "--question", "q", "--sql", "SELECT 1", "--golden", str(golden),
+                 "--examples", str(examples)]) == 0
+    assert examples.exists()
+
+
+def test_the_stdio_server_starts_without_a_readable_manifest_and_says_so_on_the_first_call(tmp_path, monkeypatch):
+    """Its runtime is built at the first tool call, where a refused manifest is a setup failure the client is told of;
+    the server itself starts, so a client can list its tools and retry once the operator repairs the file."""
+    import mnemiq.cli as cli
+
+    started = []
+    monkeypatch.setattr(cli, "_cmd_serve", lambda settings: started.append(settings) or 0)
+    monkeypatch.setenv("MNEMIQ_SOURCES_PATH", str(tmp_path / "missing.json"))
+    assert cli.main(["serve"]) == 0 and len(started) == 1
+
+
+@pytest.mark.parametrize("lacking", [(), ("schema",)])
+def test_a_malformed_source_id_is_never_printed(tmp_path, lacking):
+    entry = {"id": {"secret": "SENTINEL-VALUE"}, "kind": "sqlite", "target": "x", "catalog": "p", "schema": "main"}
+    path = tmp_path / "sources.json"
+    path.write_text(json.dumps([{k: v for k, v in entry.items() if k not in lacking}]))
+    with pytest.raises(ManifestError) as refused:
+        Settings(sources_path=str(path)).source_specs()
+    assert "SENTINEL" not in str(refused.value) and "entry 1" in str(refused.value)
+
+
+def test_a_wrongly_typed_field_of_a_lone_source_is_refused(tmp_path):
+    entry = {**_entry("a", "p"), "target": 5}
+    with pytest.raises(ManifestError, match="'target'"):
+        Settings(sources_path=_manifest(tmp_path, [entry])).source_specs()
+
+
+def test_a_federation_member_without_a_schema_is_refused_and_a_lone_source_keeps_its_default(tmp_path):
+    lone = {**_entry("a", "p"), "schema": None}
+    assert Settings(sources_path=_manifest(tmp_path, [lone])).source_specs()[0].schema is None
+    with pytest.raises(ManifestError, match="schema"):
+        Settings(sources_path=_manifest(tmp_path, [lone, _entry("b", "q")])).source_specs()
+
+
+def test_a_lone_sources_catalog_with_spaces_is_refused(tmp_path):
+    with pytest.raises(ManifestError, match="space"):
+        Settings(sources_path=_manifest(tmp_path, [_entry("a", " sales ")])).source_specs()
+
+
+def test_metrics_and_check_search_pass_a_manifest_refusal_up(tmp_path, monkeypatch):
+    """Their broad handlers would read it as an unknown source (metrics) or a failed check (check-search)."""
+    import argparse
+
+    import mnemiq.cli as cli
+    import mnemiq.runtime as runtime
+
+    def refused(*args, **kwargs):
+        raise ManifestError("catalog 'P' is given to more than one source")
+
+    monkeypatch.setattr(runtime, "load_current_snapshot", refused)
+    monkeypatch.setattr(cli, "build_runtime", refused)
+    settings = Settings(store_path=str(tmp_path / "store.duckdb"))
+    with pytest.raises(ManifestError):
+        cli._cmd_metrics(settings)
+    with pytest.raises(ManifestError):
+        cli._cmd_check_search(settings, argparse.Namespace(questions="q.json", names=False, out=None))
+
+
+def test_the_measurement_and_the_ablation_read_the_manifest_once_for_every_arm(tmp_path, monkeypatch):
+    import mnemiq.config as config
+    import mnemiq.eval.ablation as ablation
+    from mnemiq.eval.measurement import run_measurement
+
+    path = _manifest(tmp_path, [_entry("a", "p")])
+    reads, real = [], config.json.load
+
+    def counting(fh, *args, **kwargs):
+        reads.append(fh.name)
+        return real(fh, *args, **kwargs)
+
+    monkeypatch.setattr(config.json, "load", counting)
+
+    class Stop(Exception):
+        pass
+
+    def enrich(settings):
+        settings.source_specs()
+        raise Stop
+
+    with pytest.raises(Stop):
+        run_measurement(Settings(sources_path=path), [], store_dir=tmp_path / "m", without_url="x", with_url="y",
+                        authz_path="authz.json", enrich=enrich)
+    assert reads == [path], reads
+    reads.clear()
+
+    def arm(name, settings, *args, **kwargs):
+        settings.source_specs()
+        raise Stop
+
+    monkeypatch.setattr(ablation, "run_arm", arm)
+    with pytest.raises(Stop):
+        ablation.run_ablation(Settings(sources_path=path), [], store_dir=tmp_path / "a", records_url="x",
+                              traces_url=None, authz_path="authz.json")
+    assert reads == [path], reads
+
+
+def test_the_acme_eval_builds_its_adapters_from_its_dsn_and_runs_without_a_readable_manifest(tmp_path, monkeypatch):
+    import mnemiq.eval.run as run
+    from mnemiq.cli import main
+
+    ran = []
+    monkeypatch.setattr(run, "run_acme", lambda settings, **kwargs: ran.append(kwargs) or 0)
+    monkeypatch.setenv("MNEMIQ_SOURCES_PATH", str(tmp_path / "missing.json"))
+    assert main(["eval", "--golden", str(tmp_path / "golden.json")]) == 0 and len(ran) == 1

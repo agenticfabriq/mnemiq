@@ -1174,6 +1174,15 @@ def _cmd_serve(settings: Settings) -> int:
     return 0
 
 
+# Commands the sources are not pinned for at startup. Listed by name, so a new command is pinned until it is placed
+# here: one that needs no manifest then fails in a sentence rather than one that does reading it more than once.
+_UNPINNED = frozenset({
+    "feedback",  # writes a golden case and an example from its arguments: it reads no source
+    "eval",  # builds its adapters from the DSN it is given
+    "serve",  # a server reads its sources when it builds its runtime, at the first call, so it starts without them
+})
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "config":  # before from_env(): a template needs no valid config
@@ -1200,8 +1209,10 @@ def main(argv: list[str] | None = None) -> int:
     # A Verity endpoint holding a user or password is refused here too: no request to it could succeed.
     try:
         # The sources read once, here, before any preflight: every command then reads this one reading, so a manifest
-        # edited part way never has the preflight check one deployment and the command run another.
-        settings = settings.pin_sources()
+        # edited part way never has the preflight check one deployment and the command run another. A command that
+        # reads no source, or reads them where it builds its runtime, is left unpinned (`_UNPINNED`).
+        if args.command not in _UNPINNED:
+            settings = settings.pin_sources()
         try:
             settings.assert_verity_urls()
             settings.assert_local_only(also=_COMMAND_EXTENSIONS.get(args.command, ()))

@@ -401,7 +401,9 @@ def run_ablation(base: Settings, cases: Sequence[EvaluationCase], *, store_dir: 
     # "records were read" check from cache with nothing listening on the other end -- the one state
     # the gate exists to refuse. Clearing the store too, because a surviving snapshot would let an
     # arm answer from the previous run's meaning.
-    base.source_specs()  # a manifest refused before the arms' earlier stores are removed, never after
+    # Read once, before an earlier run's stores are removed: a manifest is refused before anything is deleted, and
+    # every arm reads this one reading, never a file edited part way through the run.
+    base = base.pin_sources()
     for arm_name in (BARE, GROUNDED):
         for stale in (store_dir / f"{arm_name}.duckdb",
                       store_dir / f"{arm_name}-verity-watermark.json"):
