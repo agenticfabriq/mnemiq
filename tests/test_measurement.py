@@ -104,6 +104,7 @@ class Harness:
         self.feeds = feeds
         self.unreadable = unreadable
         self.harvested: list[str] = []  # each arm's store, in the order its values were harvested
+        self.harvested_columns: list[list[str]] = []  # the columns each harvest read
         self.seen: list[Settings] = []
         self.answered: list[str] = []  # which arm answered, in the order answers were asked
         self.enriched = 0
@@ -127,10 +128,11 @@ class Harness:
         url = settings.verity_records_url
         return CertifiedSet(records=list(self.feeds[url]), available=url not in self.unreadable)
 
-    def harvest(self, settings: Settings, snapshot: Snapshot) -> list[tuple[str, str, str]]:
+    def harvest(self, settings: Settings, snapshot: Snapshot):
         self.seen.append(settings)
         self.harvested.append(Path(settings.store_path).stem)
-        return harvest_values(self.source, snapshot)
+        self.harvested_columns.append(sorted(column.id for column in snapshot.columns))
+        return harvest_values(self.source, snapshot), None
 
     def runtime(self, settings: Settings) -> FakeRuntime:
         self.seen.append(settings)
@@ -163,12 +165,15 @@ def _relationships(store: Path) -> set[str]:
     return {r.id for r in snapshot.relationships}
 
 
-def _valued_snapshot(region_pii: str | None = None) -> Snapshot:
-    """`_snapshot`, its `policy.region` a column whose whole value set enrichment holds, classified `region_pii`."""
+def _valued_snapshot(region_pii: str | None = None, segment_pii: str | None = "pii") -> Snapshot:
+    """`_snapshot`, with `policy.region` and a `policy.segment` whose whole value sets enrichment holds, classified
+    `region_pii` and `segment_pii` (by default the segment is one the model took for personal data)."""
     snapshot = _snapshot()
     for column in snapshot.columns:
         if column.id == "policy.region":
             column.distinct_count, column.pii_level = 2, region_pii
+    snapshot.columns.append(Column(id="policy.segment", object_id="policy", name="segment", data_type="text",
+                                   distinct_count=2, pii_level=segment_pii))
     return snapshot
 
 
@@ -178,7 +183,7 @@ class ValuedHarness(Harness):
 
     def __init__(self, feeds, region_pii: str | None = None, **kwargs) -> None:
         super().__init__(feeds, **kwargs)
-        self.source = _Source({("policy", "region"): ["North", "South"]})
+        self.source = _Source({("policy", "region"): ["North", "South"], ("policy", "segment"): ["Retail", "Fleet"]})
         self.region_pii = region_pii
 
     def enrich(self, settings: Settings) -> int:
@@ -248,15 +253,72 @@ def test_both_arms_read_a_column_they_both_harvest_from_the_one_enrichment(tmp_p
     assert harness.harvested == []
 
 
+SEGMENTS = {("policy", "segment", "Retail"), ("policy", "segment", "Fleet")}
+
+
 def test_a_column_an_arms_records_make_harvestable_is_read_from_the_source_for_that_arm_alone(tmp_path):
-    """Enrichment classified `policy.region` personal, so the plain harvest skipped it; the with arm's records say it
-    is not, so `mnemiq enrich` under them would harvest it. That column alone is read, for that arm alone."""
-    harness = ValuedHarness({WITHOUT: [], WITH: [_classified("none")]}, region_pii="pii")
+    """Enrichment took `policy.segment` for personal data, so the plain harvest skipped it; the with arm's records say
+    it is not, so `mnemiq enrich` under them would harvest it. That column alone is read, for that arm alone: the
+    region both arms harvest comes from enrichment's reading."""
+    harness = ValuedHarness({WITHOUT: [], WITH: [_classified("none", "policy.segment")]})
     harness.run(tmp_path)
-    assert harness.harvested == ["with"]
-    assert _held_values(tmp_path / "without.duckdb")[1] == set()
+    assert harness.harvested == ["with"] and harness.harvested_columns == [["policy.segment"]]
+    assert _held_values(tmp_path / "without.duckdb")[1] == REGIONS
     _held, current, digest = _held_values(tmp_path / "with.duckdb")
-    assert current == REGIONS and digest == value_index_digest(REGIONS)
+    assert current == REGIONS | SEGMENTS and digest == value_index_digest(REGIONS | SEGMENTS)
+
+
+def test_a_column_both_arms_records_make_harvestable_is_read_once_for_both(tmp_path):
+    """Both feeds vouch that the segment is not personal; only the with feed adds a relationship. The segment is read
+    once and both arms hold that reading, so a source that changes between two reads cannot be credited to the
+    relationship."""
+    harness = ValuedHarness({WITHOUT: [_classified("none", "policy.segment")],
+                             WITH: [_classified("none", "policy.segment"), _relationship("1")]})
+    original = harness.harvest
+
+    def harvest_then_change(settings, snapshot):
+        done = original(settings, snapshot)
+        harness.source.values[("policy", "segment")] = ["Changed"]
+        return done
+
+    harness.harvest = harvest_then_change
+    harness.run(tmp_path)
+    assert len(harness.harvested) == 1
+    assert _held_values(tmp_path / "without.duckdb")[1] == REGIONS | SEGMENTS == _held_values(tmp_path / "with.duckdb")[1]
+
+
+def test_a_column_whose_read_the_time_limit_cut_is_recorded_on_the_arm_as_enrichment_records_it(tmp_path):
+    """The read of a column the arm's records make harvestable is cut by the enrichment time limit: the arm holds none
+    of it, and its snapshot says so with the partial job `mnemiq enrich` saves, as the plain one would."""
+    from mnemiq.contract.semantic import Job
+
+    harness = ValuedHarness({WITHOUT: [], WITH: [_classified("none", "policy.segment")]})
+    cut = Job(id="enrich:time-limit", source_id="acme", kind="enrich", status="partial", detail="1 statement cut")
+    harness.harvest = lambda settings, snapshot: ([], cut)
+    harness.run(tmp_path)
+    con = init_store(str(tmp_path / "with.duckdb"))
+    snapshot = load_snapshot(con, current_version(con, "acme"))
+    assert [(job.id, job.status, job.detail) for job in snapshot.jobs] == [("enrich:time-limit", "partial",
+                                                                             "1 statement cut")]
+    assert _held_values(tmp_path / "with.duckdb")[1] == REGIONS
+
+
+def test_an_arm_takes_the_plain_snapshots_own_generation_alone(tmp_path):
+    """The enriched store keeps the previous enrichment's generation beside the current one: an arm takes the values
+    of the generation the plain snapshot is keyed by, never the older one's."""
+    harness = ValuedHarness({WITHOUT: [], WITH: [_relationship("1")]})
+    original = harness.enrich
+
+    def enrich_twice(settings):
+        older = _valued_snapshot()
+        stale = [("policy", "region", "Gone")]
+        save_with_values(init_store(settings.store_path), keyed_by_values(older, stale), stale)
+        return original(settings)
+
+    harness.enrich = enrich_twice
+    harness.run(tmp_path)
+    for arm in ("without", "with"):
+        assert _held_values(tmp_path / f"{arm}.duckdb")[1] == REGIONS, arm
 
 
 def test_an_arm_reads_a_column_its_records_make_harvestable_as_enrichment_reads_its_source(tmp_path, monkeypatch):
@@ -267,7 +329,9 @@ def test_an_arm_reads_a_column_its_records_make_harvestable_as_enrichment_reads_
     opened = []
 
     class Source(_Source):
-        closed = False
+        """The deadline-wrapped source, as `_enrichment_source` returns it: here one whose limit cut a read."""
+
+        closed, timeout_s, timed_out = False, 600.0, [("policy",)]
 
         def close(self):
             self.closed = True
@@ -284,6 +348,9 @@ def test_an_arm_reads_a_column_its_records_make_harvestable_as_enrichment_reads_
     (settings, source), = opened
     assert Path(settings.store_path).name == "with.duckdb" and source.closed
     assert _held_values(tmp_path / "with.duckdb")[1] == REGIONS
+    con = init_store(str(tmp_path / "with.duckdb"))
+    jobs = load_snapshot(con, current_version(con, "acme")).jobs
+    assert [(job.id, job.status) for job in jobs] == [("enrich:time-limit", "partial")]  # the cut, as enrich records
 
 
 def test_a_superset_measurement_keeps_no_values_and_reads_no_source(tmp_path):
@@ -306,6 +373,26 @@ def test_a_superset_measurement_keeps_no_values_and_reads_no_source(tmp_path):
     for arm in ("without", "with"):
         held, _current, digest = _held_values(tmp_path / f"{arm}.duckdb")
         assert held == set() and digest is None, arm
+
+
+def test_a_superset_arm_whose_values_cannot_be_cleared_saves_nothing(tmp_path, monkeypatch):
+    """Its snapshot and the clearing are one transaction: a clear that fails leaves the copy as it was copied."""
+    import mnemiq.eval.measurement as measurement
+
+    cleared, real_clear = [], measurement.clear_value_index
+
+    def failing_for_the_with_arm(con, source_id):
+        cleared.append(source_id)
+        if len(cleared) == 2:  # the with arm, whose relationship gives its snapshot a version of its own
+            raise RuntimeError("the value index could not be cleared")
+        return real_clear(con, source_id)
+
+    monkeypatch.setattr(measurement, "clear_value_index", failing_for_the_with_arm)
+    harness = ValuedHarness({WITHOUT: [], WITH: [_relationship("1")]})
+    with pytest.raises(RuntimeError, match="could not be cleared"):
+        harness.run(tmp_path, base=Settings(superset_mcp_url="http://superset.test/mcp"))
+    enriched, arm = (init_store(str(tmp_path / f"{name}.duckdb")) for name in ("enriched", "with"))
+    assert current_version(arm, "acme") == current_version(enriched, "acme")
 
 
 def test_both_arms_answer_from_one_enrichment(tmp_path):

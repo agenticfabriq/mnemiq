@@ -31,7 +31,7 @@ from typing import Any
 
 from mnemiq.config import Settings, shown_url_setting
 from mnemiq.contract import EvaluationCase, IdentityContext
-from mnemiq.contract.semantic import Snapshot
+from mnemiq.contract.semantic import Job, Snapshot
 from mnemiq.enrichment.certified import CertifiedSet, apply_certified_set, fetch_certified_records
 from mnemiq.enrichment.pipeline import content_version
 from mnemiq.eval.ablation import arm_settings
@@ -172,14 +172,20 @@ def _build(settings: Settings) -> int:
     return _cmd_build(settings)
 
 
-def _harvest(settings: Settings, snapshot: Snapshot) -> list[tuple[str, str, str]]:
+# What a harvest read: its rows, and the snapshot's record of what the enrichment time limit cut, or None.
+Harvest = tuple[list[tuple[str, str, str]], Job | None]
+
+
+def _harvest(settings: Settings, snapshot: Snapshot) -> Harvest:
     """The values `mnemiq enrich` would harvest for `snapshot`'s columns, read as enrichment reads its source: through
-    `cli._enrichment_source`, read-only, every statement under the enrichment time limit."""
+    `cli._enrichment_source`, read-only, every statement under the enrichment time limit, whose cuts are recorded as
+    enrichment records them (`time_limit_job`)."""
     from mnemiq.cli import _enrichment_source
+    from mnemiq.enrichment.deadline import time_limit_job
 
     _spec, source = _enrichment_source(settings)
     try:
-        return harvest_values(source, snapshot)
+        return harvest_values(source, snapshot), time_limit_job(source, snapshot.source_id)
     finally:
         close = getattr(source, "close", None)
         if close is not None:
@@ -187,18 +193,41 @@ def _harvest(settings: Settings, snapshot: Snapshot) -> list[tuple[str, str, str
 
 
 def _arm_values(settings: Settings, plain: Snapshot, plain_rows: list[tuple[str, str, str]], snapshot: Snapshot,
-                harvest: Callable[[Settings, Snapshot], list[tuple[str, str, str]]]) -> list[tuple[str, str, str]]:
-    """The values `mnemiq enrich` would hold for `snapshot`, one arm's, under its own classifications (M468). A column
-    the plain snapshot harvested too is taken from enrichment's rows, so both arms read it from one reading of the
-    source and differ by their records alone; only a column the arm's records make harvestable, which the plain
-    harvest skipped, is read from the source."""
+                harvest: Callable[[Settings, Snapshot], Harvest], reads: dict) -> tuple[list[tuple[str, str, str]], list]:
+    """The values `mnemiq enrich` would hold for `snapshot`, one arm's, under its own classifications (M468), and the
+    time limit's cuts among them. A column the plain snapshot harvested too is taken from enrichment's rows, so both
+    arms read it from one reading of the source and differ by their records alone. A column the arm's records make
+    harvestable, which the plain harvest skipped, is read from the source once a run: `reads` keeps each such
+    column's reading (an empty one, and the cut of the read it came in, included) for every arm that harvests it."""
     eligible = harvestable_columns(snapshot)
     rows = [row for row in plain_rows if (row[0], row[1]) in eligible]
     fresh = eligible - harvestable_columns(plain)
-    if fresh:
-        rows += harvest(settings, snapshot.model_copy(update={
-            "columns": [column for column in snapshot.columns if (column.object_id, column.name) in fresh]}))
-    return rows
+    unread = fresh - reads.keys()
+    if unread:
+        read, cut = harvest(settings, snapshot.model_copy(update={
+            "columns": [column for column in snapshot.columns if (column.object_id, column.name) in unread]}))
+        for key in unread:
+            reads[key] = ([row for row in read if (row[0], row[1]) == key], cut)
+    cuts = []
+    for key in sorted(fresh):
+        held, cut = reads[key]
+        rows += held
+        if cut is not None and cut not in cuts:
+            cuts.append(cut)
+    return rows, cuts
+
+
+def _with_cuts(snapshot: Snapshot, cuts: list) -> Snapshot:
+    """`snapshot` with `cuts` in its record of what the enrichment time limit cut: one job naming them all, as
+    `mnemiq enrich` names its own reads' cuts and its union's."""
+    if not cuts:
+        return snapshot
+    jobs = list(snapshot.jobs)
+    named = [job for job in jobs if job.id == cuts[0].id]
+    first = named[0] if named else cuts[0]
+    details = [job.detail for job in (*named, *(cut for cut in cuts if cut not in named)) if job.detail]
+    merged = first.model_copy(update={"detail": "; ".join(dict.fromkeys(details)) or None})
+    return snapshot.model_copy(update={"jobs": [job for job in jobs if job.id != first.id] + [merged]})
 
 
 def run_measurement(base: Settings, cases: Sequence[EvaluationCase], *, store_dir: Path, without_url: str,
@@ -206,7 +235,7 @@ def run_measurement(base: Settings, cases: Sequence[EvaluationCase], *, store_di
                     source_id: str | None = None, identity: IdentityContext = IDENTITY,
                     enrich: Callable[[Settings], int] = _enrich, build: Callable[[Settings], int] = _build,
                     fetch: Callable[[Settings], CertifiedSet] = fetch_certified_records,
-                    harvest: Callable[[Settings, Snapshot], list[tuple[str, str, str]]] = _harvest,
+                    harvest: Callable[[Settings, Snapshot], Harvest] = _harvest,
                     runtime_factory: Callable[[Settings], Any] = _build_runtime,
                     run_case: Callable[..., Any] = harness_run_case) -> MeasurementRun:
     """Enrich once, lay each feed's records on a copy, check the arms differ by the feed's extra
@@ -257,6 +286,7 @@ def run_measurement(base: Settings, cases: Sequence[EvaluationCase], *, store_di
     con.close()
 
     arms: dict[str, tuple[Settings, Snapshot, CertifiedSet]] = {}
+    reads: dict = {}  # each column an arm's records make harvestable, read once a run (`_arm_values`)
     for name, url in ((WITHOUT, without_url), (WITH, with_url)):
         settings = settings_for(name, url)
         shutil.copyfile(enriched.store_path, settings.store_path)
@@ -283,8 +313,8 @@ def run_measurement(base: Settings, cases: Sequence[EvaluationCase], *, store_di
                 con.execute("ROLLBACK")
                 raise
         else:
-            rows = _arm_values(settings, plain, plain_rows, snapshot, harvest)
-            snapshot = keyed_by_values(snapshot, rows)
+            rows, cuts = _arm_values(settings, plain, plain_rows, snapshot, harvest, reads)
+            snapshot = keyed_by_values(_with_cuts(snapshot, cuts), rows)
             save_with_values(con, snapshot, rows)
         con.close()
         if build(settings) != 0:
