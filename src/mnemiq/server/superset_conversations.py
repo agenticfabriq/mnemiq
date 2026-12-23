@@ -512,8 +512,11 @@ def mount_superset_conversations(app: FastAPI, runtime, doors, asker, build: Bui
                     detail = _OPAQUE
                 try:
                     await _off(note, who, conversation_id, detail, dashboard, index)
-                except HTTPException:
-                    pass  # the conversation filled meanwhile: the refusal cannot be kept, and is still said
+                except HTTPException as unkept:
+                    # Filled meanwhile, the refusal cannot be kept and is still said; deleted meanwhile, the stream
+                    # ends saying so, as it does when the deletion comes before the person's message.
+                    if not (unkept.status_code == 409 and unkept.detail == CONVERSATION_FULL):
+                        detail = unkept.detail
                 yield frame({"type": "RUN_ERROR", "message": detail})
                 return
             for chunk in item:

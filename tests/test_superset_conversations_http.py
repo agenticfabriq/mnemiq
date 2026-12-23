@@ -1085,8 +1085,9 @@ def test_a_proposal_onto_a_dashboard_is_confirmed_directly_only_by_a_caller_who_
     _talk, proposal = _stale_proposal_onto_a_dashboard(client, runtime, world, clock)
     tenant, principal = _whoami(client, _token())
     path = f"/v1/superset/builds/{proposal['build_id']}/confirm"
+    asked_before = len(fake.calls)
     refused = client.post(path, headers=_bearer(_lacking("superset:chart:read")))
-    assert refused.status_code == 403, refused.text
+    assert refused.status_code == 403 and len(fake.calls) == asked_before, refused.text  # Superset never asked
     assert store.load_build(tenant, proposal["build_id"], principal).status == "proposed"
     unbuilt, attempts, _claims = _unbuilt(tmp_path, model, fake, jwks, talks, monkeypatch)
     refused = unbuilt.post(path, headers=_bearer(_lacking("superset:dashboard:read")))
@@ -1123,3 +1124,26 @@ def test_a_build_onto_a_dashboard_left_applying_is_recovered_only_for_a_caller_w
     monkeypatch.setattr(talks, "settle", lambda *args, **kwargs: claims.append(args) or real_settle(*args, **kwargs))
     refused = _confirm(client, talk, proposal["index"], token=_lacking("superset:chart:read"), dashboard_id=900)
     assert refused.status_code == 403 and claims == [], refused.text
+
+
+def test_a_refusal_whose_conversation_was_deleted_meanwhile_ends_its_stream_saying_so(served, talks, monkeypatch):
+    """Deleted from another tab between the person's message and its refusal: the stream ends as it ends when the
+    deletion comes first, saying the conversation is not theirs, not as a full conversation's would."""
+    from mnemiq.server.superset_conversations import NOT_YOURS
+    from mnemiq.superset.conversations import ConversationNotFound
+
+    client, _runtime = served
+    talk = _new(client)
+    appended = []
+    real_append = talks.append
+
+    def append(*args, **kwargs):
+        appended.append(args)
+        if len(appended) == 2:  # the refusal, after the person's message was kept
+            raise ConversationNotFound()
+        return real_append(*args, **kwargs)
+
+    monkeypatch.setattr(talks, "append", append)
+    refused = client.post(f"{PREFIX}/{talk}/messages", json={"text": "policies by region", "choose": "build"},
+                          headers=_bearer(_asking_only()))
+    assert _refused_in_the_stream(refused) == NOT_YOURS and len(appended) == 2
