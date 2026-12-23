@@ -238,6 +238,8 @@ class PromptFitter:
     rules: str = "full"
     window: int | None = None
     count: object = None
+    # The writer's `prompt_layout`: every count renders the user message the writer sends (M530).
+    layout: str = "question_first"
     # Both doors decline a longer question before retrieval (M147). The fitter skips one too, for a caller that fits
     # without asking first: counting it would send it whole to the server and warn about a prompt nobody will send.
     max_question_chars: int = DEFAULT_MAX_QUESTION_CHARS
@@ -273,12 +275,12 @@ class PromptFitter:
     def measure(self, packet: ContextPacket, snapshot, grants, card_style: str | None = None) -> PromptFit:
         """What `fit` would send for `packet`, counted as `fit` counts it, and whether it fits the window: the table-search
         check's reading of a question, which `fit` itself never refuses (it sends what it cannot trim)."""
-        from mnemiq.generate.prompts import user_prompt
+        from mnemiq.generate.prompts import writer_user_prompt
 
         fitted = self.fit(packet, snapshot, grants, card_style)
         system = self.system()
         reserve = self.reply_tokens + FEEDBACK_ALLOWANCE
-        user = user_prompt(fitted)
+        user = writer_user_prompt(fitted, self.layout)
         counted = self._counted(system, user)
         tokens = counted if counted is not None else byte_bound(system, user)
         window = self._server_window or self.window
@@ -316,13 +318,13 @@ class PromptFitter:
         return tokens
 
     def _fit(self, packet: ContextPacket, snapshot, grants, style: str) -> ContextPacket:
-        from mnemiq.generate.prompts import user_prompt
+        from mnemiq.generate.prompts import writer_user_prompt
 
         if snapshot is None or not packet.cards:
             return packet
         system = self.system()
         reserve = self.reply_tokens + FEEDBACK_ALLOWANCE
-        user = user_prompt(packet)
+        user = writer_user_prompt(packet, self.layout)
         ceiling = byte_bound(system, user)
         tokens = None
         if (self._server_window is None
@@ -362,7 +364,7 @@ class PromptFitter:
         still over, and if no count confirms it, the prompt with no descriptions -- counted at the
         start -- goes instead. Without counts, the byte bound is used throughout: it trims more
         than needed, never too little."""
-        from mnemiq.generate.prompts import user_prompt
+        from mnemiq.generate.prompts import writer_user_prompt
         from mnemiq.semantic.cards import build_cards
         from mnemiq.sql.policy import build_access_policy
 
@@ -388,7 +390,7 @@ class PromptFitter:
                            descriptions=(sum(kind == "description" for kind, _, _ in ranked[:n]), described))
 
         def chars(candidate: ContextPacket) -> int:
-            return len(system) + len(user_prompt(candidate))
+            return len(system) + len(writer_user_prompt(candidate, self.layout))
 
         def budget() -> int:
             # Re-read at every decision: each count can report a new window (a server restarted
@@ -396,10 +398,10 @@ class PromptFitter:
             return (self._server_window or self.window) - reserve
 
         floor = render(0)
-        floor_tokens = self._counted(system, user_prompt(floor)) if full_tokens is not None else None
+        floor_tokens = self._counted(system, writer_user_prompt(floor, self.layout)) if full_tokens is not None else None
         if floor_tokens is None:
             def estimate(candidate: ContextPacket) -> int:
-                return byte_bound(system, user_prompt(candidate))
+                return byte_bound(system, writer_user_prompt(candidate, self.layout))
         else:
             spread = max(chars(render(len(ranked))) - chars(floor), 1)
             per_char = max(full_tokens - floor_tokens, 0) / spread
@@ -427,7 +429,7 @@ class PromptFitter:
             per_description = max((full_tokens - floor_tokens) / len(ranked), 1.0)
             verified = False
             for _ in range(RECOUNTS):
-                counted = self._counted(system, user_prompt(best))
+                counted = self._counted(system, writer_user_prompt(best, self.layout))
                 if counted is None:
                     break
                 if counted <= budget():
@@ -469,4 +471,4 @@ def fitter_for(settings, dialect: str) -> PromptFitter:
         dialect=dialect, card_style=settings.card_style,
         reply_tokens=reasoning_budget(settings.llm_model, GENERATOR_MAX_TOKENS),
         **writer_style(settings), window=settings.llm_context_window, count=count,
-        max_question_chars=settings.max_question_chars)
+        max_question_chars=settings.max_question_chars, layout=settings.prompt_layout)

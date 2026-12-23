@@ -53,7 +53,7 @@ import httpx
 from mnemiq import http_logs
 from mnemiq.authz.grants import GrantSet, classified_levels
 from mnemiq.generate.generator import GENERATOR_MAX_TOKENS
-from mnemiq.generate.prompts import system_prompt, user_prompt, writer_style
+from mnemiq.generate.prompts import system_prompt, user_prompt, writer_style, writer_user_prompt
 from mnemiq.llm.client import reasoning_budget
 from mnemiq.store.bootstrap import on_a_store_cursor
 
@@ -273,7 +273,10 @@ def largest_prompts(con, snapshot, settings, dialect: str,
     real.examples = examples
     system = max((system_prompt(dialect=dialect, strategy=s, **writer_style(settings))
                   for s in (None, *STRATEGIES)), key=len)
-    return system, user_prompt(packet), user_prompt(real), len(packet.cards)
+    # Laid out as the writer lays it out (M530); the ranking above compares two renderings of one layout, whose
+    # separators cancel.
+    layout = settings.prompt_layout
+    return system, writer_user_prompt(packet, layout), writer_user_prompt(real, layout), len(packet.cards)
 
 
 @on_a_store_cursor

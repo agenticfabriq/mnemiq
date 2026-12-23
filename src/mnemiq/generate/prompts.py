@@ -283,8 +283,19 @@ def question_last_prompt(system: str, packet: ContextPacket, feedback: str | Non
     The system message stays the engine's instructions alone, as in the default layout: the context is written by others
     (a catalog's comments, a worked example's question, an earlier turn's rows), and text in the system message is read
     as the engine's own. A repair's feedback follows the question, as it follows the context in the default layout."""
+    return system, _question_last_user(packet, feedback)
+
+
+def _question_last_user(packet: ContextPacket, feedback: str | None = None) -> str:
     context = "\n".join(_context_parts(packet)).strip("\n")
-    return system, "\n".join([context, "", f"QUESTION: {packet.question}", *_feedback_parts(feedback)])
+    return "\n".join([context, "", f"QUESTION: {packet.question}", *_feedback_parts(feedback)])
+
+
+def writer_user_prompt(packet: ContextPacket, layout: str = "question_first", feedback: str | None = None) -> str:
+    """The user message the writer sends for `packet` under `layout` (`prompt_layout`). The writer renders it here, and
+    so does every count of its prompt (the prompt fitter, the window check), so none sizes text the writer never sends:
+    the layouts differ in their separators, which at a budget's edge is the difference between fitting and not (M530)."""
+    return _question_last_user(packet, feedback) if layout == "question_last" else user_prompt(packet, feedback)
 
 
 def user_prompt(packet: ContextPacket, feedback: str | None = None) -> str:
