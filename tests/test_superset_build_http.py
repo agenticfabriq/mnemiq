@@ -1471,3 +1471,30 @@ def test_a_start_without_propose_is_unchanged(served, fake, world, store):
     assert set(r.json()) == {"build"} and r.json()["build"]["status"] == "building"
     tenant, principal = _whoami(client, _token())
     assert store.load_build(tenant, r.json()["build"]["build_id"], principal).planned_against is None
+
+
+def test_a_build_route_refuses_a_token_without_its_scopes_before_a_deferred_runtime_is_built(
+        tmp_path, model, fake, jwks, monkeypatch, no_direct_source):
+    """The route's own scopes are judged before the runtime is built: an asking-only token gets its 403, on a build
+    and on a dashboard's measures, and starts no build; a builder's token is told the runtime is not ready."""
+    from mnemiq.config import ManifestError
+
+    attempts = []
+
+    def build(settings):
+        attempts.append(settings)
+        raise ManifestError("refused")
+
+    monkeypatch.setattr(runtime_module, "build_runtime", build)
+    monkeypatch.setattr(app_module, "_RETRY_AFTER_S", 0)
+    served: dict = {}
+    monkeypatch.setattr(app_module, "_run_uvicorn", lambda app, host, port: served.update(app=app))
+    app_module.serve_http(_settings(tmp_path, model, fake, jwks), host="127.0.0.1", port=8080)
+    client = TestClient(served["app"])
+    assert len(attempts) == 1  # at startup
+    asking_only = _token(scope=ASK_SCOPES)
+    assert _start(client, asking_only).status_code == 403 and len(attempts) == 1
+    measures = client.get("/v1/superset/dashboards/1/measures", headers=_bearer(asking_only))
+    assert measures.status_code == 403 and len(attempts) == 1
+    unready = _start(client)
+    assert unready.status_code == 503 and unready.json() == {"detail": app_module._UNREADY} and len(attempts) == 2

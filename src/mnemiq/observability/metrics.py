@@ -119,6 +119,22 @@ class PostgresSink:
         with self._lock:
             self._ensure()
 
+    def close(self) -> None:
+        """Closes its connection to the control database, if it has one; a later call opens another. A runtime whose
+        build failed after constructing this closes it (`runtime.build_runtime`)."""
+        with self._lock:
+            self._drop()
+
+    def _drop(self) -> None:
+        """The connection closed and forgotten after a failure on it, so a later call opens another: closed, not left to
+        finalization, which would hold its database session open until then."""
+        con, self._con = self._con, None
+        if con is not None:
+            try:
+                con.close()
+            except Exception:
+                pass  # a broken connection may not close cleanly; it is forgotten either way
+
     def _reconnect(self) -> None:
         try:
             self._con = self._connect()
@@ -134,7 +150,7 @@ class PostgresSink:
             self._con.execute(self._CREATE)
             self._con.execute(self._UPGRADE)
         except Exception:
-            self._con = None  # degrade; a later call retries
+            self._drop()  # degrade; a later call retries
 
     def record(self, source_id: str, rec: AnswerRecord) -> None:
         with self._lock:
@@ -150,7 +166,7 @@ class PostgresSink:
                      str(rec.reason_code) if rec.reason_code else None, rec.prose_failed),
                 )
             except Exception:
-                self._con = None  # drop; next call reconnects
+                self._drop()  # drop; next call reconnects
 
     def recent(self, source_id: str, limit: int) -> list[AnswerRecord]:
         with self._lock:
@@ -168,6 +184,6 @@ class PostgresSink:
                                      failed=bool(r[4]), reason_code=r[5], prose_failed=bool(r[6]))
                         for r in rows]
             except Exception:
-                self._con = None
+                self._drop()
                 return []
 

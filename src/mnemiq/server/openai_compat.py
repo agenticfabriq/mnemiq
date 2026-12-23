@@ -27,6 +27,7 @@ from fastapi.exception_handlers import http_exception_handler
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from mnemiq.server.route_path import route_path
 from mnemiq.agent.modes import MODES
 from mnemiq.agent.route import UnknownMode
 from mnemiq.contract import DeferralReason, IdentityContext
@@ -172,7 +173,8 @@ def _shaped(status: int, message: str, *, code=None, param=None, headers=None) -
 
 
 def _under_prefix(request: Request) -> bool:
-    path = request.url.path
+    # The path as this app's routes read it (`route_path`): under a mount, its paths without the mount's prefix.
+    path = route_path(request.scope)
     return path == PREFIX or path.startswith(PREFIX + "/")
 
 
@@ -390,10 +392,11 @@ def mount_openai(app: FastAPI, runtime, doors, *, heartbeat_s: float) -> bool:
         _catch_all(app, mounted=False)
         return False
 
-    from mnemiq.server.app import caller_dependency  # here: app.py imports this module
+    from mnemiq.server.app import built_first, caller_dependency  # here: app.py imports this module
 
-    # The door's refusals are HTTPExceptions, which `_install_handlers` answers in OpenAI's shape under the prefix.
-    caller, task_header = caller_dependency(doors, "openai"), doors.task_header
+    # The door's refusals are HTTPExceptions, which `_install_handlers` answers in OpenAI's shape under the prefix. The
+    # runtime is built after the caller is judged, when it is deferred (`built_first`).
+    caller, task_header = built_first(runtime, caller_dependency(doors, "openai")), doors.task_header
 
     @app.get(PREFIX + "/models", include_in_schema=False)
     def models(request: Request, who: IdentityContext = Depends(caller)) -> dict:

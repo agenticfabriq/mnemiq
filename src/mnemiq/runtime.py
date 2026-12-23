@@ -2019,6 +2019,23 @@ def source_adapter(settings: Settings, *, read_only: bool):
 
 
 def build_runtime(settings: Settings) -> Runtime:
+    """The runtime for `settings`. A build that fails closes what it opened before the failure reaches the caller: a
+    store left open keeps its file locked against the `mnemiq enrich` or `mnemiq build` that would repair it, however
+    long a server holds on to the failure."""
+    opened: list = []
+    try:
+        return _build_runtime(settings, opened)
+    except BaseException:
+        for resource in reversed(opened):
+            try:
+                resource.close()
+            except Exception:
+                logger.warning("closing %s after a failed runtime build failed too", type(resource).__name__,
+                               exc_info=True)
+        raise
+
+
+def _build_runtime(settings: Settings, opened: list) -> Runtime:
     # The sources read once, before the adapter is built from them: every reload reads this same list.
     settings = settings.pin_sources()
     default_mode = settings.default_mode or DEFAULT_MODE
@@ -2026,6 +2043,17 @@ def build_runtime(settings: Settings) -> Runtime:
         raise UnknownMode(
             f"MNEMIQ_MODE={default_mode!r} names no mode; valid modes: {sorted(MODES)}"
         )
+    if settings.local_only:
+        # Every extension the store and this reading's sources load, loaded before anything opens: a missing or
+        # unloadable one is the typed `ExtensionsNotReady` here, where a server retries the build, rather than DuckDB's
+        # own error mid-build. `serve`'s startup check leaves them to this, its build.
+        from mnemiq import duckdb_extensions
+
+        # Superset mode opens no source of its own, so it loads no scanner: its statements run through Superset.
+        kinds = [] if settings.superset_mode else sorted({spec.kind for spec in settings.source_specs()})
+        duckdb_extensions.check_extensions(
+            [*duckdb_extensions.STORE_EXTENSIONS,
+             *(duckdb_extensions.SOURCE_EXTENSIONS[k] for k in kinds if k in duckdb_extensions.SOURCE_EXTENSIONS)])
     # Decided before the store is read: Superset mode serves only a snapshot enriched through Superset, opens no source
     # connection of its own, keeps no result cache and offers no `deep`. Each request runs its statements through an
     # adapter built for it from the token it carries (`Runtime.ask`).
@@ -2040,6 +2068,7 @@ def build_runtime(settings: Settings) -> Runtime:
     except ProfileFileError as exc:
         raise SnapshotMissing(str(exc)) from exc
     con = init_store(settings.store_path, local_only=settings.local_only)
+    opened.append(con)
     # Current version per source (shared pointer when a control DSN is set, else local) + snapshot. The pointer is read
     # as of `read_at`, which a watcher's age bound counts from, however long the boot after it takes.
     read_at = time.monotonic()
@@ -2057,6 +2086,8 @@ def build_runtime(settings: Settings) -> Runtime:
     else:
         # Read-only attach unless writes are explicitly enabled -- the backstop under db_write.
         adapter = source_adapter(settings, read_only=not settings.write_enabled)
+        if callable(getattr(adapter, "close", None)):
+            opened.append(adapter)
 
     # Live L2 (cross-replica) + observability sink when a control Postgres is configured;
     # L1-only + no-op sink otherwise (today, byte-for-byte). Superset mode keeps no result cache:
@@ -2067,8 +2098,16 @@ def build_runtime(settings: Settings) -> Runtime:
         from mnemiq.cache.postgres import PostgresCache
         from mnemiq.observability.metrics import PostgresSink
 
-        cache = NullCache() if superset else TwoTierCache(L1Cache(), PostgresCache(settings.control_dsn))
+        # Each connection's owner is kept for closing the moment it exists: a later step of the build that fails
+        # closes them (`build_runtime`).
+        if superset:
+            cache = NullCache()
+        else:
+            shared = PostgresCache(settings.control_dsn)
+            opened.append(shared)
+            cache = TwoTierCache(L1Cache(), shared)
         sink = PostgresSink(settings.control_dsn)
+        opened.append(sink)
     else:
         from mnemiq.observability.metrics import NullSink
 

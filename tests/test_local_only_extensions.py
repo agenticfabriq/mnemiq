@@ -94,10 +94,14 @@ def test_the_store_opened_local_only_refuses_instead_of_downloading(fresh_extens
     assert _files(fresh_extensions) == []
 
 
-def test_the_runtime_opens_its_store_local_only_when_the_setting_says_so(fresh_extensions, tmp_path):
+def test_the_runtime_opens_its_store_local_only_when_the_setting_says_so(fresh_extensions, tmp_path, monkeypatch):
+    import mnemiq.duckdb_extensions as extensions
     from mnemiq.config import Settings
     from mnemiq.runtime import build_runtime
 
+    # Past the build's own check of every extension it loads, which refuses first (held by the manifest refusal
+    # tests): the store itself is opened local-only, so a missing extension is refused there too, never fetched.
+    monkeypatch.setattr(extensions, "check_extensions", lambda names: [])
     with pytest.raises(ExtensionNotInstalled):
         build_runtime(Settings(local_only=True, store_path=str(tmp_path / "s.duckdb")))
     assert _files(fresh_extensions) == []

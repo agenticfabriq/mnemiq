@@ -46,13 +46,19 @@ logger = logging.getLogger(__name__)
 # so each snapshot reads the values it was keyed by (M392).
 _DDL = """
 CREATE TABLE IF NOT EXISTS value_index (
-  source_id   TEXT,
-  object_id   TEXT,
-  column_name TEXT,
-  value_text  TEXT,
-  generation  TEXT
+  source_id     TEXT,
+  object_id     TEXT,
+  column_name   TEXT,
+  value_text    TEXT,
+  generation    TEXT,
+  origin_source TEXT,
+  origin_object TEXT
 )
 """
+# `origin_source` and `origin_object`: on a federated build's copy (source `federated`), the member source it was copied
+# from and that member's own object id, so a copy is replaced, and a sensitive column's copies purged, by its owner,
+# whatever the catalogs are or were called (M458). NULL on every other row, and on a copy an older build wrote.
+_COLUMNS_ADDED = (("generation", "TEXT"), ("origin_source", "TEXT"), ("origin_object", "TEXT"))
 
 
 def ensure_value_index(con, *, own_transaction: bool = True) -> None:
@@ -69,7 +75,8 @@ def ensure_value_index(con, *, own_transaction: bool = True) -> None:
     columns = {name for (name,) in con.execute(
         "SELECT column_name FROM information_schema.columns WHERE table_name = 'value_index' "
         "AND table_schema = current_schema() AND table_catalog = current_database()").fetchall()}
-    if "generation" in columns:
+    missing = [(name, kind) for name, kind in _COLUMNS_ADDED if name not in columns]
+    if not missing:
         return
     if not columns:
         con.execute(_DDL)
@@ -80,8 +87,10 @@ def ensure_value_index(con, *, own_transaction: bool = True) -> None:
     if own:
         con.execute("BEGIN TRANSACTION")
     try:
-        con.execute("ALTER TABLE value_index ADD COLUMN generation TEXT")
-        for (source_id,) in con.execute("SELECT DISTINCT source_id FROM value_index").fetchall():
+        for name, kind in missing:
+            con.execute(f"ALTER TABLE value_index ADD COLUMN {name} {kind}")
+        labelled = "generation" not in columns
+        for (source_id,) in (con.execute("SELECT DISTINCT source_id FROM value_index").fetchall() if labelled else []):
             version = current_version(con, source_id)
             digest = load_snapshot(con, version).value_index_digest if version is not None else None
             if digest is not None:
@@ -236,9 +245,16 @@ def keyed_by_values(snapshot: Snapshot, rows) -> Snapshot:
     return keyed.model_copy(update={"version": content_version(keyed)})
 
 
+def sensitive_columns(snapshot: Snapshot) -> list[tuple[str, str]]:
+    """(object, column) of each column `snapshot` classifies sensitive, by name or by its personal-data level: the
+    columns no value generation may hold."""
+    return [(column.object_id, column.name) for column in snapshot.columns
+            if is_sensitive_name(column.name) or column.pii_levels() & SENSITIVE_PII]
+
+
 def save_with_values(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, rows) -> SavedValues:
     """Save `snapshot`, write `rows` as its generation, and prune the source to its current and previous generations, in
-    one transaction: a run that stops part way leaves the store as it was, never a snapshot keyed by values the index
+    one transaction (a column it classifies sensitive also leaves the federated copies): a run that stops part way leaves the store as it was, never a snapshot keyed by values the index
     does not hold. Every path that saves an enriched snapshot with its values goes through here: `mnemiq enrich`, which
     `scripts/enrich_acme.py` runs."""
     from mnemiq.store.snapshot_store import save_snapshot
@@ -251,11 +267,22 @@ def save_with_values(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, rows) -
         pruned = prune_value_index(con, snapshot.source_id)
         # A column this snapshot classifies sensitive leaves every generation, the previous one included, as it left the
         # store's only one before generations: privacy over a previous snapshot's value checks on it.
-        sensitive = [[snapshot.source_id, column.object_id, column.name] for column in snapshot.columns
-                     if is_sensitive_name(column.name) or column.pii_levels() & SENSITIVE_PII]
+        sensitive = sensitive_columns(snapshot)
         if sensitive:
             con.executemany("DELETE FROM value_index WHERE source_id = ? AND object_id = ? AND column_name = ?",
-                            sensitive)
+                            [[snapshot.source_id, object_id, name] for object_id, name in sensitive])
+            if snapshot.source_id != "federated":
+                # And the copies a federated build made of them (M458): by owner, whatever catalog they sit under. A
+                # copy an older build wrote has no owner (nor one missing either half of one): matched by the column on
+                # any catalog, since the source's catalog then is not known now. Privacy first: such a copy of a
+                # same-named column of another member's table goes too, until that member is re-enriched.
+                con.executemany("DELETE FROM value_index WHERE source_id = 'federated' AND origin_source = ? "
+                                "AND origin_object = ? AND column_name = ?",
+                                [[snapshot.source_id, object_id, name] for object_id, name in sensitive])
+                con.executemany("DELETE FROM value_index WHERE source_id = 'federated' "
+                                "AND (origin_source IS NULL OR origin_object IS NULL) "
+                                "AND column_name = ? AND ends_with(object_id, '.' || ?)",
+                                [[name, object_id] for object_id, name in sensitive])
         con.execute("COMMIT")
     except BaseException:
         con.execute("ROLLBACK")

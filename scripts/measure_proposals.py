@@ -22,7 +22,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from mnemiq.config import Settings, shown_url_setting
+from mnemiq.config import ManifestError, Settings, shown_url_setting
 from mnemiq.contract import EvaluationCase
 from mnemiq.eval.measurement import run_measurement
 
@@ -38,6 +38,15 @@ def load_cases(path: Path) -> list[EvaluationCase]:
 
 
 def main() -> int:
+    """`_main`, with a sources manifest the engine cannot read refused in a sentence and exit code 2."""
+    try:
+        return _main()
+    except ManifestError as exc:
+        print(f"{Path(__file__).stem}: the sources manifest is refused: {exc}", file=sys.stderr)
+        return 2
+
+
+def _main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--questions", required=True, type=Path, help="evaluation cases, one JSON object a line")
     parser.add_argument("--without-url", required=True, help="the certified records feed")

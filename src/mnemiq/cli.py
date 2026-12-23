@@ -7,7 +7,7 @@ import logging
 import sys
 
 from mnemiq.agent.modes import MODES
-from mnemiq.config import Settings
+from mnemiq.config import ManifestError, Settings
 from mnemiq.contract.seams import disclosure_sentence
 from mnemiq.contract import IdentityContext
 from mnemiq.profiles import UnknownProfile
@@ -897,6 +897,9 @@ def _say_pruned(settings: Settings, con, source_id: str, pruned) -> None:
 
 
 def _cmd_build(settings: Settings) -> int:
+    # The manifest read once, now, before the store is opened: refused before anything is written, and never read again
+    # part way through a build, where an edit could change the sources between the indexes and publication.
+    settings = settings.pin_sources()
     from mnemiq.llm.embeddings import LLMEmbedder
     from mnemiq.semantic.store import build_example_index, build_index
     from mnemiq.store.bootstrap import init_store
@@ -1008,6 +1011,8 @@ def _cmd_check_search(settings: Settings, args) -> int:
 
     try:
         rt = build_runtime(settings)
+    except ManifestError:
+        raise  # refused in a sentence by `main`, with its exit code
     except (SnapshotMissing, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
@@ -1124,6 +1129,8 @@ def _cmd_metrics(settings: Settings) -> int:
     try:
         con = init_store(settings.store_path, local_only=settings.local_only)
         source_id = load_current_snapshot(settings, con)[0].source_id
+    except ManifestError:
+        raise  # refused in a sentence by `main`, never read as an unknown source
     except SnapshotMissing:
         source_id = settings.source_id or "unknown"
         # Quiet ONLY when the metrics are local. "Nothing enriched, so nothing recorded" was the
@@ -1167,6 +1174,19 @@ def _cmd_serve(settings: Settings) -> int:
     return 0
 
 
+# Commands the sources are not pinned for at startup, and whose startup check loads no source scanner. Listed by name,
+# so a new command is pinned until it is placed here: one that needs no manifest then fails in a sentence rather than
+# one that does reading it more than once.
+_UNPINNED = frozenset({
+    "feedback",  # writes a golden case and an example from its arguments: it reads no source
+    "eval",  # builds its adapters from the DSN it is given
+    # A server reads its sources where it builds its runtime: over stdio at the first tool call, over HTTP at startup
+    # and, if its setup is not ready, at a later request. Either way it starts, and the runtime checks its own
+    # extensions under MNEMIQ_LOCAL_ONLY.
+    "serve",
+})
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "config":  # before from_env(): a template needs no valid config
@@ -1192,11 +1212,27 @@ def main(argv: list[str] | None = None) -> int:
     # stack trace they have to read past to find the same message.
     # A Verity endpoint holding a user or password is refused here too: no request to it could succeed.
     try:
-        settings.assert_verity_urls()
-        settings.assert_local_only(also=_COMMAND_EXTENSIONS.get(args.command, ()))
-    except RuntimeError as exc:
-        print(str(exc), file=sys.stderr)
+        # The sources read once, here, before any preflight: every command then reads this one reading, so a manifest
+        # edited part way never has the preflight check one deployment and the command run another. A command that
+        # reads no source, or reads them where it builds its runtime, is left unpinned (`_UNPINNED`).
+        if args.command not in _UNPINNED:
+            settings = settings.pin_sources()
+        try:
+            settings.assert_verity_urls()
+            settings.assert_local_only(also=_COMMAND_EXTENSIONS.get(args.command, ()),
+                                       sources=args.command not in _UNPINNED,
+                                       # a server loads them as it builds its runtime, where it can retry
+                                       extensions=args.command != "serve")
+        except RuntimeError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        return _run_command(args, settings)
+    except ManifestError as exc:  # a manifest the engine cannot read as written: a sentence, never a traceback
+        print(f"the sources manifest is refused: {exc}", file=sys.stderr)
         return 2
+
+
+def _run_command(args, settings: Settings) -> int:
     if args.command == "enrich":
         return _cmd_enrich(settings, add=args.add, for_superset=args.for_superset)
     if args.command == "build":

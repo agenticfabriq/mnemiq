@@ -820,12 +820,14 @@ def _superset_environment(monkeypatch, fake: FakeSuperset) -> None:
 def _never_built(monkeypatch) -> None:
     import mnemiq.cli as cli
     import mnemiq.mcp.server as mcp_server
+    import mnemiq.runtime as engine
 
     def reached(*args, **kwargs):
         raise AssertionError("a runtime was built")
 
     monkeypatch.setattr(cli, "build_runtime", reached)
-    monkeypatch.setattr(mcp_server, "build_runtime", reached)
+    # The engine's own: the stdio server reads it when its factory runs, binding no name of its own.
+    monkeypatch.setattr(engine, "build_runtime", reached)
     monkeypatch.setattr(mcp_server, "build_mcp", reached)
 
 

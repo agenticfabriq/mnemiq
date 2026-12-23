@@ -861,23 +861,28 @@ class DuckDBAdapter:
         self._fk_via_postgres = fk_via_postgres
         self._attach_type = attach_type
         self._con = connect_duckdb(local_only=local_only)
-        # A DuckDB file needs no extension: the engine already speaks its own format. INSTALLing a
-        # nonexistent "duckdb" extension would fail, so the empty string means "nothing to load".
-        if extension:
-            load_extension(self._con, extension, local_only=local_only)
-        # READ_ONLY unless a write is explicitly enabled -- the backstop under the write path.
-        clause = f"(TYPE {attach_type}, READ_ONLY)" if read_only else f"(TYPE {attach_type})"
-        if self._attach_type == "POSTGRES":
-            slots = pg_pool_max_for(self._con, pg_pool_max)
-            attach_postgres(self._con, attach_target, catalog, clause, statement_timeout_s, slots)
-            self._admission = Admission(slots, statement_timeout_s)
-        else:
-            self._con.execute(f"ATTACH {attach_literal(attach_target)} AS {catalog} {clause}")
-        self._connection_state = (f"USE {catalog}.{table_schema}",)
-        with source_faults(self._con, clear_frames=True):  # a USE of a Postgres catalog can be the statement that connects
-            for statement in self._connection_state:
-                self._con.execute(statement)
-        lock_configuration(self._con, local_only=local_only)
+        try:
+            # A DuckDB file needs no extension: the engine already speaks its own format. INSTALLing a
+            # nonexistent "duckdb" extension would fail, so the empty string means "nothing to load".
+            if extension:
+                load_extension(self._con, extension, local_only=local_only)
+            # READ_ONLY unless a write is explicitly enabled -- the backstop under the write path.
+            clause = f"(TYPE {attach_type}, READ_ONLY)" if read_only else f"(TYPE {attach_type})"
+            if self._attach_type == "POSTGRES":
+                slots = pg_pool_max_for(self._con, pg_pool_max)
+                attach_postgres(self._con, attach_target, catalog, clause, statement_timeout_s, slots)
+                self._admission = Admission(slots, statement_timeout_s)
+            else:
+                self._con.execute(f"ATTACH {attach_literal(attach_target)} AS {catalog} {clause}")
+            self._connection_state = (f"USE {catalog}.{table_schema}",)
+            with source_faults(self._con, clear_frames=True):  # a USE of a Postgres catalog can be the statement that connects
+                for statement in self._connection_state:
+                    self._con.execute(statement)
+            lock_configuration(self._con, local_only=local_only)
+        except BaseException:
+            # Closed here: a source attached before a later step failed would stay attached while the failure is held.
+            self._con.close()
+            raise
 
     @contextmanager
     def _cursor(self) -> Iterator[duckdb.DuckDBPyConnection]:
@@ -915,6 +920,11 @@ class DuckDBAdapter:
         return cls(attach_target=path, attach_type="SQLITE", extension="sqlite",
                    catalog=schema, table_schema="main", fk_via_postgres=False, read_only=read_only,
                    local_only=local_only)
+
+    def close(self) -> None:
+        """Closes its DuckDB connection, and with it the source it attached: a runtime whose build failed after this
+        adapter opened closes it (`runtime.build_runtime`), as does a sweep or an eval done with it."""
+        self._con.close()
 
     def introspect(self) -> list[str]:
         # Catalog and schema matched without regard to case, as DuckDB resolves identifiers, and by

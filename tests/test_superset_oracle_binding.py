@@ -26,7 +26,7 @@ import mnemiq
 import mnemiq.runtime as runtime_module
 from mnemiq.contract import IdentityContext
 from mnemiq.runtime import build_runtime
-from mnemiq.server.superset_build import WRITE_SCOPES, confirm_proposed_build
+from mnemiq.server.superset_build import READ_SCOPES, WRITE_SCOPES, confirm_proposed_build
 from mnemiq.server.superset_refusals import Refused, superset_refusal
 from mnemiq.superset.adapter import SupersetSqlAdapter
 from mnemiq.server.superset_refusals import DENIED, EXTENSION_MISSING, EXTENSION_OUTDATED
@@ -398,8 +398,10 @@ class _Builds:
 
 
 def _asking(token: str):
+    # A builder's token, as Superset mints one for building: the write scopes, and the read scopes a build onto a
+    # dashboard needs to read it.
     return SimpleNamespace(identity=PEOPLE[token], handed={"delegation": DelegatedToken(token)},
-                           scopes=set(WRITE_SCOPES))
+                           scopes=set(WRITE_SCOPES) | set(READ_SCOPES))
 
 
 def test_a_confirm_reads_the_dashboard_only_once_the_builder_is_bound(runtime, served):

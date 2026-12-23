@@ -19,12 +19,14 @@ from mnemiq.adapters.resolve import SourceUnconfigured, UnknownSourceKind
 from mnemiq.adapters.scoped import TablesNotFound
 from mnemiq.agent.modes import MODES
 from mnemiq.agent.route import UnknownMode, offered_modes
-from mnemiq.config import Settings
+from mnemiq.config import ManifestError, Settings
 from mnemiq.contract import IdentityContext
 from mnemiq.duckdb_extensions import ExtensionNotInstalled, ExtensionsNotReady
 from mnemiq.profiles import ProfileFileError, UnknownProfile
-from mnemiq.runtime import Runtime, SnapshotMissing, build_runtime
+from mnemiq.runtime import Runtime, SnapshotMissing
+from mnemiq.server.route_path import route_path as _route_path
 from mnemiq.server.serialize import metric_uses, verified_state, write_payload
+from mnemiq.setup_failures import SETUP_FAILURES, RuntimeBuildFailed
 
 logger = logging.getLogger(__name__)
 
@@ -131,9 +133,22 @@ class _DeploymentMode(UnknownMode):
     apart from a mistyped per-call `mode`, which is the caller's to fix."""
 
 
+def told_of_a_failed_build(exc: BaseException) -> str:
+    """What an MCP client is told for `exc`, the failure of a runtime's build: as `build_mcp` tells it, an unknown mode
+    being the deployment's own. A server keeps it beside the failure's kind and words (`server.app.DeferredRuntime`)."""
+    try:
+        return _client_message(_DeploymentMode(str(exc)) if isinstance(exc, UnknownMode) else exc)
+    except Exception:
+        return _INTERNAL
+
+
 def _client_message(exc: Exception, modes: list[str] | None = None) -> str:
     """What the client is told for `exc`. `modes` are the modes the runtime serving this call offers, which a
     mistyped mode is told; every registered mode when None."""
+    if isinstance(exc, RuntimeBuildFailed):  # a repeat of a failed build: what its first caller was told
+        return exc.told
+    if isinstance(exc, ManifestError):
+        return "This deployment's sources manifest is refused: the operator's server log says why."
     if isinstance(exc, SnapshotMissing) and isinstance(exc.__cause__, (SourceUnconfigured, UnknownSourceKind)):
         return ("This deployment's source is not configured: the operator's server log names what "
                 "is missing.")
@@ -170,8 +185,7 @@ def _client_message(exc: Exception, modes: list[str] | None = None) -> str:
     return _INTERNAL
 
 
-_SETUP = (SnapshotMissing, SourceUnconfigured, ExtensionNotInstalled, ExtensionsNotReady,
-          UnknownMode, UnknownProfile, UnfederatableSource, DriverMissing, TablesNotFound)
+_SETUP = SETUP_FAILURES
 
 
 def build_mcp(runtime: Runtime | Callable[[], Runtime],
@@ -199,6 +213,15 @@ def build_mcp(runtime: Runtime | Callable[[], Runtime],
                     raise _DeploymentMode(str(exc)) from exc
             return runtime
 
+    def as_caller(scope: str, call: Callable[[Runtime, IdentityContext], dict]) -> dict:
+        """`call` with the runtime and the caller, the caller judged first: one the tool refuses, lacking `scope`,
+        never starts a build of the runtime."""
+        def run() -> dict:
+            caller = who(scope)
+            return call(get_runtime(), caller)
+
+        return guarded(run)
+
     def guarded(call: Callable[[], dict]) -> dict:
         """Every tool's body, so a failure reaches the client the same way on mcp 1.x and 2.x: a
         setup failure the operator can act on as its composed instruction, anything else as
@@ -223,7 +246,7 @@ def build_mcp(runtime: Runtime | Callable[[], Runtime],
         mode: 'instant' (cheapest, no retries), 'thinking' (default, self-repairing), or
         'deep' (5 candidates + judge + agreement gate -- highest precision, ~6x cost).
         profile: a model and its settings this deployment offers you; unset uses its default."""
-        return guarded(lambda: _db_read(get_runtime(), who("db.read"), question, mode=mode, profile=profile))
+        return as_caller("db.read", lambda rt, caller: _db_read(rt, caller, question, mode=mode, profile=profile))
 
     @mcp.tool()
     def db_write(sql: str) -> dict:
@@ -231,12 +254,12 @@ def build_mcp(runtime: Runtime | Callable[[], Runtime],
         Refused by default: a write runs only when the identity has a write grant AND the
         deployment enabled writes. DDL and multi-statement input are never executed. Returns
         {approved, target, rows_affected, refusal, sql}; a governance plane records the result."""
-        return guarded(lambda: _db_write(get_runtime(), who("db.write"), sql))
+        return as_caller("db.write", lambda rt, caller: _db_write(rt, caller, sql))
 
     @mcp.tool()
     def get_schema() -> dict:
         """List the tables you are allowed to query."""
-        return guarded(lambda: _get_schema(get_runtime(), who("db.read")))
+        return as_caller("db.read", lambda rt, caller: _get_schema(rt, caller))
 
     return mcp
 
@@ -308,17 +331,6 @@ def _unscreened(paths, door: str) -> frozenset[str]:
     return unscreened
 
 
-def _route_path(scope) -> str:
-    """The path Starlette routes by: a root path is stripped only where a slash follows it (Starlette's own
-    `get_route_path`, private to it, so restated here). Used only to recognise a route the screen skips."""
-    path, root = scope.get("path", ""), scope.get("root_path", "")
-    if not root or not path.startswith(root):
-        return path
-    if path == root:
-        return ""
-    return path[len(root):] if path[len(root)] == "/" else path
-
-
 class _HeaderScreen:
     """ASGI middleware in front of the SDK's bearer check on /mcp, applying the header rules every door shares
     (`mnemiq.auth.doors.screen`): the SDK reads the first Authorization header and ignores everything else, so a
@@ -386,4 +398,8 @@ def serve(settings: Settings) -> None:
     refuse_superset_mode(settings, "MCP over stdio")
     identity = _identity_from_settings(settings)
     # A long-running server: it watches the published snapshot, as `serve --http` does.
-    build_mcp(lambda: build_runtime(settings).start_watcher(), identity).run()  # stdio
+    # The engine's `build_runtime` read when the factory runs, never bound when this module is imported: importing it
+    # binds no name another module (or a test) may replace later.
+    from mnemiq import runtime as engine
+
+    build_mcp(lambda: engine.build_runtime(settings).start_watcher(), identity).run()  # stdio

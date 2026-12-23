@@ -28,13 +28,19 @@ def init_store(path: str, *, local_only: bool = False) -> duckdb.DuckDBPyConnect
     passes `settings.local_only` -- a test holds them to it -- because the default installs by
     download, which MNEMIQ_LOCAL_ONLY forbids (M107)."""
     con = connect_duckdb(path, local_only=local_only)
-    load_extension(con, "vss", local_only=local_only)
-    load_extension(con, "fts", local_only=local_only)
-    _set_store_state(con)
-    con.execute(
-        "CREATE TABLE IF NOT EXISTS enrichment_version ("
-        "  version TEXT PRIMARY KEY, source_id TEXT, created_at TIMESTAMP DEFAULT now())"
-    )
+    try:
+        load_extension(con, "vss", local_only=local_only)
+        load_extension(con, "fts", local_only=local_only)
+        _set_store_state(con)
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS enrichment_version ("
+            "  version TEXT PRIMARY KEY, source_id TEXT, created_at TIMESTAMP DEFAULT now())"
+        )
+    except BaseException:
+        # Closed here, not left to whoever holds the failure: an open store stays locked against the process that
+        # would repair it.
+        con.close()
+        raise
     return con
 
 

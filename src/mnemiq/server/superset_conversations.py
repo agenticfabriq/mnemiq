@@ -39,12 +39,14 @@ from mnemiq.execute.cut import sent_of
 from mnemiq.execute.runner import ExecutionError
 from mnemiq.generate.plan_query import deferral_of_refusal
 from mnemiq.server.sse import chat_stream, frame
+from mnemiq.server.superset_refusals import NotForBuilding
 from mnemiq.server.superset_build import (
     BuildAlreadyStarted,
     BuildKit,
     PlanStale,
     _build,
     _builder,
+    _judged,
     _changed,
     _refusal,
     confirm_proposed_build,
@@ -155,6 +157,13 @@ def _conflict(detail: str, **more) -> JSONResponse:
 
 def _custom(name: str, value: dict) -> str:
     return frame({"type": "CUSTOM", "name": name, "value": value})
+
+
+def _page_of(body: MessageBody) -> PageFacts:
+    """The page a message was sent from, as the message says: on a dashboard exactly when it names one."""
+    return PageFacts(dashboard_title=body.dashboard_title if body.dashboard_id is not None else None,
+                     dashboard_has_charts=(body.dashboard_has_charts is not False)
+                     if body.dashboard_id is not None else None)
 
 
 def _chosen(choose: str, text: str, page: PageFacts) -> Routed:
@@ -283,8 +292,9 @@ def mount_superset_conversations(app: FastAPI, runtime, doors, asker, build: Bui
         return talks
 
     def mine(asking_, conversation_id: str):
-        """The asker and their conversation, or a 404 that says nothing of whose it is."""
-        who, _ = _builder(asking_, building=False)
+        """The asker and their conversation, or a 404 that says nothing of whose it is. Reads the conversation store
+        alone, so it builds no runtime: a route that goes on to need one judges its own scopes first (`_builder`)."""
+        who, _ = _judged(asking_, building=False)
         found = held().load(who.tenant_id, conversation_id, who.principal_id)
         if found is None:
             raise HTTPException(status_code=404, detail=NOT_YOURS)
@@ -359,7 +369,7 @@ def mount_superset_conversations(app: FastAPI, runtime, doors, asker, build: Bui
     def listed(before: Annotated[str | None, Query(max_length=200)] = None,
                limit: Annotated[int, Query(ge=1, le=MAX_LIST)] = LIST_LIMIT, asking_=Depends(asker)) -> dict:
         def work() -> dict:
-            who, _ = _builder(asking_, building=False)
+            who, _ = _judged(asking_, building=False)
             try:
                 found = held().list(who.tenant_id, who.principal_id, limit=limit, before=before)
             except ValueError:
@@ -373,7 +383,7 @@ def mount_superset_conversations(app: FastAPI, runtime, doors, asker, build: Bui
     @app.post(PREFIX, status_code=201)
     def start(asking_=Depends(asker)) -> dict:
         def work() -> dict:
-            who, _ = _builder(asking_, building=False)
+            who, _ = _judged(asking_, building=False)
             return {"conversation": _conversation(held().create(who.tenant_id, who.principal_id, ""))}
 
         return answered(work)
@@ -407,6 +417,18 @@ def mount_superset_conversations(app: FastAPI, runtime, doors, asker, build: Bui
 
         def ready():
             who, found = mine(asking_, conversation_id)
+            onto = _page_of(body).on_dashboard
+            if body.choose == "build" or (body.choose == "change" and onto):
+                # A write the person chose, judged by its own scopes (onto the dashboard on screen, its read scopes
+                # too) before any runtime is built. One they may not make is refused in the stream, as a server whose
+                # runtime is built refuses it, with the message kept: the stream judges it again where it acts, needing
+                # no runtime and no profile until then.
+                try:
+                    _judged(asking_, building=True, reading=onto)
+                except NotForBuilding:
+                    return who, found, None
+            # Free text is read by the runtime first, and each write it routes to is judged where it acts.
+            _builder(asking_, building=False)
             return who, found, runtime.build_profile(body.profile, who)
 
         who, found, profile = answered(ready)
@@ -432,9 +454,7 @@ def mount_superset_conversations(app: FastAPI, runtime, doors, asker, build: Bui
         conversation_id = found.conversation_id
         dashboard = ({"id": body.dashboard_id, "title": body.dashboard_title} if body.dashboard_id is not None
                      else None)
-        page = PageFacts(dashboard_title=body.dashboard_title if body.dashboard_id is not None else None,
-                         dashboard_has_charts=(body.dashboard_has_charts is not False)
-                         if body.dashboard_id is not None else None)
+        page = _page_of(body)
         if body.choose is not None:
             routed = _chosen(body.choose, body.text, page)
         elif profile.intent is None:
@@ -490,7 +510,13 @@ def mount_superset_conversations(app: FastAPI, runtime, doors, asker, build: Bui
                 if detail is None:
                     logger.error("a conversation's message failed", exc_info=item)
                     detail = _OPAQUE
-                await _off(note, who, conversation_id, detail, dashboard, index)
+                try:
+                    await _off(note, who, conversation_id, detail, dashboard, index)
+                except HTTPException as unkept:
+                    # Filled meanwhile, the refusal cannot be kept and is still said; deleted meanwhile, the stream
+                    # ends saying so, as it does when the deletion comes before the person's message.
+                    if not (unkept.status_code == 409 and unkept.detail == CONVERSATION_FULL):
+                        detail = unkept.detail
                 yield frame({"type": "RUN_ERROR", "message": detail})
                 return
             for chunk in item:
@@ -570,8 +596,12 @@ def mount_superset_conversations(app: FastAPI, runtime, doors, asker, build: Bui
             state = (doc.get("outcome") or {}).get("state")
             if state == "offered":
                 return chose(asking_, who, conversation_id, index, doc, body)
-            if state == "applying" and doc.get("kind") == "build" and recovered(who, conversation_id, index, doc):
-                state = "proposed"
+            if state == "applying" and doc.get("kind") == "build":
+                # Set right from the build store only for a caller who may confirm the build (onto a dashboard, read
+                # it too), once the runtime is built: a caller refused here writes nothing.
+                _builder(asking_, building=True, reading=(doc.get("proposal") or {}).get("dashboard_id") is not None)
+                if recovered(who, conversation_id, index, doc):
+                    state = "proposed"
             if state in _ANSWERED:
                 return _conflict(_ANSWERED[state])
             if state != "proposed":
@@ -599,6 +629,10 @@ def mount_superset_conversations(app: FastAPI, runtime, doors, asker, build: Bui
         proposal = doc["proposal"]
         if proposal.get("dashboard_id") is not None and body.dashboard_id != proposal["dashboard_id"]:
             return _conflict(OPEN_IT)
+        # Its scopes judged (onto a dashboard, its read scopes too: a stale plan is withdrawn and planned again onto
+        # it) and the runtime built before the message is claimed: a caller refused here, or a runtime not ready,
+        # leaves the proposal waiting for its confirm.
+        _builder(asking_, building=True, reading=proposal.get("dashboard_id") is not None)
         if not settle(who, conversation_id, index, {"state": "applying"}, "proposed"):
             return _conflict(ALREADY_DONE)
         builds = build.kept()
@@ -660,6 +694,9 @@ def mount_superset_conversations(app: FastAPI, runtime, doors, asker, build: Bui
         """An offered dashboard's answer: this goal's charts proposed onto it, or a new dashboard proposed."""
         if body.choice is None:
             raise HTTPException(status_code=422, detail=CHOOSE_AN_OFFER)
+        # Its scopes judged (adding onto the offered dashboard reads it: its read scopes too) and the runtime built
+        # before the offer is claimed: a caller refused here, or a runtime not ready, leaves the offer as it was.
+        _builder(asking_, building=True, reading=body.choice == "add")
         if not settle(who, conversation_id, index, {"state": "chosen"}, "offered"):
             return _conflict(ALREADY_DONE)
         onto = doc["offer"]["dashboard_id"] if body.choice == "add" else None

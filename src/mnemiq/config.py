@@ -233,6 +233,12 @@ def verity_url_problem(url: str) -> str | None:
     return None
 
 
+class ManifestError(ValueError):
+    """A sources manifest (or the single source the settings name) the engine cannot read as written: said in a
+    sentence and refused before anything is written. A `ValueError`, as the manifest's refusals always were; the
+    commands catch it and exit with their refusal code rather than a traceback."""
+
+
 @dataclass(frozen=True)
 class SourceSpec:
     id: str
@@ -252,6 +258,66 @@ class SourceSpec:
     # Under "statistics", the tables still profiled exactly: names or shell patterns, as `tables`.
     exact_tables: tuple[str, ...] = ()
 
+    def __post_init__(self) -> None:
+        # Reserved: a federated build keeps the merged copies of every member's values under this source id, so a
+        # source of that name would have its own rows taken for copies (M458). Refused before anything is written.
+        if self.id == "federated":
+            raise ManifestError("'federated' is reserved as a source id (the merged store keeps its copies under it): "
+                             "name the source otherwise")
+
+
+# A catalog as the adapters attach it, unquoted (`ATTACH ... AS sales`), and so read as written: an ASCII letter or an
+# underscore, then letters, digits or underscores. Any other spelling is parsed into another name (`"Sales"`, ` sales`),
+# a dotted path (`p.b`), or one of two names for the same word (the composed and decomposed `cafe`, with its accent).
+_PLAIN_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+
+def refuse_ambiguous_sources(specs: list[SourceSpec]) -> list[SourceSpec]:
+    """`specs`, refused before anything is written where a catalog is not the name DuckDB attaches, or where two sources
+    of a federation could be read as each other (M458): a catalog that is not a plain name, or that DuckDB will not
+    attach by that name (a reserved word, a name it keeps for itself), refused for a lone source too; and in a
+    federation, one source id twice, a source without a catalog or a schema, or one catalog twice in any case. A plain
+    name holds no dot, so no catalog can nest in another. A lone source given no catalog is attached as `src`."""
+    given = [spec.catalog for spec in specs if spec.catalog is not None and spec.catalog != ""]
+    if (odd := next((c for c in given if not isinstance(c, str) or not _PLAIN_NAME.fullmatch(c)), None)) is not None:
+        raise ManifestError(f"catalog {odd!r} is not a plain name, which is how it is attached: give it ASCII letters, "
+                            "digits and underscores, beginning with a letter or an underscore")
+    if len(specs) > 1:
+        ids = [spec.id for spec in specs]
+        if (twice := sorted({sid for sid in ids if ids.count(sid) > 1})):
+            raise ManifestError(f"source id {twice[0]!r} is named more than once in the manifest: name each source "
+                                "once")
+        for needed in ("catalog", "schema"):
+            if (bare := next((spec.id for spec in specs if not getattr(spec, needed)), None)) is not None:
+                raise ManifestError(f"source {bare!r} gives no {needed}, which each source of a federation needs: give "
+                                    "it one")
+        folded = [catalog.lower() for catalog in given]  # plain names: DuckDB folds their ASCII case, and nothing else
+        if (twice := next((c for c, key in zip(given, folded) if folded.count(key) > 1), None)) is not None:
+            raise ManifestError(f"catalog {twice!r} is given to more than one source (catalogs are read without regard "
+                                "to case): give each its own")
+    _refuse_unattachable(given)
+    return specs
+
+
+def _refuse_unattachable(catalogs: list[str]) -> None:
+    """Each of `catalogs` attached as the adapters attach a source, unquoted, on an in-memory DuckDB connection of its
+    own: a reserved word, or a name DuckDB keeps for itself (`memory`, `system`, `temp`), is refused here, where the
+    manifest is read, rather than when a source is first opened, after a run may have removed what it replaces."""
+    import duckdb
+
+    from mnemiq.duckdb_extensions import connect_duckdb
+
+    con = connect_duckdb(local_only=True)  # it loads nothing: no extension is fetched for a dry run
+    try:
+        for catalog in catalogs:
+            try:
+                con.execute(f"ATTACH ':memory:' AS {catalog}")
+            except duckdb.Error as exc:
+                raise ManifestError(f"catalog {catalog!r} cannot be attached by that name ({type(exc).__name__}): "
+                                    "rename it") from None
+    finally:
+        con.close()
+
 
 # Every key a source entry may carry. Any other is refused: an unknown key used to be ignored
 # without a word, so a misspelled "profile" fell back to exact profiling, which on a production
@@ -260,48 +326,45 @@ MANIFEST_KEYS = frozenset({"id", "kind", "target", "catalog", "schema", "tables"
                            "exact_tables"})
 
 
-def _manifest_names(entry: dict, key: str) -> tuple[str, ...]:
+def _manifest_names(entry: dict, key: str, where: str) -> tuple[str, ...]:
     """A source's optional list of table names or patterns under `key`, refused unless it is
     non-empty strings: a bare string would iterate as one-letter patterns, and an empty list would
-    read as 'no tables'."""
+    read as 'no tables'. Refused by `where` the entry is, never with what it holds."""
     names = entry.get(key)
     if names is None:
         return ()
     if (not isinstance(names, list) or not names
             or not all(isinstance(t, str) and t.strip() for t in names)):
-        raise ValueError(
-            f"source {entry.get('id')!r}: \"{key}\" must be a non-empty list of table names or "
-            f"patterns, got {names!r}")
+        raise ManifestError(f"{where}: \"{key}\" must be a non-empty list of table names or patterns")
     return tuple(t.strip() for t in names)
 
 
-def _manifest_tables(entry: dict) -> tuple[str, ...]:
-    return _manifest_names(entry, "tables")
+def _manifest_tables(entry: dict, where: str) -> tuple[str, ...]:
+    return _manifest_names(entry, "tables", where)
 
 
-def _manifest_profile(entry: dict) -> dict:
+def _manifest_profile(entry: dict, where: str) -> dict:
     """A source's `profile` and `exact_tables`, refused unless they agree with each other and with
-    the source's kind; and the entry refused if it carries a key no source takes."""
-    source = entry.get("id")
+    the source's kind; and the entry refused if it carries a key no source takes. Refused by `where` the entry is,
+    never with a value it holds."""
     unknown = sorted(set(entry) - MANIFEST_KEYS)
     if unknown:
-        raise ValueError(
-            f"source {source!r}: unknown key{'s' if len(unknown) > 1 else ''} "
+        raise ManifestError(
+            f"{where}: unknown key{'s' if len(unknown) > 1 else ''} "
             f"{', '.join(repr(k) for k in unknown)}; a source entry takes "
             + ", ".join(f'"{k}"' for k in sorted(MANIFEST_KEYS)))
     profile = entry.get("profile", "")
     if "profile" in entry and profile not in ("exact", "statistics"):
-        raise ValueError(
-            f'source {source!r}: "profile" must be "exact" or "statistics", got {profile!r}')
+        raise ManifestError(f'{where}: "profile" must be "exact" or "statistics"')
     if profile == "statistics" and entry.get("kind") != "oracle":
-        raise ValueError(
-            f'source {source!r}: "profile": "statistics" reads Oracle\'s optimizer statistics, and '
+        raise ManifestError(
+            f'{where}: "profile": "statistics" reads Oracle\'s optimizer statistics, and '
             f'this source is {entry.get("kind")!r}; leave "profile" out, or set it to "exact"')
     if "exact_tables" in entry and profile != "statistics":
-        raise ValueError(
-            f'source {source!r}: "exact_tables" names the tables a source profiled from its '
+        raise ManifestError(
+            f'{where}: "exact_tables" names the tables a source profiled from its '
             f'statistics still counts exactly; it needs "profile": "statistics"')
-    return {"profile": profile, "exact_tables": _manifest_names(entry, "exact_tables")}
+    return {"profile": profile, "exact_tables": _manifest_names(entry, "exact_tables", where)}
 
 
 class ModeSettings(BaseModel):
@@ -637,7 +700,7 @@ class Settings(BaseSettings):
             checked.append(name)
         return offenders, checked
 
-    def assert_local_only(self, *, also: tuple[str, ...] = ()) -> None:
+    def assert_local_only(self, *, also: tuple[str, ...] = (), sources: bool = True, extensions: bool = True) -> None:
         """Refuse to run when a chat, embedding, judge or Verity endpoint would carry data off
         the network.
 
@@ -707,17 +770,22 @@ class Settings(BaseSettings):
         from mnemiq.duckdb_extensions import SOURCE_EXTENSIONS, STORE_EXTENSIONS, check_extensions
 
         try:
-            kinds = {spec.kind for spec in self.source_specs()}
+            # A command that reads no source loads no scanner; a server's runtime loads its own, under this same
+            # setting, from the reading it is built with.
+            kinds = {spec.kind for spec in self.source_specs()} if sources else set()
         except (OSError, ValueError, KeyError, TypeError):
             kinds = set()
-        # `also`: what the command loads beyond the deployment's sources (Codex's review of M107).
+        # `also`: what the command loads beyond the deployment's sources (Codex's review of M107). A server
+        # (`extensions=False`) loads every one as it builds its runtime, from the reading it is built with, where a
+        # missing one is a setup failure it starts through and retries (`runtime.build_runtime`).
         loaded = check_extensions(
             [*STORE_EXTENSIONS, *(SOURCE_EXTENSIONS[k] for k in sorted(kinds) if k in SOURCE_EXTENSIONS),
-             *also])
+             *also]) if extensions else None
         cleared = ", ".join(checked) if checked else "(no chat/embedding/judge/verity endpoint configured)"
+        shown = ("DuckDB extensions are loaded as the runtime is built, none downloaded" if loaded is None
+                 else f"DuckDB extensions loaded, none downloaded: {', '.join(sorted(loaded))}")
         print(
-            f"MNEMIQ_LOCAL_ONLY verified: {cleared}; DuckDB extensions loaded, none downloaded: "
-            f"{', '.join(sorted(loaded))} -- pg_dsn/control_dsn are not checked here",
+            f"MNEMIQ_LOCAL_ONLY verified: {cleared}; {shown} -- pg_dsn/control_dsn are not checked here",
             file=sys.stderr,
         )
 
@@ -764,6 +832,8 @@ class Settings(BaseSettings):
         """A copy whose sources are read once, now, and never again while the settings naming them stay the same: what
         a server is built from. Its adapter is built once, so its reloads read the same list, and a manifest edited
         under it takes effect on a restart, never as another source's snapshot read for the adapter it started with."""
+        if self._pinned_specs is not None and self._pinned_specs[0] == self._sources_named():
+            return self  # already read once for these sources: read again, an edit since would change them part way
         pinned = self.model_copy()
         pinned._pinned_specs = None  # read for these settings, never inherited from the ones copied
         pinned._pinned_specs = (pinned._sources_named(), pinned.source_specs())
@@ -776,11 +846,38 @@ class Settings(BaseSettings):
         if self._pinned_specs is not None and self._pinned_specs[0] == self._sources_named():
             return list(self._pinned_specs[1])
         if self.sources_path:
-            with open(self.sources_path) as fh:
-                raw = json.load(fh)
-            return [SourceSpec(id=d["id"], kind=d["kind"], target=d["target"],
-                               catalog=d["catalog"], schema=d["schema"],
-                               tables=_manifest_tables(d), **_manifest_profile(d)) for d in raw]
+            try:
+                with open(self.sources_path, encoding="utf-8") as fh:
+                    raw = json.load(fh)
+            except json.JSONDecodeError as exc:
+                raise ManifestError(f"the sources manifest {self.sources_path} is not JSON: {exc.msg}, line "
+                                    f"{exc.lineno}") from None
+            except (OSError, UnicodeDecodeError) as exc:  # its words, never its contents
+                raise ManifestError(f"the sources manifest {self.sources_path} cannot be read "
+                                    f"({type(exc).__name__})") from None
+            required = ("id", "kind", "target", "catalog", "schema")
+            if not isinstance(raw, list) or not all(isinstance(d, dict) for d in raw):
+                raise ManifestError(f"the sources manifest {self.sources_path} is not a list of source entries")
+            if not raw:
+                raise ManifestError(f"the sources manifest {self.sources_path} names no source")
+            # An entry is named by its place, never by a value not yet known to be text: a misplaced object's
+            # contents would otherwise be printed, logged and shown.
+            for n, d in enumerate(raw, start=1):
+                if (lacking := [key for key in required if key not in d]):
+                    raise ManifestError(f"entry {n} of the manifest {self.sources_path} lacks "
+                                        f"{', '.join(repr(k) for k in lacking)}: each entry takes "
+                                        + ", ".join(repr(k) for k in required))
+                if (wrong := [key for key in ("id", "kind", "target") if not isinstance(d[key], str) or not d[key]]
+                        + [key for key in ("catalog", "schema") if d[key] is not None and not isinstance(d[key], str)]):
+                    raise ManifestError(f"entry {n} of the manifest {self.sources_path}: "
+                                        f"{', '.join(repr(k) for k in wrong)} must be text")
+            specs = []
+            for n, d in enumerate(raw, start=1):
+                where = f"entry {n} of the manifest {self.sources_path} (source {d['id']!r})"
+                specs.append(SourceSpec(id=d["id"], kind=d["kind"], target=d["target"], catalog=d["catalog"],
+                                        schema=d["schema"], tables=_manifest_tables(d, where),
+                                        **_manifest_profile(d, where)))
+            return refuse_ambiguous_sources(specs)
         return [SourceSpec(id=self.source_id or "acme", kind="postgres",
                            target=self.pg_dsn or "", catalog="src", schema="public")]
 

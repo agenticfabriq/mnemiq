@@ -30,7 +30,8 @@ route under `/v1/superset/`.
 
 **The door.** Every route takes the caller the `/v1` door verified (`asker`), and so needs the token's `db.read`. The
 two `POST`s also need Superset's write scopes (`WRITE_SCOPES`), which a token Superset's mint route makes for building
-carries and one it makes for asking does not (`NotForBuilding`, a 403). These routes write Superset's metadata,
+carries and one it makes for asking does not (`NotForBuilding`, a 403); a build onto a dashboard reads its layout and
+charts, so it needs their read scopes (`READ_SCOPES`) too. These routes write Superset's metadata,
 through Superset as the builder, never the source database, so they need no mnemiq scope of their own.
 
 **As the builder.** A route that calls Superset builds its own adapter with `superset_executor(settings, delegation)`
@@ -169,13 +170,15 @@ def confirm_proposed_build(asking, builds, build_id: str, *, runtime) -> StoredB
     onto a dashboard is confirmed only while the dashboard's `changed_on` is the one its plan was made against
     (`PlanStale` otherwise), read once the builder's session is shown bound on Oracle (`Runtime.require_bound`);
     `DashboardBusy` while another build of it is building, the proposal kept; `BuildAlreadyStarted` once it is no
-    longer a proposal; BuildNotFound unless it is the person's."""
-    who, delegation = _builder(asking, building=True)
+    longer a proposal; BuildNotFound unless it is the person's. A build onto a dashboard needs that dashboard's read
+    scopes too: judged, with the runtime built, before anything is read, moved or planned again."""
+    who, delegation = _judged(asking, building=True)
     build = builds.load_build(who.tenant_id, build_id, who.principal_id)
     if build is None:
         raise BuildNotFound()
     if build.status != PROPOSED:
         raise BuildAlreadyStarted()
+    _builder(asking, building=True, reading=build.dashboard_id is not None)
     if build.dashboard_id is not None:
         adapter = superset_executor(runtime.settings, delegation)
         runtime.require_bound(adapter)
@@ -364,9 +367,10 @@ def _refused_plan(plan: PlanRefused) -> dict:
                                                          for part in plan.parts]}}
 
 
-def _builder(asking, *, building: bool, reading: bool = False):
+def _judged(asking, *, building: bool, reading: bool = False):
     """The verified caller and their delegated token, or the refusal: no token (401), or, for a route that builds, a
-    token that lacks a write scope (403), and for one that reads a dashboard's charts, one that lacks a read scope."""
+    token that lacks a write scope (403), and for one that reads a dashboard's charts, one that lacks a read scope. For
+    a route that reads only mnemiq's own stores (its builds, its conversations): it builds no runtime."""
     delegation = asking.handed.get("delegation")
     if delegation is None:
         raise SupersetCredentialMissing(NO_DELEGATION)
@@ -375,6 +379,15 @@ def _builder(asking, *, building: bool, reading: bool = False):
     if reading and not set(READ_SCOPES) <= asking.scopes:
         raise NotForBuilding(_NEEDED_TO_READ)
     return asking.identity, delegation
+
+
+def _builder(asking, *, building: bool, reading: bool = False):
+    """`_judged`, then a deferred runtime built (`server.app._readiness`): only once every scope is judged, so a caller
+    refused there starts no build. Every Superset route that reads the runtime judges its caller here first."""
+    judged = _judged(asking, building=building, reading=reading)
+    if (ready := getattr(asking, "ready", None)) is not None:
+        ready()
+    return judged
 
 
 def _refusal(exc: Exception, doors) -> HTTPException | None:
@@ -452,8 +465,10 @@ def mount_superset_build(app: FastAPI, runtime, doors, asker) -> BuildKit:
                 propose: bool = False) -> tuple[int, dict]:
         """A goal planned and, when its plan is one, started as a build: the status and the answer, as the start route
         gives them. A change asked by chat that adds a chart runs it too, onto its dashboard. Proposed, the build is
-        kept waiting for its confirm and nothing is written to Superset: a 200 naming it and its plan."""
-        who, delegation = _builder(asking_, building=True)
+        kept waiting for its confirm and nothing is written to Superset: a 200 naming it and its plan. Onto a dashboard
+        it reads the dashboard's layout and charts, so it needs their read scopes too, judged with the write scopes
+        before anything is asked or built."""
+        who, delegation = _builder(asking_, building=True, reading=dashboard_id is not None)
         builds = kept()
         profile = runtime.build_profile(profile_name, who)
         planner = _Offering(profile.planner)
@@ -513,7 +528,7 @@ def mount_superset_build(app: FastAPI, runtime, doors, asker) -> BuildKit:
         offers to finish. With `dashboard_id`, only that dashboard's. Calls no Superset tool."""
 
         def work() -> dict:
-            who, _ = _builder(asking, building=False)
+            who, _ = _judged(asking, building=False)
             listed = kept().unfinished_builds(who.tenant_id, who.principal_id, dashboard_id=dashboard_id)
             return {"builds": [{"build_id": build.build_id, "goal": build.goal, "dashboard_id": build.dashboard_id,
                                 "status": build.status, "created_at": build.created_at,
@@ -526,7 +541,7 @@ def mount_superset_build(app: FastAPI, runtime, doors, asker) -> BuildKit:
     @app.get("/v1/superset/builds/{build_id}")
     def read(build_id: str, asking=Depends(asker)) -> dict:
         def work() -> dict:
-            who, _delegation = _builder(asking, building=False)
+            who, _delegation = _judged(asking, building=False)
             builds = kept()
             build = builds.load_build(who.tenant_id, build_id, who.principal_id)
             if build is None:
@@ -561,7 +576,7 @@ def mount_superset_build(app: FastAPI, runtime, doors, asker) -> BuildKit:
         then runs its steps with `/next`, as for any build."""
 
         def work() -> dict:
-            _builder(asking, building=True)
+            _judged(asking, building=True)  # the build's own read scopes, and the runtime, once it is loaded
             builds = kept()
             stored = confirm_proposed_build(asking, builds, build_id, runtime=runtime)
             return {"build": _build(build_state(builds, stored))}

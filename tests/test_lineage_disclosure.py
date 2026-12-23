@@ -413,7 +413,8 @@ def test_both_advisories_are_called_at_boot_and_NEITHER_is_nested_in_the_other()
 
     from mnemiq import runtime
 
-    boot = inspect.getsource(runtime.build_runtime)
+    # The build's body: `build_runtime` wraps it to close what a build that fails opened.
+    boot = inspect.getsource(runtime._build_runtime)
     for name in ("_warn_unconfirmable_functions(", "_warn_view_inventory("):
         assert name in boot, f"{name} is never called at boot"
 
