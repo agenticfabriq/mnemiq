@@ -31,10 +31,11 @@ from typing import Any
 
 from mnemiq.config import Settings, shown_url_setting
 from mnemiq.contract import EvaluationCase, IdentityContext
-from mnemiq.contract.semantic import Job, Snapshot
+from mnemiq.catalog import is_key_like, is_sensitive_name
+from mnemiq.contract.semantic import PII_LEVELS, Job, Snapshot
 from mnemiq.enrichment.certified import CertifiedSet, apply_certified_set, fetch_certified_records, stated_meaning
 from mnemiq.enrichment.pipeline import content_version
-from mnemiq.enrichment.semantic import without_observed_codes
+from mnemiq.enrichment.semantic import drops_observed_codes, without_observed_codes
 from mnemiq.eval.ablation import arm_settings
 from mnemiq.eval.harness import run_case as harness_run_case
 from mnemiq.semantic.values import (SENSITIVE_PII, clear_value_index, ensure_value_index, harvest_values,
@@ -242,13 +243,54 @@ def _with_cuts(snapshot: Snapshot, cuts: list) -> Snapshot:
     return snapshot.model_copy(update={"jobs": [job for job in jobs if job.id != first.id] + [merged]})
 
 
-def _lowered_unattested(snapshot: Snapshot, certified: CertifiedSet) -> list[str]:
-    """Each column a record of `certified` states a level for that is not personal, which the arm, laid over the
-    model's classification, holds personal still: a lowering the overlay refused for want of a certifier."""
-    stated = {r.payload.id: r.payload.pii_level for r in certified.records
-              if r.envelope.object_type == "column" and "pii_level" in stated_meaning(r.payload)}
+# The largest vocabulary profiling gives a column its codes for (`profile_table`, `estimate_table`), as grounding keeps
+# it too.
+_CODE_MAX_DISTINCT = 25
+
+
+def _could_hold_codes(column) -> bool:
+    """Whether profiling could have given `column` observed codes: an estimated column (its histogram's), or one counted
+    to a small vocabulary that is no key and no sensitive name. An annotation that took it for personal data or a
+    measure dropped them, and nothing after rebuilds them."""
+    if column.estimate is not None:
+        return True
+    counted, rows = column.distinct_count, column.row_count
+    return (counted is not None and 0 < counted <= _CODE_MAX_DISTINCT and (rows is None or counted < rows)
+            and not is_key_like(column.name) and not is_sensitive_name(column.name))
+
+
+def _stated_levels(certified: CertifiedSet) -> dict[str, str]:
+    """Each column's level as the overlay reads its records: the last record for a column is the one laid, its level
+    only where it states one, and an unrecognised level read as the most sensitive."""
+    last = {r.payload.id: r.payload for r in certified.records if r.envelope.object_type == "column"}
+    return {cid: (payload.pii_level if payload.pii_level in PII_LEVELS else "pii")
+            for cid, payload in last.items() if "pii_level" in stated_meaning(payload)}
+
+
+def _unmeasurable(plain: Snapshot, snapshot: Snapshot, certified: CertifiedSet, protected) -> list[str]:
+    """Why the arm `snapshot`, `certified` laid over `plain`, would not be what `mnemiq enrich` builds under the same
+    records, a sentence each. Enrichment lays the records before the model's classification and the measurement after
+    it, so the two differ where a record clears what the model classified: a lowering with no certifier, which the
+    overlay refuses here and enrichment keeps, and a column cleared of personal data or a measure's type whose observed
+    codes the plain annotation dropped, which enrichment keeps and this arm cannot rebuild."""
     held = {column.id: column.pii_level for column in snapshot.columns}
-    return sorted(cid for cid, level in stated.items() if level not in SENSITIVE_PII and held.get(cid) in SENSITIVE_PII)
+    reasons = []
+    lowered = sorted(cid for cid, level in _stated_levels(certified).items()
+                     if level not in SENSITIVE_PII and held.get(cid) in SENSITIVE_PII)
+    if lowered:
+        reasons.append(f"its records lower the personal-data level of {', '.join(lowered)} with no certifier, which "
+                       "enrichment would keep and this arm, laid over the model's classification, refuses: name the "
+                       "record's certifier, or measure without it")
+    before = {column.id: column for column in plain.columns}
+    erased = sorted(column.id for column in snapshot.columns
+                    if (was := before.get(column.id)) is not None and "coded_values" not in protected.get(column.id, ())
+                    and drops_observed_codes(was.pii_level, was.semantic_type)
+                    and not drops_observed_codes(column.pii_level, column.semantic_type) and _could_hold_codes(was))
+    if erased:
+        reasons.append(f"its records clear {', '.join(erased)} of personal data or a measure's type, whose observed "
+                       "codes the plain annotation dropped and enrichment under the records would keep: this arm cannot "
+                       "rebuild them, so state them in the record, or measure without it")
+    return reasons
 
 
 def run_measurement(base: Settings, cases: Sequence[EvaluationCase], *, store_dir: Path, without_url: str,
@@ -317,14 +359,9 @@ def run_measurement(base: Settings, cases: Sequence[EvaluationCase], *, store_di
             # count as the difference.
             raise MeasurementRefused(f"{name}: its records feed could not be read ({shown_url_setting(url)})")
         snapshot, protected = apply_certified_set(plain.model_copy(deep=True), certified)
-        if lowered := _lowered_unattested(snapshot, certified):
-            # Enrichment lays the records before the model's classification, and keeps a stated level from it; here
-            # they are laid after, where lowering the model's level takes a certifier. The two read such a record
-            # differently, so measuring it would misstate it.
-            raise MeasurementRefused(
-                f"{name}: its records lower the personal-data level of {', '.join(lowered)} with no certifier, which "
-                "enrichment would keep and this arm, laid over the model's classification, refuses: name the "
-                "record's certifier, or measure without it")
+        if reasons := _unmeasurable(plain, snapshot, certified, protected):
+            # Measured, the arm would misstate the records: refused, saying why.
+            raise MeasurementRefused(f"{name}: " + "; ".join(reasons))
         # A column the arm's records leave personal, or a measure, holds no observed code, as enrichment's annotation
         # leaves it; a code a record states stays (M468).
         snapshot.columns = [without_observed_codes(column, protected.get(column.id, ())) for column in snapshot.columns]

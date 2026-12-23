@@ -169,13 +169,15 @@ def _relationships(store: Path) -> set[str]:
 
 def _valued_snapshot(region_pii: str | None = None, segment_pii: str | None = "pii") -> Snapshot:
     """`_snapshot`, with `policy.region` and a `policy.segment` whose whole value sets enrichment holds, classified
-    `region_pii` and `segment_pii` (by default the segment is one the model took for personal data)."""
+    `region_pii` and `segment_pii` (by default the segment is one the model took for personal data). Each counts 40
+    distinct values: few enough to harvest, too many to be a vocabulary profiling gives codes, so no code the plain
+    annotation dropped is owed back when a record clears the column."""
     snapshot = _snapshot()
     for column in snapshot.columns:
         if column.id == "policy.region":
-            column.distinct_count, column.pii_level = 2, region_pii
+            column.distinct_count, column.pii_level = 40, region_pii
     snapshot.columns.append(Column(id="policy.segment", object_id="policy", name="segment", data_type="text",
-                                   distinct_count=2, pii_level=segment_pii))
+                                   distinct_count=40, pii_level=segment_pii))
     return snapshot
 
 
@@ -286,6 +288,71 @@ def test_a_record_lowering_a_level_with_no_certifier_is_refused_rather_than_meas
     harness = ValuedHarness({WITHOUT: [], WITH: [unattested]})
     with pytest.raises(MeasurementRefused, match="policy.segment.*certifier"):
         harness.run(tmp_path)
+
+
+def test_a_record_clearing_a_vocabulary_column_the_plain_annotation_took_for_personal_is_refused(tmp_path):
+    """Profiling gives a small vocabulary its codes, and the model taking the column for personal data drops them; a
+    certified record clearing it would keep them in `mnemiq enrich`, which lays it first, but this arm cannot rebuild
+    them, their meanings included. Such a run is refused, naming the column, rather than measured; a record that
+    states the codes itself is measured."""
+    def with_vocabulary(snapshot: Snapshot) -> Snapshot:
+        for column in snapshot.columns:
+            if column.id == "policy.segment":
+                column.distinct_count, column.row_count = 3, 100
+        return snapshot
+
+    def harness_for(record):
+        harness = ValuedHarness({WITHOUT: [], WITH: [record]})
+
+        def enrich(settings):
+            harness.enriched += 1
+            snapshot = with_vocabulary(_valued_snapshot())
+            rows = harvest_values(harness.source, snapshot)
+            save_with_values(init_store(settings.store_path), keyed_by_values(snapshot, rows), rows)
+            return 0
+
+        harness.enrich = enrich
+        return harness
+
+    with pytest.raises(MeasurementRefused, match="policy.segment.*codes"):
+        harness_for(_classified("none", "policy.segment")).run(tmp_path / "cleared")
+    from mnemiq.contract.values import CodedValue
+
+    stating = CertifiedRecord(
+        envelope=RecordEnvelope(object_type="column", object_id="policy.segment", version="1", source_system="verity",
+                                provenance=Provenance(status="certified", certifier="data-steward")),
+        payload=Column(id="policy.segment", object_id="policy", name="segment", data_type="text", pii_level="none",
+                       coded_values=[CodedValue(code="R", meaning="Retail")]),
+    )
+    harness_for(stating).run(tmp_path / "stated")
+    assert [c.code for c in _arm_column(tmp_path / "stated" / "with.duckdb", "policy.segment").coded_values] == ["R"]
+
+
+def test_an_unrecognised_level_is_read_as_the_overlay_reads_it_not_as_a_lowering(tmp_path):
+    """An attested record stating a level outside the vocabulary is read as the most sensitive, in either order: the
+    column is personal in the arm, and nothing is lowered to refuse."""
+    harness = ValuedHarness({WITHOUT: [], WITH: [_classified("personal")]})
+    harness.run(tmp_path)
+    assert _arm_column(tmp_path / "with.duckdb", "policy.region").pii_level == "pii"
+    assert _held_values(tmp_path / "with.duckdb")[1] == set()
+
+
+def test_a_superseded_record_is_not_what_the_arm_is_judged_by(tmp_path):
+    """An earlier record lowering the segment's level, then a later one for the same column that states its
+    description alone: the overlay lays the last, which states no level, so the model's stands in either order and
+    nothing is refused."""
+    later = CertifiedRecord(
+        envelope=RecordEnvelope(object_type="column", object_id="policy.segment", version="2", source_system="verity"),
+        payload=Column(id="policy.segment", object_id="policy", name="segment", data_type="text",
+                       description="The policy's market segment."),
+    )
+    earlier = CertifiedRecord(
+        envelope=RecordEnvelope(object_type="column", object_id="policy.segment", version="1", source_system="verity"),
+        payload=Column(id="policy.segment", object_id="policy", name="segment", data_type="text", pii_level="none"),
+    )
+    harness = ValuedHarness({WITHOUT: [], WITH: [earlier, later]})
+    harness.run(tmp_path)
+    assert _arm_column(tmp_path / "with.duckdb", "policy.segment").pii_level == "pii"
 
 
 def test_both_arms_read_a_column_they_both_harvest_from_the_one_enrichment(tmp_path):

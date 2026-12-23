@@ -187,7 +187,11 @@ def enrich_semantic(
 
     enriched = snapshot.model_copy(
         update={
-            "columns": [annotated.get(c.id, c) for c in snapshot.columns],
+            # A column the model gave no answer for (skipped, or its table failed) is left with the level and type
+            # the profile and its records gave it, and loses its observed codes where those say so, as an answered
+            # column does: a record's personal level is not undone by the model's silence.
+            "columns": [annotated.get(c.id) or without_observed_codes(c, protected.get(c.id, ()))
+                        for c in snapshot.columns],
             "jobs": [*snapshot.jobs, *jobs],
         },
         deep=True,
