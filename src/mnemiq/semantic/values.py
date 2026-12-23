@@ -57,7 +57,7 @@ CREATE TABLE IF NOT EXISTS value_index (
 """
 # `origin_source` and `origin_object`: on a federated build's copy (source `federated`), the member source it was copied
 # from and that member's own object id, so a copy is replaced, and a sensitive column's copies purged, by its owner,
-# whatever the catalogs are or were called (M458). NULL on every other row, and on a copy an older build wrote.
+# whatever the catalogs are or were called (M525). NULL on every other row, and on a copy an older build wrote.
 _COLUMNS_ADDED = (("generation", "TEXT"), ("origin_source", "TEXT"), ("origin_object", "TEXT"))
 
 
@@ -277,7 +277,7 @@ def save_with_values(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, rows) -
             con.executemany("DELETE FROM value_index WHERE source_id = ? AND object_id = ? AND column_name = ?",
                             [[snapshot.source_id, object_id, name] for object_id, name in sensitive])
             if snapshot.source_id != "federated":
-                # And the copies a federated build made of them (M458): by owner, whatever catalog they sit under. A
+                # And the copies a federated build made of them (M525): by owner, whatever catalog they sit under. A
                 # copy an older build wrote has no owner (nor one missing either half of one): matched by the column on
                 # any catalog, since the source's catalog then is not known now. Privacy first: such a copy of a
                 # same-named column of another member's table goes too, until that member is re-enriched.

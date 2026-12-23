@@ -618,7 +618,7 @@ class Agent:
                 late = False
                 try:
                     with step(emit, Stage.EXECUTE):
-                        # A repair whose writing ran past the budget is not run, for the same reason (M470). Read
+                        # A repair whose writing ran past the budget is not run, for the same reason (M529). Read
                         # here, after the step's listener has heard it start, the last thing before the statement.
                         late = _attempt > 1 and deadline.expired
                         if not late:
@@ -661,7 +661,7 @@ class Agent:
                     feedback = Feedback(shown.repair_text, from_source=detail is not None)
                     if _attempt < tries and deadline.expired:
                         # Each attempt runs under the statement timeout, not the turn's remaining time, so a
-                        # repair started now could run a whole timeout past the budget (M470): the failure stands.
+                        # repair started now could run a whole timeout past the budget (M529): the failure stands.
                         # Only where a repair was still allowed: the last one failing is every attempt failing.
                         out_of_time = True
                         break

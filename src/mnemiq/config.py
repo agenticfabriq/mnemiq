@@ -260,7 +260,7 @@ class SourceSpec:
 
     def __post_init__(self) -> None:
         # Reserved: a federated build keeps the merged copies of every member's values under this source id, so a
-        # source of that name would have its own rows taken for copies (M458). Refused before anything is written.
+        # source of that name would have its own rows taken for copies (M525). Refused before anything is written.
         if self.id == "federated":
             raise ManifestError("'federated' is reserved as a source id (the merged store keeps its copies under it): "
                              "name the source otherwise")
@@ -274,7 +274,7 @@ _PLAIN_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 def refuse_ambiguous_sources(specs: list[SourceSpec]) -> list[SourceSpec]:
     """`specs`, refused before anything is written where a catalog is not the name DuckDB attaches, or where two sources
-    of a federation could be read as each other (M458): a catalog that is not a plain name, or that DuckDB will not
+    of a federation could be read as each other (M525): a catalog that is not a plain name, or that DuckDB will not
     attach by that name (a reserved word, a name it keeps for itself), refused for a lone source too; and in a
     federation, one source id twice, a source without a catalog or a schema, or one catalog twice in any case. A plain
     name holds no dot, so no catalog can nest in another. A lone source given no catalog is attached as `src`."""

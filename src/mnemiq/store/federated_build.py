@@ -26,7 +26,7 @@ def build_federated_snapshot(
     named = sorted({spec.id for spec, _snap in pairs} | {snap.source_id for _spec, snap in pairs})
     if "federated" in named:
         # Refused before anything changes: the merged store keeps its copies under that source, so a member of that
-        # name would have its own rows taken for copies, and replaced (M458).
+        # name would have its own rows taken for copies, and replaced (M525).
         raise ValueError("a source named 'federated' cannot be a member of a federation: the merged store keeps its "
                          "copies under that name; rename the source in the manifest")
     refuse_ambiguous_sources([spec for spec, _snap in pairs])  # as the manifest is, for a caller that built no settings
@@ -69,7 +69,7 @@ def build_federated_snapshot(
 
 
 def _federate_value_index(con, pairs: list[tuple[SourceSpec, Snapshot]]) -> None:
-    """Each member's values under the source `federated`, replaced from its current generation, in one transaction (M458).
+    """Each member's values under the source `federated`, replaced from its current generation, in one transaction (M525).
 
     Copied, never moved: a member keeps its own rows. Each copy records its owner (`origin_source`, `origin_object`), and
     is replaced by it, whatever the catalogs are called. A member is replaced when it holds the whole generation its

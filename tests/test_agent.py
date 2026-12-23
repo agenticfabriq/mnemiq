@@ -246,7 +246,7 @@ _SQL3 = ['{"sql": "SELECT n FROM claim"}'] * 3
 
 def test_a_rejection_after_the_budget_is_not_repaired(monkeypatch):
     """Each attempt runs under the statement timeout, so a repair started past the turn's budget spends up to another
-    timeout past it (M470): a query the source rejects once the budget is spent is not written or run again."""
+    timeout past it (M529): a query the source rejects once the budget is spent is not written or run again."""
     clock = _Clock(monkeypatch)
     source = _Rejecting(clock, [31.0])
     agent = _agent(_SQL3, adapter=source, budget=Budget(wall_clock_s=30.0, max_attempts=3))
