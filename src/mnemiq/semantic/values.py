@@ -152,6 +152,11 @@ def build_value_index(
     return write_value_index(con, snapshot.source_id, rows, generation=snapshot.value_index_digest)
 
 
+def harvestable_columns(snapshot: Snapshot, max_distinct: int = 200) -> set[tuple[str, str]]:
+    """(object, column) of each column `harvest_values` reads for `snapshot`: bounded, non-key, non-PII strings."""
+    return {(column.object_id, column.name) for column in snapshot.columns if _qualifies(column, max_distinct)}
+
+
 def harvest_values(adapter, snapshot: Snapshot, max_distinct: int = 200) -> list[tuple[str, str, str]]:
     """The full distinct-value set of each bounded, non-key, non-PII string column, as (object, column, value) rows.
 

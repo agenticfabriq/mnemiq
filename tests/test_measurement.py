@@ -19,7 +19,7 @@ import pytest
 
 from mnemiq.config import Settings
 from mnemiq.contract import Column, EvaluationCase
-from mnemiq.contract.records import CertifiedRecord, RecordEnvelope
+from mnemiq.contract.records import CertifiedRecord, Provenance, RecordEnvelope
 from mnemiq.contract.semantic import Relationship, Snapshot
 from mnemiq.enrichment.certified import CertifiedSet
 from mnemiq.eval.harness import CaseResult, Outcome
@@ -163,87 +163,149 @@ def _relationships(store: Path) -> set[str]:
     return {r.id for r in snapshot.relationships}
 
 
-def _valued_snapshot() -> Snapshot:
-    """`_snapshot`, its `policy.region` a column whose whole value set enrichment holds."""
+def _valued_snapshot(region_pii: str | None = None) -> Snapshot:
+    """`_snapshot`, its `policy.region` a column whose whole value set enrichment holds, classified `region_pii`."""
     snapshot = _snapshot()
     for column in snapshot.columns:
         if column.id == "policy.region":
-            column.distinct_count = 2
+            column.distinct_count, column.pii_level = 2, region_pii
     return snapshot
 
 
 class ValuedHarness(Harness):
     """Enrichment that harvests the source's values and saves them with the snapshot they key, as `mnemiq enrich`
-    does: the regions of `policy`."""
+    does: the regions of `policy`, classified `region_pii`."""
 
-    source = _Source({("policy", "region"): ["North", "South"]})
+    def __init__(self, feeds, region_pii: str | None = None, **kwargs) -> None:
+        super().__init__(feeds, **kwargs)
+        self.source = _Source({("policy", "region"): ["North", "South"]})
+        self.region_pii = region_pii
 
     def enrich(self, settings: Settings) -> int:
         self.seen.append(settings)
         self.enriched += 1
-        snapshot = _valued_snapshot()
+        snapshot = _valued_snapshot(self.region_pii)
         rows = harvest_values(self.source, snapshot)
         save_with_values(init_store(settings.store_path), keyed_by_values(snapshot, rows), rows)
         return 0
 
 
-def _personal(column_id: str = "policy.region") -> CertifiedRecord:
-    """A certified record stating that `column_id` holds personal data."""
+def _classified(level: str, column_id: str = "policy.region") -> CertifiedRecord:
+    """A certified record stating `column_id`'s personal-data level, by a named certifier: one that lowers a level
+    must name who vouched for it, since the level decides whether the column's values are harvested."""
     table, name = column_id.split(".")
     return CertifiedRecord(
-        envelope=RecordEnvelope(object_type="column", object_id=column_id, version="1", source_system="verity"),
-        payload=Column(id=column_id, object_id=table, name=name, data_type="text", pii_level="pii"),
+        envelope=RecordEnvelope(object_type="column", object_id=column_id, version="1", source_system="verity",
+                                provenance=Provenance(status="certified", certifier="data-steward")),
+        payload=Column(id=column_id, object_id=table, name=name, data_type="text", pii_level=level),
     )
 
 
-def _held_values(store: Path) -> tuple[set[tuple[str, str, str]], str | None]:
-    """Every value the store's index holds for the source, in any generation, and the digest its current snapshot
-    is keyed by."""
+def _held_values(store: Path) -> tuple[set[tuple[str, str, str]], set[tuple[str, str, str]], str | None]:
+    """Every value the store's index holds for the source in any generation, the values of the generation its current
+    snapshot is keyed by, and that digest."""
     con = init_store(str(store))
+    digest = load_snapshot(con, current_version(con, "acme")).value_index_digest
     held = {tuple(row) for row in con.execute(
         "SELECT object_id, column_name, value_text FROM value_index WHERE source_id = 'acme'").fetchall()}
-    return held, load_snapshot(con, current_version(con, "acme")).value_index_digest
+    current = {tuple(row) for row in con.execute(
+        "SELECT object_id, column_name, value_text FROM value_index WHERE source_id = 'acme' "
+        "AND generation IS NOT DISTINCT FROM ?", [digest]).fetchall()}
+    return held, current, digest
 
 
 REGIONS = {("policy", "region", "North"), ("policy", "region", "South")}
 
 
-def test_each_arm_holds_the_values_enrichment_would_harvest_under_its_own_records(tmp_path):
+def test_an_arm_holds_none_of_a_column_its_records_mark_personal(tmp_path):
     """The arms start from a copy of the enriched store, whose value index was harvested under the plain
     classifications. A column the with arm's records mark personal is one `mnemiq enrich` would harvest nothing from:
     so that arm holds none of its values, in any generation, and its snapshot is keyed by what it does hold. The
     without arm, whose records change no classification, holds what enrichment harvested."""
-    harness = ValuedHarness({WITHOUT: [], WITH: [_personal()]})
+    harness = ValuedHarness({WITHOUT: [], WITH: [_classified("pii")]})
     harness.run(tmp_path)
-    assert sorted(harness.harvested) == ["with", "without"]
-    without, without_digest = _held_values(tmp_path / "without.duckdb")
+    _held, without, without_digest = _held_values(tmp_path / "without.duckdb")
     assert without == REGIONS and without_digest == value_index_digest(REGIONS)
-    held, digest = _held_values(tmp_path / "with.duckdb")
-    assert held == set() and digest == value_index_digest([])
+    held, current, digest = _held_values(tmp_path / "with.duckdb")
+    assert held == set() and current == set() and digest == value_index_digest([])
+    assert harness.harvested == []  # nothing the arms hold was read again
 
 
-def test_each_arm_harvests_from_the_deployments_source_by_default(tmp_path, monkeypatch):
-    """Unstubbed, an arm's values are read from the deployment's own source, read-only, under the arm's snapshot."""
-    import mnemiq.eval.measurement as measurement
-    import mnemiq.runtime as runtime
+def test_both_arms_read_a_column_they_both_harvest_from_the_one_enrichment(tmp_path):
+    """A value the source changes after enrichment, or a read that fails then, is not read by one arm and not the
+    other: a column both arms harvest is taken from enrichment's one reading, so the arms differ by the records alone."""
+    harness = ValuedHarness({WITHOUT: [], WITH: [_relationship("1")]})
+    original = harness.enrich
+
+    def enrich_then_change(settings):
+        done = original(settings)
+        harness.source.values = {("policy", "region"): ["East"]}  # the source changes after enrichment
+        return done
+
+    harness.enrich = enrich_then_change
+    harness.run(tmp_path)
+    assert _held_values(tmp_path / "without.duckdb")[1] == REGIONS == _held_values(tmp_path / "with.duckdb")[1]
+    assert harness.harvested == []
+
+
+def test_a_column_an_arms_records_make_harvestable_is_read_from_the_source_for_that_arm_alone(tmp_path):
+    """Enrichment classified `policy.region` personal, so the plain harvest skipped it; the with arm's records say it
+    is not, so `mnemiq enrich` under them would harvest it. That column alone is read, for that arm alone."""
+    harness = ValuedHarness({WITHOUT: [], WITH: [_classified("none")]}, region_pii="pii")
+    harness.run(tmp_path)
+    assert harness.harvested == ["with"]
+    assert _held_values(tmp_path / "without.duckdb")[1] == set()
+    _held, current, digest = _held_values(tmp_path / "with.duckdb")
+    assert current == REGIONS and digest == value_index_digest(REGIONS)
+
+
+def test_an_arm_reads_a_column_its_records_make_harvestable_as_enrichment_reads_its_source(tmp_path, monkeypatch):
+    """Unstubbed, that column is read through the source enrichment reads (`cli._enrichment_source`: read-only, every
+    statement under the enrichment time limit), with the arm's own settings, and the source is closed after."""
+    import mnemiq.cli as cli
 
     opened = []
 
-    class Opened(_Source):
+    class Source(_Source):
         closed = False
 
         def close(self):
             self.closed = True
 
-    def source_adapter(settings, *, read_only):
-        opened.append((read_only, Opened({("policy", "region"): ["North", "South"]})))
-        return opened[-1][1]
+    def enrichment_source(settings):
+        opened.append((settings, Source({("policy", "region"): ["North", "South"]})))
+        return None, opened[-1][1]
 
-    monkeypatch.setattr(runtime, "source_adapter", source_adapter)
-    rows = measurement._harvest(Settings(), _valued_snapshot())
-    assert set(rows) == REGIONS and len(opened) == 1
-    (read_only, adapter), = opened
-    assert read_only and adapter.closed
+    monkeypatch.setattr(cli, "_enrichment_source", enrichment_source)
+    harness = ValuedHarness({WITHOUT: [], WITH: [_classified("none")]}, region_pii="pii")
+    run_measurement(Settings(), CASES, store_dir=tmp_path, without_url=WITHOUT, with_url=WITH, authz_path="authz.json",
+                    repeats=1, source_id="acme", enrich=harness.enrich, build=harness.build, fetch=harness.fetch,
+                    runtime_factory=harness.runtime, run_case=harness.run_case)
+    (settings, source), = opened
+    assert Path(settings.store_path).name == "with.duckdb" and source.closed
+    assert _held_values(tmp_path / "with.duckdb")[1] == REGIONS
+
+
+def test_a_superset_measurement_keeps_no_values_and_reads_no_source(tmp_path):
+    """Enrichment through Superset harvests nothing and keeps nothing: nor does an arm, the values an earlier direct
+    run left in the copy included."""
+    def refused(settings, snapshot):
+        raise AssertionError("a Superset measurement read the source")
+
+    harness = ValuedHarness({WITHOUT: [], WITH: [_relationship("1")]})
+
+    def enrich_through_superset(settings):
+        harness.enriched += 1
+        con = init_store(settings.store_path)
+        save_with_values(con, keyed_by_values(_valued_snapshot(), sorted(REGIONS)), sorted(REGIONS))  # a direct run
+        save_snapshot(con, _valued_snapshot())  # then Superset's: no digest, the direct run's values still there
+        return 0
+
+    harness.enrich, harness.harvest = enrich_through_superset, refused
+    harness.run(tmp_path, base=Settings(superset_mcp_url="http://superset.test/mcp"))
+    for arm in ("without", "with"):
+        held, _current, digest = _held_values(tmp_path / f"{arm}.duckdb")
+        assert held == set() and digest is None, arm
 
 
 def test_both_arms_answer_from_one_enrichment(tmp_path):

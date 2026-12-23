@@ -36,9 +36,10 @@ from mnemiq.enrichment.certified import CertifiedSet, apply_certified_set, fetch
 from mnemiq.enrichment.pipeline import content_version
 from mnemiq.eval.ablation import arm_settings
 from mnemiq.eval.harness import run_case as harness_run_case
-from mnemiq.semantic.values import harvest_values, keyed_by_values, save_with_values
+from mnemiq.semantic.values import (clear_value_index, ensure_value_index, harvest_values, harvestable_columns,
+                                    keyed_by_values, save_with_values)
 from mnemiq.store.bootstrap import init_store
-from mnemiq.store.snapshot_store import current_version, load_snapshot
+from mnemiq.store.snapshot_store import current_version, load_snapshot, save_snapshot
 
 ENRICHED, WITHOUT, WITH = "enriched", "without", "with"
 
@@ -172,17 +173,32 @@ def _build(settings: Settings) -> int:
 
 
 def _harvest(settings: Settings, snapshot: Snapshot) -> list[tuple[str, str, str]]:
-    """The values `mnemiq enrich` would harvest for `snapshot` from the deployment's source: read-only, under the
-    snapshot's own classifications (`harvest_values` skips a column it classifies personal)."""
-    from mnemiq.runtime import source_adapter
+    """The values `mnemiq enrich` would harvest for `snapshot`'s columns, read as enrichment reads its source: through
+    `cli._enrichment_source`, read-only, every statement under the enrichment time limit."""
+    from mnemiq.cli import _enrichment_source
 
-    adapter = source_adapter(settings, read_only=True)
+    _spec, source = _enrichment_source(settings)
     try:
-        return harvest_values(adapter, snapshot)
+        return harvest_values(source, snapshot)
     finally:
-        close = getattr(adapter, "close", None)
+        close = getattr(source, "close", None)
         if close is not None:
             close()
+
+
+def _arm_values(settings: Settings, plain: Snapshot, plain_rows: list[tuple[str, str, str]], snapshot: Snapshot,
+                harvest: Callable[[Settings, Snapshot], list[tuple[str, str, str]]]) -> list[tuple[str, str, str]]:
+    """The values `mnemiq enrich` would hold for `snapshot`, one arm's, under its own classifications (M468). A column
+    the plain snapshot harvested too is taken from enrichment's rows, so both arms read it from one reading of the
+    source and differ by their records alone; only a column the arm's records make harvestable, which the plain
+    harvest skipped, is read from the source."""
+    eligible = harvestable_columns(snapshot)
+    rows = [row for row in plain_rows if (row[0], row[1]) in eligible]
+    fresh = eligible - harvestable_columns(plain)
+    if fresh:
+        rows += harvest(settings, snapshot.model_copy(update={
+            "columns": [column for column in snapshot.columns if (column.object_id, column.name) in fresh]}))
+    return rows
 
 
 def run_measurement(base: Settings, cases: Sequence[EvaluationCase], *, store_dir: Path, without_url: str,
@@ -230,6 +246,14 @@ def run_measurement(base: Settings, cases: Sequence[EvaluationCase], *, store_di
     if version is None:
         raise MeasurementRefused(f"enrich left no snapshot for {source_id!r}")
     plain = load_snapshot(con, version)
+    # What enrichment harvested for it, the one reading every arm's shared columns are taken from. None through
+    # Superset, which harvests nothing.
+    plain_rows: list[tuple[str, str, str]] = []
+    if not enriched.superset_mode:
+        ensure_value_index(con)
+        plain_rows = [tuple(row) for row in con.execute(
+            "SELECT object_id, column_name, value_text FROM value_index WHERE source_id = ? "
+            "AND generation IS NOT DISTINCT FROM ?", [source_id, plain.value_index_digest]).fetchall()]
     con.close()
 
     arms: dict[str, tuple[Settings, Snapshot, CertifiedSet]] = {}
@@ -243,13 +267,25 @@ def run_measurement(base: Settings, cases: Sequence[EvaluationCase], *, store_di
             raise MeasurementRefused(f"{name}: its records feed could not be read ({shown_url_setting(url)})")
         snapshot, _protected = apply_certified_set(plain.model_copy(deep=True), certified)
         snapshot.version = content_version(snapshot)
-        # The arm's values harvested under its own classifications and saved with the snapshot they key, as `mnemiq
-        # enrich` saves them (M468). The copied index holds the plain snapshot's: a column this arm's records mark
-        # personal would keep its values there, and reach this arm's writer, where enrichment would hold none.
-        rows = harvest(settings, snapshot)
-        snapshot = keyed_by_values(snapshot, rows)
+        # The arm saved with the values `mnemiq enrich` would hold under its records, as enrichment saves them (M468).
+        # The copied index holds the plain snapshot's: a column this arm's records mark personal would keep its values
+        # there, and reach this arm's writer, where enrichment would hold none.
         con = init_store(settings.store_path, local_only=settings.local_only)
-        save_with_values(con, snapshot, rows)
+        if settings.superset_mode:
+            # As enrichment through Superset saves: nothing harvested, and nothing kept, the copy's index included.
+            ensure_value_index(con)
+            con.execute("BEGIN TRANSACTION")
+            try:
+                save_snapshot(con, snapshot)
+                clear_value_index(con, snapshot.source_id)
+                con.execute("COMMIT")
+            except BaseException:
+                con.execute("ROLLBACK")
+                raise
+        else:
+            rows = _arm_values(settings, plain, plain_rows, snapshot, harvest)
+            snapshot = keyed_by_values(snapshot, rows)
+            save_with_values(con, snapshot, rows)
         con.close()
         if build(settings) != 0:
             raise MeasurementRefused(f"{name}: build failed; see the log above")
