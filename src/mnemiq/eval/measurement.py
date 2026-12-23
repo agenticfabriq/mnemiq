@@ -243,7 +243,7 @@ def _enrich(settings: Settings, recorder: EnrichRecorder) -> int:
 
 def _built_as_enrichment_builds(name: str, recorder: EnrichRecorder, certified: CertifiedSet) -> Snapshot:
     """The arm's snapshot as `mnemiq enrich` builds one under `certified`, from the recorded profile, the model
-    answering as it did (M468). Refused where the operator's metrics file does not apply under the arm's records, as
+    answering as it did (M527). Refused where the operator's metrics file does not apply under the arm's records, as
     enrichment would fail, and where the recorded run holds no answer for a table."""
     from mnemiq.cli import _lay_records_and_annotate
     from mnemiq.enrichment.metrics_file import MetricsFileError
@@ -302,7 +302,7 @@ def _harvest(settings: Settings, snapshot: Snapshot) -> Harvest:
 
 def _arm_values(settings: Settings, plain: Snapshot, plain_rows: list[tuple[str, str, str]], snapshot: Snapshot,
                 harvest: Callable[[Settings, Snapshot], Harvest], reads: dict) -> tuple[list[tuple[str, str, str]], list]:
-    """The values `mnemiq enrich` would hold for `snapshot`, one arm's, under its own classifications (M468), and the
+    """The values `mnemiq enrich` would hold for `snapshot`, one arm's, under its own classifications (M527), and the
     time limit's cuts among them. A column the plain snapshot harvested too is taken from enrichment's rows, so both
     arms read it from one reading of the source and differ by their records alone. A column the arm's records make
     harvestable, which the plain harvest skipped, is read from the source once a run: `reads` keeps each such
@@ -415,7 +415,7 @@ def run_measurement(base: Settings, cases: Sequence[EvaluationCase], *, store_di
             # count as the difference.
             raise MeasurementRefused(f"{name}: its records feed could not be read ({shown_url_setting(url)})")
         snapshot = _built_as_enrichment_builds(name, recorder, certified)
-        # The arm saved with the values `mnemiq enrich` would hold under its records, as enrichment saves them (M468).
+        # The arm saved with the values `mnemiq enrich` would hold under its records, as enrichment saves them (M527).
         # The copied index holds the plain snapshot's: a column this arm's records mark personal would keep its values
         # there, and reach this arm's writer, where enrichment would hold none.
         con = init_store(settings.store_path, local_only=settings.local_only)
