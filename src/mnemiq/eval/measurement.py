@@ -6,12 +6,13 @@ certified records alone ("without"), once against the feed ("with"), and writes 
 cost and said, so the service can credit each record with the answers that used it.
 
 **One enrichment.** Enrichment asks the model to describe every column, so two enrichments differ by
-more than the records and would swamp a record's effect. The source is enriched once with no records;
-each arm is a copy of that store with its feed's certified records laid on it by the function `enrich`
-lays them with, and its index built. `enrich` lays them BEFORE describing, so there they also shape
-the descriptions (a certified column is not re-described; a certified relationship informs the
-foreign-key map the describer reads). Here neither arm's descriptions see any record: what the arms
-differ by is the records alone, and a record's effect through the descriptions is not measured.
+more than the records and would swamp a record's effect. The source is enriched once with no records,
+and that run keeps its snapshot as profiled, before any record or the model, and each table's answer
+from the model (`EnrichRecorder`). Each arm is built from that profile as `mnemiq enrich` builds a
+snapshot (`cli._lay_records_and_annotate`): its feed's records laid first, the model's answers replayed,
+so a field a record states is the record's and every other is the model's, then the operator's
+dictionary. Its values are those enrichment would hold under its records. The model answered once,
+without seeing any record, so what it would have written had it seen them is not measured.
 
 **The arms take turns.** Each question's answers alternate which arm goes first, so a model server's
 warm-up and caching favour neither arm's seconds.
@@ -31,15 +32,13 @@ from typing import Any
 
 from mnemiq.config import Settings, shown_url_setting
 from mnemiq.contract import EvaluationCase, IdentityContext
-from mnemiq.catalog import is_key_like, is_sensitive_name
-from mnemiq.contract.semantic import PII_LEVELS, Job, Snapshot
-from mnemiq.enrichment.certified import CertifiedSet, apply_certified_set, fetch_certified_records, stated_meaning
-from mnemiq.enrichment.pipeline import content_version
-from mnemiq.enrichment.semantic import drops_observed_codes, without_observed_codes
+from mnemiq.contract.semantic import Job, Snapshot
+from mnemiq.enrichment.certified import CertifiedSet, fetch_certified_records
+from mnemiq.enrichment.proposals import TableAnnotation
 from mnemiq.eval.ablation import arm_settings
 from mnemiq.eval.harness import run_case as harness_run_case
-from mnemiq.semantic.values import (SENSITIVE_PII, clear_value_index, ensure_value_index, harvest_values,
-                                    harvestable_columns, keyed_by_values, save_with_values)
+from mnemiq.semantic.values import (clear_value_index, ensure_value_index, harvest_values, harvestable_columns,
+                                    keyed_by_values, save_with_values)
 from mnemiq.store.bootstrap import init_store
 from mnemiq.store.snapshot_store import current_version, load_snapshot, save_snapshot
 
@@ -162,10 +161,106 @@ def _build_runtime(settings: Settings) -> Any:
     return build_runtime(settings)
 
 
-def _enrich(settings: Settings) -> int:
+class EnrichRecorder:
+    """What one `mnemiq enrich` run builds its snapshot from, for each measured arm to be built again from it: the
+    snapshot as profiled and grounded, before any record or the model, with the metrics file, dictionary and dialect
+    laying records reads (`profiled`), and each table's answer from the model (`recording`). `replay` answers each table
+    as the model did, so an arm built from the profile under its own records is the snapshot enrichment builds under
+    them, the model answering as it did."""
+
+    def __init__(self) -> None:
+        self.profile: Snapshot | None = None
+        self.metrics: Any = None
+        self.dictionary: Any = None
+        self.dialect: str = ""
+        # Each table's annotation, or the exception its call raised, which a replay raises again.
+        self.answers: dict[str, TableAnnotation | Exception] = {}
+
+    def profiled(self, snapshot: Snapshot, *, metrics: Any, dictionary: Any, dialect: str) -> None:
+        self.profile = snapshot.model_copy(deep=True)
+        self.metrics, self.dictionary, self.dialect = metrics, dictionary, dialect
+
+    def recording(self, enricher: Any) -> _Recording:
+        return _Recording(enricher, self.answers)
+
+    def replay(self) -> _Replay:
+        return _Replay(self.answers)
+
+
+class _Recording:
+    """`enricher`, each table's answer kept: its annotation, or the exception its call raised."""
+
+    def __init__(self, enricher: Any, answers: dict[str, TableAnnotation | Exception]) -> None:
+        self._enricher, self._answers = enricher, answers
+        if callable(getattr(enricher, "annotate_tables", None)):
+            # Only where the enricher has it: `enrich_semantic` asks per table, each failing alone, without it.
+            self.annotate_tables = self._annotate_tables
+
+    def annotate(self, table: str, facts: list, grounding: str = "") -> TableAnnotation:
+        try:
+            answer = self._enricher.annotate(table, facts, grounding)
+        except Exception as exc:
+            self._answers[table] = exc
+            raise
+        self._answers[table] = answer
+        return answer
+
+    def _annotate_tables(self, requests: Sequence[tuple[str, list, str]], concurrency: int = 1) -> list:
+        try:
+            answers = self._enricher.annotate_tables(requests, concurrency=concurrency)
+        except Exception as exc:
+            for table, _facts, _grounding in requests:
+                self._answers[table] = exc
+            raise
+        for (table, _facts, _grounding), answer in zip(requests, answers):
+            self._answers[table] = answer
+        return answers
+
+
+class _Replay:
+    """Each table answered as the recorded run's model answered it. A table that run has no answer for is noted in
+    `unanswered`, since enrichment's merge reads a missing answer and a failed call alike."""
+
+    def __init__(self, answers: dict[str, TableAnnotation | Exception]) -> None:
+        self._answers = answers
+        self.unanswered: list[str] = []
+
+    def annotate(self, table: str, facts: list, grounding: str = "") -> TableAnnotation:
+        if table not in self._answers:
+            self.unanswered.append(table)
+            return TableAnnotation(table=table)
+        answer = self._answers[table]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+def _enrich(settings: Settings, recorder: EnrichRecorder) -> int:
     from mnemiq.cli import _cmd_enrich
 
-    return _cmd_enrich(settings)
+    return _cmd_enrich(settings, recorder=recorder)
+
+
+def _built_as_enrichment_builds(name: str, recorder: EnrichRecorder, certified: CertifiedSet) -> Snapshot:
+    """The arm's snapshot as `mnemiq enrich` builds one under `certified`, from the recorded profile, the model
+    answering as it did (M468). Refused where the operator's metrics file does not apply under the arm's records, as
+    enrichment would fail, and where the recorded run holds no answer for a table."""
+    from mnemiq.cli import _lay_records_and_annotate
+    from mnemiq.enrichment.metrics_file import MetricsFileError
+
+    replay = recorder.replay()
+    try:
+        snapshot = _lay_records_and_annotate(
+            recorder.profile, certified, metrics=recorder.metrics,
+            dictionary=recorder.dictionary, dialect=recorder.dialect, enricher_for=lambda: replay,
+            # The definitions the model was shown: its answers are replayed, so nothing here reads them.
+            retriever_for=lambda laid: None, concurrency=1)
+    except MetricsFileError as exc:
+        raise MeasurementRefused(f"{name}: the metrics file does not apply under its records: {exc}") from exc
+    if replay.unanswered:
+        raise MeasurementRefused(f"{name}: enrichment recorded no answer from the model for "
+                                 f"{', '.join(sorted(replay.unanswered))}, so this arm cannot be built as it was")
+    return snapshot
 
 
 def _build(settings: Settings) -> int:
@@ -243,70 +338,26 @@ def _with_cuts(snapshot: Snapshot, cuts: list) -> Snapshot:
     return snapshot.model_copy(update={"jobs": [job for job in jobs if job.id != first.id] + [merged]})
 
 
-# The largest vocabulary profiling gives a column its codes for (`profile_table`, `estimate_table`), as grounding keeps
-# it too.
-_CODE_MAX_DISTINCT = 25
-
-
-def _could_hold_codes(column) -> bool:
-    """Whether profiling could have given `column` observed codes: an estimated column (its histogram's), or one counted
-    to a small vocabulary that is no key and no sensitive name. An annotation that took it for personal data or a
-    measure dropped them, and nothing after rebuilds them."""
-    if column.estimate is not None:
-        return True
-    counted, rows = column.distinct_count, column.row_count
-    return (counted is not None and 0 < counted <= _CODE_MAX_DISTINCT and (rows is None or counted < rows)
-            and not is_key_like(column.name) and not is_sensitive_name(column.name))
-
-
-def _stated_levels(certified: CertifiedSet) -> dict[str, str]:
-    """Each column's level as the overlay reads its records: the last record for a column is the one laid, its level
-    only where it states one, and an unrecognised level read as the most sensitive."""
-    last = {r.payload.id: r.payload for r in certified.records if r.envelope.object_type == "column"}
-    return {cid: (payload.pii_level if payload.pii_level in PII_LEVELS else "pii")
-            for cid, payload in last.items() if "pii_level" in stated_meaning(payload)}
-
-
-def _unmeasurable(plain: Snapshot, snapshot: Snapshot, certified: CertifiedSet, protected) -> list[str]:
-    """Why the arm `snapshot`, `certified` laid over `plain`, would not be what `mnemiq enrich` builds under the same
-    records, a sentence each. Enrichment lays the records before the model's classification and the measurement after
-    it, so the two differ where a record clears what the model classified: a lowering with no certifier, which the
-    overlay refuses here and enrichment keeps, and a column cleared of personal data or a measure's type whose observed
-    codes the plain annotation dropped, which enrichment keeps and this arm cannot rebuild."""
-    held = {column.id: column.pii_level for column in snapshot.columns}
-    reasons = []
-    lowered = sorted(cid for cid, level in _stated_levels(certified).items()
-                     if level not in SENSITIVE_PII and held.get(cid) in SENSITIVE_PII)
-    if lowered:
-        reasons.append(f"its records lower the personal-data level of {', '.join(lowered)} with no certifier, which "
-                       "enrichment would keep and this arm, laid over the model's classification, refuses: name the "
-                       "record's certifier, or measure without it")
-    before = {column.id: column for column in plain.columns}
-    erased = sorted(column.id for column in snapshot.columns
-                    if (was := before.get(column.id)) is not None and "coded_values" not in protected.get(column.id, ())
-                    and drops_observed_codes(was.pii_level, was.semantic_type)
-                    and not drops_observed_codes(column.pii_level, column.semantic_type) and _could_hold_codes(was))
-    if erased:
-        reasons.append(f"its records clear {', '.join(erased)} of personal data or a measure's type, whose observed "
-                       "codes the plain annotation dropped and enrichment under the records would keep: this arm cannot "
-                       "rebuild them, so state them in the record, or measure without it")
-    return reasons
-
-
 def run_measurement(base: Settings, cases: Sequence[EvaluationCase], *, store_dir: Path, without_url: str,
                     with_url: str, authz_path: str, repeats: int = 3, questions_sha256: str = "",
                     source_id: str | None = None, identity: IdentityContext = IDENTITY,
-                    enrich: Callable[[Settings], int] = _enrich, build: Callable[[Settings], int] = _build,
+                    enrich: Callable[[Settings, EnrichRecorder], int] = _enrich,
+                    build: Callable[[Settings], int] = _build,
                     fetch: Callable[[Settings], CertifiedSet] = fetch_certified_records,
                     harvest: Callable[[Settings, Snapshot], Harvest] = _harvest,
                     runtime_factory: Callable[[Settings], Any] = _build_runtime,
                     run_case: Callable[..., Any] = harness_run_case) -> MeasurementRun:
-    """Enrich once, lay each feed's records on a copy, check the arms differ by the feed's extra
-    records alone, then answer every case `repeats` times in each arm."""
+    """Enrich once, build each arm from that run's profile under its feed's records, check the arms differ by the feed's
+    extra records alone, then answer every case `repeats` times in each arm."""
     if not authz_path:
         # With none, every answer is refused in both arms (`DenyAll`), and the batch reads as needed
         # by no question.
         raise MeasurementRefused("no access policy: every answer would be refused")
+    if phases := [phase for phase, on in (("table facts", base.enrich_facts), ("examples", base.enrich_examples))
+                  if on]:
+        # Model phases after the annotation that the arms do not replay, examples also reading the source.
+        raise MeasurementRefused(f"enrichment's {' and '.join(phases)} cannot be built again for each arm: measure "
+                                 "with them off")
     # Read once, before an earlier run's stores are removed: a manifest is refused before anything is deleted, and
     # every arm reads this one reading, never a file edited part way through the run.
     base = base.pin_sources()
@@ -327,7 +378,8 @@ def run_measurement(base: Settings, cases: Sequence[EvaluationCase], *, store_di
                                 "control_dsn": None, "answer_log_path": None, "binding_suggestions_path": None})
 
     enriched = settings_for(ENRICHED, None)
-    if enrich(enriched) != 0:
+    recorder = EnrichRecorder()
+    if enrich(enriched, recorder) != 0:
         raise MeasurementRefused("enrich failed; see the log above")
     if source_id is None:
         from mnemiq.adapters.resolve import source_spec
@@ -337,7 +389,11 @@ def run_measurement(base: Settings, cases: Sequence[EvaluationCase], *, store_di
     version = current_version(con, source_id)
     if version is None:
         raise MeasurementRefused(f"enrich left no snapshot for {source_id!r}")
+    if recorder.profile is None:
+        raise MeasurementRefused("enrich recorded no profile to build the arms from")
     plain = load_snapshot(con, version)
+    # What the enrichment time limit cut in enrichment's own reads, which are every arm's too.
+    plain_cuts = [job for job in plain.jobs if job.id == "enrich:time-limit"]
     # What enrichment harvested for it, the one reading every arm's shared columns are taken from. None through
     # Superset, which harvests nothing.
     plain_rows: list[tuple[str, str, str]] = []
@@ -358,20 +414,14 @@ def run_measurement(base: Settings, cases: Sequence[EvaluationCase], *, store_di
             # A feed that fails soft reads as empty: measured, the other arm's whole corpus would
             # count as the difference.
             raise MeasurementRefused(f"{name}: its records feed could not be read ({shown_url_setting(url)})")
-        snapshot, protected = apply_certified_set(plain.model_copy(deep=True), certified)
-        if reasons := _unmeasurable(plain, snapshot, certified, protected):
-            # Measured, the arm would misstate the records: refused, saying why.
-            raise MeasurementRefused(f"{name}: " + "; ".join(reasons))
-        # A column the arm's records leave personal, or a measure, holds no observed code, as enrichment's annotation
-        # leaves it; a code a record states stays (M468).
-        snapshot.columns = [without_observed_codes(column, protected.get(column.id, ())) for column in snapshot.columns]
-        snapshot.version = content_version(snapshot)
+        snapshot = _built_as_enrichment_builds(name, recorder, certified)
         # The arm saved with the values `mnemiq enrich` would hold under its records, as enrichment saves them (M468).
         # The copied index holds the plain snapshot's: a column this arm's records mark personal would keep its values
         # there, and reach this arm's writer, where enrichment would hold none.
         con = init_store(settings.store_path, local_only=settings.local_only)
         if settings.superset_mode:
             # As enrichment through Superset saves: nothing harvested, and nothing kept, the copy's index included.
+            snapshot = _with_cuts(snapshot, plain_cuts)
             ensure_value_index(con)
             con.execute("BEGIN TRANSACTION")
             try:
@@ -383,7 +433,7 @@ def run_measurement(base: Settings, cases: Sequence[EvaluationCase], *, store_di
                 raise
         else:
             rows, cuts = _arm_values(settings, plain, plain_rows, snapshot, harvest, reads)
-            snapshot = keyed_by_values(_with_cuts(snapshot, cuts), rows)
+            snapshot = keyed_by_values(_with_cuts(snapshot, [*plain_cuts, *cuts]), rows)
             save_with_values(con, snapshot, rows)
         con.close()
         if build(settings) != 0:

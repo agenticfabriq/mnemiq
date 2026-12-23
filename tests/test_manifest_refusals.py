@@ -672,7 +672,7 @@ def test_the_measurement_reads_the_manifest_once_though_it_changes_after_the_fir
     path = _manifest(tmp_path, [_entry("a", "p")])
     seen = []
 
-    def enrich(settings):
+    def enrich(settings, recorder):
         seen.append(settings.source_specs()[0].id)
         _manifest(tmp_path, [_entry("b", "p")])  # edited while the run is under way
         return 0

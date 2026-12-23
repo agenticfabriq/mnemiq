@@ -1228,13 +1228,11 @@ FIELD_READERS = {
         "enrichment/semantic.py", "sql/fanout_check.py", "semantic/cards.py", "semantic/starters.py",
         "mcp/server.py", "observability/trace_sink.py", "server/serialize.py", "server/superset_conversations.py",
         "superset/pg_catalog.py",
-        "eval/measurement.py",  # offline, the snapshot the measurement enriched: may profiling have given it codes
     },
     "distinct_count": {
         "enrichment/grounding.py", "enrichment/joins.py", "enrichment/pipeline.py", "enrichment/profiling.py",
         "enrichment/prompts.py", "enrichment/semantic.py", "ontology/binder.py", "semantic/values.py",
         "sql/fanout_check.py",
-        "eval/measurement.py",  # offline, the snapshot the measurement enriched: may profiling have given it codes
     },
     "null_count": {
         "enrichment/joins.py", "enrichment/pipeline.py", "enrichment/profiling.py", "enrichment/prompts.py",
@@ -1242,7 +1240,6 @@ FIELD_READERS = {
     },
     "estimate": {
         "enrichment/pipeline.py", "enrichment/semantic.py", "enrichment/statistics.py", "sql/fanout_check.py",
-        "eval/measurement.py",  # offline, the snapshot the measurement enriched: may profiling have given it codes
     },
 }
 

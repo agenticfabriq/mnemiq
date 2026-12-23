@@ -95,8 +95,35 @@ class _Source:
         return []
 
 
+def _model(levels: dict[str, str | None]) -> dict[str, str]:
+    """What the model answers for `policy`: each named column's personal-data level (none where it says None)."""
+    return {"policy": json.dumps({"columns": [
+        {"name": name, "description": f"The policy's {name}.",
+         "semantic_type": "identifier" if name.endswith("_id") else "code", "pii_level": level or "none"}
+        for name, level in levels.items()]})}
+
+
+def _enrich_as_enrich_does(settings: Settings, recorder, profile: Snapshot, replies: dict[str, str], source,
+                           dictionary=None, metrics=None, model=None, concurrency: int = 1) -> Snapshot:
+    """The plain enrichment, as `mnemiq enrich` runs it with no record: the profile handed to the recorder, the records
+    (none) laid, the model's answers (`replies`, or `model`'s) recorded, the dictionary's last word, its values harvested
+    and saved."""
+    from mnemiq.cli import _lay_records_and_annotate
+    from mnemiq.enrichment.enricher import FakeEnricher
+
+    recorder.profiled(profile, metrics=metrics, dictionary=dictionary, dialect="duckdb")
+    plain = _lay_records_and_annotate(profile, CertifiedSet(records=[], available=True), metrics=metrics,
+                                      dictionary=dictionary, dialect="duckdb",
+                                      enricher_for=lambda: recorder.recording(model or FakeEnricher(replies)),
+                                      retriever_for=lambda laid: None, concurrency=concurrency)
+    rows = harvest_values(source, plain)
+    plain = keyed_by_values(plain, rows)
+    save_with_values(init_store(settings.store_path), plain, rows)
+    return plain
+
+
 class Harness:
-    """The stubs a run is given, and what they saw."""
+    """The stubs a run is given, and what they saw. Its enrichment profiles `_snapshot` and the model says nothing."""
 
     source = _Source()
 
@@ -111,11 +138,20 @@ class Harness:
         self.built: list[str] = []
         self.runtimes: dict[str, FakeRuntime] = {}
         self.cases_run = 0
+        self.replies: dict[str, str] = {}
+        self.dictionary = None
+        self.metrics = None
+        self.model = None  # the model enrichment asks, when not one answering `replies`
+        self.concurrency = 1
 
-    def enrich(self, settings: Settings) -> int:
+    def profile(self) -> Snapshot:
+        return _snapshot()
+
+    def enrich(self, settings: Settings, recorder) -> int:
         self.seen.append(settings)
         self.enriched += 1
-        save_snapshot(init_store(settings.store_path), _snapshot())
+        _enrich_as_enrich_does(settings, recorder, self.profile(), self.replies, self.source, self.dictionary,
+                               self.metrics, self.model, self.concurrency)
         return 0
 
     def build(self, settings: Settings) -> int:
@@ -167,46 +203,44 @@ def _relationships(store: Path) -> set[str]:
     return {r.id for r in snapshot.relationships}
 
 
-def _valued_snapshot(region_pii: str | None = None, segment_pii: str | None = "pii") -> Snapshot:
-    """`_snapshot`, with `policy.region` and a `policy.segment` whose whole value sets enrichment holds, classified
-    `region_pii` and `segment_pii` (by default the segment is one the model took for personal data). Each counts 40
-    distinct values: few enough to harvest, too many to be a vocabulary profiling gives codes, so no code the plain
-    annotation dropped is owed back when a record clears the column."""
+def _profile(segment_codes: list | None = None) -> Snapshot:
+    """`_snapshot` as profiled, before any record or the model: `policy.region` and a `policy.segment` whose whole value
+    sets enrichment holds (40 distinct each), the segment with `segment_codes` its profile observed."""
     snapshot = _snapshot()
     for column in snapshot.columns:
         if column.id == "policy.region":
-            column.distinct_count, column.pii_level = 40, region_pii
+            column.distinct_count = 40
     snapshot.columns.append(Column(id="policy.segment", object_id="policy", name="segment", data_type="text",
-                                   distinct_count=40, pii_level=segment_pii))
+                                   distinct_count=40, coded_values=list(segment_codes or [])))
     return snapshot
 
 
 class ValuedHarness(Harness):
-    """Enrichment that harvests the source's values and saves them with the snapshot they key, as `mnemiq enrich`
-    does: the regions of `policy`, classified `region_pii`."""
+    """Enrichment over `_profile`, its values the source's regions and segments, the model classifying the region
+    `region_pii` and the segment `segment_pii` (by default the segment is one it takes for personal data)."""
 
-    def __init__(self, feeds, region_pii: str | None = None, **kwargs) -> None:
+    def __init__(self, feeds, region_pii: str | None = None, segment_pii: str | None = "pii", segment_codes=None,
+                 **kwargs) -> None:
         super().__init__(feeds, **kwargs)
         self.source = _Source({("policy", "region"): ["North", "South"], ("policy", "segment"): ["Retail", "Fleet"]})
-        self.region_pii = region_pii
+        self.replies = _model({"policy_id": None, "region": region_pii, "segment": segment_pii})
+        self.segment_codes = segment_codes
 
-    def enrich(self, settings: Settings) -> int:
-        self.seen.append(settings)
-        self.enriched += 1
-        snapshot = _valued_snapshot(self.region_pii)
-        rows = harvest_values(self.source, snapshot)
-        save_with_values(init_store(settings.store_path), keyed_by_values(snapshot, rows), rows)
-        return 0
+    def profile(self) -> Snapshot:
+        return _profile(self.segment_codes)
 
 
-def _classified(level: str, column_id: str = "policy.region", version: str = "1") -> CertifiedRecord:
-    """A certified record stating `column_id`'s personal-data level, by a named certifier: one that lowers a level
-    must name who vouched for it, since the level decides whether the column's values are harvested."""
+def _classified(level: str, column_id: str = "policy.region", version: str = "1", *, attested: bool = True,
+                **stated) -> CertifiedRecord:
+    """A certified record stating `column_id`'s personal-data level (and `stated`), by a named certifier unless not
+    `attested`."""
     table, name = column_id.split(".")
+    provenance = Provenance(status="certified", certifier="data-steward") if attested else None
+    payload = {"id": column_id, "object_id": table, "name": name, "data_type": "text", "pii_level": level, **stated}
     return CertifiedRecord(
         envelope=RecordEnvelope(object_type="column", object_id=column_id, version=version, source_system="verity",
-                                provenance=Provenance(status="certified", certifier="data-steward")),
-        payload=Column(id=column_id, object_id=table, name=name, data_type="text", pii_level=level),
+                                provenance=provenance),
+        payload=Column(**payload),
     )
 
 
@@ -223,7 +257,17 @@ def _held_values(store: Path) -> tuple[set[tuple[str, str, str]], set[tuple[str,
     return held, current, digest
 
 
+def _arm_snapshot(store: Path) -> Snapshot:
+    con = init_store(str(store))
+    return load_snapshot(con, current_version(con, "acme"))
+
+
+def _arm_column(store: Path, column_id: str) -> Column:
+    return next(c for c in _arm_snapshot(store).columns if c.id == column_id)
+
+
 REGIONS = {("policy", "region", "North"), ("policy", "region", "South")}
+SEGMENTS = {("policy", "segment", "Retail"), ("policy", "segment", "Fleet")}
 
 
 def test_an_arm_holds_none_of_a_column_its_records_mark_personal(tmp_path):
@@ -240,119 +284,77 @@ def test_an_arm_holds_none_of_a_column_its_records_mark_personal(tmp_path):
     assert harness.harvested == []  # nothing the arms hold was read again
 
 
-def _arm_column(store: Path, column_id: str) -> Column:
-    con = init_store(str(store))
-    return next(c for c in load_snapshot(con, current_version(con, "acme")).columns if c.id == column_id)
+def _as_enrichment_builds_it(harness: ValuedHarness, records: list[CertifiedRecord]) -> Snapshot:
+    """What `mnemiq enrich` builds from the same profile under `records`, the model answering as it did: the records
+    laid first, then the model, then the dictionary."""
+    from mnemiq.cli import _lay_records_and_annotate
+    from mnemiq.enrichment.enricher import FakeEnricher
+
+    return _lay_records_and_annotate(harness.profile(), CertifiedSet(records=records, available=True), metrics=None,
+                                     dictionary=harness.dictionary, dialect="duckdb",
+                                     enricher_for=lambda: FakeEnricher(harness.replies), retriever_for=lambda laid: None,
+                                     concurrency=1)
+
+
+def _meaning(snapshot: Snapshot) -> dict[str, tuple]:
+    """Each column's level, type and codes (each with its meaning and where the meaning came from)."""
+    return {column.id: (column.pii_level, column.semantic_type,
+                        [(code.code, code.meaning, code.source) for code in column.coded_values])
+            for column in snapshot.columns}
+
+
+def _clearing_a_vocabulary():
+    from mnemiq.contract.values import CodedValue
+
+    return {"segment_codes": [CodedValue(code="R", meaning="Retail", source="lookup"),
+                              CodedValue(code="F", meaning="Fleet", source="lookup")]}
+
+
+@pytest.mark.parametrize("records,harness_kwargs", [
+    # an unattested record lowering a level the model would guess: enrichment lays it first, so it stands
+    ([_classified("none", "policy.segment", attested=False)], {}),
+    # an unrecognised level, unattested, where the model says phi: laid first, it reads as pii and stands
+    ([_classified("personal", "policy.segment", attested=False)], {"segment_pii": "phi"}),
+    # clearing a column whose profiled codes (and their lookup meanings) the model's classification would drop
+    ([_classified("none", "policy.segment")], _clearing_a_vocabulary()),
+], ids=["unattested-lowering", "unrecognised-level", "cleared-vocabulary"])
+def test_an_arm_is_what_enrichment_builds_under_its_records(tmp_path, records, harness_kwargs):
+    """The arm is built as `mnemiq enrich` builds a snapshot under its records, from the profile, the records laid
+    before the model and the model's answers replayed: its levels, types, codes and their meanings are enrichment's,
+    whichever way laying the records after the model would have read them."""
+    harness = ValuedHarness({WITHOUT: [], WITH: records}, **harness_kwargs)
+    harness.run(tmp_path)
+    assert _meaning(_arm_snapshot(tmp_path / "with.duckdb")) == _meaning(_as_enrichment_builds_it(harness, records))
+
+
+def test_an_arms_codes_take_the_dictionarys_last_word_as_enrichment_does(tmp_path):
+    """A record states a code's meaning and the operator's dictionary another: enrichment applies the dictionary after
+    the records and the model, so the arm's meaning is the dictionary's, as enrichment's is."""
+    from mnemiq.contract.values import CodedValue
+    from mnemiq.enrichment.dictionary import ColumnEntry, DataDictionary
+
+    harness = ValuedHarness({WITHOUT: [], WITH: [_classified("none", "policy.segment",
+                                                             coded_values=[CodedValue(code="R", meaning="Retail")])]})
+    harness.dictionary = DataDictionary(columns={"policy.segment": ColumnEntry(codes={"R": "Residential"})})
+    harness.run(tmp_path)
+    (code,) = _arm_column(tmp_path / "with.duckdb", "policy.segment").coded_values
+    assert (code.code, code.meaning) == ("R", "Residential")
+    assert _meaning(_arm_snapshot(tmp_path / "with.duckdb")) == _meaning(
+        _as_enrichment_builds_it(harness, harness.feeds[WITH]))
 
 
 def test_an_arm_holds_no_observed_code_of_a_column_its_records_mark_personal(tmp_path):
     """A column's observed codes are its values too, shown on its card: an arm whose records mark the column personal
-    holds none of them in its snapshot, as `mnemiq enrich` would drop them under that record. A code a record states
-    is a person's vocabulary, not an observed value, and stays."""
+    holds none of them, as enrichment drops them under that record. A code a record states is a person's vocabulary,
+    not an observed value, and stays."""
     from mnemiq.contract.values import CodedValue
 
-    stated = CertifiedRecord(
-        envelope=RecordEnvelope(object_type="column", object_id="policy.segment", version="1", source_system="verity"),
-        payload=Column(id="policy.segment", object_id="policy", name="segment", data_type="text", pii_level="pii",
-                       coded_values=[CodedValue(code="R", meaning="Retail")]),
-    )
-    harness = ValuedHarness({WITHOUT: [], WITH: [_classified("pii"), stated]})
-    original = harness.enrich
-
-    def enrich_with_codes(settings):
-        original(settings)
-        con = init_store(settings.store_path)
-        snapshot = load_snapshot(con, current_version(con, "acme"))
-        for column in snapshot.columns:
-            if column.id == "policy.region":
-                column.coded_values = [CodedValue(code="North"), CodedValue(code="South")]
-        save_snapshot(con, snapshot.model_copy(update={"version": "v2"}))
-        return 0
-
-    harness.enrich = enrich_with_codes
+    harness = ValuedHarness({WITHOUT: [], WITH: [
+        _classified("pii", "policy.segment"),
+    ]}, segment_pii=None, segment_codes=[CodedValue(code="R"), CodedValue(code="F")])
     harness.run(tmp_path)
-    assert [c.code for c in _arm_column(tmp_path / "without.duckdb", "policy.region").coded_values] == ["North",
-                                                                                                         "South"]
-    assert _arm_column(tmp_path / "with.duckdb", "policy.region").coded_values == []
-    assert [c.code for c in _arm_column(tmp_path / "with.duckdb", "policy.segment").coded_values] == ["R"]
-
-
-def test_a_record_lowering_a_level_with_no_certifier_is_refused_rather_than_measured(tmp_path):
-    """Enrichment lays an arm's records before the model's classification and the measurement after it, so a record
-    lowering a level the model guessed, with no certifier, is kept by one and refused by the other: the measurement
-    would misstate it, and refuses the run, naming the column."""
-    unattested = CertifiedRecord(
-        envelope=RecordEnvelope(object_type="column", object_id="policy.segment", version="1", source_system="verity"),
-        payload=Column(id="policy.segment", object_id="policy", name="segment", data_type="text", pii_level="none"),
-    )
-    harness = ValuedHarness({WITHOUT: [], WITH: [unattested]})
-    with pytest.raises(MeasurementRefused, match="policy.segment.*certifier"):
-        harness.run(tmp_path)
-
-
-def test_a_record_clearing_a_vocabulary_column_the_plain_annotation_took_for_personal_is_refused(tmp_path):
-    """Profiling gives a small vocabulary its codes, and the model taking the column for personal data drops them; a
-    certified record clearing it would keep them in `mnemiq enrich`, which lays it first, but this arm cannot rebuild
-    them, their meanings included. Such a run is refused, naming the column, rather than measured; a record that
-    states the codes itself is measured."""
-    def with_vocabulary(snapshot: Snapshot) -> Snapshot:
-        for column in snapshot.columns:
-            if column.id == "policy.segment":
-                column.distinct_count, column.row_count = 3, 100
-        return snapshot
-
-    def harness_for(record):
-        harness = ValuedHarness({WITHOUT: [], WITH: [record]})
-
-        def enrich(settings):
-            harness.enriched += 1
-            snapshot = with_vocabulary(_valued_snapshot())
-            rows = harvest_values(harness.source, snapshot)
-            save_with_values(init_store(settings.store_path), keyed_by_values(snapshot, rows), rows)
-            return 0
-
-        harness.enrich = enrich
-        return harness
-
-    with pytest.raises(MeasurementRefused, match="policy.segment.*codes"):
-        harness_for(_classified("none", "policy.segment")).run(tmp_path / "cleared")
-    from mnemiq.contract.values import CodedValue
-
-    stating = CertifiedRecord(
-        envelope=RecordEnvelope(object_type="column", object_id="policy.segment", version="1", source_system="verity",
-                                provenance=Provenance(status="certified", certifier="data-steward")),
-        payload=Column(id="policy.segment", object_id="policy", name="segment", data_type="text", pii_level="none",
-                       coded_values=[CodedValue(code="R", meaning="Retail")]),
-    )
-    harness_for(stating).run(tmp_path / "stated")
-    assert [c.code for c in _arm_column(tmp_path / "stated" / "with.duckdb", "policy.segment").coded_values] == ["R"]
-
-
-def test_an_unrecognised_level_is_read_as_the_overlay_reads_it_not_as_a_lowering(tmp_path):
-    """An attested record stating a level outside the vocabulary is read as the most sensitive, in either order: the
-    column is personal in the arm, and nothing is lowered to refuse."""
-    harness = ValuedHarness({WITHOUT: [], WITH: [_classified("personal")]})
-    harness.run(tmp_path)
-    assert _arm_column(tmp_path / "with.duckdb", "policy.region").pii_level == "pii"
-    assert _held_values(tmp_path / "with.duckdb")[1] == set()
-
-
-def test_a_superseded_record_is_not_what_the_arm_is_judged_by(tmp_path):
-    """An earlier record lowering the segment's level, then a later one for the same column that states its
-    description alone: the overlay lays the last, which states no level, so the model's stands in either order and
-    nothing is refused."""
-    later = CertifiedRecord(
-        envelope=RecordEnvelope(object_type="column", object_id="policy.segment", version="2", source_system="verity"),
-        payload=Column(id="policy.segment", object_id="policy", name="segment", data_type="text",
-                       description="The policy's market segment."),
-    )
-    earlier = CertifiedRecord(
-        envelope=RecordEnvelope(object_type="column", object_id="policy.segment", version="1", source_system="verity"),
-        payload=Column(id="policy.segment", object_id="policy", name="segment", data_type="text", pii_level="none"),
-    )
-    harness = ValuedHarness({WITHOUT: [], WITH: [earlier, later]})
-    harness.run(tmp_path)
-    assert _arm_column(tmp_path / "with.duckdb", "policy.segment").pii_level == "pii"
+    assert [c.code for c in _arm_column(tmp_path / "without.duckdb", "policy.segment").coded_values] == ["R", "F"]
+    assert _arm_column(tmp_path / "with.duckdb", "policy.segment").coded_values == []
 
 
 def test_both_arms_read_a_column_they_both_harvest_from_the_one_enrichment(tmp_path):
@@ -361,8 +363,8 @@ def test_both_arms_read_a_column_they_both_harvest_from_the_one_enrichment(tmp_p
     harness = ValuedHarness({WITHOUT: [], WITH: [_relationship("1")]})
     original = harness.enrich
 
-    def enrich_then_change(settings):
-        done = original(settings)
+    def enrich_then_change(settings, recorder):
+        done = original(settings, recorder)
         harness.source.values = {("policy", "region"): ["East"]}  # the source changes after enrichment
         return done
 
@@ -372,11 +374,8 @@ def test_both_arms_read_a_column_they_both_harvest_from_the_one_enrichment(tmp_p
     assert harness.harvested == []
 
 
-SEGMENTS = {("policy", "segment", "Retail"), ("policy", "segment", "Fleet")}
-
-
 def test_a_column_an_arms_records_make_harvestable_is_read_from_the_source_for_that_arm_alone(tmp_path):
-    """Enrichment took `policy.segment` for personal data, so the plain harvest skipped it; the with arm's records say
+    """The model took `policy.segment` for personal data, so the plain harvest skipped it; the with arm's records say
     it is not, so `mnemiq enrich` under them would harvest it. That column alone is read, for that arm alone: the
     region both arms harvest comes from enrichment's reading."""
     harness = ValuedHarness({WITHOUT: [], WITH: [_classified("none", "policy.segment")]})
@@ -406,26 +405,22 @@ def test_a_column_both_arms_records_make_harvestable_is_read_once_for_both(tmp_p
     assert _held_values(tmp_path / "without.duckdb")[1] == REGIONS | SEGMENTS == _held_values(tmp_path / "with.duckdb")[1]
 
 
-def test_a_column_whose_read_the_time_limit_cut_is_recorded_on_the_arm_as_enrichment_records_it(tmp_path):
-    """The read of a column the arm's records make harvestable is cut by the enrichment time limit: the arm holds none
-    of it, and its snapshot says so with the partial job `mnemiq enrich` saves, as the plain one would."""
-    from mnemiq.contract.semantic import Job
-
-    harness = ValuedHarness({WITHOUT: [], WITH: [_classified("none", "policy.segment")]})
-    cut = Job(id="enrich:time-limit", source_id="acme", kind="enrich", status="partial", detail="1 statement cut")
-    harness.harvest = lambda settings, snapshot: {("policy", "segment"): ([], cut)}
-    harness.run(tmp_path)
-    con = init_store(str(tmp_path / "with.duckdb"))
-    snapshot = load_snapshot(con, current_version(con, "acme"))
-    assert [(job.id, job.status, job.detail) for job in snapshot.jobs] == [("enrich:time-limit", "partial",
-                                                                             "1 statement cut")]
-    assert _held_values(tmp_path / "with.duckdb")[1] == REGIONS
-
-
 def _cut(detail: str):
     from mnemiq.contract.semantic import Job
 
     return Job(id="enrich:time-limit", source_id="acme", kind="enrich", status="partial", detail=detail)
+
+
+def test_a_column_whose_read_the_time_limit_cut_is_recorded_on_the_arm_as_enrichment_records_it(tmp_path):
+    """The read of a column the arm's records make harvestable is cut by the enrichment time limit: the arm holds none
+    of it, and its snapshot says so with the partial job `mnemiq enrich` saves, as the plain one would."""
+    harness = ValuedHarness({WITHOUT: [], WITH: [_classified("none", "policy.segment")]})
+    harness.harvest = lambda settings, snapshot: {("policy", "segment"): ([], _cut("1 statement cut"))}
+    harness.run(tmp_path)
+    jobs = [(job.id, job.status, job.detail) for job in _arm_snapshot(tmp_path / "with.duckdb").jobs
+            if job.id == "enrich:time-limit"]
+    assert jobs == [("enrich:time-limit", "partial", "1 statement cut")]
+    assert _held_values(tmp_path / "with.duckdb")[1] == REGIONS
 
 
 def test_a_cut_follows_only_the_column_its_statement_read(tmp_path, monkeypatch):
@@ -456,25 +451,23 @@ def test_a_cut_follows_only_the_column_its_statement_read(tmp_path, monkeypatch)
                     repeats=1, source_id="acme", enrich=harness.enrich, build=harness.build, fetch=harness.fetch,
                     runtime_factory=harness.runtime, run_case=harness.run_case)
     assert opened == ["without"]
-    jobs = {}
-    for arm in ("without", "with"):
-        con = init_store(str(tmp_path / f"{arm}.duckdb"))
-        jobs[arm] = [(job.id, job.detail) for job in load_snapshot(con, current_version(con, "acme")).jobs]
+    jobs = {arm: [(job.id, job.detail) for job in _arm_snapshot(tmp_path / f"{arm}.duckdb").jobs
+                  if job.id == "enrich:time-limit"] for arm in ("without", "with")}
     assert jobs == {"without": [("enrich:time-limit", "1 statement(s) reached the 600 s limit, reading policy")],
                     "with": []}
     assert _held_values(tmp_path / "with.duckdb")[1] == REGIONS
 
 
 def test_every_cut_is_recorded_even_where_two_read_alike(tmp_path):
-    """Enrichment's own snapshot already records a cut, and the arm's reads of two newly harvestable columns are each
-    cut with the same words: all three are recorded, joined as `mnemiq enrich` joins its reads' cuts, none folded into
-    another, among the arm's reads or with the snapshot's."""
+    """Enrichment's own snapshot records a cut, which each arm carries (its reads are the arm's too), and the arm's
+    reads of two newly harvestable columns are each cut with the same words: all three are recorded, joined as
+    `mnemiq enrich` joins its reads' cuts, none folded into another."""
     harness = ValuedHarness({WITHOUT: [], WITH: [_classified("none", "policy.region"),
                                                  _classified("none", "policy.segment")]}, region_pii="pii")
     original = harness.enrich
 
-    def enrich_with_a_cut(settings):
-        original(settings)
+    def enrich_with_a_cut(settings, recorder):
+        original(settings, recorder)
         con = init_store(settings.store_path)
         snapshot = load_snapshot(con, current_version(con, "acme"))
         cut = snapshot.model_copy(update={"jobs": [*snapshot.jobs, _cut("1 statement(s) reached the limit")]})
@@ -486,9 +479,10 @@ def test_every_cut_is_recorded_even_where_two_read_alike(tmp_path):
                                                                                           "the limit"))
                                                   for column in snapshot.columns}
     harness.run(tmp_path)
-    con = init_store(str(tmp_path / "with.duckdb"))
-    (job,) = [job for job in load_snapshot(con, current_version(con, "acme")).jobs if job.id == "enrich:time-limit"]
+    (job,) = [job for job in _arm_snapshot(tmp_path / "with.duckdb").jobs if job.id == "enrich:time-limit"]
     assert job.detail.split("; ") == ["1 statement(s) reached the limit"] * 3
+    (plain,) = [job for job in _arm_snapshot(tmp_path / "without.duckdb").jobs if job.id == "enrich:time-limit"]
+    assert plain.detail == "1 statement(s) reached the limit"  # an arm with no read of its own carries the plain cut
 
 
 def test_an_arm_takes_the_plain_snapshots_own_generation_alone(tmp_path):
@@ -497,11 +491,11 @@ def test_an_arm_takes_the_plain_snapshots_own_generation_alone(tmp_path):
     harness = ValuedHarness({WITHOUT: [], WITH: [_relationship("1")]})
     original = harness.enrich
 
-    def enrich_twice(settings):
-        older = _valued_snapshot()
+    def enrich_twice(settings, recorder):
+        older = _profile()
         stale = [("policy", "region", "Gone")]
         save_with_values(init_store(settings.store_path), keyed_by_values(older, stale), stale)
-        return original(settings)
+        return original(settings, recorder)
 
     harness.enrich = enrich_twice
     harness.run(tmp_path)
@@ -513,11 +507,10 @@ def test_an_arm_reads_a_column_its_records_make_harvestable_as_enrichment_reads_
     """Unstubbed, that column is read through the source enrichment reads (`cli._enrichment_source`: read-only, every
     statement under the enrichment time limit), with the arm's own settings, and the source is closed after."""
     import mnemiq.cli as cli
-
-    opened = []
-
     from mnemiq.adapters.base import QueryTimedOut
     from mnemiq.enrichment.deadline import EnrichDeadline
+
+    opened = []
 
     class Source(_Source):
         """The source enrichment reads, whose read of the region, the first column read, the time limit cuts: the
@@ -547,26 +540,31 @@ def test_an_arm_reads_a_column_its_records_make_harvestable_as_enrichment_reads_
     (settings, source), = opened
     assert Path(settings.store_path).name == "with.duckdb" and source.closed
     assert _held_values(tmp_path / "with.duckdb")[1] == SEGMENTS
-    con = init_store(str(tmp_path / "with.duckdb"))
-    (job,) = load_snapshot(con, current_version(con, "acme")).jobs  # the cut, as enrich records it
-    assert (job.id, job.status) == ("enrich:time-limit", "partial")
-    assert job.detail == "1 statement(s) reached the 600 s limit, reading policy"
+    (job,) = [job for job in _arm_snapshot(tmp_path / "with.duckdb").jobs if job.id == "enrich:time-limit"]
+    assert job.status == "partial" and job.detail == "1 statement(s) reached the 600 s limit, reading policy"
 
 
 def test_a_superset_measurement_keeps_no_values_and_reads_no_source(tmp_path):
     """Enrichment through Superset harvests nothing and keeps nothing: nor does an arm, the values an earlier direct
-    run left in the copy included."""
+    run left in the copy included, though its records make a column harvestable."""
     def refused(settings, snapshot):
         raise AssertionError("a Superset measurement read the source")
 
-    # The with arm's records make the segment harvestable: a Superset arm still reads nothing for it.
     harness = ValuedHarness({WITHOUT: [], WITH: [_classified("none", "policy.segment"), _relationship("1")]})
 
-    def enrich_through_superset(settings):
+    def enrich_through_superset(settings, recorder):
+        from mnemiq.cli import _lay_records_and_annotate
+        from mnemiq.enrichment.enricher import FakeEnricher
+
         harness.enriched += 1
         con = init_store(settings.store_path)
-        save_with_values(con, keyed_by_values(_valued_snapshot(), sorted(REGIONS)), sorted(REGIONS))  # a direct run
-        save_snapshot(con, _valued_snapshot())  # then Superset's: no digest, the direct run's values still there
+        save_with_values(con, keyed_by_values(_profile(), sorted(REGIONS)), sorted(REGIONS))  # a direct run's values
+        recorder.profiled(_profile(), metrics=None, dictionary=None, dialect="postgres")
+        plain = _lay_records_and_annotate(_profile(), CertifiedSet(records=[], available=True), metrics=None,
+                                          dictionary=None, dialect="postgres",
+                                          enricher_for=lambda: recorder.recording(FakeEnricher(harness.replies)),
+                                          retriever_for=lambda laid: None, concurrency=1)
+        save_snapshot(con, plain)  # then Superset's: no digest, the direct run's values still there
         return 0
 
     harness.enrich, harness.harvest = enrich_through_superset, refused
@@ -574,6 +572,36 @@ def test_a_superset_measurement_keeps_no_values_and_reads_no_source(tmp_path):
     for arm in ("without", "with"):
         held, _current, digest = _held_values(tmp_path / f"{arm}.duckdb")
         assert held == set() and digest is None, arm
+
+
+def test_a_superset_arm_carries_what_the_time_limit_cut_in_enrichments_reads(tmp_path):
+    """Through Superset too, enrichment's reads are each arm's: a cut the plain snapshot records, each arm records."""
+    harness = ValuedHarness({WITHOUT: [], WITH: [_relationship("1")]})
+    original = harness.enrich
+
+    def enrich_with_a_cut(settings, recorder):
+        original(settings, recorder)
+        con = init_store(settings.store_path)
+        plain = load_snapshot(con, current_version(con, "acme"))
+        save_snapshot(con, plain.model_copy(update={"version": "v2", "jobs": [*plain.jobs, _cut("1 statement cut")]}))
+        return 0
+
+    harness.enrich = enrich_with_a_cut
+    harness.run(tmp_path, base=Settings(superset_mcp_url="http://superset.test/mcp"))
+    for arm in ("without", "with"):
+        jobs = [(job.id, job.detail) for job in _arm_snapshot(tmp_path / f"{arm}.duckdb").jobs
+                if job.id == "enrich:time-limit"]
+        assert jobs == [("enrich:time-limit", "1 statement cut")], arm
+
+
+def test_the_recorder_keeps_the_profile_as_it_was_handed():
+    """`mnemiq enrich` goes on with the snapshot it handed over: the profile the arms are built from is the one handed."""
+    from mnemiq.eval.measurement import EnrichRecorder
+
+    recorder, profile = EnrichRecorder(), _profile()
+    recorder.profiled(profile, metrics=None, dictionary=None, dialect="duckdb")
+    profile.columns[0].pii_level = "pii"
+    assert recorder.profile.columns[0].pii_level is None
 
 
 def test_a_superset_arm_whose_values_cannot_be_cleared_saves_nothing(tmp_path, monkeypatch):
@@ -594,6 +622,149 @@ def test_a_superset_arm_whose_values_cannot_be_cleared_saves_nothing(tmp_path, m
         harness.run(tmp_path, base=Settings(superset_mcp_url="http://superset.test/mcp"))
     enriched, arm = (init_store(str(tmp_path / f"{name}.duckdb")) for name in ("enriched", "with"))
     assert current_version(arm, "acme") == current_version(enriched, "acme")
+
+
+@pytest.mark.parametrize("phase", ["enrich_facts", "enrich_examples"])
+def test_a_measurement_with_a_model_phase_it_cannot_replay_is_refused(tmp_path, phase):
+    """Each arm replays the model's column annotation; table facts and examples it does not replay (examples also read
+    the source), so a run with either on is refused before anything is enriched."""
+    harness = ValuedHarness({WITHOUT: [], WITH: [_relationship("1")]})
+    with pytest.raises(MeasurementRefused, match=phase.split("_")[1]):
+        harness.run(tmp_path, base=Settings(**{phase: True}))
+    assert harness.enriched == 0
+
+
+def _semantic_jobs(store: Path) -> dict[str, tuple[str, str | None]]:
+    return {job.id: (job.status, job.detail) for job in _arm_snapshot(store).jobs if job.kind == "semantic"}
+
+
+class _Failing:
+    """A model whose every call fails."""
+
+    def annotate(self, table, facts, grounding=""):
+        raise RuntimeError("the endpoint is down")
+
+
+class _Pooled:
+    """A model asked through `annotate_tables`, as `LLMEnricher` is at a concurrency above 1: answering `replies`, or
+    failing as a pool."""
+
+    def __init__(self, replies: dict[str, str] | None) -> None:
+        from mnemiq.enrichment.enricher import FakeEnricher
+
+        self._fake = FakeEnricher(replies or {})
+        self._fails = replies is None
+
+    def annotate(self, table, facts, grounding=""):
+        raise AssertionError("asked per table where it answers as a pool")
+
+    def annotate_tables(self, requests, concurrency=1):
+        if self._fails:
+            raise TimeoutError("the pool stopped")
+        return [self._fake.annotate(table, facts, grounding) for table, facts, grounding in requests]
+
+
+class _PerTable:
+    """A model with no `annotate_tables`, asked per table whatever the concurrency."""
+
+    def __init__(self, replies: dict[str, str]) -> None:
+        from mnemiq.enrichment.enricher import FakeEnricher
+
+        self._fake = FakeEnricher(replies)
+
+    def annotate(self, table, facts, grounding=""):
+        return self._fake.annotate(table, facts, grounding)
+
+
+@pytest.mark.parametrize("model,concurrency,region", [
+    (lambda replies: _Failing(), 1, None),
+    (lambda replies: _Pooled(replies), 2, "pii"),
+    (lambda replies: _Pooled(None), 2, None),
+    (lambda replies: _PerTable(replies), 2, "pii"),
+], ids=["per-table-call-fails", "pool-answers", "pool-fails", "no-pool-at-concurrency-2"])
+def test_an_arm_takes_each_tables_answer_as_enrichment_took_it(tmp_path, model, concurrency, region):
+    """However enrichment asked the model, each table through its own call or every table through one pool, and
+    whether the call answered or failed, the arm takes that answer: the levels the model gave, or the failed call's
+    job, as the plain enrichment saved them."""
+    harness = ValuedHarness({WITHOUT: [], WITH: [_relationship("1")]}, region_pii="pii")
+    harness.model, harness.concurrency = model(harness.replies), concurrency
+    harness.run(tmp_path)
+    plain = _semantic_jobs(tmp_path / "enriched.duckdb")
+    for arm in ("without", "with"):
+        assert _semantic_jobs(tmp_path / f"{arm}.duckdb") == plain, arm
+        assert _arm_column(tmp_path / f"{arm}.duckdb", "policy.region").pii_level == region, arm
+    if region is None:
+        assert {status for status, _detail in plain.values()} == {"failed"}
+
+
+def test_a_metrics_file_that_cannot_apply_under_an_arms_records_is_refused(tmp_path):
+    """Enrichment under the with feed would fail: its certified relationship is one the metrics file also defines, and
+    the file may not replace it. The arm is refused, saying so, rather than built some other way."""
+    from mnemiq.enrichment.metrics_file import ImportedSemantics
+
+    harness = ValuedHarness({WITHOUT: [], WITH: [_relationship("1")]})
+    harness.metrics = ImportedSemantics(metrics=(), dimensions=(), relationships=(_relationship("1").payload,))
+    with pytest.raises(MeasurementRefused, match="with: the metrics file does not apply under its records: "
+                                                 "relationship 'claim_to_policy' is already in the snapshot"):
+        harness.run(tmp_path)
+
+
+def test_an_arm_is_refused_where_enrichment_recorded_no_answer_for_a_table(tmp_path):
+    """A table the recorded run holds no answer for would read, rebuilt, as a call that failed: refused instead."""
+    from mnemiq.enrichment.enricher import FakeEnricher
+
+    harness = ValuedHarness({WITHOUT: [], WITH: [_relationship("1")]})
+    harness.model = FakeEnricher(harness.replies)
+
+    def enrich_unrecorded(settings, recorder):
+        recorder.recording = lambda enricher: enricher  # the model asked, its answers never kept
+        return Harness.enrich(harness, settings, recorder)
+
+    harness.enrich = enrich_unrecorded
+    with pytest.raises(MeasurementRefused, match="without: enrichment recorded no answer from the model for claim, "
+                                                 "policy"):
+        harness.run(tmp_path)
+
+
+def test_a_measurement_whose_enrichment_recorded_no_profile_is_refused(tmp_path):
+    harness = ValuedHarness({WITHOUT: [], WITH: [_relationship("1")]})
+
+    def enrich_unrecorded(settings, recorder):
+        save_snapshot(init_store(settings.store_path), _snapshot())
+        return 0
+
+    harness.enrich = enrich_unrecorded
+    with pytest.raises(MeasurementRefused, match="enrich recorded no profile"):
+        harness.run(tmp_path)
+
+
+def test_enrich_hands_a_recorder_its_profile_and_the_models_answers(tmp_path, monkeypatch):
+    """Through `mnemiq enrich` itself: the recorder is handed the snapshot as profiled and grounded, before any record
+    or the model, and each table's annotation as the model gave it; replayed, the annotation is the same."""
+    import duckdb
+
+    import mnemiq.enrichment.enricher as enricher_module
+    from mnemiq.cli import _cmd_enrich
+    from mnemiq.eval.measurement import EnrichRecorder
+
+    source = tmp_path / "src.duckdb"
+    duckdb.connect(str(source)).execute("CREATE TABLE policy (policy_id INTEGER, region TEXT); "
+                                        "INSERT INTO policy VALUES (1, 'North'), (2, 'South')").close()
+    manifest = tmp_path / "sources.json"
+    manifest.write_text(json.dumps([{"id": "acme", "kind": "duckdb", "target": str(source), "catalog": "src",
+                                     "schema": "main"}]))
+    replies = _model({"policy_id": None, "region": "pii"})
+    monkeypatch.setattr(enricher_module, "LLMEnricher", lambda client: enricher_module.FakeEnricher(replies))
+    recorder = EnrichRecorder()
+    # The model is the fake above: the client is built and never called.
+    settings = Settings(sources_path=str(manifest), store_path=str(tmp_path / "store.duckdb"), llm_window_check=False,
+                        llm_base_url="http://127.0.0.1:9/v1", llm_api_key="x", llm_model="m")
+    assert _cmd_enrich(settings, recorder=recorder) == 0
+    region = next(c for c in recorder.profile.columns if c.id == "policy.region")
+    assert region.pii_level is None and region.description is None  # before the model
+    (table, answer), = recorder.answers.items()
+    assert table == "policy" and {c.name: c.pii_level for c in answer.columns} == {"policy_id": "none", "region": "pii"}
+    assert recorder.replay().annotate("policy", [], "") is answer
 
 
 def test_both_arms_answer_from_one_enrichment(tmp_path):
