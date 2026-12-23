@@ -163,3 +163,16 @@ def test_a_column_whose_record_states_every_field_the_model_writes_is_owed_nothi
     out = _enriched(_record(description="The claimant's full legal name.", semantic_type="name", pii_level="pii"),
                     reply=reply)
     assert _job(out).detail is None and semantic_warnings(out) == []
+
+
+def test_a_column_the_model_skips_keeps_no_observed_code_its_level_drops():
+    """The model answered for the table but skipped the claimant: its level is the record's alone, personal, so its
+    observed values are personal data and are dropped as an answered column's are. Codes a record states stay."""
+    observed = [CodedValue(code="KIM"), CodedValue(code="LEE")]
+    skipped = json.dumps({"columns": [{"name": "claim_amount", "description": "The amount claimed.",
+                                       "semantic_type": "amount", "pii_level": "none"}]})
+    personal = _claimant(_enriched(_record(pii_level="pii"), reply=skipped, coded_values=observed))
+    assert personal.pii_level == "pii" and personal.coded_values == []
+    stated = _claimant(_enriched(_record(pii_level="pii", coded_values=[{"code": "A", "meaning": "Active"}]),
+                                 reply=skipped, coded_values=observed))
+    assert [code.code for code in stated.coded_values] == ["A"]

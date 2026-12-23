@@ -42,6 +42,20 @@ def _facts(
     ]
 
 
+def drops_observed_codes(level: str | None, kind: str | None, kept: Collection[str] = frozenset()) -> bool:
+    """Whether a column left with `level` and `kind` loses its observed codes: personal data, whose observed values ARE
+    that data, or a measure, whose observed values are samples, not a vocabulary. Codes a certified record states
+    (`coded_values` in `kept`) are a person's vocabulary, not observed values, and stay."""
+    return "coded_values" not in kept and (level in _SENSITIVE or kind in _MEASURES)
+
+
+def without_observed_codes(column: Column, kept: Collection[str] = frozenset()) -> Column:
+    """`column`, its observed codes dropped where its level or type says so (`drops_observed_codes`)."""
+    if drops_observed_codes(column.pii_level, column.semantic_type, kept) and column.coded_values:
+        return column.model_copy(update={"coded_values": []})
+    return column
+
+
 def _annotated(column: Column, annotation: ColumnAnnotation, kept: Collection[str] = frozenset()) -> Column:
     """A new Column carrying the annotation. Grounded coded_values win; the LLM only adds
     description/semantic_type/pii_level -- it no longer proposes code meanings (those are
@@ -54,7 +68,7 @@ def _annotated(column: Column, annotation: ColumnAnnotation, kept: Collection[st
     # The level and type the column is left with, whoever wrote them, decide whether its observed values stay.
     level = written.get("pii_level", column.pii_level)
     kind = written.get("semantic_type", column.semantic_type)
-    if "coded_values" not in kept and (level in _SENSITIVE or kind in _MEASURES):
+    if drops_observed_codes(level, kind, kept):
         # pii/phi: the column holds personal data, which its name may not have given away. Its
         #   observed values ARE that personal data -- drop them rather than carry real people in
         #   the snapshot. Profiling is the first line of defense (catalog.py).
@@ -173,7 +187,11 @@ def enrich_semantic(
 
     enriched = snapshot.model_copy(
         update={
-            "columns": [annotated.get(c.id, c) for c in snapshot.columns],
+            # A column the model gave no answer for (skipped, or its table failed) is left with the level and type
+            # the profile and its records gave it, and loses its observed codes where those say so, as an answered
+            # column does: a record's personal level is not undone by the model's silence.
+            "columns": [annotated.get(c.id) or without_observed_codes(c, protected.get(c.id, ()))
+                        for c in snapshot.columns],
             "jobs": [*snapshot.jobs, *jobs],
         },
         deep=True,

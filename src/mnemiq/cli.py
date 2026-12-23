@@ -505,13 +505,38 @@ def _add_for_superset_refusal(kept, spec, binding: tuple[str, str] | None) -> st
     return None
 
 
-def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = False) -> int:
+def _lay_records_and_annotate(snap, certified_set, *, metrics, dictionary, dialect: str, enricher_for, retriever_for,
+                              concurrency: int, add: bool = False):
+    """From the profile on, as `mnemiq enrich` builds a snapshot: the certified records laid first, then the operator's
+    metrics, the model's annotation (the enricher `enricher_for` makes, which writes no field a record states), and the
+    dictionary's final word. Raises `MetricsFileError` for a metrics file that does not apply. A measurement builds each of its arms
+    through this too, from the profile its enrichment recorded, the model's answers replayed (`eval/measurement.py`)."""
+    from mnemiq.enrichment.certified import apply_certified_set
+    from mnemiq.enrichment.grounding import apply_dictionary
+    from mnemiq.enrichment.metrics_file import apply_metrics_file
+    from mnemiq.enrichment.pipeline import content_version
+    from mnemiq.enrichment.semantic import enrich_semantic
+
+    snap, protected = apply_certified_set(snap, certified_set)
+    # The operator's own metrics, after the certified records, never replacing one. Under --add they name tables of the
+    # merged snapshot, not only this run's subset, so they are laid once, over the merge (`reapply_overlays`).
+    if metrics is not None and not add:
+        snap = apply_metrics_file(snap, metrics, dialect=dialect)
+        snap.version = content_version(snap)
+    retriever = retriever_for(snap)
+    snap = enrich_semantic(snap, enricher_for(), protected=protected, concurrency=concurrency, retriever=retriever)
+    if dictionary:
+        snap = apply_dictionary(snap, dictionary)     # the operator's final override
+        snap.version = content_version(snap)          # re-version: dict landed after enrich_semantic
+    return snap
+
+
+def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = False, recorder=None) -> int:
     from mnemiq.adapters.resolve import SourceUnconfigured, UnknownSourceKind
     from mnemiq.enrichment.enricher import LLMEnricher
     from mnemiq.enrichment.examples import LLMExampleGenerator, enrich_examples
     from mnemiq.enrichment.facts import LLMFactsEnricher, enrich_table_facts
     from mnemiq.enrichment.pipeline import enrich_structural
-    from mnemiq.enrichment.semantic import enrich_semantic
     from mnemiq.llm.client import LLMClient
     from mnemiq.semantic.store import clear_example_index
     from mnemiq.semantic.values import clear_value_index, harvest_values, keyed_by_values, save_with_values
@@ -556,12 +581,12 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
     # reads a column's values; and the snapshot records the database and schema it was read from.
     superset = settings.superset_mode
     from mnemiq.enrichment.certified import (
-        apply_certified_set, certified_concept_schemes, fetch_certified_records,
+        certified_concept_schemes, fetch_certified_records,
         require_certified,
     )
     from mnemiq.enrichment.dictionary import load_dictionary
-    from mnemiq.enrichment.metrics_file import MetricsFileError, apply_metrics_file, load_metrics_file
-    from mnemiq.enrichment.grounding import apply_dictionary, ground_codes
+    from mnemiq.enrichment.metrics_file import MetricsFileError, load_metrics_file
+    from mnemiq.enrichment.grounding import ground_codes
     from mnemiq.enrichment.pipeline import content_version, profile_outcome
     from mnemiq.ontology.records import load_records, merge_records
 
@@ -673,18 +698,10 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
         # binder's own probe, which reads each column's values, is left out.
         snap = bind_schemes(None, snap, _onto, probe=False)
         snap.version = content_version(snap)
-    snap, _protected = apply_certified_set(snap, _certified_set)
-    # The operator's own metrics, after the certified records, never replacing one. Under --add they name tables of the
-    # merged snapshot, not only this run's subset, so they are laid once, over the merge (`reapply_overlays`).
-    if _metrics is not None and not add:
-        try:
-            snap = apply_metrics_file(snap, _metrics, dialect=adapter.dialect)
-        except MetricsFileError as exc:
-            print(f"enrich failed: {exc}", file=sys.stderr)
-            return 1
-        snap.version = content_version(snap)
-    retriever = None
-    if _onto is not None:
+    def retriever_for(laid):
+        """The ontology's definition grounding for the model's annotation of `laid`, or None."""
+        if _onto is None:
+            return None
         try:
             from mnemiq.duckdb_extensions import connect_duckdb
             from mnemiq.llm.embeddings import LLMEmbedder
@@ -695,18 +712,28 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
             embedder = LLMEmbedder(settings)  # raises if no embed endpoint configured
             # ephemeral: grounding is enrich-time only, not persisted
             gcon = connect_duckdb(local_only=settings.local_only)
-            build_definition_index(_onto, snap, gcon, embedder,
+            build_definition_index(_onto, laid, gcon, embedder,
                                    max_concepts=settings.definition_index_max_concepts)
-            retriever = DefinitionRetriever(DefinitionIndex(gcon), embedder)
+            return DefinitionRetriever(DefinitionIndex(gcon), embedder)
         except Exception as exc:  # degrade-to-local: no embedder / no corpus -> no grounding
             logger.warning("enrich grounding disabled: %s", exc)
-            retriever = None
-    snap = enrich_semantic(snap, LLMEnricher(LLMClient(settings)), protected=_protected,
-                           concurrency=settings.enrich_concurrency,
-                           retriever=retriever)
-    if _dict:
-        snap = apply_dictionary(snap, _dict)         # the operator's final override
-        snap.version = content_version(snap)          # re-version: dict landed after enrich_semantic
+            return None
+
+    def enricher_for():
+        enricher = LLMEnricher(LLMClient(settings))
+        # The model's answers every measured arm replays (`eval/measurement.py`).
+        return enricher if recorder is None else recorder.recording(enricher)
+
+    if recorder is not None:
+        # The profile every measured arm is built from.
+        recorder.profiled(snap, metrics=_metrics, dictionary=_dict, dialect=adapter.dialect)
+    try:
+        snap = _lay_records_and_annotate(snap, _certified_set, metrics=_metrics, dictionary=_dict,
+                                         dialect=adapter.dialect, enricher_for=enricher_for, retriever_for=retriever_for,
+                                         concurrency=settings.enrich_concurrency, add=add)
+    except MetricsFileError as exc:
+        print(f"enrich failed: {exc}", file=sys.stderr)
+        return 1
     if settings.enrich_facts:
         snap = enrich_table_facts(snap, LLMFactsEnricher(LLMClient(settings)))
     if settings.enrich_examples:
