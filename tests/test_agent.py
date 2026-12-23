@@ -1245,9 +1245,9 @@ def test_a_re_ask_written_past_the_budget_is_not_run(monkeypatch):
     assert ans.candidate_fates == ("unanswerable", "ran", "ran", "reask:out_of_time")
 
 
-def test_a_repair_the_writer_returns_past_the_budget_is_not_decided_or_run(monkeypatch):
-    """`plan_query` repairs a refused statement; the repair comes back past the budget: it is neither decided (its
-    EXPLAIN) nor run (M533), and the refusal stands with the time it ran out of."""
+def test_a_repair_the_writer_returns_past_the_budget_is_not_run(monkeypatch):
+    """`plan_query` repairs a refused statement; the repair comes back past the budget: decided, as a repair the single
+    path writes late is (a cached result could answer it), but not run (M533), and the turn ends for want of time."""
     clock = _Clock(monkeypatch)
     agent = _agent([], budget=Budget(wall_clock_s=30.0, max_attempts=3))
     agent.generator = _SlowWriter(['{"sql": "SELECT * FROM claim"}', '{"sql": "SELECT n FROM claim"}'], clock,
@@ -1274,3 +1274,80 @@ def test_each_candidate_is_planned_under_the_turns_deadline(monkeypatch):
     _answer(agent)
     assert len(given) == 4 and all(deadline is not None and hasattr(deadline, "expired") for deadline in given)
     assert len({id(deadline) for deadline in given}) == 1  # the one turn's
+
+
+def test_a_first_candidate_corrected_past_the_budget_is_not_run(monkeypatch):
+    """The turn's first candidate always runs, but a correction of it the model returned past the budget is a repair,
+    and is not (M533)."""
+    from dataclasses import replace
+
+    from mnemiq.agent import loop
+    from mnemiq.sql.verdict import Approved
+
+    real = loop.plan_query
+
+    def corrected_late(*args, **kw):
+        outcome = real(*args, **kw)
+        return replace(outcome, written_late=True) if isinstance(outcome, Approved) else outcome
+
+    monkeypatch.setattr(loop, "plan_query", corrected_late)
+    clock = _Clock(monkeypatch)
+    agent = _gated([], 3, "decline")
+    agent.generator = _SlowWriter([_sql("count(*)")], clock, [31.0])
+    agent.adapter, agent.budget = _SpendingVote(clock, 0.0), Budget(wall_clock_s=30.0)
+    ans = _answer(agent)
+    assert agent.adapter.queries == [] and ans.candidate_fates == ("out_of_time",)
+
+
+def test_a_candidate_the_planner_stopped_for_time_is_out_of_time(monkeypatch):
+    """A candidate whose correction the planner could not ask for in time is recorded as such, not as a refusal."""
+    from mnemiq.agent import loop
+    from mnemiq.generate.plan_query import Deferred
+
+    real, calls = loop.plan_query, []
+
+    def stopping_the_second(*args, **kw):
+        calls.append(1)
+        if len(calls) == 2:
+            return Deferred(reason="out of time", code=DeferralReason.INVALID_QUERY, refusal="logic_lint",
+                            out_of_time=True)
+        return real(*args, **kw)
+
+    monkeypatch.setattr(loop, "plan_query", stopping_the_second)
+    agent = _gated([_sql("count(*)"), _sql("count(1)"), _sql("count(2)")], 3, "decline")
+    ans = _answer(agent)
+    assert ans.candidate_fates == ("ran", "out_of_time", "ran")
+
+
+def test_a_vote_whose_only_run_failed_says_no_query_returned_a_result(monkeypatch):
+    """The source rejected the one candidate that ran, and the budget is spent: no query of the vote returned a result,
+    which is what the answer says (one did run)."""
+    clock = _Clock(monkeypatch)
+
+    class _RejectingVote(_SpendingVote):
+        def execute_arrow(self, sql, timeout_s=None):
+            self.queries.append(sql)
+            self.clock.now += self.spend
+            raise ExecutionError("The source rejected this query.")
+
+    agent = _gated([_sql("count(*)"), _sql("count(1)"), _sql("count(2)")], 3, "decline")
+    agent.adapter, agent.budget = _RejectingVote(clock, 31.0), Budget(wall_clock_s=30.0)
+    ans = _answer(agent)
+    assert ans.candidate_fates == ("failed",) and ans.failed
+    assert ans.answer == ("Could not answer this question: the time allowed for the question ran out before any query "
+                          "it wrote returned a result.")
+
+
+def test_a_repair_the_planner_stops_after_a_run_ends_as_a_repair_past_the_budget(monkeypatch):
+    """The source rejected the first query with time left; the repair's own first statement is refused and written past
+    the budget, so the planner stops before writing again (M533). A query of this turn ran, so the turn ends as one
+    whose repair ran out of time (M529), not as a plan that could not be written."""
+    clock = _Clock(monkeypatch)
+    source = _Rejecting(clock, [10.0])
+    agent = _agent([], adapter=source, budget=Budget(wall_clock_s=30.0, max_attempts=3))
+    agent.generator = _SlowWriter(['{"sql": "SELECT n FROM claim"}', '{"sql": "SELECT * FROM claim"}',
+                                   '{"sql": "SELECT n FROM claim"}'], clock, [0.0, 25.0])
+    result = _answer(agent)
+    assert len(source.queries) == 1 and len(agent.generator.calls) == 2
+    assert result.failed is True and result.reason_code is DeferralReason.EXECUTION_FAILED
+    assert _OUT_OF_TIME in result.answer

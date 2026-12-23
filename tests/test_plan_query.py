@@ -337,18 +337,26 @@ class _Explaining:
         return []
 
 
-def test_a_repair_returned_past_the_deadline_is_not_decided():
+def test_a_repair_returned_past_the_deadline_is_decided_and_marked_late():
+    """Decided, so a cached result can answer it, and marked, so no caller runs it (M533; M529's rule)."""
     deadline, source = _Deadline(), _Explaining()
     generator = _ExpiringOn(['{"sql": "SELECT * FROM CLAIM"}', '{"sql": "SELECT claim_identifier FROM CLAIM"}'],
                             deadline, 2)
     outcome = plan_query(_packet(), _snapshot(), _GRANTS, generator, adapter=source, target="duckdb",
                          deadline=deadline)
-    assert len(generator.calls) == 2 and source.explained == []
-    assert isinstance(outcome, Deferred) and outcome.code is DeferralReason.INVALID_QUERY
-    assert "time allowed for the question ran out" in outcome.reason
+    assert len(generator.calls) == 2 and len(source.explained) == 1
+    assert isinstance(outcome, Approved) and outcome.written_late is True
 
 
-def test_a_correction_returned_past_the_deadline_is_not_decided():
+def test_the_first_proposal_is_never_marked_late():
+    """The turn's first statement always runs, whenever the writer returns it."""
+    deadline = _Deadline()
+    generator = _ExpiringOn(['{"sql": "SELECT claim_identifier FROM CLAIM"}'], deadline, 1)
+    outcome = plan_query(_packet(), _snapshot(), _GRANTS, generator, target="duckdb", deadline=deadline)
+    assert isinstance(outcome, Approved) and outcome.written_late is False
+
+
+def test_a_correction_returned_past_the_deadline_is_marked_late():
     deadline = _Deadline()
 
     class _Late:
@@ -364,7 +372,7 @@ def test_a_correction_returned_past_the_deadline_is_not_decided():
     outcome = plan_query(_packet(), snapshot, _GRANTS, generator, dialect="oracle", target="oracle",
                          corrector=_Late(), deadline=deadline)
     assert len(generator.calls) == 1
-    assert isinstance(outcome, Deferred) and "time allowed for the question ran out" in outcome.reason
+    assert isinstance(outcome, Approved) and outcome.corrected is True and outcome.written_late is True
 
 
 def test_decide_never_sets_corrected_because_the_decider_does_not_repair():

@@ -33,6 +33,8 @@ class Deferred:
     # The refusal's own code where refusals ended it (`RefusalCode` value): INVALID_QUERY says only that no valid
     # query came of the attempts, and this says which check refused the last one (EXPLAIN, an unknown column...).
     refusal: str | None = None
+    # The turn's budget ran out before a statement could be written or decided (M533): nothing more was asked or sent.
+    out_of_time: bool = False
 
 
 Outcome = Approved | Deferred
@@ -230,8 +232,10 @@ def plan_query(
 ) -> Outcome:
     """Propose, decide, repair -- and defer rather than guess.
 
-    `deadline` is the turn's (`Budget.started`): once it has passed, no further writer or corrector call is made, nor
-    the EXPLAIN its statement would send, and the refusal in hand is settled as the last attempt's would be.
+    `deadline` is the turn's (`Budget.started`): once it has passed, no further writer or corrector call is made and the
+    refusal in hand is settled as the last attempt's would be. A repair or correction the model returned past it is
+    still decided, so a cached result can answer it, and marked `written_late`, so it is never run (M529's rule: only a
+    run is withheld).
 
     The model proposes; `decide` has the final say. A refusal it can act on comes back as
     feedback. An unauthorized reference does not: retrying it would be inviting the model to
@@ -297,10 +301,7 @@ def plan_query(
             stopped = True
             break
         proposal = generator.propose(packet, feedback.text if feedback else None)
-        if _attempt and out_of_time():
-            # A repair the writer returned past the deadline is not decided, which sends an EXPLAIN, nor run.
-            stopped = True
-            break
+        written_late = bool(_attempt) and out_of_time()  # the first proposal is the turn's own, never late
 
         # M35, and OFF BY DEFAULT -- withdrawn on its own pre-registered criterion.
         #
@@ -387,8 +388,7 @@ def plan_query(
         stopped = correctable and out_of_time()
         if correctable and not stopped:
             correction = corrector.correct(proposal.sql, verdict.repair_text)
-            stopped = out_of_time()  # one returned past the deadline is not decided either
-        if correctable and not stopped:
+            written_late = out_of_time()
             rewritten = True
             # one surgical pass: fix only the flagged problem, then re-decide (which re-runs
             # shape/access/lint/values/EXPLAIN, so a bad edit cannot slip through)
@@ -413,7 +413,7 @@ def plan_query(
             corrected = isinstance(verdict, Approved)
 
         if isinstance(verdict, Approved):
-            return replace(verdict, corrected=corrected)
+            return replace(verdict, corrected=corrected, written_late=written_late)
 
         if verdict.code == RefusalCode.UNAUTHORIZED_TABLE:
             # Do not retry. A guard that can be retried is a puzzle, not a guard.
@@ -468,11 +468,12 @@ def plan_query(
 
     reason = last.message if last else "The query could not be made valid."
     if stopped:
+        ran_out = "Could not produce a valid query: the time allowed for the question ran out"
         return Deferred(
-            reason=("Could not produce a valid query: the time allowed for the question ran out before it could be "
-                    f"repaired. {reason}"),
+            reason=f"{ran_out} before it could be repaired. {reason}" if last else f"{ran_out}.",
             code=DeferralReason.INVALID_QUERY,
             refusal=last.code.value if last else None,
+            out_of_time=True,
         )
     return Deferred(
         reason=f"Could not produce a valid query after {max_attempts} attempts. {reason}",

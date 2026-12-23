@@ -241,6 +241,9 @@ class Approved:
     # SQL the model first proposed. Without it the corrector is the one mode difference nobody
     # can observe (M33).
     corrected: bool = False
+    # A repair or correction the model returned past the turn's budget (M533): decided, so a result already cached can
+    # answer it, but never run, since its statement would run a whole timeout past the budget.
+    written_late: bool = False
     # The row limit the guard imposed, when the query did not bound itself tighter (M118). A
     # result with this many rows may have been cut; `None` means any limit is the query's own.
     row_cap: int | None = None

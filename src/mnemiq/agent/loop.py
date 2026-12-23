@@ -592,6 +592,13 @@ class Agent:
                 if standing is not None:
                     _carry_access(exc, getattr(standing[0], "narrowed", None))
                 raise
+            if isinstance(outcome, Deferred) and outcome.out_of_time and (standing is not None or failure is not None):
+                # A repair not written, or not decided, before the budget ran out (M533) ends as one written past it
+                # and not run does (M529): what it was for stands.
+                if standing is not None:
+                    return self._settled(packet, identity, deadline, emit, _attempt, *standing)
+                out_of_time = True
+                break
             if isinstance(outcome, Deferred):
                 # A source that could not be asked happened TO us, so it is a stated failure and
                 # stays out of the deferral rate, like a model or a judge that did not answer (M6).
@@ -624,7 +631,8 @@ class Agent:
                     with step(emit, Stage.EXECUTE):
                         # A repair whose writing ran past the budget is not run, for the same reason (M529). Read
                         # here, after the step's listener has heard it start, the last thing before the statement.
-                        late = _attempt > 1 and deadline.expired
+                        # A repair `plan_query` itself wrote or corrected past the budget is one too (M533).
+                        late = (_attempt > 1 or approved.written_late) and deadline.expired
                         if not late:
                             result = run(self.adapter, approved.target_sql, timeout_s=self.timeout_s, answer=True)
                 except SourceUnavailableError as exc:
@@ -675,6 +683,12 @@ class Agent:
                     # failure.
                     if standing is not None:
                         return self._settled(packet, identity, deadline, emit, _attempt, *standing)
+                    if failure is None:
+                        # Nothing of this turn ran: the planner's own repair came back past the budget (M533), and
+                        # ends as one it had no time to write does.
+                        return AgentAnswer(answer=("Could not produce a valid query: the time allowed for the question "
+                                                   "ran out before it could be repaired."),
+                                           deferred=True, reason_code=DeferralReason.INVALID_QUERY)
                     out_of_time = True
                     break
                 self.cache.put(key, to_ipc(result.table))
@@ -902,6 +916,9 @@ class Agent:
                 guard_fanout=self.guard_fanout,
                 deadline=deadline,
             )
+            if getattr(outcome, "out_of_time", False):
+                fates.append(prefix + "out_of_time")
+                return None
             if getattr(outcome, "code", None) is DeferralReason.SOURCE_UNAVAILABLE:
                 fates.append(prefix + "source_unavailable")
                 # The source did not answer this candidate's proof, so it would not answer the
@@ -928,8 +945,10 @@ class Agent:
                 fates.append(prefix + _fate_of(outcome))
                 return outcome if getattr(outcome, "code", None) == DeferralReason.UNDEFINED_TERM else None
             # The turn's first statement always runs; a later one whose writing ran past the budget is not (M531), as
-            # the single path does not run a repair written past it. A re-ask is never the first.
-            late = None if index == 1 and not prefix else (lambda: deadline.expired)
+            # the single path does not run a repair written past it. A re-ask is never the first, and nor is a
+            # correction returned past the budget (M533).
+            first = index == 1 and not prefix and not outcome.written_late
+            late = None if first else (lambda: deadline.expired)
             try:
                 table = self._execute(outcome, grants, packet, late=late)
             except SourceUnavailableError as exc:
@@ -1035,7 +1054,7 @@ class Agent:
                 # entered (M531), and the turn ends for want of time, its fates kept.
                 return AgentAnswer(
                     answer=("Could not answer this question: the time allowed for the question ran out before any "
-                            "query it wrote could run."),
+                            "query it wrote returned a result."),
                     failed=True, reason_code=DeferralReason.EXECUTION_FAILED,
                     candidates_executed=0, candidate_fates=tuple(fates))
             # no candidate ran -> fall back to the single repairing path (today's floor). Its answer says none
