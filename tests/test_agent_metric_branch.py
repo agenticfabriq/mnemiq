@@ -258,6 +258,23 @@ def test_the_writers_statement_after_a_declined_metric_answer_runs_only_in_time(
     assert synth.calls == [] and answer.failed and "time allowed for the question ran out" in answer.answer
 
 
+def test_after_a_failed_metric_query_the_writer_is_asked_only_in_time(plant, monkeypatch):
+    """The metric's query failed with time left; the listener hearing the writer's plan step start takes the turn past
+    the budget. The metric's query was the turn's first attempt, so the writer is not asked (M532)."""
+    clock = _timing_out_after(monkeypatch, 5.0)
+    agent, _, synth = _agent(plant, [_reply(BY_STATION)], budget=Budget(wall_clock_s=30.0))
+
+    def listener(event):
+        if event.get("stage") == "plan" and event.get("phase") == "started":
+            clock.now += 26.0
+
+    snap = snapshot()
+    asked = packet(snap, question="how many inspections by station?")
+    asked.cards = [RetrievedCard(object_id="inspection", card="TABLE inspection", score=1.0)]
+    agent.answer(asked, snap, EVERYONE, IDENTITY, emit=listener)
+    assert agent.generator.calls == [] and synth.calls == []
+
+
 def test_an_empty_result_is_the_answer_with_no_retry(plant):
     empty = BY_STATION | {"window": {"start": "2030-01-01", "end": "2030-01-31"}}
     agent, _, synth = _agent(plant, [_reply(empty)], empty_retries=1)

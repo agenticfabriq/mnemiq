@@ -229,13 +229,15 @@ def plan_query(
     guard_fanout: bool | None = False,
     repair_hints: bool = False,
     deadline=None,
+    first: bool = True,
 ) -> Outcome:
     """Propose, decide, repair -- and defer rather than guess.
 
     `deadline` is the turn's (`Budget.started`): once it has passed, no further writer or corrector call is made and the
     refusal in hand is settled as the last attempt's would be. A repair or correction is decided whenever it comes
     back, so a cached result can answer it, and marked `from_repair`, so the caller runs it only while time remains
-    (M529's rule: only a run is withheld).
+    (M529's rule: only a run is withheld). `first` says whether this plan's first writer call is the turn's first,
+    which always goes; any other is not made once the deadline has passed.
 
     The model proposes; `decide` has the final say. A refusal it can act on comes back as
     feedback. An unauthorized reference does not: retrying it would be inviting the model to
@@ -297,7 +299,7 @@ def plan_query(
 
     stopped = False  # the turn's budget ran out before the refusal in hand could be repaired (M533)
     for _attempt in range(max_attempts):
-        if _attempt and out_of_time():
+        if (_attempt or not first) and out_of_time():
             stopped = True
             break
         proposal = generator.propose(packet, feedback.text if feedback else None)

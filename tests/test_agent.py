@@ -1400,3 +1400,51 @@ def test_a_fallback_after_a_vote_where_nothing_ran_runs_as_the_turns_first(monke
     agent.adapter, agent.budget = _SpendingVote(clock, 0.0), Budget(wall_clock_s=30.0)
     ans = _answer(agent)
     assert len(agent.adapter.queries) == 1 and not ans.failed and not ans.deferred
+
+
+def test_a_retry_whose_plan_step_runs_past_the_budget_asks_the_writer_nothing(monkeypatch):
+    """The source rejects the first query with time left; the listener hearing the retry's plan step start takes the
+    turn past the budget. The writer is not asked again (M533): only the turn's first writer call goes whatever the time,
+    and the failure stands."""
+    clock = _Clock(monkeypatch)
+    source = _Rejecting(clock, [5.0])
+    agent = _agent(_SQL3, adapter=source, budget=Budget(wall_clock_s=30.0, max_attempts=3))
+    plans = []
+
+    def listener(event):
+        if event.get("stage") == "plan" and event.get("phase") == "started":
+            plans.append(event)
+            if len(plans) == 2:
+                clock.now += 26.0  # the retry's plan step starts at 5 s and the listener takes it to 31 s
+
+    result = agent.answer(_packet(), _snapshot(), _GRANTS, _IDENTITY, emit=listener)
+    assert len(plans) == 2 and len(agent.generator.calls) == 1 and len(source.queries) == 1
+    assert result.failed and _OUT_OF_TIME in result.answer
+
+
+def test_the_turns_first_statement_runs_when_an_earlier_candidate_wrote_none(monkeypatch):
+    """The first candidate declines without writing SQL; the second writes the turn's first statement, which comes back
+    past the budget. It is the first statement sent to the source, so it runs."""
+    clock = _Clock(monkeypatch)
+    agent = _gated([], 3, "decline")
+    agent.generator = _SlowWriter([_DECLINE, _sql("count(*)"), _sql("count(1)")], clock, [1.0, 30.0])
+    agent.adapter, agent.budget = _SpendingVote(clock, 0.0), Budget(wall_clock_s=30.0)
+    ans = _answer(agent)
+    assert len(agent.adapter.queries) == 1 and ans.candidate_fates == ("unanswerable", "ran")
+
+
+def test_a_cached_candidate_leaves_the_fallback_the_turns_first_statement(monkeypatch):
+    """A candidate answered from the cache sent nothing to the source: the fallback's statement, written past the
+    budget, is the turn's first sent and runs."""
+    clock = _Clock(monkeypatch)
+    cache = TwoTierCache(L1Cache())
+    seeded = _gated([_sql("count(*)")] * 3, 3, "decline")
+    seeded.cache = cache
+    _answer(seeded)  # the count's rows in the shared cache
+    agent = _gated([], 3, "fallback")
+    agent.cache = cache
+    agent.generator = _SlowWriter([_sql("count(*)"), _DECLINE, _DECLINE, _sql("count(1)")], clock,
+                                  [1.0, 1.0, 1.0, 30.0])
+    agent.adapter, agent.budget = _SpendingVote(clock, 0.0), Budget(wall_clock_s=30.0)
+    ans = _answer(agent)
+    assert agent.adapter.queries == ["SELECT COUNT(1) AS n FROM claim LIMIT 1000"] and not ans.failed

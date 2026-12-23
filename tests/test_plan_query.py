@@ -375,6 +375,18 @@ def test_a_correction_returned_past_the_deadline_is_marked_late():
     assert isinstance(outcome, Approved) and outcome.corrected is True and outcome.from_repair is True
 
 
+def test_a_plan_that_is_not_the_turns_first_asks_no_writer_past_the_deadline():
+    """A retry, a later candidate or a fallback is not the turn's first writer call: past the deadline its plan asks the
+    writer nothing."""
+    deadline = _Deadline()
+    deadline.expired = True
+    generator = FakeGenerator(['{"sql": "SELECT claim_identifier FROM CLAIM"}'])
+    outcome = plan_query(_packet(), _snapshot(), _GRANTS, generator, target="duckdb", deadline=deadline, first=False)
+    assert generator.calls == [] and isinstance(outcome, Deferred) and outcome.out_of_time
+    first = plan_query(_packet(), _snapshot(), _GRANTS, generator, target="duckdb", deadline=deadline)
+    assert isinstance(first, Approved) and len(generator.calls) == 1  # the turn's first goes whatever the time
+
+
 def test_decide_never_sets_corrected_because_the_decider_does_not_repair():
     from mnemiq.sql.decide import decide
 
