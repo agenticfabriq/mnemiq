@@ -580,6 +580,7 @@ class Agent:
                         values=self.values,
                         guard_undefined_terms=self.guard_undefined_terms,
                         guard_fanout=self.guard_fanout,
+                        deadline=deadline,
                     )
             except ModelUnavailable as exc:
                 # A retry's model call failed after a query of this turn ran: the access decision
@@ -782,6 +783,15 @@ class Agent:
             return AgentAnswer(answer=exc.message, failed=True, reason_code=DeferralReason.EXECUTION_FAILED,
                                metrics=uses), None
         except ExecutionError as exc:
+            if deadline.expired:
+                # The writer's first attempt runs under a fresh statement timeout, so past the budget it is not started
+                # (M532): the metric's failure is the answer, told as the writer path tells one it ran out of time for.
+                logger.warning("a metric's query failed past the turn's budget, so the writer is not asked; the "
+                               "source said: %s", exc.full_text)
+                return AgentAnswer(
+                    answer=("Could not answer this question: the metric's query failed, and the time allowed for the "
+                            f"question ran out before it could be answered another way. {exc.message}"),
+                    failed=True, reason_code=DeferralReason.EXECUTION_FAILED, metrics=uses), None
             logger.warning("a metric's query failed, so the writer answers; the source said: %s", exc.full_text)
             return None, "execution_error"
         table = result.table
@@ -857,7 +867,7 @@ class Agent:
 
     def _candidate(self, packet: ContextPacket, snapshot: Snapshot, grants: GrantSet, emit: Emit | None, *,
                    index: int, strategy: str, seed: int, floor: float | None, held: dict, executed: list,
-                   fates: list, prefix: str = "") -> AgentAnswer | Deferred | None:
+                   fates: list, deadline, prefix: str = "") -> AgentAnswer | Deferred | None:
         """One candidate of the vote: written with `strategy` at seed offset `seed` and temperature floor `floor`,
         decided, and run. Its fate goes on `fates` after `prefix`, and it and its table on `executed` when it ran.
         Returns the turn's
@@ -878,6 +888,7 @@ class Agent:
                 values=self.values,
                 guard_undefined_terms=self.guard_undefined_terms,
                 guard_fanout=self.guard_fanout,
+                deadline=deadline,
             )
             if getattr(outcome, "code", None) is DeferralReason.SOURCE_UNAVAILABLE:
                 fates.append(prefix + "source_unavailable")
@@ -950,6 +961,10 @@ class Agent:
         held: dict = {"spent_s": 0.0}  # what the source said about a filter value, asked once a turn
         undefined: Deferred | None = None
         for i in range(self.candidates):
+            if i and deadline.expired:
+                # Each candidate runs under the statement timeout, so one started now could run a whole timeout past
+                # the budget (M531): the vote settles on the fates recorded so far.
+                break
             # A candidate that repeats an earlier one's strategy -- from the fourth on, in any mode
             # set to more candidates than STRATEGIES holds, as deep's five are -- must not also
             # repeat its sample: seed_offset sends it its own seed (M124), and
@@ -957,7 +972,8 @@ class Agent:
             # changes nothing. Every other candidate is sent the writer's temperature as set.
             floor = REPEAT_TEMPERATURE_FLOOR if i >= len(STRATEGIES) else None
             ended = self._candidate(packet, snapshot, grants, emit, index=i + 1, strategy=STRATEGIES[i % len(STRATEGIES)],
-                                    seed=i, floor=floor, held=held, executed=executed, fates=fates)
+                                    seed=i, floor=floor, held=held, executed=executed, fates=fates,
+                                    deadline=deadline)
             if isinstance(ended, AgentAnswer):
                 return ended
             if ended is not None:
@@ -977,7 +993,7 @@ class Agent:
                 ended = self._candidate(packet, snapshot, grants, emit, index=i + 1,
                                         strategy=STRATEGIES[i % len(STRATEGIES)], seed=self.candidates + k,
                                         floor=REPEAT_TEMPERATURE_FLOOR, held=held, executed=executed, fates=fates,
-                                        prefix="reask:")
+                                        deadline=deadline, prefix="reask:")
                 if isinstance(ended, AgentAnswer):
                     return ended
                 if ended is not None:
@@ -996,16 +1012,27 @@ class Agent:
                                narrowed=_narrowed_of(executed))
 
         if not executed:
+            if deadline.expired:
+                # The single path's first attempt always runs, under the statement timeout: past the budget it is not
+                # entered (M531), and the turn ends for want of time, its fates kept.
+                return AgentAnswer(
+                    answer=("Could not answer this question: the time allowed for the question ran out before any "
+                            "query it wrote could run."),
+                    failed=True, reason_code=DeferralReason.EXECUTION_FAILED,
+                    candidates_executed=0, candidate_fates=tuple(fates))
             # no candidate ran -> fall back to the single repairing path (today's floor). Its answer says none
             # ran, where the single path alone says nothing: a reader of the vote (a sweep row, the audit record,
             # the answer on the wire) must tell this, the least settled vote, from a mode that never voted.
             return replace(self._answer_single(packet, snapshot, grants, identity, deadline, emit),
                            candidates_executed=0, candidate_fates=tuple(fates))
 
-        if self.short_vote == "fallback" and self.min_agreement is not None and len(executed) < self.candidates:
+        if (self.short_vote == "fallback" and self.min_agreement is not None and len(executed) < self.candidates
+                and not deadline.expired):
             # The gate below declines a vote some candidates did not run in; under `fallback` the single repairing
             # path answers it instead, as it does when none ran. A vote every candidate ran in, however it splits, is
-            # still the gate's. Without a gate the vote answers a short vote already, and this changes nothing.
+            # still the gate's. Without a gate the vote answers a short vote already, and this changes nothing. Not
+            # past the budget, where the single path's first attempt would run a timeout past it (M531): the gate
+            # settles what ran.
             return replace(self._answer_single(packet, snapshot, grants, identity, deadline, emit),
                            candidates_executed=len(executed), candidate_fates=tuple(fates))
 

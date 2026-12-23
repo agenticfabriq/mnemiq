@@ -251,6 +251,65 @@ def test_a_correction_that_still_refuses_is_not_reported_as_corrected():
     assert isinstance(outcome, Deferred)
 
 
+# --- M533: past the turn's deadline, no further writer or corrector call -----------------------------------------
+
+
+class _Deadline:
+    """A turn's deadline, which the writer's first call spends."""
+
+    expired = False
+
+
+class _Spending(FakeGenerator):
+    def __init__(self, replies, deadline):
+        super().__init__(replies)
+        self.deadline = deadline
+
+    def propose(self, packet, feedback=None, strategy=None):
+        proposal = super().propose(packet, feedback, strategy)
+        self.deadline.expired = True
+        return proposal
+
+
+def test_a_refusal_past_the_deadline_is_not_written_again():
+    deadline = _Deadline()
+    generator = _Spending(['{"sql": "SELECT * FROM CLAIM"}', '{"sql": "SELECT claim_identifier FROM CLAIM"}'],
+                          deadline)
+    outcome = plan_query(_packet(), _snapshot(), _GRANTS, generator, target="duckdb", deadline=deadline)
+    assert len(generator.calls) == 1
+    assert isinstance(outcome, Deferred) and outcome.code is DeferralReason.INVALID_QUERY
+    assert "time allowed for the question ran out" in outcome.reason
+
+
+def test_a_refusal_with_time_left_is_written_again():
+    deadline = _Deadline()
+    generator = FakeGenerator(['{"sql": "SELECT * FROM CLAIM"}', '{"sql": "SELECT claim_identifier FROM CLAIM"}'])
+    outcome = plan_query(_packet(), _snapshot(), _GRANTS, generator, target="duckdb", deadline=deadline)
+    assert isinstance(outcome, Approved) and len(generator.calls) == 2
+
+
+def test_no_correction_is_asked_for_past_the_deadline():
+    """The corrector is a model call, and its statement is decided again, EXPLAIN included: not past the deadline."""
+    asked = []
+
+    class _Corrector:
+        def correct(self, sql, message):
+            asked.append(sql)
+            return "SELECT status FROM CLAIM ORDER BY status DESC NULLS LAST FETCH FIRST 5 ROWS ONLY"
+
+    deadline = _Deadline()
+    snapshot = _snapshot()
+    snapshot = snapshot.model_copy(update={"columns": [
+        column.model_copy(update={"name": column.name.upper(), "id": f"{column.object_id}.{column.name.upper()}"})
+        for column in snapshot.columns]})
+    generator = _Spending(['{"sql": "SELECT status FROM CLAIM ORDER BY status DESC FETCH FIRST 5 ROWS ONLY"}'] * 3,
+                          deadline)
+    outcome = plan_query(_packet(), snapshot, _GRANTS, generator, dialect="oracle", target="oracle",
+                         corrector=_Corrector(), deadline=deadline)
+    assert asked == [] and len(generator.calls) == 1
+    assert isinstance(outcome, Deferred) and "time allowed for the question ran out" in outcome.reason
+
+
 def test_decide_never_sets_corrected_because_the_decider_does_not_repair():
     from mnemiq.sql.decide import decide
 

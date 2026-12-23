@@ -16,7 +16,7 @@ from mnemiq.agent.synthesize import FakeSynthesizer
 from mnemiq.authz.grants import GrantSet
 from mnemiq.cache.store import L1Cache, TwoTierCache
 from mnemiq.config import Settings
-from mnemiq.contract import IdentityContext
+from mnemiq.contract import DeferralReason, IdentityContext
 from mnemiq.generate.generator import FakeGenerator
 from mnemiq.metrics.offer import MetricUse
 from mnemiq.metrics.step import FakeMetricStep
@@ -45,11 +45,12 @@ def _reply(request=None) -> str:
     return json.dumps({"answer": "none"} if request is None else {"answer": "metric", "request": request})
 
 
-def _agent(plant, step_replies, *, on=True, verifier=None, writer=(json.dumps({"sql": WRITER_SQL}),), **kw):
+def _agent(plant, step_replies, *, on=True, verifier=None, writer=(json.dumps({"sql": WRITER_SQL}),), budget=None,
+           **kw):
     synth = FakeSynthesizer("the answer")
     step = FakeMetricStep(list(step_replies))
     agent = Agent(generator=FakeGenerator(list(writer)), synthesizer=synth, adapter=plant,
-                  cache=TwoTierCache(L1Cache()), budget=Budget(), verifier=verifier, metric_step=step,
+                  cache=TwoTierCache(L1Cache()), budget=budget or Budget(), verifier=verifier, metric_step=step,
                   metric_step_on=on, **kw)
     return agent, step, synth
 
@@ -135,6 +136,49 @@ def test_an_execution_error_takes_the_writer_path(plant, monkeypatch):
     monkeypatch.setattr(loop, "run", failing_once)
     agent, _, synth = _agent(plant, [_reply(BY_STATION)])
     assert _ask(agent).metric_fallback == "execution_error" and synth.calls[0]["sql"].startswith("SELECT COUNT(*)")
+
+
+def _timing_out_after(monkeypatch, spend: float):
+    """The metric's query failing after `spend` seconds of the turn's clock, as a statement timeout does: a message for
+    the reader, and the source's own words beside it."""
+    import types
+
+    import mnemiq.agent.budget as budget
+    from mnemiq.agent import loop
+    from mnemiq.execute.runner import ExecutionError
+
+    clock = types.SimpleNamespace(now=0.0)
+    monkeypatch.setattr(budget, "time", types.SimpleNamespace(perf_counter=lambda: clock.now))
+    real = loop.run
+
+    def timing_out(adapter, sql, **kw):
+        if "station_name" in sql:
+            clock.now += spend
+            raise ExecutionError("The query ran past the time the source allows a statement.",
+                                 source_detail="canceling statement due to statement timeout")
+        return real(adapter, sql, **kw)
+
+    monkeypatch.setattr(loop, "run", timing_out)
+
+
+def test_a_metric_query_failing_past_the_budget_is_not_followed_by_the_writer(plant, monkeypatch):
+    """A metric's query that fails once the turn's budget is spent (a timeout, say) is the answer: the writer's first
+    attempt would run a whole statement timeout past the budget (M532)."""
+    _timing_out_after(monkeypatch, 31.0)
+    agent, _, synth = _agent(plant, [_reply(BY_STATION)], budget=Budget(wall_clock_s=30.0))
+    answer = _ask(agent)
+    assert answer.failed and answer.reason_code is DeferralReason.EXECUTION_FAILED
+    assert agent.generator.calls == [] and synth.calls == []
+    assert [use.id for use in answer.metrics] == ["inspection_count"]
+    assert "time allowed for the question ran out" in answer.answer
+    assert "the time the source allows a statement" in answer.answer and "canceling statement" not in answer.answer
+
+
+def test_a_metric_query_failing_with_time_left_is_still_answered_by_the_writer(plant, monkeypatch):
+    _timing_out_after(monkeypatch, 5.0)
+    agent, _, synth = _agent(plant, [_reply(BY_STATION)], budget=Budget(wall_clock_s=30.0))
+    answer = _ask(agent)
+    assert answer.metric_fallback == "execution_error" and synth.calls[0]["sql"].startswith("SELECT COUNT(*)")
 
 
 def test_an_empty_result_is_the_answer_with_no_retry(plant):

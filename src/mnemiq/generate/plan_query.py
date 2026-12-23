@@ -226,8 +226,12 @@ def plan_query(
     guard_undefined_terms: bool = False,
     guard_fanout: bool | None = False,
     repair_hints: bool = False,
+    deadline=None,
 ) -> Outcome:
     """Propose, decide, repair -- and defer rather than guess.
+
+    `deadline` is the turn's (`Budget.started`): once it has passed, no further writer or corrector call is made, nor
+    the EXPLAIN its statement would send, and the refusal in hand is settled as the last attempt's would be.
 
     The model proposes; `decide` has the final say. A refusal it can act on comes back as
     feedback. An unauthorized reference does not: retrying it would be inviting the model to
@@ -236,6 +240,9 @@ def plan_query(
     `feedback` seeds the loop -- the agent uses it to hand back what the *database* said, a
     thing no amount of static analysis could have known.
     """
+    def out_of_time() -> bool:
+        return deadline is not None and deadline.expired
+
     inputs = decider_inputs(snapshot, grants, adapter=adapter, guard_fanout=guard_fanout)
     visible, policy, registry = inputs.visible, inputs.policy, inputs.registry
     # A view's body is what makes a filter on its base tables reach anything (M27). It comes
@@ -284,7 +291,11 @@ def plan_query(
     # adapter that pins its sessions to it says so, and anything else reads as no.
     gregorian_calendar = inputs.gregorian_calendar
 
+    stopped = False  # the turn's budget ran out before the refusal in hand could be repaired (M533)
     for _attempt in range(max_attempts):
+        if _attempt and out_of_time():
+            stopped = True
+            break
         proposal = generator.propose(packet, feedback.text if feedback else None)
 
         # M35, and OFF BY DEFAULT -- withdrawn on its own pre-registered criterion.
@@ -367,11 +378,10 @@ def plan_query(
 
         corrected = False
         rewritten = False  # whether the corrector ran: then the refusal is about its statement
-        if (
-            isinstance(verdict, Refusal)
-            and verdict.code in CORRECTABLE
-            and corrector is not None
-        ):
+        correctable = isinstance(verdict, Refusal) and verdict.code in CORRECTABLE and corrector is not None
+        # The corrector is a model call, and its statement is decided again, EXPLAIN included: not past the deadline.
+        stopped = correctable and out_of_time()
+        if correctable and not stopped:
             rewritten = True
             # one surgical pass: fix only the flagged problem, then re-decide (which re-runs
             # shape/access/lint/values/EXPLAIN, so a bad edit cannot slip through)
@@ -450,6 +460,13 @@ def plan_query(
         return _not_our_sql(last, carries_source_words)
 
     reason = last.message if last else "The query could not be made valid."
+    if stopped:
+        return Deferred(
+            reason=("Could not produce a valid query: the time allowed for the question ran out before it could be "
+                    f"repaired. {reason}"),
+            code=DeferralReason.INVALID_QUERY,
+            refusal=last.code.value if last else None,
+        )
     return Deferred(
         reason=f"Could not produce a valid query after {max_attempts} attempts. {reason}",
         code=DeferralReason.INVALID_QUERY,
