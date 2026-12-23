@@ -345,7 +345,7 @@ def test_a_repair_returned_past_the_deadline_is_decided_and_marked_late():
     outcome = plan_query(_packet(), _snapshot(), _GRANTS, generator, adapter=source, target="duckdb",
                          deadline=deadline)
     assert len(generator.calls) == 2 and len(source.explained) == 1
-    assert isinstance(outcome, Approved) and outcome.written_late is True
+    assert isinstance(outcome, Approved) and outcome.from_repair is True
 
 
 def test_the_first_proposal_is_never_marked_late():
@@ -353,7 +353,7 @@ def test_the_first_proposal_is_never_marked_late():
     deadline = _Deadline()
     generator = _ExpiringOn(['{"sql": "SELECT claim_identifier FROM CLAIM"}'], deadline, 1)
     outcome = plan_query(_packet(), _snapshot(), _GRANTS, generator, target="duckdb", deadline=deadline)
-    assert isinstance(outcome, Approved) and outcome.written_late is False
+    assert isinstance(outcome, Approved) and outcome.from_repair is False
 
 
 def test_a_correction_returned_past_the_deadline_is_marked_late():
@@ -372,7 +372,7 @@ def test_a_correction_returned_past_the_deadline_is_marked_late():
     outcome = plan_query(_packet(), snapshot, _GRANTS, generator, dialect="oracle", target="oracle",
                          corrector=_Late(), deadline=deadline)
     assert len(generator.calls) == 1
-    assert isinstance(outcome, Approved) and outcome.corrected is True and outcome.written_late is True
+    assert isinstance(outcome, Approved) and outcome.corrected is True and outcome.from_repair is True
 
 
 def test_decide_never_sets_corrected_because_the_decider_does_not_repair():

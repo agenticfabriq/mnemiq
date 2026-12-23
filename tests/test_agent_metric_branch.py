@@ -140,7 +140,7 @@ def test_an_execution_error_takes_the_writer_path(plant, monkeypatch):
 
 def _timing_out_after(monkeypatch, spend: float):
     """The metric's query failing after `spend` seconds of the turn's clock, as a statement timeout does: a message for
-    the reader, and the source's own words beside it."""
+    the reader, and the source's own words beside it. Returns the clock."""
     import types
 
     import mnemiq.agent.budget as budget
@@ -159,6 +159,7 @@ def _timing_out_after(monkeypatch, spend: float):
         return real(adapter, sql, **kw)
 
     monkeypatch.setattr(loop, "run", timing_out)
+    return clock
 
 
 def test_a_metric_query_failing_past_the_budget_is_not_followed_by_the_writer(plant, monkeypatch):
@@ -202,6 +203,59 @@ def test_a_metric_answer_declined_by_the_verifier_past_the_budget_is_not_followe
     assert agent.generator.calls == [] and synth.calls == []
     assert answer.deferred and answer.answer == "judged wrong" and answer.verify_layer == "judge"
     assert [use.id for use in answer.metrics] == ["inspection_count"] and answer.metric_fallback is None
+
+
+def test_the_writers_statement_after_a_failed_metric_query_runs_only_in_time(plant, monkeypatch):
+    """The metric's query failed with time left, so the writer answers; its writing runs past the budget. The metric's
+    query already ran, so the writer's is not the turn's first and is not run (M532)."""
+    clock = _timing_out_after(monkeypatch, 5.0)
+
+    class _Slow(FakeGenerator):
+        def propose(self, packet, feedback=None, strategy=None):
+            clock.now += 30.0
+            return super().propose(packet, feedback, strategy)
+
+    agent, _, synth = _agent(plant, [_reply(BY_STATION)], budget=Budget(wall_clock_s=30.0))
+    agent.generator = _Slow([json.dumps({"sql": WRITER_SQL})])
+    answer = _ask(agent)
+    assert synth.calls == [] and answer.failed and "time allowed for the question ran out" in answer.answer
+
+
+def test_a_votes_first_candidate_after_a_failed_metric_query_runs_only_in_time(plant, monkeypatch):
+    """The same in a voting mode: the metric's query ran, so the vote's first candidate is not the turn's first, and its
+    statement, written past the budget, is not run (M532)."""
+    clock = _timing_out_after(monkeypatch, 5.0)
+
+    class _Slow(FakeGenerator):
+        def propose(self, packet, feedback=None, strategy=None):
+            clock.now += 30.0
+            return super().propose(packet, feedback, strategy)
+
+    agent, _, synth = _agent(plant, [_reply(BY_STATION)], budget=Budget(wall_clock_s=30.0), candidates=3)
+    agent.generator = _Slow([json.dumps({"sql": WRITER_SQL})] * 3)
+    answer = _ask(agent)
+    assert synth.calls == [] and answer.candidate_fates == ("out_of_time",)
+
+
+def test_the_writers_statement_after_a_declined_metric_answer_runs_only_in_time(plant, monkeypatch):
+    """The metric's query ran and the verifier declined its answer with time left, so the writer answers; its writing
+    runs past the budget, and its statement is not the turn's first, so it is not run (M532)."""
+    import types
+
+    import mnemiq.agent.budget as budget
+
+    clock = types.SimpleNamespace(now=0.0)
+    monkeypatch.setattr(budget, "time", types.SimpleNamespace(perf_counter=lambda: clock.now))
+
+    class _Slow(FakeGenerator):
+        def propose(self, packet, feedback=None, strategy=None):
+            clock.now += 31.0
+            return super().propose(packet, feedback, strategy)
+
+    agent, _, synth = _agent(plant, [_reply(BY_STATION)], verifier=_Declining(), budget=Budget(wall_clock_s=30.0))
+    agent.generator = _Slow([json.dumps({"sql": WRITER_SQL})])
+    answer = _ask(agent)
+    assert synth.calls == [] and answer.failed and "time allowed for the question ran out" in answer.answer
 
 
 def test_an_empty_result_is_the_answer_with_no_retry(plant):

@@ -472,11 +472,14 @@ class Agent:
         executed: list | None = None
         fates: list | None = None
         try:
+            # A metric's query that ran makes the writer's first statement not the turn's first (M532).
+            first = fallback not in ("execution_error", "verify_declined")
             if self.candidates <= 1:
-                written = self._answer_single(packet, snapshot, grants, identity, deadline, emit)
+                written = self._answer_single(packet, snapshot, grants, identity, deadline, emit, first=first)
             else:
                 executed, fates = [], []
-                written = self._answer_consistent(packet, snapshot, grants, identity, deadline, emit, executed, fates)
+                written = self._answer_consistent(packet, snapshot, grants, identity, deadline, emit, executed, fates,
+                                                  first=first)
             return replace(written, metric_fallback=fallback) if fallback is not None else written
         except ModelUnavailable as exc:
             ran = None if executed is None else len(executed)
@@ -541,7 +544,11 @@ class Agent:
         identity: IdentityContext,
         deadline,
         emit: Emit | None = None,
+        first: bool = True,
     ) -> AgentAnswer:
+        # `first`: whether this path's first statement is the turn's first, which always runs. Not after a vote's
+        # candidate or a metric's query ran (M531, M532): then every statement here runs only while time remains.
+        #
         # `Feedback` carries its own provenance: whether the SOURCE wrote any of it. `plan_query`
         # needs that because the model is shown the feedback and its own words reach the caller,
         # so the two together form a path back out for whatever the source said.
@@ -632,7 +639,7 @@ class Agent:
                         # A repair whose writing ran past the budget is not run, for the same reason (M529). Read
                         # here, after the step's listener has heard it start, the last thing before the statement.
                         # A repair `plan_query` itself wrote or corrected past the budget is one too (M533).
-                        late = (_attempt > 1 or approved.written_late) and deadline.expired
+                        late = (_attempt > 1 or not first or approved.from_repair) and deadline.expired
                         if not late:
                             result = run(self.adapter, approved.target_sql, timeout_s=self.timeout_s, answer=True)
                 except SourceUnavailableError as exc:
@@ -684,11 +691,11 @@ class Agent:
                     if standing is not None:
                         return self._settled(packet, identity, deadline, emit, _attempt, *standing)
                     if failure is None:
-                        # Nothing of this turn ran: the planner's own repair came back past the budget (M533), and
-                        # ends as one it had no time to write does.
-                        return AgentAnswer(answer=("Could not produce a valid query: the time allowed for the question "
-                                                   "ran out before it could be repaired."),
-                                           deferred=True, reason_code=DeferralReason.INVALID_QUERY)
+                        # Nothing on this path ran: a repair of the planner's, or a fallback's statement, was ready
+                        # only once the budget had passed (M531-M533).
+                        return AgentAnswer(answer=("Could not answer this question: the time allowed for the question "
+                                                   "ran out before the query written for it could run."),
+                                           failed=True, reason_code=DeferralReason.EXECUTION_FAILED)
                     out_of_time = True
                     break
                 self.cache.put(key, to_ipc(result.table))
@@ -893,7 +900,7 @@ class Agent:
 
     def _candidate(self, packet: ContextPacket, snapshot: Snapshot, grants: GrantSet, emit: Emit | None, *,
                    index: int, strategy: str, seed: int, floor: float | None, held: dict, executed: list,
-                   fates: list, deadline, prefix: str = "") -> AgentAnswer | Deferred | None:
+                   fates: list, deadline, prefix: str = "", turn_first: bool = True) -> AgentAnswer | Deferred | None:
         """One candidate of the vote: written with `strategy` at seed offset `seed` and temperature floor `floor`,
         decided, and run. Its fate goes on `fates` after `prefix`, and it and its table on `executed` when it ran.
         Returns the turn's
@@ -947,7 +954,7 @@ class Agent:
             # The turn's first statement always runs; a later one whose writing ran past the budget is not (M531), as
             # the single path does not run a repair written past it. A re-ask is never the first, and nor is a
             # correction returned past the budget (M533).
-            first = index == 1 and not prefix and not outcome.written_late
+            first = turn_first and index == 1 and not prefix and not outcome.from_repair
             late = None if first else (lambda: deadline.expired)
             try:
                 table = self._execute(outcome, grants, packet, late=late)
@@ -988,8 +995,10 @@ class Agent:
         emit: Emit | None,
         executed: list,
         fates: list,
+        first: bool = True,
     ) -> AgentAnswer:
-        """The vote. Its candidates run into `executed` and each one's fate into `fates`, the turn's own lists,
+        """The vote. `first`: whether its first candidate's statement is the turn's first (`_answer_single`'s). Its
+        candidates run into `executed` and each one's fate into `fates`, the turn's own lists,
         which `answer` reads if a model failure ends the vote; both are only ever appended to here."""
         # Generate N candidates across engineered strategies and let execution vote. Each is
         # decided independently; a refusal or deferral just drops that candidate -- EXCEPT an
@@ -1010,7 +1019,7 @@ class Agent:
             floor = REPEAT_TEMPERATURE_FLOOR if i >= len(STRATEGIES) else None
             ended = self._candidate(packet, snapshot, grants, emit, index=i + 1, strategy=STRATEGIES[i % len(STRATEGIES)],
                                     seed=i, floor=floor, held=held, executed=executed, fates=fates,
-                                    deadline=deadline)
+                                    deadline=deadline, turn_first=first)
             if isinstance(ended, AgentAnswer):
                 return ended
             if ended is not None:
@@ -1048,6 +1057,8 @@ class Agent:
                                candidates_executed=len(executed), candidate_fates=tuple(fates),
                                narrowed=_narrowed_of(executed))
 
+        # Whether a candidate's statement reached the source: then a fallback's first statement is not the turn's first.
+        reached = any(fate.rsplit(":", 1)[-1] in ("ran", "failed") for fate in fates)
         if not executed:
             if deadline.expired:
                 # The single path's first attempt always runs, under the statement timeout: past the budget it is not
@@ -1060,7 +1071,8 @@ class Agent:
             # no candidate ran -> fall back to the single repairing path (today's floor). Its answer says none
             # ran, where the single path alone says nothing: a reader of the vote (a sweep row, the audit record,
             # the answer on the wire) must tell this, the least settled vote, from a mode that never voted.
-            return replace(self._answer_single(packet, snapshot, grants, identity, deadline, emit),
+            return replace(self._answer_single(packet, snapshot, grants, identity, deadline, emit,
+                                               first=first and not reached),
                            candidates_executed=0, candidate_fates=tuple(fates))
 
         if (self.short_vote == "fallback" and self.min_agreement is not None and len(executed) < self.candidates
@@ -1070,7 +1082,8 @@ class Agent:
             # still the gate's. Without a gate the vote answers a short vote already, and this changes nothing. Not
             # past the budget, where the single path's first attempt would run a timeout past it (M531): the gate
             # settles what ran.
-            return replace(self._answer_single(packet, snapshot, grants, identity, deadline, emit),
+            return replace(self._answer_single(packet, snapshot, grants, identity, deadline, emit,
+                                               first=first and not reached),
                            candidates_executed=len(executed), candidate_fates=tuple(fates))
 
         groups = cluster([table for _, table in executed])

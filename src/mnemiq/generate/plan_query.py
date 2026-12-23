@@ -233,9 +233,9 @@ def plan_query(
     """Propose, decide, repair -- and defer rather than guess.
 
     `deadline` is the turn's (`Budget.started`): once it has passed, no further writer or corrector call is made and the
-    refusal in hand is settled as the last attempt's would be. A repair or correction the model returned past it is
-    still decided, so a cached result can answer it, and marked `written_late`, so it is never run (M529's rule: only a
-    run is withheld).
+    refusal in hand is settled as the last attempt's would be. A repair or correction is decided whenever it comes
+    back, so a cached result can answer it, and marked `from_repair`, so the caller runs it only while time remains
+    (M529's rule: only a run is withheld).
 
     The model proposes; `decide` has the final say. A refusal it can act on comes back as
     feedback. An unauthorized reference does not: retrying it would be inviting the model to
@@ -301,7 +301,7 @@ def plan_query(
             stopped = True
             break
         proposal = generator.propose(packet, feedback.text if feedback else None)
-        written_late = bool(_attempt) and out_of_time()  # the first proposal is the turn's own, never late
+        from_repair = bool(_attempt)  # the first proposal is the plan's own
 
         # M35, and OFF BY DEFAULT -- withdrawn on its own pre-registered criterion.
         #
@@ -388,7 +388,7 @@ def plan_query(
         stopped = correctable and out_of_time()
         if correctable and not stopped:
             correction = corrector.correct(proposal.sql, verdict.repair_text)
-            written_late = out_of_time()
+            from_repair = True
             rewritten = True
             # one surgical pass: fix only the flagged problem, then re-decide (which re-runs
             # shape/access/lint/values/EXPLAIN, so a bad edit cannot slip through)
@@ -413,7 +413,7 @@ def plan_query(
             corrected = isinstance(verdict, Approved)
 
         if isinstance(verdict, Approved):
-            return replace(verdict, corrected=corrected, written_late=written_late)
+            return replace(verdict, corrected=corrected, from_repair=from_repair)
 
         if verdict.code == RefusalCode.UNAUTHORIZED_TABLE:
             # Do not retry. A guard that can be retried is a puzzle, not a guard.
