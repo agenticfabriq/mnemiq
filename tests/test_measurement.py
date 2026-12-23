@@ -311,33 +311,49 @@ def _cut(detail: str):
     return Job(id="enrich:time-limit", source_id="acme", kind="enrich", status="partial", detail=detail)
 
 
-def test_a_cut_follows_only_the_column_its_statement_read(tmp_path):
-    """The without arm's records make region and segment harvestable, read together; the segment's statement is cut,
-    the region's is not. The with arm's records, a newer one marking the segment personal again, make the region alone
-    harvestable: it reuses that reading and records no cut."""
+def test_a_cut_follows_only_the_column_its_statement_read(tmp_path, monkeypatch):
+    """The without arm's records make region and segment harvestable, read through the source enrichment reads; the
+    time limit cuts the segment's statement, not the region's. The with arm's records, a newer one marking the segment
+    personal again, make the region alone harvestable: it reuses that reading and records no cut."""
+    import mnemiq.cli as cli
+    from mnemiq.adapters.base import QueryTimedOut
+    from mnemiq.enrichment.deadline import EnrichDeadline
+
+    class Source(_Source):
+        def execute(self, sql: str, timeout_s=None):
+            if "segment" in sql:
+                raise QueryTimedOut("canceling statement due to statement timeout")
+            return super().execute(sql)
+
+    opened = []
+
+    def enrichment_source(settings):
+        opened.append(Path(settings.store_path).stem)
+        return None, EnrichDeadline(Source({("policy", "region"): ["North", "South"]}), 600.0)
+
+    monkeypatch.setattr(cli, "_enrichment_source", enrichment_source)
     harness = ValuedHarness({WITHOUT: [_classified("none", "policy.region"), _classified("none", "policy.segment")],
                              WITH: [_classified("none", "policy.region"), _classified("pii", "policy.segment", "2")]},
                             region_pii="pii")
-
-    def segment_cut(settings, snapshot):
-        harness.harvested_columns.append(sorted(column.id for column in snapshot.columns))
-        read = {("policy", "region"): (sorted(REGIONS), None), ("policy", "segment"): ([], _cut("segment cut"))}
-        return {(column.object_id, column.name): read[(column.object_id, column.name)] for column in snapshot.columns}
-
-    harness.harvest = segment_cut
-    harness.run(tmp_path)
-    assert harness.harvested_columns == [["policy.region", "policy.segment"]]
+    run_measurement(Settings(), CASES, store_dir=tmp_path, without_url=WITHOUT, with_url=WITH, authz_path="authz.json",
+                    repeats=1, source_id="acme", enrich=harness.enrich, build=harness.build, fetch=harness.fetch,
+                    runtime_factory=harness.runtime, run_case=harness.run_case)
+    assert opened == ["without"]
     jobs = {}
     for arm in ("without", "with"):
         con = init_store(str(tmp_path / f"{arm}.duckdb"))
         jobs[arm] = [(job.id, job.detail) for job in load_snapshot(con, current_version(con, "acme")).jobs]
-    assert jobs == {"without": [("enrich:time-limit", "segment cut")], "with": []}
+    assert jobs == {"without": [("enrich:time-limit", "1 statement(s) reached the 600 s limit, reading policy")],
+                    "with": []}
+    assert _held_values(tmp_path / "with.duckdb")[1] == REGIONS
 
 
 def test_every_cut_is_recorded_even_where_two_read_alike(tmp_path):
-    """Enrichment's own snapshot already records a cut, and an arm's read of a newly harvestable column is cut with the
-    same words: both are recorded, joined as `mnemiq enrich` joins its reads' cuts, never folded into one."""
-    harness = ValuedHarness({WITHOUT: [], WITH: [_classified("none", "policy.segment")]})
+    """Enrichment's own snapshot already records a cut, and the arm's reads of two newly harvestable columns are each
+    cut with the same words: all three are recorded, joined as `mnemiq enrich` joins its reads' cuts, none folded into
+    another, among the arm's reads or with the snapshot's."""
+    harness = ValuedHarness({WITHOUT: [], WITH: [_classified("none", "policy.region"),
+                                                 _classified("none", "policy.segment")]}, region_pii="pii")
     original = harness.enrich
 
     def enrich_with_a_cut(settings):
@@ -349,11 +365,13 @@ def test_every_cut_is_recorded_even_where_two_read_alike(tmp_path):
         return 0
 
     harness.enrich = enrich_with_a_cut
-    harness.harvest = lambda settings, snapshot: {("policy", "segment"): ([], _cut("1 statement(s) reached the limit"))}
+    harness.harvest = lambda settings, snapshot: {(column.object_id, column.name): ([], _cut("1 statement(s) reached "
+                                                                                          "the limit"))
+                                                  for column in snapshot.columns}
     harness.run(tmp_path)
     con = init_store(str(tmp_path / "with.duckdb"))
     (job,) = [job for job in load_snapshot(con, current_version(con, "acme")).jobs if job.id == "enrich:time-limit"]
-    assert job.detail == "1 statement(s) reached the limit; 1 statement(s) reached the limit"
+    assert job.detail.split("; ") == ["1 statement(s) reached the limit"] * 3
 
 
 def test_an_arm_takes_the_plain_snapshots_own_generation_alone(tmp_path):
