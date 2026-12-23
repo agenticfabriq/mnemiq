@@ -36,8 +36,9 @@ from mnemiq.enrichment.certified import CertifiedSet, apply_certified_set, fetch
 from mnemiq.enrichment.pipeline import content_version
 from mnemiq.eval.ablation import arm_settings
 from mnemiq.eval.harness import run_case as harness_run_case
+from mnemiq.semantic.values import harvest_values, keyed_by_values, save_with_values
 from mnemiq.store.bootstrap import init_store
-from mnemiq.store.snapshot_store import current_version, load_snapshot, save_snapshot
+from mnemiq.store.snapshot_store import current_version, load_snapshot
 
 ENRICHED, WITHOUT, WITH = "enriched", "without", "with"
 
@@ -170,11 +171,26 @@ def _build(settings: Settings) -> int:
     return _cmd_build(settings)
 
 
+def _harvest(settings: Settings, snapshot: Snapshot) -> list[tuple[str, str, str]]:
+    """The values `mnemiq enrich` would harvest for `snapshot` from the deployment's source: read-only, under the
+    snapshot's own classifications (`harvest_values` skips a column it classifies personal)."""
+    from mnemiq.runtime import source_adapter
+
+    adapter = source_adapter(settings, read_only=True)
+    try:
+        return harvest_values(adapter, snapshot)
+    finally:
+        close = getattr(adapter, "close", None)
+        if close is not None:
+            close()
+
+
 def run_measurement(base: Settings, cases: Sequence[EvaluationCase], *, store_dir: Path, without_url: str,
                     with_url: str, authz_path: str, repeats: int = 3, questions_sha256: str = "",
                     source_id: str | None = None, identity: IdentityContext = IDENTITY,
                     enrich: Callable[[Settings], int] = _enrich, build: Callable[[Settings], int] = _build,
                     fetch: Callable[[Settings], CertifiedSet] = fetch_certified_records,
+                    harvest: Callable[[Settings, Snapshot], list[tuple[str, str, str]]] = _harvest,
                     runtime_factory: Callable[[Settings], Any] = _build_runtime,
                     run_case: Callable[..., Any] = harness_run_case) -> MeasurementRun:
     """Enrich once, lay each feed's records on a copy, check the arms differ by the feed's extra
@@ -227,8 +243,13 @@ def run_measurement(base: Settings, cases: Sequence[EvaluationCase], *, store_di
             raise MeasurementRefused(f"{name}: its records feed could not be read ({shown_url_setting(url)})")
         snapshot, _protected = apply_certified_set(plain.model_copy(deep=True), certified)
         snapshot.version = content_version(snapshot)
+        # The arm's values harvested under its own classifications and saved with the snapshot they key, as `mnemiq
+        # enrich` saves them (M468). The copied index holds the plain snapshot's: a column this arm's records mark
+        # personal would keep its values there, and reach this arm's writer, where enrichment would hold none.
+        rows = harvest(settings, snapshot)
+        snapshot = keyed_by_values(snapshot, rows)
         con = init_store(settings.store_path, local_only=settings.local_only)
-        save_snapshot(con, snapshot)
+        save_with_values(con, snapshot, rows)
         con.close()
         if build(settings) != 0:
             raise MeasurementRefused(f"{name}: build failed; see the log above")

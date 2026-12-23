@@ -25,6 +25,7 @@ from mnemiq.enrichment.certified import CertifiedSet
 from mnemiq.eval.harness import CaseResult, Outcome
 from mnemiq.eval.measurement import MeasurementRefused, run_measurement
 from mnemiq.runtime import Usage
+from mnemiq.semantic.values import harvest_values, keyed_by_values, save_with_values, value_index_digest
 from mnemiq.store.bootstrap import init_store
 from mnemiq.store.snapshot_store import current_version, load_snapshot, save_snapshot
 
@@ -79,12 +80,30 @@ class FakeRuntime:
         return question
 
 
+class _Source:
+    """A source's distinct values by (table, column), read as `harvest_values` reads them."""
+
+    dialect = "duckdb"
+
+    def __init__(self, values: dict[tuple[str, str], list[str]] | None = None) -> None:
+        self.values = values or {}
+
+    def execute(self, sql: str):
+        for (table, column), values in self.values.items():
+            if column in sql and table in sql:
+                return [(value,) for value in values]
+        return []
+
+
 class Harness:
     """The stubs a run is given, and what they saw."""
+
+    source = _Source()
 
     def __init__(self, feeds: dict[str, list[CertifiedRecord]], unreadable: frozenset[str] = frozenset()) -> None:
         self.feeds = feeds
         self.unreadable = unreadable
+        self.harvested: list[str] = []  # each arm's store, in the order its values were harvested
         self.seen: list[Settings] = []
         self.answered: list[str] = []  # which arm answered, in the order answers were asked
         self.enriched = 0
@@ -108,6 +127,11 @@ class Harness:
         url = settings.verity_records_url
         return CertifiedSet(records=list(self.feeds[url]), available=url not in self.unreadable)
 
+    def harvest(self, settings: Settings, snapshot: Snapshot) -> list[tuple[str, str, str]]:
+        self.seen.append(settings)
+        self.harvested.append(Path(settings.store_path).stem)
+        return harvest_values(self.source, snapshot)
+
     def runtime(self, settings: Settings) -> FakeRuntime:
         self.seen.append(settings)
         name = Path(settings.store_path).stem
@@ -128,7 +152,7 @@ class Harness:
             base or Settings(), CASES, store_dir=tmp_path, without_url=without_url, with_url=with_url,
             authz_path=authz_path,
             repeats=repeats, source_id="acme", questions_sha256="abc",
-            enrich=self.enrich, build=self.build, fetch=self.fetch, runtime_factory=self.runtime,
+            enrich=self.enrich, build=self.build, fetch=self.fetch, harvest=self.harvest, runtime_factory=self.runtime,
             run_case=self.run_case,
         )
 
@@ -137,6 +161,89 @@ def _relationships(store: Path) -> set[str]:
     con = init_store(str(store))
     snapshot = load_snapshot(con, current_version(con, "acme"))
     return {r.id for r in snapshot.relationships}
+
+
+def _valued_snapshot() -> Snapshot:
+    """`_snapshot`, its `policy.region` a column whose whole value set enrichment holds."""
+    snapshot = _snapshot()
+    for column in snapshot.columns:
+        if column.id == "policy.region":
+            column.distinct_count = 2
+    return snapshot
+
+
+class ValuedHarness(Harness):
+    """Enrichment that harvests the source's values and saves them with the snapshot they key, as `mnemiq enrich`
+    does: the regions of `policy`."""
+
+    source = _Source({("policy", "region"): ["North", "South"]})
+
+    def enrich(self, settings: Settings) -> int:
+        self.seen.append(settings)
+        self.enriched += 1
+        snapshot = _valued_snapshot()
+        rows = harvest_values(self.source, snapshot)
+        save_with_values(init_store(settings.store_path), keyed_by_values(snapshot, rows), rows)
+        return 0
+
+
+def _personal(column_id: str = "policy.region") -> CertifiedRecord:
+    """A certified record stating that `column_id` holds personal data."""
+    table, name = column_id.split(".")
+    return CertifiedRecord(
+        envelope=RecordEnvelope(object_type="column", object_id=column_id, version="1", source_system="verity"),
+        payload=Column(id=column_id, object_id=table, name=name, data_type="text", pii_level="pii"),
+    )
+
+
+def _held_values(store: Path) -> tuple[set[tuple[str, str, str]], str | None]:
+    """Every value the store's index holds for the source, in any generation, and the digest its current snapshot
+    is keyed by."""
+    con = init_store(str(store))
+    held = {tuple(row) for row in con.execute(
+        "SELECT object_id, column_name, value_text FROM value_index WHERE source_id = 'acme'").fetchall()}
+    return held, load_snapshot(con, current_version(con, "acme")).value_index_digest
+
+
+REGIONS = {("policy", "region", "North"), ("policy", "region", "South")}
+
+
+def test_each_arm_holds_the_values_enrichment_would_harvest_under_its_own_records(tmp_path):
+    """The arms start from a copy of the enriched store, whose value index was harvested under the plain
+    classifications. A column the with arm's records mark personal is one `mnemiq enrich` would harvest nothing from:
+    so that arm holds none of its values, in any generation, and its snapshot is keyed by what it does hold. The
+    without arm, whose records change no classification, holds what enrichment harvested."""
+    harness = ValuedHarness({WITHOUT: [], WITH: [_personal()]})
+    harness.run(tmp_path)
+    assert sorted(harness.harvested) == ["with", "without"]
+    without, without_digest = _held_values(tmp_path / "without.duckdb")
+    assert without == REGIONS and without_digest == value_index_digest(REGIONS)
+    held, digest = _held_values(tmp_path / "with.duckdb")
+    assert held == set() and digest == value_index_digest([])
+
+
+def test_each_arm_harvests_from_the_deployments_source_by_default(tmp_path, monkeypatch):
+    """Unstubbed, an arm's values are read from the deployment's own source, read-only, under the arm's snapshot."""
+    import mnemiq.eval.measurement as measurement
+    import mnemiq.runtime as runtime
+
+    opened = []
+
+    class Opened(_Source):
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+    def source_adapter(settings, *, read_only):
+        opened.append((read_only, Opened({("policy", "region"): ["North", "South"]})))
+        return opened[-1][1]
+
+    monkeypatch.setattr(runtime, "source_adapter", source_adapter)
+    rows = measurement._harvest(Settings(), _valued_snapshot())
+    assert set(rows) == REGIONS and len(opened) == 1
+    (read_only, adapter), = opened
+    assert read_only and adapter.closed
 
 
 def test_both_arms_answer_from_one_enrichment(tmp_path):
