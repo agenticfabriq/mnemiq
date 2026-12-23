@@ -39,6 +39,7 @@ from mnemiq.execute.cut import sent_of
 from mnemiq.execute.runner import ExecutionError
 from mnemiq.generate.plan_query import deferral_of_refusal
 from mnemiq.server.sse import chat_stream, frame
+from mnemiq.server.superset_refusals import NotForBuilding
 from mnemiq.server.superset_build import (
     BuildAlreadyStarted,
     BuildKit,
@@ -156,6 +157,13 @@ def _conflict(detail: str, **more) -> JSONResponse:
 
 def _custom(name: str, value: dict) -> str:
     return frame({"type": "CUSTOM", "name": name, "value": value})
+
+
+def _page_of(body: MessageBody) -> PageFacts:
+    """The page a message was sent from, as the message says: on a dashboard exactly when it names one."""
+    return PageFacts(dashboard_title=body.dashboard_title if body.dashboard_id is not None else None,
+                     dashboard_has_charts=(body.dashboard_has_charts is not False)
+                     if body.dashboard_id is not None else None)
 
 
 def _chosen(choose: str, text: str, page: PageFacts) -> Routed:
@@ -409,11 +417,18 @@ def mount_superset_conversations(app: FastAPI, runtime, doors, asker, build: Bui
 
         def ready():
             who, found = mine(asking_, conversation_id)
-            # The scopes the person's own choice needs (a build; a change to the dashboard on screen), judged before
-            # the runtime is built, so a caller who may not make that write is refused here and starts no build. Free
-            # text is read by the runtime first, and each write it routes to is judged where it acts.
-            onto = body.choose == "change" and body.dashboard_id is not None
-            _builder(asking_, building=body.choose == "build" or onto, reading=onto)
+            onto = _page_of(body).on_dashboard
+            if body.choose == "build" or (body.choose == "change" and onto):
+                # A write the person chose, judged by its own scopes (onto the dashboard on screen, its read scopes
+                # too) before any runtime is built. One they may not make is refused in the stream, as a server whose
+                # runtime is built refuses it, with the message kept: the stream judges it again where it acts, needing
+                # no runtime and no profile until then.
+                try:
+                    _judged(asking_, building=True, reading=onto)
+                except NotForBuilding:
+                    return who, found, None
+            # Free text is read by the runtime first, and each write it routes to is judged where it acts.
+            _builder(asking_, building=False)
             return who, found, runtime.build_profile(body.profile, who)
 
         who, found, profile = answered(ready)
@@ -439,9 +454,7 @@ def mount_superset_conversations(app: FastAPI, runtime, doors, asker, build: Bui
         conversation_id = found.conversation_id
         dashboard = ({"id": body.dashboard_id, "title": body.dashboard_title} if body.dashboard_id is not None
                      else None)
-        page = PageFacts(dashboard_title=body.dashboard_title if body.dashboard_id is not None else None,
-                         dashboard_has_charts=(body.dashboard_has_charts is not False)
-                         if body.dashboard_id is not None else None)
+        page = _page_of(body)
         if body.choose is not None:
             routed = _chosen(body.choose, body.text, page)
         elif profile.intent is None:
@@ -674,9 +687,9 @@ def mount_superset_conversations(app: FastAPI, runtime, doors, asker, build: Bui
         """An offered dashboard's answer: this goal's charts proposed onto it, or a new dashboard proposed."""
         if body.choice is None:
             raise HTTPException(status_code=422, detail=CHOOSE_AN_OFFER)
-        # Its scopes judged and the runtime built before the offer is claimed: a caller refused here, or a runtime
-        # not ready, leaves the offer as it was.
-        _builder(asking_, building=True)
+        # Its scopes judged (adding onto the offered dashboard reads it: its read scopes too) and the runtime built
+        # before the offer is claimed: a caller refused here, or a runtime not ready, leaves the offer as it was.
+        _builder(asking_, building=True, reading=body.choice == "add")
         if not settle(who, conversation_id, index, {"state": "chosen"}, "offered"):
             return _conflict(ALREADY_DONE)
         onto = doc["offer"]["dashboard_id"] if body.choice == "add" else None

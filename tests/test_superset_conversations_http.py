@@ -977,15 +977,70 @@ def test_an_offer_is_chosen_only_by_a_caller_who_may_build_once_the_runtime_is_b
     assert _read(unbuilt, talk)["messages"][offered["index"]]["outcome"] == {"state": "offered"}
 
 
-@pytest.mark.parametrize("choice", [{"choose": "build"}, {"choose": "change", "dashboard_id": 900}])
-def test_a_chosen_write_is_judged_by_its_own_scopes_before_a_deferred_runtime_is_built(
-        served, fake, world, store, talks, tmp_path, model, jwks, monkeypatch, choice):
+def _lacking(scope: str) -> str:
+    """A builder's token without `scope`."""
+    return _token(scope=" ".join(each for each in build_http.BUILD_SCOPES.split() if each != scope))
+
+
+def _refused_in_the_stream(response) -> str:
+    """A streamed refusal: the run's error, after the message was routed and kept."""
+    assert response.status_code == 200, response.text
+    frames = [json.loads(chunk[6:]) for chunk in response.text.split("\n\n") if chunk.startswith("data: ")]
+    assert any(f.get("name") == "mnemiq.routed" for f in frames), frames
+    (error,) = [f for f in frames if f.get("type") == "RUN_ERROR"]
+    return error["message"]
+
+
+@pytest.mark.parametrize("choice,token", [
+    ({"choose": "build"}, "asking"),
+    ({"choose": "build", "dashboard_id": 900, "dashboard_has_charts": True}, "asking"),
+    ({"choose": "build", "dashboard_id": 900, "dashboard_has_charts": True}, "superset:chart:read"),
+    ({"choose": "build", "dashboard_id": 900, "dashboard_has_charts": True}, "superset:dashboard:read"),
+    ({"choose": "change", "dashboard_id": 900, "dashboard_has_charts": True}, "superset:chart:read"),
+])
+def test_a_chosen_write_the_caller_may_not_make_is_refused_in_the_stream_and_starts_no_build(
+        served, fake, world, store, talks, tmp_path, model, jwks, monkeypatch, choice, token):
+    """Refused as a running server refuses it, in the stream with the message kept, judged by the write's own scopes
+    (onto the dashboard on screen, its read scopes too) before any runtime is built; a builder is told the runtime is
+    not ready."""
     client, _runtime = served
+    _dashboard(world, 900, title="Sales")
     talk = _new(client)
     unbuilt, attempts, _claims = _unbuilt(tmp_path, model, fake, jwks, talks, monkeypatch)
+    caller = _asking_only() if token == "asking" else _lacking(token)
     refused = unbuilt.post(f"{PREFIX}/{talk}/messages", json={"text": "policies by region", **choice},
-                           headers=_bearer(_asking_only()))
-    assert refused.status_code == 403 and len(attempts) == 1, refused.text
+                           headers=_bearer(caller))
+    assert _refused_in_the_stream(refused) and len(attempts) == 1
+    kept = _read(unbuilt, talk)["messages"]
+    assert kept[0]["text"] == "policies by region" and kept[-1]["role"] == "mnemiq", kept
     unready = unbuilt.post(f"{PREFIX}/{talk}/messages", json={"text": "policies by region", **choice},
                            headers=_bearer(_token()))
     assert unready.status_code == 503 and len(attempts) == 2, unready.text
+
+
+def test_a_chosen_build_an_asking_token_may_not_make_is_refused_in_the_stream_on_a_running_server(served):
+    """On a server whose runtime is built, as before: the message and its refusal are kept for the conversation."""
+    client, _runtime = served
+    talk = _new(client)
+    refused = client.post(f"{PREFIX}/{talk}/messages", json={"text": "policies by region", "choose": "build"},
+                          headers=_bearer(_asking_only()))
+    assert "asking, not building" in _refused_in_the_stream(refused)
+    kept = _read(client, talk)["messages"]
+    assert [m["role"] for m in kept] == ["person", "mnemiq"] and "asking, not building" in kept[-1]["text"], kept
+
+
+@pytest.mark.parametrize("missing", ["superset:chart:read", "superset:dashboard:read"])
+def test_an_offer_is_added_to_only_by_a_caller_who_may_read_its_dashboard(
+        served, fake, world, store, talks, tmp_path, model, jwks, monkeypatch, missing):
+    import dataclasses
+
+    client, runtime = served
+    _dashboard(world, 900, title="Policies at a glance")
+    offer = dataclasses.replace(ONE_BAR, reuse_candidates=(900,), reuse_reason="It already shows policies.")
+    _planned(runtime, FakePlanner([offer, ONE_BAR]))
+    _routing(runtime, Routed(Intent.BUILD_NEW, "policies by region"))
+    talk = _new(client)
+    offered = _custom(_send(client, talk, "build me policies by region"), "mnemiq.offer")
+    unbuilt, attempts, claims = _unbuilt(tmp_path, model, fake, jwks, talks, monkeypatch)
+    refused = _confirm(unbuilt, talk, offered["index"], token=_lacking(missing), dashboard_id=None, choice="add")
+    assert refused.status_code == 403 and len(attempts) == 1 and claims == [], refused.text

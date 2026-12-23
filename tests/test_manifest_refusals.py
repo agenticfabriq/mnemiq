@@ -982,3 +982,42 @@ def test_the_control_databases_cache_and_answer_log_close_a_connection_a_call_fa
                  "recent": ("s", 1)}[call]
     getattr(opened, call)(*arguments)
     assert connection.closed and opened._con is None
+
+
+@pytest.mark.parametrize("failure,told", [
+    ("mode", "MNEMIQ_MODE names no mode"),
+    ("profile", "you may pick: ['default']"),
+    ("source", "source is not configured"),
+    ("manifest", "sources manifest is refused"),
+])
+def test_an_mcp_caller_is_told_a_failed_build_alike_on_its_first_call_and_during_the_wait(monkeypatch, failure, told):
+    """Through the server's own handler, with the factory a deferred HTTP server hands it: the first call gets the
+    failure itself, a later one during the wait mnemiq's repeat of it, and both are told the same instruction."""
+    import mnemiq.server.app as server_app
+    from mnemiq.adapters.resolve import SourceUnconfigured
+    from mnemiq.agent.route import UnknownMode
+    from mnemiq.contract import IdentityContext
+    from mnemiq.mcp.server import build_mcp
+    from mnemiq.profiles import UnknownProfile
+    from mnemiq.runtime import SnapshotMissing
+
+    runs = []
+
+    def build():
+        runs.append(1)
+        if failure == "mode":
+            raise UnknownMode("MNEMIQ_MODE='fastest' names no mode")
+        if failure == "profile":
+            raise UnknownProfile(["default"])
+        if failure == "source":
+            try:
+                raise SourceUnconfigured("no target for source 'a'")
+            except SourceUnconfigured as exc:
+                raise SnapshotMissing("cannot open the source") from exc
+        raise ManifestError("catalog 'P' is given twice")
+
+    monkeypatch.setattr(server_app, "_RETRY_AFTER_S", 3600)
+    deferred = server_app.DeferredRuntime(None, build)
+    server = build_mcp(deferred.get, IdentityContext(principal_id="p", tenant_id="t"))
+    first, during = _mcp_told(server), _mcp_told(server)
+    assert told in first and first == during and runs == [1], (first, during)

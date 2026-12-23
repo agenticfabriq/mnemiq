@@ -30,7 +30,8 @@ route under `/v1/superset/`.
 
 **The door.** Every route takes the caller the `/v1` door verified (`asker`), and so needs the token's `db.read`. The
 two `POST`s also need Superset's write scopes (`WRITE_SCOPES`), which a token Superset's mint route makes for building
-carries and one it makes for asking does not (`NotForBuilding`, a 403). These routes write Superset's metadata,
+carries and one it makes for asking does not (`NotForBuilding`, a 403); a build onto a dashboard reads its layout and
+charts, so it needs their read scopes (`READ_SCOPES`) too. These routes write Superset's metadata,
 through Superset as the builder, never the source database, so they need no mnemiq scope of their own.
 
 **As the builder.** A route that calls Superset builds its own adapter with `superset_executor(settings, delegation)`
@@ -462,8 +463,10 @@ def mount_superset_build(app: FastAPI, runtime, doors, asker) -> BuildKit:
                 propose: bool = False) -> tuple[int, dict]:
         """A goal planned and, when its plan is one, started as a build: the status and the answer, as the start route
         gives them. A change asked by chat that adds a chart runs it too, onto its dashboard. Proposed, the build is
-        kept waiting for its confirm and nothing is written to Superset: a 200 naming it and its plan."""
-        who, delegation = _builder(asking_, building=True)
+        kept waiting for its confirm and nothing is written to Superset: a 200 naming it and its plan. Onto a dashboard
+        it reads the dashboard's layout and charts, so it needs their read scopes too, judged with the write scopes
+        before anything is asked or built."""
+        who, delegation = _builder(asking_, building=True, reading=dashboard_id is not None)
         builds = kept()
         profile = runtime.build_profile(profile_name, who)
         planner = _Offering(profile.planner)
