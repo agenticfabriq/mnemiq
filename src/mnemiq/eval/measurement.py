@@ -32,12 +32,13 @@ from typing import Any
 from mnemiq.config import Settings, shown_url_setting
 from mnemiq.contract import EvaluationCase, IdentityContext
 from mnemiq.contract.semantic import Job, Snapshot
-from mnemiq.enrichment.certified import CertifiedSet, apply_certified_set, fetch_certified_records
+from mnemiq.enrichment.certified import CertifiedSet, apply_certified_set, fetch_certified_records, stated_meaning
 from mnemiq.enrichment.pipeline import content_version
+from mnemiq.enrichment.semantic import without_observed_codes
 from mnemiq.eval.ablation import arm_settings
 from mnemiq.eval.harness import run_case as harness_run_case
-from mnemiq.semantic.values import (clear_value_index, ensure_value_index, harvest_values, harvestable_columns,
-                                    keyed_by_values, save_with_values)
+from mnemiq.semantic.values import (SENSITIVE_PII, clear_value_index, ensure_value_index, harvest_values,
+                                    harvestable_columns, keyed_by_values, save_with_values)
 from mnemiq.store.bootstrap import init_store
 from mnemiq.store.snapshot_store import current_version, load_snapshot, save_snapshot
 
@@ -241,6 +242,15 @@ def _with_cuts(snapshot: Snapshot, cuts: list) -> Snapshot:
     return snapshot.model_copy(update={"jobs": [job for job in jobs if job.id != first.id] + [merged]})
 
 
+def _lowered_unattested(snapshot: Snapshot, certified: CertifiedSet) -> list[str]:
+    """Each column a record of `certified` states a level for that is not personal, which the arm, laid over the
+    model's classification, holds personal still: a lowering the overlay refused for want of a certifier."""
+    stated = {r.payload.id: r.payload.pii_level for r in certified.records
+              if r.envelope.object_type == "column" and "pii_level" in stated_meaning(r.payload)}
+    held = {column.id: column.pii_level for column in snapshot.columns}
+    return sorted(cid for cid, level in stated.items() if level not in SENSITIVE_PII and held.get(cid) in SENSITIVE_PII)
+
+
 def run_measurement(base: Settings, cases: Sequence[EvaluationCase], *, store_dir: Path, without_url: str,
                     with_url: str, authz_path: str, repeats: int = 3, questions_sha256: str = "",
                     source_id: str | None = None, identity: IdentityContext = IDENTITY,
@@ -306,7 +316,18 @@ def run_measurement(base: Settings, cases: Sequence[EvaluationCase], *, store_di
             # A feed that fails soft reads as empty: measured, the other arm's whole corpus would
             # count as the difference.
             raise MeasurementRefused(f"{name}: its records feed could not be read ({shown_url_setting(url)})")
-        snapshot, _protected = apply_certified_set(plain.model_copy(deep=True), certified)
+        snapshot, protected = apply_certified_set(plain.model_copy(deep=True), certified)
+        if lowered := _lowered_unattested(snapshot, certified):
+            # Enrichment lays the records before the model's classification, and keeps a stated level from it; here
+            # they are laid after, where lowering the model's level takes a certifier. The two read such a record
+            # differently, so measuring it would misstate it.
+            raise MeasurementRefused(
+                f"{name}: its records lower the personal-data level of {', '.join(lowered)} with no certifier, which "
+                "enrichment would keep and this arm, laid over the model's classification, refuses: name the "
+                "record's certifier, or measure without it")
+        # A column the arm's records leave personal, or a measure, holds no observed code, as enrichment's annotation
+        # leaves it; a code a record states stays (M468).
+        snapshot.columns = [without_observed_codes(column, protected.get(column.id, ())) for column in snapshot.columns]
         snapshot.version = content_version(snapshot)
         # The arm saved with the values `mnemiq enrich` would hold under its records, as enrichment saves them (M468).
         # The copied index holds the plain snapshot's: a column this arm's records mark personal would keep its values

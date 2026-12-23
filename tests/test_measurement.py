@@ -238,6 +238,56 @@ def test_an_arm_holds_none_of_a_column_its_records_mark_personal(tmp_path):
     assert harness.harvested == []  # nothing the arms hold was read again
 
 
+def _arm_column(store: Path, column_id: str) -> Column:
+    con = init_store(str(store))
+    return next(c for c in load_snapshot(con, current_version(con, "acme")).columns if c.id == column_id)
+
+
+def test_an_arm_holds_no_observed_code_of_a_column_its_records_mark_personal(tmp_path):
+    """A column's observed codes are its values too, shown on its card: an arm whose records mark the column personal
+    holds none of them in its snapshot, as `mnemiq enrich` would drop them under that record. A code a record states
+    is a person's vocabulary, not an observed value, and stays."""
+    from mnemiq.contract.values import CodedValue
+
+    stated = CertifiedRecord(
+        envelope=RecordEnvelope(object_type="column", object_id="policy.segment", version="1", source_system="verity"),
+        payload=Column(id="policy.segment", object_id="policy", name="segment", data_type="text", pii_level="pii",
+                       coded_values=[CodedValue(code="R", meaning="Retail")]),
+    )
+    harness = ValuedHarness({WITHOUT: [], WITH: [_classified("pii"), stated]})
+    original = harness.enrich
+
+    def enrich_with_codes(settings):
+        original(settings)
+        con = init_store(settings.store_path)
+        snapshot = load_snapshot(con, current_version(con, "acme"))
+        for column in snapshot.columns:
+            if column.id == "policy.region":
+                column.coded_values = [CodedValue(code="North"), CodedValue(code="South")]
+        save_snapshot(con, snapshot.model_copy(update={"version": "v2"}))
+        return 0
+
+    harness.enrich = enrich_with_codes
+    harness.run(tmp_path)
+    assert [c.code for c in _arm_column(tmp_path / "without.duckdb", "policy.region").coded_values] == ["North",
+                                                                                                         "South"]
+    assert _arm_column(tmp_path / "with.duckdb", "policy.region").coded_values == []
+    assert [c.code for c in _arm_column(tmp_path / "with.duckdb", "policy.segment").coded_values] == ["R"]
+
+
+def test_a_record_lowering_a_level_with_no_certifier_is_refused_rather_than_measured(tmp_path):
+    """Enrichment lays an arm's records before the model's classification and the measurement after it, so a record
+    lowering a level the model guessed, with no certifier, is kept by one and refused by the other: the measurement
+    would misstate it, and refuses the run, naming the column."""
+    unattested = CertifiedRecord(
+        envelope=RecordEnvelope(object_type="column", object_id="policy.segment", version="1", source_system="verity"),
+        payload=Column(id="policy.segment", object_id="policy", name="segment", data_type="text", pii_level="none"),
+    )
+    harness = ValuedHarness({WITHOUT: [], WITH: [unattested]})
+    with pytest.raises(MeasurementRefused, match="policy.segment.*certifier"):
+        harness.run(tmp_path)
+
+
 def test_both_arms_read_a_column_they_both_harvest_from_the_one_enrichment(tmp_path):
     """A value the source changes after enrichment, or a read that fails then, is not read by one arm and not the
     other: a column both arms harvest is taken from enrichment's one reading, so the arms differ by the records alone."""
@@ -442,7 +492,8 @@ def test_a_superset_measurement_keeps_no_values_and_reads_no_source(tmp_path):
     def refused(settings, snapshot):
         raise AssertionError("a Superset measurement read the source")
 
-    harness = ValuedHarness({WITHOUT: [], WITH: [_relationship("1")]})
+    # The with arm's records make the segment harvestable: a Superset arm still reads nothing for it.
+    harness = ValuedHarness({WITHOUT: [], WITH: [_classified("none", "policy.segment"), _relationship("1")]})
 
     def enrich_through_superset(settings):
         harness.enriched += 1
