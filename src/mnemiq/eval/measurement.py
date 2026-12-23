@@ -172,20 +172,31 @@ def _build(settings: Settings) -> int:
     return _cmd_build(settings)
 
 
-# What a harvest read: its rows, and the snapshot's record of what the enrichment time limit cut, or None.
-Harvest = tuple[list[tuple[str, str, str]], Job | None]
+# What a harvest read, by column: that column's rows, and the record of what the enrichment time limit cut in its
+# read, or None.
+Harvest = dict[tuple[str, str], tuple[list[tuple[str, str, str]], Job | None]]
 
 
 def _harvest(settings: Settings, snapshot: Snapshot) -> Harvest:
-    """The values `mnemiq enrich` would harvest for `snapshot`'s columns, read as enrichment reads its source: through
-    `cli._enrichment_source`, read-only, every statement under the enrichment time limit, whose cuts are recorded as
-    enrichment records them (`time_limit_job`)."""
+    """The values `mnemiq enrich` would harvest for each of `snapshot`'s columns, read as enrichment reads its source:
+    through `cli._enrichment_source`, read-only, every statement under the enrichment time limit. Each column is read
+    on its own, so a cut is recorded against the column whose statement it stopped, as `time_limit_job` records one."""
+    from types import SimpleNamespace
+
     from mnemiq.cli import _enrichment_source
     from mnemiq.enrichment.deadline import time_limit_job
 
     _spec, source = _enrichment_source(settings)
+    read: Harvest = {}
     try:
-        return harvest_values(source, snapshot), time_limit_job(source, snapshot.source_id)
+        for column in snapshot.columns:
+            before = len(getattr(source, "timed_out", []))
+            rows = harvest_values(source, snapshot.model_copy(update={"columns": [column]}))
+            stopped = list(getattr(source, "timed_out", [])[before:])
+            cut = time_limit_job(SimpleNamespace(timed_out=stopped, timeout_s=getattr(source, "timeout_s", None)),
+                                 snapshot.source_id) if stopped else None
+            read[(column.object_id, column.name)] = (rows, cut)
+        return read
     finally:
         close = getattr(source, "close", None)
         if close is not None:
@@ -198,35 +209,35 @@ def _arm_values(settings: Settings, plain: Snapshot, plain_rows: list[tuple[str,
     time limit's cuts among them. A column the plain snapshot harvested too is taken from enrichment's rows, so both
     arms read it from one reading of the source and differ by their records alone. A column the arm's records make
     harvestable, which the plain harvest skipped, is read from the source once a run: `reads` keeps each such
-    column's reading (an empty one, and the cut of the read it came in, included) for every arm that harvests it."""
+    column's reading (an empty one, and the cut of its own statement, included) for every arm that harvests it."""
     eligible = harvestable_columns(snapshot)
     rows = [row for row in plain_rows if (row[0], row[1]) in eligible]
     fresh = eligible - harvestable_columns(plain)
     unread = fresh - reads.keys()
     if unread:
-        read, cut = harvest(settings, snapshot.model_copy(update={
+        read = harvest(settings, snapshot.model_copy(update={
             "columns": [column for column in snapshot.columns if (column.object_id, column.name) in unread]}))
         for key in unread:
-            reads[key] = ([row for row in read if (row[0], row[1]) == key], cut)
+            reads[key] = read.get(key, ([], None))
     cuts = []
     for key in sorted(fresh):
         held, cut = reads[key]
         rows += held
-        if cut is not None and cut not in cuts:
+        if cut is not None:
             cuts.append(cut)
     return rows, cuts
 
 
 def _with_cuts(snapshot: Snapshot, cuts: list) -> Snapshot:
-    """`snapshot` with `cuts` in its record of what the enrichment time limit cut: one job naming them all, as
-    `mnemiq enrich` names its own reads' cuts and its union's."""
+    """`snapshot` with `cuts` in its record of what the enrichment time limit cut: one job naming every one, the
+    snapshot's own first, joined as `mnemiq enrich` joins its reads' cuts. Two cuts alike in words are two cuts."""
     if not cuts:
         return snapshot
     jobs = list(snapshot.jobs)
     named = [job for job in jobs if job.id == cuts[0].id]
     first = named[0] if named else cuts[0]
-    details = [job.detail for job in (*named, *(cut for cut in cuts if cut not in named)) if job.detail]
-    merged = first.model_copy(update={"detail": "; ".join(dict.fromkeys(details)) or None})
+    details = [job.detail for job in (*named, *cuts) if job.detail]
+    merged = first.model_copy(update={"detail": "; ".join(details) or None})
     return snapshot.model_copy(update={"jobs": [job for job in jobs if job.id != first.id] + [merged]})
 
 

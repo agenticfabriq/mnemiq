@@ -132,7 +132,9 @@ class Harness:
         self.seen.append(settings)
         self.harvested.append(Path(settings.store_path).stem)
         self.harvested_columns.append(sorted(column.id for column in snapshot.columns))
-        return harvest_values(self.source, snapshot), None
+        rows = harvest_values(self.source, snapshot)
+        return {(column.object_id, column.name): ([row for row in rows if row[:2] == (column.object_id, column.name)],
+                                                  None) for column in snapshot.columns}
 
     def runtime(self, settings: Settings) -> FakeRuntime:
         self.seen.append(settings)
@@ -195,12 +197,12 @@ class ValuedHarness(Harness):
         return 0
 
 
-def _classified(level: str, column_id: str = "policy.region") -> CertifiedRecord:
+def _classified(level: str, column_id: str = "policy.region", version: str = "1") -> CertifiedRecord:
     """A certified record stating `column_id`'s personal-data level, by a named certifier: one that lowers a level
     must name who vouched for it, since the level decides whether the column's values are harvested."""
     table, name = column_id.split(".")
     return CertifiedRecord(
-        envelope=RecordEnvelope(object_type="column", object_id=column_id, version="1", source_system="verity",
+        envelope=RecordEnvelope(object_type="column", object_id=column_id, version=version, source_system="verity",
                                 provenance=Provenance(status="certified", certifier="data-steward")),
         payload=Column(id=column_id, object_id=table, name=name, data_type="text", pii_level=level),
     )
@@ -294,13 +296,64 @@ def test_a_column_whose_read_the_time_limit_cut_is_recorded_on_the_arm_as_enrich
 
     harness = ValuedHarness({WITHOUT: [], WITH: [_classified("none", "policy.segment")]})
     cut = Job(id="enrich:time-limit", source_id="acme", kind="enrich", status="partial", detail="1 statement cut")
-    harness.harvest = lambda settings, snapshot: ([], cut)
+    harness.harvest = lambda settings, snapshot: {("policy", "segment"): ([], cut)}
     harness.run(tmp_path)
     con = init_store(str(tmp_path / "with.duckdb"))
     snapshot = load_snapshot(con, current_version(con, "acme"))
     assert [(job.id, job.status, job.detail) for job in snapshot.jobs] == [("enrich:time-limit", "partial",
                                                                              "1 statement cut")]
     assert _held_values(tmp_path / "with.duckdb")[1] == REGIONS
+
+
+def _cut(detail: str):
+    from mnemiq.contract.semantic import Job
+
+    return Job(id="enrich:time-limit", source_id="acme", kind="enrich", status="partial", detail=detail)
+
+
+def test_a_cut_follows_only_the_column_its_statement_read(tmp_path):
+    """The without arm's records make region and segment harvestable, read together; the segment's statement is cut,
+    the region's is not. The with arm's records, a newer one marking the segment personal again, make the region alone
+    harvestable: it reuses that reading and records no cut."""
+    harness = ValuedHarness({WITHOUT: [_classified("none", "policy.region"), _classified("none", "policy.segment")],
+                             WITH: [_classified("none", "policy.region"), _classified("pii", "policy.segment", "2")]},
+                            region_pii="pii")
+
+    def segment_cut(settings, snapshot):
+        harness.harvested_columns.append(sorted(column.id for column in snapshot.columns))
+        read = {("policy", "region"): (sorted(REGIONS), None), ("policy", "segment"): ([], _cut("segment cut"))}
+        return {(column.object_id, column.name): read[(column.object_id, column.name)] for column in snapshot.columns}
+
+    harness.harvest = segment_cut
+    harness.run(tmp_path)
+    assert harness.harvested_columns == [["policy.region", "policy.segment"]]
+    jobs = {}
+    for arm in ("without", "with"):
+        con = init_store(str(tmp_path / f"{arm}.duckdb"))
+        jobs[arm] = [(job.id, job.detail) for job in load_snapshot(con, current_version(con, "acme")).jobs]
+    assert jobs == {"without": [("enrich:time-limit", "segment cut")], "with": []}
+
+
+def test_every_cut_is_recorded_even_where_two_read_alike(tmp_path):
+    """Enrichment's own snapshot already records a cut, and an arm's read of a newly harvestable column is cut with the
+    same words: both are recorded, joined as `mnemiq enrich` joins its reads' cuts, never folded into one."""
+    harness = ValuedHarness({WITHOUT: [], WITH: [_classified("none", "policy.segment")]})
+    original = harness.enrich
+
+    def enrich_with_a_cut(settings):
+        original(settings)
+        con = init_store(settings.store_path)
+        snapshot = load_snapshot(con, current_version(con, "acme"))
+        cut = snapshot.model_copy(update={"jobs": [*snapshot.jobs, _cut("1 statement(s) reached the limit")]})
+        save_snapshot(con, cut.model_copy(update={"version": "v2"}))
+        return 0
+
+    harness.enrich = enrich_with_a_cut
+    harness.harvest = lambda settings, snapshot: {("policy", "segment"): ([], _cut("1 statement(s) reached the limit"))}
+    harness.run(tmp_path)
+    con = init_store(str(tmp_path / "with.duckdb"))
+    (job,) = [job for job in load_snapshot(con, current_version(con, "acme")).jobs if job.id == "enrich:time-limit"]
+    assert job.detail == "1 statement(s) reached the limit; 1 statement(s) reached the limit"
 
 
 def test_an_arm_takes_the_plain_snapshots_own_generation_alone(tmp_path):
@@ -328,29 +381,41 @@ def test_an_arm_reads_a_column_its_records_make_harvestable_as_enrichment_reads_
 
     opened = []
 
-    class Source(_Source):
-        """The deadline-wrapped source, as `_enrichment_source` returns it: here one whose limit cut a read."""
+    from mnemiq.adapters.base import QueryTimedOut
+    from mnemiq.enrichment.deadline import EnrichDeadline
 
-        closed, timeout_s, timed_out = False, 600.0, [("policy",)]
+    class Source(_Source):
+        """The source enrichment reads, whose read of the region, the first column read, the time limit cuts: the
+        segment read after it carries no cut of its own."""
+
+        closed = False
+
+        def execute(self, sql: str, timeout_s=None):
+            if "region" in sql:
+                raise QueryTimedOut("canceling statement due to statement timeout")
+            return super().execute(sql)
 
         def close(self):
             self.closed = True
 
     def enrichment_source(settings):
-        opened.append((settings, Source({("policy", "region"): ["North", "South"]})))
-        return None, opened[-1][1]
+        source = Source({("policy", "segment"): ["Retail", "Fleet"]})
+        opened.append((settings, source))
+        return None, EnrichDeadline(source, 600.0)  # as `_enrichment_source` wraps it
 
     monkeypatch.setattr(cli, "_enrichment_source", enrichment_source)
-    harness = ValuedHarness({WITHOUT: [], WITH: [_classified("none")]}, region_pii="pii")
+    harness = ValuedHarness({WITHOUT: [], WITH: [_classified("none"), _classified("none", "policy.segment")]},
+                            region_pii="pii")
     run_measurement(Settings(), CASES, store_dir=tmp_path, without_url=WITHOUT, with_url=WITH, authz_path="authz.json",
                     repeats=1, source_id="acme", enrich=harness.enrich, build=harness.build, fetch=harness.fetch,
                     runtime_factory=harness.runtime, run_case=harness.run_case)
     (settings, source), = opened
     assert Path(settings.store_path).name == "with.duckdb" and source.closed
-    assert _held_values(tmp_path / "with.duckdb")[1] == REGIONS
+    assert _held_values(tmp_path / "with.duckdb")[1] == SEGMENTS
     con = init_store(str(tmp_path / "with.duckdb"))
-    jobs = load_snapshot(con, current_version(con, "acme")).jobs
-    assert [(job.id, job.status) for job in jobs] == [("enrich:time-limit", "partial")]  # the cut, as enrich records
+    (job,) = load_snapshot(con, current_version(con, "acme")).jobs  # the cut, as enrich records it
+    assert (job.id, job.status) == ("enrich:time-limit", "partial")
+    assert job.detail == "1 statement(s) reached the 600 s limit, reading policy"
 
 
 def test_a_superset_measurement_keeps_no_values_and_reads_no_source(tmp_path):
