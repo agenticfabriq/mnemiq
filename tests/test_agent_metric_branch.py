@@ -181,6 +181,29 @@ def test_a_metric_query_failing_with_time_left_is_still_answered_by_the_writer(p
     assert answer.metric_fallback == "execution_error" and synth.calls[0]["sql"].startswith("SELECT COUNT(*)")
 
 
+def test_a_metric_answer_declined_by_the_verifier_past_the_budget_is_not_followed_by_the_writer(plant, monkeypatch):
+    """The metric's query ran; the verifier declines its answer once the budget is spent: the decline is the answer,
+    naming the metric, and the writer's first attempt, which would run a statement past the budget, is not started
+    (M532)."""
+    import types
+
+    import mnemiq.agent.budget as budget
+
+    clock = types.SimpleNamespace(now=0.0)
+    monkeypatch.setattr(budget, "time", types.SimpleNamespace(perf_counter=lambda: clock.now))
+
+    class _SlowDecline(_Declining):
+        def verify(self, packet, approved, table):
+            clock.now += 31.0
+            return super().verify(packet, approved, table)
+
+    agent, _, synth = _agent(plant, [_reply(BY_STATION)], verifier=_SlowDecline(), budget=Budget(wall_clock_s=30.0))
+    answer = _ask(agent)
+    assert agent.generator.calls == [] and synth.calls == []
+    assert answer.deferred and answer.answer == "judged wrong" and answer.verify_layer == "judge"
+    assert [use.id for use in answer.metrics] == ["inspection_count"] and answer.metric_fallback is None
+
+
 def test_an_empty_result_is_the_answer_with_no_retry(plant):
     empty = BY_STATION | {"window": {"start": "2030-01-01", "end": "2030-01-31"}}
     agent, _, synth = _agent(plant, [_reply(empty)], empty_retries=1)

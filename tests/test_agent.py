@@ -1210,6 +1210,54 @@ def test_decline_asks_no_candidate_again():
 
 
 
+def test_a_candidate_written_past_the_budget_is_not_run(monkeypatch):
+    """A later candidate whose writing ran past the budget is not run (M531): the deadline is read again just before its
+    statement, as the single path reads it before a repair's. It is not counted as having run."""
+    clock = _Clock(monkeypatch)
+    agent = _gated([], 3, "decline")
+    agent.generator = _SlowWriter([_sql("count(*)"), _sql("count(1)"), _sql("count(2)")], clock, [1.0, 30.0])
+    agent.adapter, agent.budget = _SpendingVote(clock, 0.0), Budget(wall_clock_s=30.0)
+    ans = _answer(agent)
+    assert len(agent.adapter.queries) == 1 and len(agent.generator.calls) == 2
+    assert ans.candidate_fates == ("ran", "out_of_time") and ans.candidates_executed == 1
+
+
+def test_a_late_candidate_whose_statement_is_cached_still_counts(monkeypatch):
+    """A cached table costs the source nothing: a candidate written past the budget whose statement an earlier one ran
+    is taken from the cache and counted, as the single path takes a cached result whatever the time."""
+    clock = _Clock(monkeypatch)
+    agent = _gated([], 3, "decline")
+    agent.generator = _SlowWriter([_sql("count(*)"), _sql("count(*)")], clock, [1.0, 30.0])
+    agent.adapter, agent.budget = _SpendingVote(clock, 0.0), Budget(wall_clock_s=30.0)
+    ans = _answer(agent)
+    assert len(agent.adapter.queries) == 1 and ans.candidate_fates == ("ran", "ran") and ans.candidates_executed == 2
+
+
+def test_a_re_ask_written_past_the_budget_is_not_run(monkeypatch):
+    """A re-ask of the first candidate is not the turn's first statement: written past the budget, it is not run."""
+    clock = _Clock(monkeypatch)
+    agent = _reasking([], 3, budget=Budget(wall_clock_s=30.0))
+    agent.generator = _SlowWriter([_DECLINE, _sql("count(*)"), _sql("count(1)"), _sql("count(2)")], clock,
+                                  [0.0, 0.0, 0.0, 31.0])
+    agent.adapter = _SpendingVote(clock, 0.0)
+    ans = _answer(agent)
+    assert len(agent.adapter.queries) == 2
+    assert ans.candidate_fates == ("unanswerable", "ran", "ran", "reask:out_of_time")
+
+
+def test_a_repair_the_writer_returns_past_the_budget_is_not_decided_or_run(monkeypatch):
+    """`plan_query` repairs a refused statement; the repair comes back past the budget: it is neither decided (its
+    EXPLAIN) nor run (M533), and the refusal stands with the time it ran out of."""
+    clock = _Clock(monkeypatch)
+    agent = _agent([], budget=Budget(wall_clock_s=30.0, max_attempts=3))
+    agent.generator = _SlowWriter(['{"sql": "SELECT * FROM claim"}', '{"sql": "SELECT n FROM claim"}'], clock,
+                                  [1.0, 30.0])
+    result = _answer(agent)
+    assert len(agent.generator.calls) == 2 and agent.adapter.queries == []
+    assert result.deferred and result.reason_code is DeferralReason.INVALID_QUERY
+    assert "time allowed for the question ran out" in result.answer
+
+
 def test_each_candidate_is_planned_under_the_turns_deadline(monkeypatch):
     """A candidate's plan may ask the corrector, a model call whose statement is decided again, EXPLAIN included: each
     is planned under the turn's deadline (M533), re-asks included, so none is asked past it."""

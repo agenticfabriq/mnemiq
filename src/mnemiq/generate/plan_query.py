@@ -297,6 +297,10 @@ def plan_query(
             stopped = True
             break
         proposal = generator.propose(packet, feedback.text if feedback else None)
+        if _attempt and out_of_time():
+            # A repair the writer returned past the deadline is not decided, which sends an EXPLAIN, nor run.
+            stopped = True
+            break
 
         # M35, and OFF BY DEFAULT -- withdrawn on its own pre-registered criterion.
         #
@@ -382,11 +386,14 @@ def plan_query(
         # The corrector is a model call, and its statement is decided again, EXPLAIN included: not past the deadline.
         stopped = correctable and out_of_time()
         if correctable and not stopped:
+            correction = corrector.correct(proposal.sql, verdict.repair_text)
+            stopped = out_of_time()  # one returned past the deadline is not decided either
+        if correctable and not stopped:
             rewritten = True
             # one surgical pass: fix only the flagged problem, then re-decide (which re-runs
             # shape/access/lint/values/EXPLAIN, so a bad edit cannot slip through)
             verdict = decide(
-                corrector.correct(proposal.sql, verdict.repair_text),
+                correction,
                 visible,
                 adapter=adapter,
                 dialect=dialect,

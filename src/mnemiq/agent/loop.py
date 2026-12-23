@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 import sqlglot
@@ -267,6 +268,9 @@ class AgentAnswer:
     # showed and those its history named (a writer can copy any of them). A later turn carries these.
     metric_dependencies: tuple[str, ...] = ()
 
+
+# What `Agent._execute` returns for a vote candidate it did not run because the turn's budget had passed (M531).
+_OUT_OF_TIME = object()
 
 # Where a model failure after a run carries the access decision that run was made under, read by
 # `Agent.answer`'s handler (`_carry_access`).
@@ -799,6 +803,10 @@ class Agent:
             approved = self._confirmed(approved, table, snapshot, {"spent_s": 0.0})
             blocked, check = self._verified(packet, approved, table)
         if blocked is not None:
+            if deadline.expired:
+                # The writer's first attempt would run a statement past the budget (M532): the verifier's decline is
+                # the answer, naming the metric whose result it read.
+                return replace(blocked, metrics=uses), None
             return None, "verify_declined"
         answered = _stamp(self._synthesize(
             packet, approved, identity, table, deadline, cached=False, forced=deadline.expired,
@@ -842,15 +850,19 @@ class Agent:
             attempts=attempts,
         ), verdict)
 
-    def _execute(self, approved: Approved, grants: GrantSet, packet: ContextPacket):
+    def _execute(self, approved: Approved, grants: GrantSet, packet: ContextPacket,
+                 late: Callable[[], bool] | None = None):
         """Cache-or-run one plan; None on execution error (this candidate just drops out). A
         source that did not answer, or a statement someone cancelled, raises its own error
         (`SourceUnavailableError`, `QueryCancelledError`), which ends the turn rather than this
-        candidate alone (M188)."""
+        candidate alone (M188). `_OUT_OF_TIME`, and nothing run, where `late` says so just before
+        the statement: a cached table costs the source nothing and is taken whatever the time."""
         key = cache_key(approved.plan_sql, grants.fingerprint, packet.enrichment_version)
         hit = self.cache.get(key)
         if hit is not None:
             return from_ipc(hit)
+        if late is not None and late():
+            return _OUT_OF_TIME
         try:
             result = run(self.adapter, approved.target_sql, timeout_s=self.timeout_s, answer=True)
         except (SourceUnavailableError, QueryCancelledError):
@@ -915,8 +927,11 @@ class Agent:
                 # a caller reaches for on the hard questions.
                 fates.append(prefix + _fate_of(outcome))
                 return outcome if getattr(outcome, "code", None) == DeferralReason.UNDEFINED_TERM else None
+            # The turn's first statement always runs; a later one whose writing ran past the budget is not (M531), as
+            # the single path does not run a repair written past it. A re-ask is never the first.
+            late = None if index == 1 and not prefix else (lambda: deadline.expired)
             try:
-                table = self._execute(outcome, grants, packet)
+                table = self._execute(outcome, grants, packet, late=late)
             except SourceUnavailableError as exc:
                 # The run-time half of the stop above (M188): the source did not answer this
                 # candidate's run, so it would not answer the next candidate's, and dropping it
@@ -936,6 +951,9 @@ class Agent:
                                    reason_code=DeferralReason.EXECUTION_FAILED,
                                    candidates_executed=len(executed), candidate_fates=tuple(fates),
                                    narrowed=_narrowed_of(executed))
+        if table is _OUT_OF_TIME:
+            fates.append(prefix + "out_of_time")
+            return None
         fates.append(prefix + ("ran" if table is not None else "failed"))
         if table is not None:
             executed.append((self._confirmed(outcome, table, snapshot, held), table))
