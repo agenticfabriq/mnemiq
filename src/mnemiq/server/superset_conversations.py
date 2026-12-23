@@ -510,7 +510,10 @@ def mount_superset_conversations(app: FastAPI, runtime, doors, asker, build: Bui
                 if detail is None:
                     logger.error("a conversation's message failed", exc_info=item)
                     detail = _OPAQUE
-                await _off(note, who, conversation_id, detail, dashboard, index)
+                try:
+                    await _off(note, who, conversation_id, detail, dashboard, index)
+                except HTTPException:
+                    pass  # the conversation filled meanwhile: the refusal cannot be kept, and is still said
                 yield frame({"type": "RUN_ERROR", "message": detail})
                 return
             for chunk in item:
@@ -591,9 +594,9 @@ def mount_superset_conversations(app: FastAPI, runtime, doors, asker, build: Bui
             if state == "offered":
                 return chose(asking_, who, conversation_id, index, doc, body)
             if state == "applying" and doc.get("kind") == "build":
-                # Set right from the build store only for a caller who may confirm the build, once the runtime is
-                # built: a caller refused here writes nothing.
-                _builder(asking_, building=True)
+                # Set right from the build store only for a caller who may confirm the build (onto a dashboard, read
+                # it too), once the runtime is built: a caller refused here writes nothing.
+                _builder(asking_, building=True, reading=(doc.get("proposal") or {}).get("dashboard_id") is not None)
                 if recovered(who, conversation_id, index, doc):
                     state = "proposed"
             if state in _ANSWERED:
@@ -623,9 +626,10 @@ def mount_superset_conversations(app: FastAPI, runtime, doors, asker, build: Bui
         proposal = doc["proposal"]
         if proposal.get("dashboard_id") is not None and body.dashboard_id != proposal["dashboard_id"]:
             return _conflict(OPEN_IT)
-        # Its scopes judged and the runtime built before the message is claimed: a caller refused here, or a runtime
-        # not ready, leaves the proposal waiting for its confirm.
-        _builder(asking_, building=True)
+        # Its scopes judged (onto a dashboard, its read scopes too: a stale plan is withdrawn and planned again onto
+        # it) and the runtime built before the message is claimed: a caller refused here, or a runtime not ready,
+        # leaves the proposal waiting for its confirm.
+        _builder(asking_, building=True, reading=proposal.get("dashboard_id") is not None)
         if not settle(who, conversation_id, index, {"state": "applying"}, "proposed"):
             return _conflict(ALREADY_DONE)
         builds = build.kept()

@@ -170,13 +170,15 @@ def confirm_proposed_build(asking, builds, build_id: str, *, runtime) -> StoredB
     onto a dashboard is confirmed only while the dashboard's `changed_on` is the one its plan was made against
     (`PlanStale` otherwise), read once the builder's session is shown bound on Oracle (`Runtime.require_bound`);
     `DashboardBusy` while another build of it is building, the proposal kept; `BuildAlreadyStarted` once it is no
-    longer a proposal; BuildNotFound unless it is the person's."""
-    who, delegation = _builder(asking, building=True)
+    longer a proposal; BuildNotFound unless it is the person's. A build onto a dashboard needs that dashboard's read
+    scopes too: judged, with the runtime built, before anything is read, moved or planned again."""
+    who, delegation = _judged(asking, building=True)
     build = builds.load_build(who.tenant_id, build_id, who.principal_id)
     if build is None:
         raise BuildNotFound()
     if build.status != PROPOSED:
         raise BuildAlreadyStarted()
+    _builder(asking, building=True, reading=build.dashboard_id is not None)
     if build.dashboard_id is not None:
         adapter = superset_executor(runtime.settings, delegation)
         runtime.require_bound(adapter)
@@ -574,7 +576,7 @@ def mount_superset_build(app: FastAPI, runtime, doors, asker) -> BuildKit:
         then runs its steps with `/next`, as for any build."""
 
         def work() -> dict:
-            _builder(asking, building=True)
+            _judged(asking, building=True)  # the build's own read scopes, and the runtime, once it is loaded
             builds = kept()
             stored = confirm_proposed_build(asking, builds, build_id, runtime=runtime)
             return {"build": _build(build_state(builds, stored))}

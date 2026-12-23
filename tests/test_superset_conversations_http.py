@@ -1007,12 +1007,14 @@ def test_a_chosen_write_the_caller_may_not_make_is_refused_in_the_stream_and_sta
     _dashboard(world, 900, title="Sales")
     talk = _new(client)
     unbuilt, attempts, _claims = _unbuilt(tmp_path, model, fake, jwks, talks, monkeypatch)
+    from mnemiq.server.superset_refusals import NOT_FOR_BUILDING
+
     caller = _asking_only() if token == "asking" else _lacking(token)
     refused = unbuilt.post(f"{PREFIX}/{talk}/messages", json={"text": "policies by region", **choice},
                            headers=_bearer(caller))
-    assert _refused_in_the_stream(refused) and len(attempts) == 1
-    kept = _read(unbuilt, talk)["messages"]
-    assert kept[0]["text"] == "policies by region" and kept[-1]["role"] == "mnemiq", kept
+    assert _refused_in_the_stream(refused) == NOT_FOR_BUILDING and len(attempts) == 1
+    person, reply = _read(unbuilt, talk)["messages"]
+    assert person["text"] == "policies by region" and (reply["role"], reply["text"]) == ("mnemiq", NOT_FOR_BUILDING)
     unready = unbuilt.post(f"{PREFIX}/{talk}/messages", json={"text": "policies by region", **choice},
                            headers=_bearer(_token()))
     assert unready.status_code == 503 and len(attempts) == 2, unready.text
@@ -1044,3 +1046,80 @@ def test_an_offer_is_added_to_only_by_a_caller_who_may_read_its_dashboard(
     unbuilt, attempts, claims = _unbuilt(tmp_path, model, fake, jwks, talks, monkeypatch)
     refused = _confirm(unbuilt, talk, offered["index"], token=_lacking(missing), dashboard_id=None, choice="add")
     assert refused.status_code == 403 and len(attempts) == 1 and claims == [], refused.text
+
+
+def _stale_proposal_onto_a_dashboard(client, runtime, world, clock) -> tuple[str, dict]:
+    """A proposal of a build onto dashboard 900, then the dashboard changed since it was planned."""
+    _dashboard(world, 900, title="Sales")
+    _routing(runtime, Routed(Intent.BUILD_ONTO, "policies by region"))
+    talk = _new(client)
+    proposal = _custom(_send(client, talk, "add it", dashboard_id=900, dashboard_has_charts=True), "mnemiq.proposal")
+    clock.advance(5)
+    world.dashboards[900]["changed_on"] = world.superset_now()
+    return talk, proposal
+
+
+@pytest.mark.parametrize("missing", ["superset:chart:read", "superset:dashboard:read"])
+def test_a_stale_proposal_confirmed_by_a_caller_who_may_not_read_its_dashboard_is_kept(served, fake, world, store,
+                                                                                         talks, clock, monkeypatch,
+                                                                                         missing):
+    """Planned again onto its dashboard, a stale proposal is withdrawn first: so a caller who may not read the
+    dashboard is refused before that, its message never claimed, and the proposal and its build stay as they were."""
+    client, runtime = served
+    talk, proposal = _stale_proposal_onto_a_dashboard(client, runtime, world, clock)
+    claims = []
+    real_settle = talks.settle
+    monkeypatch.setattr(talks, "settle", lambda *args, **kwargs: claims.append(args) or real_settle(*args, **kwargs))
+    refused = _confirm(client, talk, proposal["index"], token=_lacking(missing), dashboard_id=900)
+    assert refused.status_code == 403 and claims == [], refused.text
+    assert _read(client, talk)["messages"][proposal["index"]]["outcome"] == {"state": "proposed"}
+    tenant, principal = _whoami(client, _token())
+    assert store.load_build(tenant, proposal["build_id"], principal).status == "proposed"
+
+
+def test_a_proposal_onto_a_dashboard_is_confirmed_directly_only_by_a_caller_who_may_read_it(
+        served, fake, world, store, talks, clock, tmp_path, model, jwks, monkeypatch):
+    """The build route's own confirm, on a running server and on one whose runtime is not built: refused before
+    anything is read, moved or built."""
+    client, runtime = served
+    _talk, proposal = _stale_proposal_onto_a_dashboard(client, runtime, world, clock)
+    tenant, principal = _whoami(client, _token())
+    path = f"/v1/superset/builds/{proposal['build_id']}/confirm"
+    refused = client.post(path, headers=_bearer(_lacking("superset:chart:read")))
+    assert refused.status_code == 403, refused.text
+    assert store.load_build(tenant, proposal["build_id"], principal).status == "proposed"
+    unbuilt, attempts, _claims = _unbuilt(tmp_path, model, fake, jwks, talks, monkeypatch)
+    refused = unbuilt.post(path, headers=_bearer(_lacking("superset:dashboard:read")))
+    assert refused.status_code == 403 and len(attempts) == 1, refused.text
+    assert store.load_build(tenant, proposal["build_id"], principal).status == "proposed"
+
+
+def test_a_refusal_in_a_conversation_that_fills_still_ends_its_stream_with_the_refusal(served, talks):
+    """The person's message takes the last place, so the refusal cannot be kept: it is still said, and the stream
+    ends with it rather than breaking off."""
+    from mnemiq.server.superset_refusals import NOT_FOR_BUILDING
+    from mnemiq.superset.conversations import MAX_MESSAGES
+
+    client, _runtime = served
+    talk = _new(client)
+    tenant, principal = _whoami(client, _token())
+    for n in range(MAX_MESSAGES - 1):
+        talks.append(tenant, talk, principal, {"role": "mnemiq", "kind": "note", "text": f"note {n}",
+                                               "dashboard": None})
+    refused = client.post(f"{PREFIX}/{talk}/messages", json={"text": "policies by region", "choose": "build"},
+                          headers=_bearer(_asking_only()))
+    assert _refused_in_the_stream(refused) == NOT_FOR_BUILDING
+
+
+
+def test_a_build_onto_a_dashboard_left_applying_is_recovered_only_for_a_caller_who_may_read_it(
+        served, fake, world, store, talks, clock, monkeypatch):
+    client, runtime = served
+    talk, proposal = _stale_proposal_onto_a_dashboard(client, runtime, world, clock)
+    tenant, principal = _whoami(client, _token())
+    assert talks.settle(tenant, talk, principal, proposal["index"], {"state": "applying"}, expect="proposed")
+    claims = []
+    real_settle = talks.settle
+    monkeypatch.setattr(talks, "settle", lambda *args, **kwargs: claims.append(args) or real_settle(*args, **kwargs))
+    refused = _confirm(client, talk, proposal["index"], token=_lacking("superset:chart:read"), dashboard_id=900)
+    assert refused.status_code == 403 and claims == [], refused.text
