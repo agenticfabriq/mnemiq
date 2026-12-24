@@ -99,7 +99,8 @@ def run(adapter, sql: str, timeout_s: float = DEFAULT_TIMEOUT_S, *, answer: bool
 
     `before_send` runs at the moment the statement would be sent: an adapter that takes it calls it after the wait to be
     let in and the setup, right before each statement it sends; for one that cannot, it runs right before the call.
-    What it raises sends nothing, and `StatementWithheld` reaches the caller as itself."""
+    What it raises keeps the statement from being sent, though an adapter's setup before it (a session's statement
+    timeout, say) may already have gone; `StatementWithheld` reaches the caller as itself."""
     started = time.perf_counter()
     read = getattr(adapter, "execute_answer", None) if answer else None
     read = read if read is not None else adapter.execute_arrow

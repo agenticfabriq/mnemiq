@@ -343,7 +343,7 @@ def test_the_metric_querys_own_resend_is_held_to_the_deadline(plant, monkeypatch
 
 def test_the_metric_query_is_the_turns_first_statement_whenever_it_comes(plant, monkeypatch):
     """The metric step's model call ran past the budget; nothing has been sent, so its query is the turn's first
-    statement and goes (M510's rule), and the answer is the metric's."""
+    statement and goes (M529's rule), and the answer is the metric's."""
     import types
 
     import mnemiq.agent.budget as budget

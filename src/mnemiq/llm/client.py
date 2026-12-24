@@ -137,7 +137,11 @@ def held_http_client(local_only: bool, transport=None) -> httpx.Client:
 @contextmanager
 def send_while(allowed: Callable[[], bool], *, first_request_free: bool = False) -> Iterator[None]:
     """Calls made inside send each request, resends included, only while `allowed()` says so, read right before it is
-    sent; with `first_request_free`, the call's first request goes whatever the time."""
+    sent; with `first_request_free`, the call's first request goes whatever the time.
+
+    The hold rides a context variable, so it reaches requests made on the thread (or task) that set it: a call that
+    hands its request to a thread pool does not carry it, and is not held. The writer and corrector call the model on
+    their caller's thread."""
     token = _SENDS.set(_Sends(allowed, first_request_free))
     try:
         yield
@@ -375,6 +379,10 @@ class LLMClient:
                    "the probe itself reached the window" if 0 < again - read < _MIN_GROWTH else "")
         except ModelUnavailable as exc:
             again, why = 0, f"the probe failed: {exc}"
+        except RequestWithheld:
+            # The reply came back; the probe, a second request, waits on the deadline like any other. Undecided, as a
+            # failed probe is, so the reply stands.
+            again, why = 0, "the probe was not sent: the time allowed for the question ran out"
         if why:
             # Undecided. Failing closed would turn a passing 429 into a failed answer on every
             # suspicious count, so this answers -- unless the ratio alone is past doubt -- and

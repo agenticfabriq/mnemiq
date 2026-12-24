@@ -891,3 +891,28 @@ def test_the_turns_first_request_is_written_however_long_it_took_to_connect():
     with send_while(lambda: state["in_time"], first_request_free=True):
         assert _held_over(network).complete("system", "user") == "ok"
     assert network.written
+
+
+def test_a_prompt_cut_probe_withheld_for_time_leaves_the_writers_reply():
+    """The writer's reply reads as near the window's edge, so the client would probe for a cut prompt; past the
+    deadline the probe is withheld. The turn's first writer request went and its reply came back: the probe is left
+    undecided, as a failed probe is, and the reply stands."""
+    from openai import OpenAI
+
+    from mnemiq.config import Settings
+    from mnemiq.llm.client import LLMClient, send_while
+
+    sent = []
+    on_the_edge = {**_COMPLETION, "usage": {"prompt_tokens": 2048, "completion_tokens": 1, "total_tokens": 2049}}
+
+    def handler(request):
+        sent.append(request)
+        return httpx.Response(200, json=on_the_edge)
+
+    client = LLMClient(Settings(llm_base_url="http://llm.test/v1", llm_api_key="k", llm_model="m",
+                                llm_prompt_cut_check=True))
+    client._client = OpenAI(base_url="http://llm.test/v1", api_key="k",
+                            http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+    with send_while(lambda: False, first_request_free=True):
+        assert client.complete("system", "user") == "ok"
+    assert len(sent) == 1  # the probe was not sent
