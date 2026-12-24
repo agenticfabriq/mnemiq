@@ -111,10 +111,12 @@ def _held_request(request) -> None:
 def held_http_client(local_only: bool, transport=None) -> httpx.Client:
     """The HTTP client the model is called through, each request read by `_held_request`. Local-only, it follows no
     redirect (see `LLMClient`); otherwise it is the provider client's own default, which does."""
-    hooks = {"request": [_held_request]}
+    options = {"event_hooks": {"request": [_held_request]}}
+    if transport is not None:  # a test's; otherwise the client's own, as before
+        options["transport"] = transport
     if local_only:
-        return httpx.Client(follow_redirects=False, event_hooks=hooks, transport=transport)
-    return DefaultHttpxClient(event_hooks=hooks, transport=transport)
+        return httpx.Client(follow_redirects=False, **options)
+    return DefaultHttpxClient(**options)
 
 
 @contextmanager
