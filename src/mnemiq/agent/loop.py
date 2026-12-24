@@ -286,6 +286,12 @@ class _Turn:
     # What answers the turn should time stop everything after it: a metric's failed query or declined answer, or a
     # deferral every plan reaches before writing (no tables, an unreadable policy).
     fallback_answer: AgentAnswer | None = None
+    kept_answered: bool = False  # the kept answer is the turn's: it says nothing of a metric falling back
+
+    def kept(self, **update) -> AgentAnswer:
+        """The kept answer as the turn's own, with `update`."""
+        self.kept_answered = True
+        return replace(self.fallback_answer, **update) if update else self.fallback_answer
 
     def plan_first(self) -> bool:
         """Whether the plan about to start holds the turn's first writer call. Every later one is not."""
@@ -522,13 +528,15 @@ class Agent:
                     written = self._answer_single(packet, snapshot, grants, identity, deadline, emit, turn)
                 except _NothingStarted:
                     # After a metric's query, whose failure or decline then answers, as one past the budget does.
-                    return turn.fallback_answer or AgentAnswer(answer=_RAN_OUT, failed=True,
-                                                               reason_code=DeferralReason.EXECUTION_FAILED)
+                    return (turn.kept() if turn.fallback_answer is not None else None) or AgentAnswer(
+                        answer=_RAN_OUT, failed=True, reason_code=DeferralReason.EXECUTION_FAILED)
             else:
                 executed, fates = [], []
                 written = self._answer_consistent(packet, snapshot, grants, identity, deadline, emit, executed, fates,
                                                   turn)
-            return replace(written, metric_fallback=fallback) if fallback is not None else written
+            # The metric fell back and the writer answered; not where the metric's own kept outcome is the answer.
+            return replace(written, metric_fallback=fallback) if fallback is not None and not turn.kept_answered \
+                else written
         except ModelUnavailable as exc:
             ran = None if executed is None else len(executed)
             fated = None if fates is None else tuple(fates)
@@ -751,7 +759,7 @@ class Agent:
                         # Nothing on this path ran: a repair of the planner's, or a fallback's statement, was ready
                         # only once the budget had passed (M531-M533). What the turn already holds answers it: a
                         # metric's failure or decline before this path.
-                        return turn.fallback_answer or AgentAnswer(
+                        return (turn.kept() if turn.fallback_answer is not None else None) or AgentAnswer(
                             answer=("Could not answer this question: the time allowed for the question ran out before "
                                     "the query written for it could run."),
                             failed=True, reason_code=DeferralReason.EXECUTION_FAILED)
@@ -881,12 +889,11 @@ class Agent:
                 answer=("Could not answer this question: the metric's query failed, and the time allowed for the "
                         f"question ran out before it could be answered another way. {exc.message}"),
                 failed=True, reason_code=DeferralReason.EXECUTION_FAILED, metrics=uses)
-            if deadline.expired:
-                logger.warning("a metric's query failed past the turn's budget, so the writer is not asked; the "
-                               "source said: %s", exc.full_text)
-                return ran_out, None
-            if turn is not None:
-                turn.fallback_answer = ran_out
+            if turn is None:
+                return ran_out, None  # no turn to keep it for the writer
+            # Kept, and the writer still asked: no writer request has gone, so its first does whatever the time, and
+            # a statement it writes waits on the deadline, a cached one answering (M532).
+            turn.fallback_answer = ran_out
             logger.warning("a metric's query failed, so the writer answers; the source said: %s", exc.full_text)
             return None, "execution_error"
         table = result.table
@@ -897,10 +904,9 @@ class Agent:
             # The verifier's decline, naming the metric whose result it read: the answer past the budget, where the
             # writer's first attempt would run a statement past it (M532), and should time stop the writer.
             declined = replace(blocked, metrics=uses)
-            if deadline.expired:
+            if turn is None:
                 return declined, None
-            if turn is not None:
-                turn.fallback_answer = declined
+            turn.fallback_answer = declined  # kept; the writer still asked, as for a failed query
             return None, "verify_declined"
         answered = _stamp(self._synthesize(
             packet, approved, identity, table, deadline, cached=False, forced=deadline.expired,
@@ -1150,7 +1156,7 @@ class Agent:
             # The single path's first attempt always runs, under the statement timeout: past the budget it is not
             # entered (M531), and the turn ends with what it holds, or for want of time, its fates kept.
             if turn.fallback_answer is not None:
-                return replace(turn.fallback_answer, candidates_executed=0, candidate_fates=tuple(fates))
+                return turn.kept(candidates_executed=0, candidate_fates=tuple(fates))
             return AgentAnswer(answer=_RAN_OUT, failed=True, reason_code=DeferralReason.EXECUTION_FAILED,
                                candidates_executed=0, candidate_fates=tuple(fates))
 

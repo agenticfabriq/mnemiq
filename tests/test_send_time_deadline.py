@@ -776,3 +776,118 @@ def test_a_redirect_withheld_on_the_last_attempt_is_still_a_stop_for_time():
     with send_while(lambda: state["in_time"]), pytest.raises(RequestWithheld):
         _held_openai(handler).complete("system", "user")
     assert len(seen) == 3
+
+
+# --- the eighth look: a redirected tool call, a slow connection, a metric's hand-off past the budget -----------------
+
+
+def test_a_redirected_tool_call_is_checked_again_and_withheld_past_the_deadline():
+    """Superset answers the tool call with a 307 as the deadline passes: the call sent again is withheld, and nothing
+    reaches the tool."""
+    from tests.superset_fake import FakeSuperset
+    from tests.test_superset_client import REQUEST, _client
+
+    check, calls = _withhold_from(1)  # the first send goes; the redirected one is past the deadline
+    with FakeSuperset(as_rc2=False) as fake:
+        fake.reply("execute_sql", lambda request, authorization: {"rows": [], "columns": []})
+        fake.redirect_next_tool_call()
+        with pytest.raises(StatementWithheld):
+            _client(fake.url).call("execute_sql", REQUEST, before_send=check)
+        assert len(calls) == 2 and fake.calls == []
+
+
+def test_the_superset_check_is_read_as_the_request_is_written_once_per_request():
+    """The hook marks the tool call and checks nothing itself: the check is read once, as httpcore writes the request's
+    headers, after the wait for a connection and its setup."""
+    import anyio
+    import httpx as httpx_module
+
+    from mnemiq.superset.client import DelegatedToken, SupersetMcp, _Exchange
+
+    checks = []
+    exchange = _Exchange(before_send=lambda: checks.append(1))
+    client = SupersetMcp("http://superset.test/mcp", DelegatedToken("t"))._http_client(exchange)
+    request = httpx_module.Request("POST", "http://superset.test/mcp",
+                                   json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {}})
+
+    async def go():
+        for hook in client.event_hooks["request"]:
+            await hook(request)
+        assert checks == []  # not at the hook: before the connection
+        trace = request.extensions["trace"]
+        await trace("connection.connect_tcp.started", {})
+        assert checks == []
+        await trace("http11.send_request_headers.started", {})
+        assert checks == [1]
+
+    anyio.run(go)
+
+
+class _SlowConnecting:
+    """httpcore's in-memory network whose connect runs `meanwhile` (the deadline passing during it), recording what is
+    written."""
+
+    def __init__(self, meanwhile, reply: bytes):
+        import httpcore
+
+        self.meanwhile, self.written = meanwhile, []
+        outer = self
+
+        class _Stream(httpcore.MockStream):
+            def write(self, buffer, timeout=None):
+                outer.written.append(buffer)
+
+        class _Backend(httpcore.MockBackend):
+            def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
+                outer.meanwhile()
+                return _Stream([reply])
+
+        self.backend = _Backend([reply])
+
+    def transport(self):
+        import httpcore
+
+        transport = httpx.HTTPTransport()
+        transport._pool = httpcore.ConnectionPool(network_backend=self.backend)
+        return transport
+
+
+def _http_reply(payload: dict) -> bytes:
+    import json
+
+    body = json.dumps(payload).encode()
+    return (b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + str(len(body)).encode()
+            + b"\r\n\r\n" + body)
+
+
+def _held_over(network: _SlowConnecting):
+    from openai import OpenAI
+
+    from mnemiq.config import Settings
+    from mnemiq.llm.client import LLMClient, held_http_client
+
+    client = LLMClient(Settings(llm_base_url="http://llm.test/v1", llm_api_key="k", llm_model="m",
+                                llm_prompt_cut_check=False))
+    client._client = OpenAI(base_url="http://llm.test/v1", api_key="k", max_retries=0,
+                            http_client=held_http_client(local_only=False, transport=network.transport()))
+    return client
+
+
+def test_a_model_request_whose_connection_outlasts_the_deadline_is_not_written():
+    from mnemiq.llm.client import RequestWithheld, send_while
+
+    state = {"in_time": True}
+    network = _SlowConnecting(lambda: state.update(in_time=False), _http_reply(_COMPLETION))
+    with send_while(lambda: state["in_time"]), pytest.raises(RequestWithheld):
+        _held_over(network).complete("system", "user")
+    assert network.written == []
+
+
+def test_the_turns_first_request_is_written_however_long_it_took_to_connect():
+    from mnemiq.llm.client import send_while
+
+    state = {"in_time": True}
+    network = _SlowConnecting(lambda: state.update(in_time=False), _http_reply(_COMPLETION))
+    with send_while(lambda: state["in_time"], first_request_free=True):
+        assert _held_over(network).complete("system", "user") == "ok"
+    assert network.written

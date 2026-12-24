@@ -104,8 +104,23 @@ def _held_request(request) -> None:
     if sends is None:
         return
     first, sends.requests_sent = sends.requests_sent == 0, sends.requests_sent + 1
-    if not (first and sends.first_request_free) and not sends.allowed():
-        raise RequestWithheld()
+    free = first and sends.first_request_free
+
+    def check() -> None:
+        if not free and not sends.allowed():
+            raise RequestWithheld()
+
+    check()  # before the wait for a connection
+    request.extensions["trace"] = _checked_at_headers(check)  # a redirect's request gets its own
+
+
+def _checked_at_headers(check):
+    """An httpcore `trace` that runs `check` as the request's headers are about to be written, after the wait for a
+    connection and its setup, so a slow connect cannot carry a request past the deadline."""
+    def trace(name: str, info: dict) -> None:
+        if name.endswith(".send_request_headers.started"):
+            check()
+    return trace
 
 
 def held_http_client(local_only: bool, transport=None) -> httpx.Client:

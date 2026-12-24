@@ -258,6 +258,7 @@ class FakeSuperset:
         self._close_streams = False
         self._cut_streams = False
         self._held: dict[str, float] = {}
+        self._redirect_tool_call = False
         self._server: uvicorn.Server | None = None
         self._thread: threading.Thread | None = None
 
@@ -286,6 +287,11 @@ class FakeSuperset:
         so the client's read of it fails."""
         self._close_streams = tool or True
         self._cut_streams = cut
+
+    def redirect_next_tool_call(self) -> None:
+        """Answer the next `tools/call` POST with a same-origin 307 to the same path, as a proxy or a moved endpoint
+        does: the client sends the call again there, its body as a stream."""
+        self._redirect_tool_call = True
 
     def hold(self, method: str, seconds: float) -> None:
         """Hold every later request of this JSON-RPC method (`tools/call`, `tools/list`) for `seconds` before the
@@ -384,9 +390,17 @@ class _Transport:
                                                        "error_description": "Authentication required"},
                            headers={"WWW-Authenticate": 'Bearer error="invalid_token"'})
             return
-        if (self.fake._close_streams or self.fake._held) and scope.get("method") == "POST":
+        if (self.fake._close_streams or self.fake._held or self.fake._redirect_tool_call) \
+                and scope.get("method") == "POST":
             body, receive = await _buffered(receive)
             method = _jsonrpc_method(body)
+            if self.fake._redirect_tool_call and method == "tools/call":
+                self.fake._redirect_tool_call = False
+                location = scope["path"].encode("latin-1") + b"?redirected=1"
+                await send({"type": "http.response.start", "status": 307,
+                            "headers": [(b"location", location), (b"content-length", b"0")]})
+                await send({"type": "http.response.body", "body": b""})
+                return
             if method in self.fake._held:
                 await anyio.sleep(self.fake._held[method])
             if self.fake._close_streams and method == "tools/call" \

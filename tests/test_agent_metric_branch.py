@@ -171,7 +171,8 @@ def test_a_metric_query_failing_past_the_budget_is_not_followed_by_the_writer(pl
     agent, _, synth = _agent(plant, [_reply(BY_STATION)], budget=Budget(wall_clock_s=30.0))
     answer = _ask(agent)
     assert answer.failed and answer.reason_code is DeferralReason.EXECUTION_FAILED
-    assert agent.generator.calls == [] and synth.calls == []
+    # The writer's first request goes (no writer request has), its statement waits on the deadline and is not run.
+    assert len(agent.generator.calls) == 1 and synth.calls == []
     assert [use.id for use in answer.metrics] == ["inspection_count"]
     assert "time allowed for the question ran out" in answer.answer
     assert "the time the source allows a statement" in answer.answer and "canceling statement" not in answer.answer
@@ -202,7 +203,7 @@ def test_a_metric_answer_declined_by_the_verifier_past_the_budget_is_not_followe
 
     agent, _, synth = _agent(plant, [_reply(BY_STATION)], verifier=_SlowDecline(), budget=Budget(wall_clock_s=30.0))
     answer = _ask(agent)
-    assert agent.generator.calls == [] and synth.calls == []
+    assert len(agent.generator.calls) == 1 and synth.calls == []
     assert answer.deferred and answer.answer == "judged wrong" and answer.verify_layer == "judge"
     assert [use.id for use in answer.metrics] == ["inspection_count"] and answer.metric_fallback is None
 
@@ -380,6 +381,20 @@ def test_after_a_failed_metric_query_a_cached_answer_still_answers_past_the_budg
     asked = packet(snap, question="how many inspections by station?")
     asked.cards = [RetrievedCard(object_id="inspection", card="TABLE inspection", score=1.0)]
     answer = agent.answer(asked, snap, EVERYONE, IDENTITY, emit=listener)
+    assert not answer.failed and len(synth.calls) == 1 and synth.calls[0]["sql"].startswith("SELECT COUNT(*)")
+
+
+def test_a_metric_query_failing_past_the_budget_still_lets_a_cached_writer_answer(plant, monkeypatch):
+    """The metric's query fails past the budget: no writer request has gone, so the writer is asked, and its statement,
+    already cached, answers without sending anything."""
+    from mnemiq.cache.store import L1Cache, TwoTierCache
+
+    cache = TwoTierCache(L1Cache())
+    seeded, _, _ = _agent(plant, [_reply()], cache=cache)
+    _ask(seeded)
+    _timing_out_after(monkeypatch, 31.0)
+    agent, _, synth = _agent(plant, [_reply(BY_STATION)], budget=Budget(wall_clock_s=30.0), cache=cache)
+    answer = _ask(agent)
     assert not answer.failed and len(synth.calls) == 1 and synth.calls[0]["sql"].startswith("SELECT COUNT(*)")
 
 
