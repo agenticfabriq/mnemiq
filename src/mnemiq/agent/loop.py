@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import logging
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 import sqlglot
@@ -30,6 +31,7 @@ from mnemiq.execute.runner import (
     ExecutionError,
     QueryCancelledError,
     SourceUnavailableError,
+    StatementWithheld,
     run,
 )
 from mnemiq.execute.cut import sent_of
@@ -281,16 +283,38 @@ class _Turn:
 
     attempted: bool = False  # a writer call, or a metric's query, has started
     sent: bool = False  # a statement has been sent to the source
+    # What answers the turn should time stop everything after it: a metric's failed query or declined answer, or a
+    # deferral every plan reaches before writing (no tables, an unreadable policy).
+    fallback_answer: AgentAnswer | None = None
 
     def plan_first(self) -> bool:
         """Whether the plan about to start holds the turn's first writer call. Every later one is not."""
         first, self.attempted = not self.attempted, True
         return first
 
-    def withheld(self, approved: Approved, deadline) -> bool:
-        """Whether a statement the cache does not hold must not be sent, read just before it would be: past the
-        budget, unless it is the turn's first statement and no repair."""
-        return bool(deadline.expired and (self.sent or approved.from_repair))
+    def withheld(self, approved: Approved, deadline, repair: bool = False) -> bool:
+        """Whether a statement the cache does not hold must not be sent: past the budget, unless it is the turn's
+        first statement and no repair."""
+        return bool(deadline.expired and (self.sent or repair or approved.from_repair))
+
+    def send_check(self, approved: Approved, deadline, repair: bool = False) -> Callable[[], None]:
+        """`run`'s `before_send`: read at the moment the statement would be sent, after any wait to be let in, and
+        before each resend an adapter makes. Withheld, it raises `StatementWithheld` and nothing is sent; else the turn
+        has now sent a statement."""
+        def check() -> None:
+            if self.withheld(approved, deadline, repair):
+                raise StatementWithheld()
+            self.sent = True
+        return check
+
+
+class _NothingStarted(Exception):
+    """A fallback's plan stopped for time before it wrote anything: its caller settles the turn with what it holds,
+    as when the budget runs out just before the fallback (M531, M532)."""
+
+
+_RAN_OUT = ("Could not answer this question: the time allowed for the question ran out before any query it wrote "
+            "returned a result.")
 
 # Where a model failure after a run carries the access decision that run was made under, read by
 # `Agent.answer`'s handler (`_carry_access`).
@@ -494,7 +518,12 @@ class Agent:
         fates: list | None = None
         try:
             if self.candidates <= 1:
-                written = self._answer_single(packet, snapshot, grants, identity, deadline, emit, turn)
+                try:
+                    written = self._answer_single(packet, snapshot, grants, identity, deadline, emit, turn)
+                except _NothingStarted:
+                    # After a metric's query, whose failure or decline then answers, as one past the budget does.
+                    return turn.fallback_answer or AgentAnswer(answer=_RAN_OUT, failed=True,
+                                                               reason_code=DeferralReason.EXECUTION_FAILED)
             else:
                 executed, fates = [], []
                 written = self._answer_consistent(packet, snapshot, grants, identity, deadline, emit, executed, fates,
@@ -619,6 +648,9 @@ class Agent:
                 if standing is not None:
                     _carry_access(exc, getattr(standing[0], "narrowed", None))
                 raise
+            if isinstance(outcome, Deferred) and outcome.out_of_time and standing is None and failure is None \
+                    and outcome.refusal is None:
+                raise _NothingStarted()  # nothing written on this path: its caller settles the turn
             if isinstance(outcome, Deferred) and outcome.out_of_time and (standing is not None or failure is not None):
                 # A repair not written, or not decided, before the budget ran out (M533) ends as one written past it
                 # and not run does (M529): what it was for stands.
@@ -662,8 +694,11 @@ class Agent:
                         # the turn already sent (`_Turn`).
                         late = (_attempt > 1 and deadline.expired) or turn.withheld(approved, deadline)
                         if not late:
-                            turn.sent = True
-                            result = run(self.adapter, approved.target_sql, timeout_s=self.timeout_s, answer=True)
+                            try:
+                                result = run(self.adapter, approved.target_sql, timeout_s=self.timeout_s, answer=True,
+                                             before_send=turn.send_check(approved, deadline, repair=_attempt > 1))
+                            except StatementWithheld:
+                                late = True  # let in only past the budget: withheld at the send
                 except SourceUnavailableError as exc:
                     # Not the statement's failure, so not fed back: the model would rewrite a correct
                     # query because the network failed (M188). A failure, not a deferral (M6), as the
@@ -832,15 +867,19 @@ class Agent:
             return AgentAnswer(answer=exc.message, failed=True, reason_code=DeferralReason.EXECUTION_FAILED,
                                metrics=uses), None
         except ExecutionError as exc:
+            # The metric's failure, told as the writer path tells one it ran out of time for: the answer past the budget,
+            # where the writer's first attempt would run under a fresh statement timeout (M532), and should time stop
+            # the writer before it writes.
+            ran_out = AgentAnswer(
+                answer=("Could not answer this question: the metric's query failed, and the time allowed for the "
+                        f"question ran out before it could be answered another way. {exc.message}"),
+                failed=True, reason_code=DeferralReason.EXECUTION_FAILED, metrics=uses)
             if deadline.expired:
-                # The writer's first attempt runs under a fresh statement timeout, so past the budget it is not started
-                # (M532): the metric's failure is the answer, told as the writer path tells one it ran out of time for.
                 logger.warning("a metric's query failed past the turn's budget, so the writer is not asked; the "
                                "source said: %s", exc.full_text)
-                return AgentAnswer(
-                    answer=("Could not answer this question: the metric's query failed, and the time allowed for the "
-                            f"question ran out before it could be answered another way. {exc.message}"),
-                    failed=True, reason_code=DeferralReason.EXECUTION_FAILED, metrics=uses), None
+                return ran_out, None
+            if turn is not None:
+                turn.fallback_answer = ran_out
             logger.warning("a metric's query failed, so the writer answers; the source said: %s", exc.full_text)
             return None, "execution_error"
         table = result.table
@@ -848,10 +887,13 @@ class Agent:
             approved = self._confirmed(approved, table, snapshot, {"spent_s": 0.0})
             blocked, check = self._verified(packet, approved, table)
         if blocked is not None:
+            # The verifier's decline, naming the metric whose result it read: the answer past the budget, where the
+            # writer's first attempt would run a statement past it (M532), and should time stop the writer.
+            declined = replace(blocked, metrics=uses)
             if deadline.expired:
-                # The writer's first attempt would run a statement past the budget (M532): the verifier's decline is
-                # the answer, naming the metric whose result it read.
-                return replace(blocked, metrics=uses), None
+                return declined, None
+            if turn is not None:
+                turn.fallback_answer = declined
             return None, "verify_declined"
         answered = _stamp(self._synthesize(
             packet, approved, identity, table, deadline, cached=False, forced=deadline.expired,
@@ -906,12 +948,13 @@ class Agent:
         hit = self.cache.get(key)
         if hit is not None:
             return from_ipc(hit)
-        if turn is not None:
-            if turn.withheld(approved, deadline):
-                return _OUT_OF_TIME
-            turn.sent = True
+        if turn is not None and turn.withheld(approved, deadline):
+            return _OUT_OF_TIME  # past already: not even waited for
         try:
-            result = run(self.adapter, approved.target_sql, timeout_s=self.timeout_s, answer=True)
+            result = run(self.adapter, approved.target_sql, timeout_s=self.timeout_s, answer=True,
+                         before_send=None if turn is None else turn.send_check(approved, deadline))
+        except StatementWithheld:
+            return _OUT_OF_TIME  # let in only past the budget
         except (SourceUnavailableError, QueryCancelledError):
             raise
         except ExecutionError as exc:
@@ -967,6 +1010,11 @@ class Agent:
                                    candidates_executed=len(executed), candidate_fates=tuple(fates),
                                    narrowed=_narrowed_of(executed))
             if not isinstance(outcome, Approved):
+                if getattr(outcome, "preflight", False) and turn.fallback_answer is None:
+                    # Every plan of the turn reaches it before writing: what answers should time stop the vote (M531).
+                    outage = outcome.code is DeferralReason.SOURCE_UNAVAILABLE
+                    turn.fallback_answer = AgentAnswer(answer=outcome.reason, deferred=not outage, failed=outage,
+                                                       reason_code=outcome.code)
                 # M35: an UNDEFINED_TERM deferral is a finding about the QUESTION, not a
                 # failed attempt by this candidate, so it must not be dropped and outvoted.
                 #
@@ -1083,19 +1131,21 @@ class Agent:
                                narrowed=_narrowed_of(executed))
 
         if not executed:
-            if deadline.expired:
-                # The single path's first attempt always runs, under the statement timeout: past the budget it is not
-                # entered (M531), and the turn ends for want of time, its fates kept.
-                return AgentAnswer(
-                    answer=("Could not answer this question: the time allowed for the question ran out before any "
-                            "query it wrote returned a result."),
-                    failed=True, reason_code=DeferralReason.EXECUTION_FAILED,
-                    candidates_executed=0, candidate_fates=tuple(fates))
-            # no candidate ran -> fall back to the single repairing path (today's floor). Its answer says none
-            # ran, where the single path alone says nothing: a reader of the vote (a sweep row, the audit record,
-            # the answer on the wire) must tell this, the least settled vote, from a mode that never voted.
-            return replace(self._answer_single(packet, snapshot, grants, identity, deadline, emit, turn),
-                           candidates_executed=0, candidate_fates=tuple(fates))
+            if not deadline.expired:
+                # no candidate ran -> fall back to the single repairing path (today's floor). Its answer says none
+                # ran, where the single path alone says nothing: a reader of the vote (a sweep row, the audit record,
+                # the answer on the wire) must tell this, the least settled vote, from a mode that never voted.
+                try:
+                    return replace(self._answer_single(packet, snapshot, grants, identity, deadline, emit, turn),
+                                   candidates_executed=0, candidate_fates=tuple(fates))
+                except _NothingStarted:
+                    pass  # stopped for time before it wrote: settled below, as past the budget
+            # The single path's first attempt always runs, under the statement timeout: past the budget it is not
+            # entered (M531), and the turn ends with what it holds, or for want of time, its fates kept.
+            if turn.fallback_answer is not None:
+                return replace(turn.fallback_answer, candidates_executed=0, candidate_fates=tuple(fates))
+            return AgentAnswer(answer=_RAN_OUT, failed=True, reason_code=DeferralReason.EXECUTION_FAILED,
+                               candidates_executed=0, candidate_fates=tuple(fates))
 
         if (self.short_vote == "fallback" and self.min_agreement is not None and len(executed) < self.candidates
                 and not deadline.expired):
@@ -1104,8 +1154,11 @@ class Agent:
             # still the gate's. Without a gate the vote answers a short vote already, and this changes nothing. Not
             # past the budget, where the single path's first attempt would run a timeout past it (M531): the gate
             # settles what ran.
-            return replace(self._answer_single(packet, snapshot, grants, identity, deadline, emit, turn),
-                           candidates_executed=len(executed), candidate_fates=tuple(fates))
+            try:
+                return replace(self._answer_single(packet, snapshot, grants, identity, deadline, emit, turn),
+                               candidates_executed=len(executed), candidate_fates=tuple(fates))
+            except _NothingStarted:
+                pass  # stopped for time before it wrote: the gate settles what ran, as past the budget
 
         groups = cluster([table for _, table in executed])
         views = [

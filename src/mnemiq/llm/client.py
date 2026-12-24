@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import threading
 import logging
+import random
 import re
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 
@@ -64,6 +66,48 @@ def seed_offset(n: int) -> Iterator[None]:
         yield
     finally:
         _SEED_OFFSET.reset(token)
+
+
+# Whether a request the provider failed in a way worth retrying may be sent again: set by the planner around a writer or
+# corrector call that is not the turn's first (`resend_while`, M533), read after the backoff and right before each resend.
+# None, every other call's, keeps the provider client's own retries.
+_RESEND: ContextVar[Callable[[], bool] | None] = ContextVar("mnemiq_resend", default=None)
+# The provider client's own retry count and retryable statuses, kept where `_RESEND` makes the client retry itself.
+_RESENDS = 2
+_RETRY_STATUSES = frozenset({408, 409, 429})
+_MAX_RETRY_AFTER_S = 60.0
+
+
+@contextmanager
+def resend_while(allowed: Callable[[], bool] | None) -> Iterator[None]:
+    """Calls made inside send a failed request again only while `allowed()` says so; None leaves the provider
+    client's own retries."""
+    token = _RESEND.set(allowed)
+    try:
+        yield
+    finally:
+        _RESEND.reset(token)
+
+
+def _retryable(exc: APIError) -> bool:
+    if isinstance(exc, APIConnectionError):  # a timeout included
+        return True
+    status = getattr(exc, "status_code", None)
+    return status in _RETRY_STATUSES or (status is not None and status >= 500)
+
+
+def _backoff(exc: APIError, attempt: int) -> float:
+    """The wait before resend `attempt`: the provider's own `retry-after` where it gives a sane one, else an
+    exponential wait with jitter, as the provider client waits."""
+    headers = getattr(getattr(exc, "response", None), "headers", None) or {}
+    for name, scale in (("retry-after-ms", 0.001), ("retry-after", 1.0)):
+        try:
+            wait = float(headers.get(name)) * scale
+        except (TypeError, ValueError):
+            continue
+        if 0 <= wait <= _MAX_RETRY_AFTER_S:
+            return wait
+    return min(0.5 * 2 ** attempt, 8.0) * (1 - 0.25 * random.random())
 
 
 class ContextTooLong(ModelUnavailable):
@@ -295,21 +339,35 @@ class LLMClient:
         return kwargs
 
     def _create(self, system: str, user: str, kwargs: dict):
-        try:
-            resp = self._client.chat.completions.create(
-                model=self._model,
-                messages=[
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user},
-                ],
-                **kwargs,
-            )
-        except APIError as exc:
-            # Before the status: a prompt too long for the window arrives as a 400.
-            if _context_too_long(exc):
-                raise ContextTooLong(str(exc)) from exc
-            raise ModelUnavailable(str(exc), kind=model_error_kind(exc)) from exc
-        return resp
+        allowed = _RESEND.get()
+        # Under `resend_while` the client retries itself, so each resend is held to the caller's word; otherwise the
+        # provider client's own retries, as before.
+        with_options = getattr(self._client, "with_options", None)  # a stand-in client has no retries to turn off
+        client = self._client if allowed is None or with_options is None else with_options(max_retries=0)
+        attempt = 0
+        while True:
+            try:
+                return client.chat.completions.create(
+                    model=self._model,
+                    messages=[
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": user},
+                    ],
+                    **kwargs,
+                )
+            except APIError as exc:
+                if allowed is not None and attempt < _RESENDS and _retryable(exc) and not _context_too_long(exc):
+                    if allowed():
+                        time.sleep(_backoff(exc, attempt))
+                    attempt += 1
+                    if allowed():  # read again after the wait, right before the resend
+                        continue
+                    raise ModelUnavailable(f"{exc} (not sent again: the time allowed for the question ran out)",
+                                           kind=model_error_kind(exc)) from exc
+                # Before the status: a prompt too long for the window arrives as a 400.
+                if _context_too_long(exc):
+                    raise ContextTooLong(str(exc)) from exc
+                raise ModelUnavailable(str(exc), kind=model_error_kind(exc)) from exc
 
     def _count(self, resp) -> int:
         """Add one response to the running totals; return the prompt tokens the server read."""

@@ -12,6 +12,7 @@ from mnemiq.authz.grants import GrantSet
 from mnemiq.contract import DeferralReason, Snapshot
 from mnemiq.generate.undefined_terms import ungrounded_terms
 from mnemiq.generate.generator import Generator
+from mnemiq.llm.client import resend_while
 from mnemiq.semantic.retrieval import ContextPacket
 from mnemiq.sql.decide import decide
 from mnemiq.sql.fanout_check import guard_on, key_facts
@@ -35,6 +36,9 @@ class Deferred:
     refusal: str | None = None
     # The turn's budget ran out before a statement could be written or decided (M533): nothing more was asked or sent.
     out_of_time: bool = False
+    # Reached before any writer call, so every plan of the question reaches it (no tables, an unreadable policy, a
+    # governance stop): a vote stopped for time answers with it.
+    preflight: bool = False
 
 
 Outcome = Approved | Deferred
@@ -264,7 +268,7 @@ def plan_query(
     # M146: the declared types, so a date compared with a date column is read as a bound.
     types = inputs.types
     if (deferred := governance_deferral(inputs)) is not None:
-        return deferred
+        return replace(deferred, preflight=True)
     if not packet.cards or not visible:
         if not grants.available:
             # The policy could not be READ. Denying everything is correct; saying "your access"
@@ -273,9 +277,10 @@ def plan_query(
                 reason=("The authorization policy could not be read, so no access could be "
                         "resolved. This is a configuration fault, not a limit on your account."),
                 code=DeferralReason.POLICY_UNAVAILABLE,
+                preflight=True,
             )
         return Deferred(reason="No tables are available to answer this question with your access.",
-                        code=DeferralReason.NO_TABLES)
+                        code=DeferralReason.NO_TABLES, preflight=True)
 
     last: Refusal | None = None
     # Whether the feedback in hand carries words the SOURCE wrote rather than words this engine
@@ -299,10 +304,13 @@ def plan_query(
 
     stopped = False  # the turn's budget ran out before the refusal in hand could be repaired (M533)
     for _attempt in range(max_attempts):
-        if (_attempt or not first) and out_of_time():
+        held = bool(_attempt) or not first  # any writer call but the turn's first is held to the deadline
+        if held and out_of_time():
             stopped = True
             break
-        proposal = generator.propose(packet, feedback.text if feedback else None)
+        # Its resends too, should the provider fail it: each is read against the deadline before it is sent.
+        with resend_while((lambda: not out_of_time()) if held else None):
+            proposal = generator.propose(packet, feedback.text if feedback else None)
         from_repair = bool(_attempt)  # the first proposal is the plan's own
 
         # M35, and OFF BY DEFAULT -- withdrawn on its own pre-registered criterion.
@@ -389,7 +397,8 @@ def plan_query(
         # The corrector is a model call, and its statement is decided again, EXPLAIN included: not past the deadline.
         stopped = correctable and out_of_time()
         if correctable and not stopped:
-            correction = corrector.correct(proposal.sql, verdict.repair_text)
+            with resend_while(lambda: not out_of_time()):
+                correction = corrector.correct(proposal.sql, verdict.repair_text)
             from_repair = True
             rewritten = True
             # one surgical pass: fix only the flagged problem, then re-decide (which re-runs

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 import threading
+from collections.abc import Callable
 from pathlib import Path
 
 import pyarrow as pa
@@ -91,7 +92,10 @@ class SQLiteAdapter:
     def execute(self, sql: str, timeout_s: float | None = None) -> list[tuple]:
         return self._interruptible(sql, timeout_s)[1]
 
-    def execute_arrow(self, sql: str, timeout_s: float | None = None) -> pa.Table:
+    def execute_arrow(self, sql: str, timeout_s: float | None = None, *,
+                      before_send: Callable[[], None] | None = None) -> pa.Table:
+        if before_send is not None:
+            before_send()  # right before the statement: SQLite has no wait to be let in
         names, rows = self._interruptible(sql, timeout_s)
         # Column-major, by position -- so duplicate output names survive (a dict would not).
         columns = list(zip(*rows)) if rows else [() for _ in names]

@@ -685,14 +685,14 @@ _WAITED_MOST = 0.5
 
 
 def execute_bounded(con, sql: str, timeout_s: float | None, setup: Sequence[str] = (),
-                    admission=UNBOUNDED) -> pa.Table:
+                    admission=UNBOUNDED, before_send: Callable[[], None] | None = None) -> pa.Table:
     """Run `sql` on a cursor of `con` of its own (`statement_cursor`, `setup` run on it first) once `admission` lets
     the call in, interrupted if it overruns `timeout_s`, and with a source's own statement-timeout cancellation raised
     as the interrupt it is -- one body for the single-source and the federated adapter, so they cannot disagree about
     what a timeout looks like (Codex's review of #134 found the federated one never translated it). The cursor is
     opened here, so whatever a caller passes, the statement runs, and the timeout interrupts, on the call's own
-    cursor."""
-    return _bounded(con, setup, sql, timeout_s, lambda result: result.to_arrow_table(), admission)
+    cursor. `before_send` runs once the call is let in and set up, right before the statement is sent (`_bounded`)."""
+    return _bounded(con, setup, sql, timeout_s, lambda result: result.to_arrow_table(), admission, before_send)
 
 
 def execute_rows_bounded(con, sql: str, timeout_s: float | None, setup: Sequence[str] = (),
@@ -1263,12 +1263,13 @@ class DuckDBAdapter:
                 before_send: Callable[[], None] | None = None) -> list[tuple]:
         return execute_rows_bounded(self._con, sql, timeout_s, self._connection_state, self._admission, before_send)
 
-    def execute_arrow(self, sql: str, timeout_s: float | None = None) -> pa.Table:
+    def execute_arrow(self, sql: str, timeout_s: float | None = None, *,
+                      before_send: Callable[[], None] | None = None) -> pa.Table:
         """Run a query and return Arrow, cancelling it if it overruns. A LIMIT bounds rows;
         only an interrupt bounds a query that never produces a first row -- and on a Postgres
         source only the server's statement timeout does (M152), so its cancellation is raised as
         the interrupt it is, and the runner's timed-out guidance reaches the model."""
-        return execute_bounded(self._con, sql, timeout_s, self._connection_state, self._admission)
+        return execute_bounded(self._con, sql, timeout_s, self._connection_state, self._admission, before_send)
 
     def source_unavailable(self, exc: BaseException) -> bool:
         """The proof seam's question: did the source not answer, rather than answer no."""

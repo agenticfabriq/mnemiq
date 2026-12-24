@@ -271,8 +271,35 @@ def test_after_a_failed_metric_query_the_writer_is_asked_only_in_time(plant, mon
     snap = snapshot()
     asked = packet(snap, question="how many inspections by station?")
     asked.cards = [RetrievedCard(object_id="inspection", card="TABLE inspection", score=1.0)]
-    agent.answer(asked, snap, EVERYONE, IDENTITY, emit=listener)
+    answer = agent.answer(asked, snap, EVERYONE, IDENTITY, emit=listener)
     assert agent.generator.calls == [] and synth.calls == []
+    # As the metric's query failing past the budget answers: the turn's outcome is the metric's (M532).
+    assert answer.failed and answer.reason_code is DeferralReason.EXECUTION_FAILED
+    assert [use.id for use in answer.metrics] == ["inspection_count"]
+    assert "the time the source allows a statement" in answer.answer
+
+
+def test_a_declined_metric_answer_answers_when_the_writer_is_stopped_before_writing(plant, monkeypatch):
+    """The verifier declined the metric's answer with time left; the writer's plan step starts past the budget, so it
+    writes nothing. The decline answers, naming the metric, as it does past the budget (M532)."""
+    import types
+
+    import mnemiq.agent.budget as budget
+
+    clock = types.SimpleNamespace(now=0.0)
+    monkeypatch.setattr(budget, "time", types.SimpleNamespace(perf_counter=lambda: clock.now))
+    agent, _, synth = _agent(plant, [_reply(BY_STATION)], verifier=_Declining(), budget=Budget(wall_clock_s=30.0))
+
+    def listener(event):
+        if event.get("stage") == "plan" and event.get("phase") == "started":
+            clock.now = 31.0
+
+    snap = snapshot()
+    asked = packet(snap, question="how many inspections by station?")
+    asked.cards = [RetrievedCard(object_id="inspection", card="TABLE inspection", score=1.0)]
+    answer = agent.answer(asked, snap, EVERYONE, IDENTITY, emit=listener)
+    assert agent.generator.calls == [] and synth.calls == []
+    assert answer.deferred and answer.answer == "judged wrong" and [use.id for use in answer.metrics] == ["inspection_count"]
 
 
 def test_an_empty_result_is_the_answer_with_no_retry(plant):

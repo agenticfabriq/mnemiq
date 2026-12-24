@@ -1448,3 +1448,47 @@ def test_a_cached_candidate_leaves_the_fallback_the_turns_first_statement(monkey
     agent.adapter, agent.budget = _SpendingVote(clock, 0.0), Budget(wall_clock_s=30.0)
     ans = _answer(agent)
     assert agent.adapter.queries == ["SELECT COUNT(1) AS n FROM claim LIMIT 1000"] and not ans.failed
+
+
+def _crossing_at_the_first_plan(clock):
+    """A listener that takes the turn past a 30 s budget when the single path's first plan step starts: a fallback's,
+    since a vote's candidates start no plan step of their own."""
+    def listener(event):
+        if event.get("stage") == "plan" and event.get("phase") == "started":
+            clock.now = max(clock.now, 31.0)
+    return listener
+
+
+def test_a_fallback_stopped_before_writing_ends_as_a_vote_past_the_budget_does(monkeypatch):
+    """No candidate ran; the fallback is entered with time left, and its plan step starts past the budget, so it writes
+    nothing. The turn ends as the vote ends when the budget is spent before the fallback, not as a refused plan."""
+    clock = _Clock(monkeypatch)
+    agent = _gated([], 3, "decline")
+    agent.generator = _SlowWriter([_DECLINE] * 4, clock, [1.0, 1.0, 1.0])
+    agent.adapter, agent.budget = _SpendingVote(clock, 0.0), Budget(wall_clock_s=30.0)
+    ans = agent.answer(_packet(), _snapshot(), _GRANTS, _IDENTITY, emit=_crossing_at_the_first_plan(clock))
+    assert len(agent.generator.calls) == 3
+    assert ans.failed and ans.reason_code is DeferralReason.EXECUTION_FAILED and not ans.deferred
+    assert ans.candidate_fates == ("unanswerable",) * 3
+
+
+def test_a_short_votes_fallback_stopped_before_writing_is_settled_by_the_gate(monkeypatch):
+    clock = _Clock(monkeypatch)
+    agent = _gated([], 3, "fallback")
+    agent.generator = _SlowWriter([_sql("count(*)"), _DECLINE, _DECLINE, _sql("count(1)")], clock, [1.0, 1.0, 1.0])
+    agent.adapter, agent.budget = _SpendingVote(clock, 0.0), Budget(wall_clock_s=30.0)
+    ans = agent.answer(_packet(), _snapshot(), _GRANTS, _IDENTITY, emit=_crossing_at_the_first_plan(clock))
+    assert len(agent.generator.calls) == 3 and len(agent.adapter.queries) == 1
+    assert ans.deferred and ans.reason_code is DeferralReason.DISAGREEMENT
+
+
+def test_an_expired_vote_keeps_a_deferral_every_plan_reaches_before_writing():
+    """With no tables to offer, the planner defers before any writer call: a vote whose budget then runs out answers
+    with that deferral, not as a turn that ran out of time."""
+    from dataclasses import replace
+
+    agent = _gated([], 3, "decline")
+    agent.budget = Budget(wall_clock_s=0.0)
+    ans = agent.answer(replace(_packet(), cards=[]), _snapshot(), _GRANTS, _IDENTITY)
+    assert ans.deferred and ans.reason_code is DeferralReason.NO_TABLES
+    assert ans.candidate_fates == ("no_tables",) and agent.generator.calls == []

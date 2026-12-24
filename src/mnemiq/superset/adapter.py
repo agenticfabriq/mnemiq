@@ -265,16 +265,19 @@ class SupersetSqlAdapter:
         PostgreSQL, and on Oracle in SQLAlchemy's spelling (`shop` for a stored SHOP, `names.superset_name`)."""
         return self._schema
 
-    def execute_arrow(self, sql: str, timeout_s: float | None = None) -> pa.Table:
-        """`sql`'s result. Raises `ResultCut` when Superset cut the result to size or would not send it at all."""
-        return self._result(sql, timeout_s)
+    def execute_arrow(self, sql: str, timeout_s: float | None = None, *,
+                      before_send: Callable[[], None] | None = None) -> pa.Table:
+        """`sql`'s result. Raises `ResultCut` when Superset cut the result to size or would not send it at all.
+        `before_send` runs right before the statement is sent, after the checks that precede it (`_execute_sql`)."""
+        return self._result(sql, timeout_s, before_send=before_send)
 
     def execute_arrow_afresh(self, sql: str, timeout_s: float | None = None) -> pa.Table:
         """`sql`'s result as the database answers it now: Superset is asked to run it (`force_refresh`) rather than
         answer from its result cache, as the plan check's reads of a filter's value need. Raises as `execute_arrow`."""
         return self._result(sql, timeout_s, force_refresh=True)
 
-    def execute_answer(self, sql: str, timeout_s: float | None = None) -> pa.Table:
+    def execute_answer(self, sql: str, timeout_s: float | None = None, *,
+                       before_send: Callable[[], None] | None = None) -> pa.Table:
         """`sql`'s result as an answer: whole, or, when it is larger than Superset's MCP service sends in one response,
         its first rows, marked with how many (`mark_sent`), for the answer to say it stops there. Superset cuts such an
         answer to the rows that fit, or refuses it when no cut fits. A refused answer is asked again with
@@ -298,7 +301,8 @@ class SupersetSqlAdapter:
         refused_limit = bound  # the last limit refused, which no later ask reaches
         for asked in range(_RE_ASKS + 1):
             try:
-                payload = self._execute_sql(sql, timeout_s, row_limit=limit)
+                # Each ask is a statement sent, checked right before it is (`before_send`).
+                payload = self._execute_sql(sql, timeout_s, row_limit=limit, before_send=before_send)
             except SupersetResponseTooLarge as refused:
                 sizes = _refused_size(refused)
                 if sizes is None or bound is None or asked == _RE_ASKS or limit == 1:
@@ -596,24 +600,26 @@ class SupersetSqlAdapter:
         return tuple(self._catalogue.unresolvable_aliases())
 
     def _result(self, sql: str, timeout_s: float | None, *, force_refresh: bool = False,
-                whole: bool = False) -> pa.Table:
+                whole: bool = False, before_send: Callable[[], None] | None = None) -> pa.Table:
         """The table `sql` returns, read from `execute_sql`'s payload; a result too large to send raises `ResultCut`.
         `whole`: a catalogue read, taken only where no row rule narrowed it (`_catalogue_rows`)."""
-        sent = self._as_sent(sql, timeout_s, force_refresh=force_refresh, whole=whole)
+        sent = self._as_sent(sql, timeout_s, force_refresh=force_refresh, whole=whole, before_send=before_send)
         return table_from_payload(sent.columns, sent.rows)
 
     def _as_sent(self, sql: str, timeout_s: float | None, *, force_refresh: bool = False,
-                 whole: bool = False) -> ResultAsSent:
+                 whole: bool = False, before_send: Callable[[], None] | None = None) -> ResultAsSent:
         """The result `sql` returns, as `execute_sql`'s payload carries it (`read_execute_as_sent`), before any value
         takes its column's type; failing as `_result` fails, and with `whole` taken only whole as `_result` takes it."""
         try:
-            payload = self._execute_sql(sql, timeout_s, force_refresh=force_refresh, whole=whole)
+            payload = self._execute_sql(sql, timeout_s, force_refresh=force_refresh, whole=whole,
+                                        before_send=before_send)
         except SupersetResponseTooLarge as exc:
             raise ResultCut(_TOO_LARGE_TO_SEND) from exc
         return read_execute_as_sent(payload)
 
     def _execute_sql(self, sql: str, timeout_s: float | None, *, dry_run: bool = False,
-                     force_refresh: bool = False, row_limit: int | None = None, whole: bool = False) -> dict:
+                     force_refresh: bool = False, row_limit: int | None = None, whole: bool = False,
+                     before_send: Callable[[], None] | None = None) -> dict:
         _refuse_template_markers(sql)
         try:
             # Each table as Superset names it, and sent only when Superset reads the tables mnemiq reads (`names`).
@@ -657,6 +663,8 @@ class SupersetSqlAdapter:
                 raise SupersetQueryFailed(str(exc)) from exc
             if dry_run:
                 return checked  # the dry run asked for is the one the statement was checked by
+        if before_send is not None:
+            before_send()  # the statement itself, after every check and Oracle's dry run: what it raises sends nothing
         payload = self._call(request, timeout)
         if whole:
             _taken_whole(sql, payload, dialect=self.dialect)

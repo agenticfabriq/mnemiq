@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import inspect
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import pyarrow as pa
@@ -9,6 +11,19 @@ from mnemiq.adapters.base import QueryCancelled, QueryTimedOut
 from mnemiq.sql.prove import source_did_not_answer
 
 DEFAULT_TIMEOUT_S = 30.0
+
+
+class StatementWithheld(Exception):
+    """Raised by a `before_send` check that withholds a statement at the moment it would be sent: the turn's budget is
+    spent and the statement is not its first (M531-M533). Nothing was sent, so it is no failure of the source's and
+    `run` does not read it as one."""
+
+
+def _takes_before_send(read) -> bool:
+    try:
+        return "before_send" in inspect.signature(read).parameters
+    except (TypeError, ValueError):
+        return False
 
 
 class ExecutionError(Exception):
@@ -75,14 +90,28 @@ def _timed_out(timeout_s: float) -> ExecutionError:
     )
 
 
-def run(adapter, sql: str, timeout_s: float = DEFAULT_TIMEOUT_S, *, answer: bool = False) -> ExecutionResult:
+def run(adapter, sql: str, timeout_s: float = DEFAULT_TIMEOUT_S, *, answer: bool = False,
+        before_send: Callable[[], None] | None = None) -> ExecutionResult:
     """`sql` run on `adapter`. `answer` says it is the statement whose rows answer a question: an adapter that can read
     one larger than its source sends in one response as its first rows (`execute_answer`, marked with how many) reads it
-    so; every other run reads all of a result or fails."""
+    so; every other run reads all of a result or fails.
+
+    `before_send` runs at the moment the statement would be sent: an adapter that takes it calls it after the wait to be
+    let in and the setup, right before each statement it sends; for one that cannot, it runs right before the call.
+    What it raises sends nothing, and `StatementWithheld` reaches the caller as itself."""
     started = time.perf_counter()
     read = getattr(adapter, "execute_answer", None) if answer else None
+    read = read if read is not None else adapter.execute_arrow
     try:
-        table = read(sql, timeout_s=timeout_s) if read is not None else adapter.execute_arrow(sql, timeout_s=timeout_s)
+        if before_send is None:
+            table = read(sql, timeout_s=timeout_s)
+        elif _takes_before_send(read):
+            table = read(sql, timeout_s=timeout_s, before_send=before_send)
+        else:
+            before_send()
+            table = read(sql, timeout_s=timeout_s)
+    except StatementWithheld:
+        raise
     except ExecutionError:
         # Already in this form, with its two halves assigned. Re-wrapping would demote a
         # sentence we wrote into `source_detail` and hide it from the caller -- which the old
