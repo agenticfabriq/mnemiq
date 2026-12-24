@@ -281,7 +281,7 @@ class _Turn:
     statement after either goes only while time remains. A result taken from the cache sends nothing, and a repair (a
     planner's later attempt, or a correction) is never a first."""
 
-    attempted: bool = False  # a writer call, or a metric's query, has started
+    attempted: bool = False  # a writer call has started (a metric's query is no writer call: its statement is `sent`)
     sent: bool = False  # a statement has been sent to the source
     # What answers the turn should time stop everything after it: a metric's failed query or declined answer, or a
     # deferral every plan reaches before writing (no tables, an unreadable policy).
@@ -749,10 +749,12 @@ class Agent:
                         return self._settled(packet, identity, deadline, emit, _attempt, *standing)
                     if failure is None:
                         # Nothing on this path ran: a repair of the planner's, or a fallback's statement, was ready
-                        # only once the budget had passed (M531-M533).
-                        return AgentAnswer(answer=("Could not answer this question: the time allowed for the question "
-                                                   "ran out before the query written for it could run."),
-                                           failed=True, reason_code=DeferralReason.EXECUTION_FAILED)
+                        # only once the budget had passed (M531-M533). What the turn already holds answers it: a
+                        # metric's failure or decline before this path.
+                        return turn.fallback_answer or AgentAnswer(
+                            answer=("Could not answer this question: the time allowed for the question ran out before "
+                                    "the query written for it could run."),
+                            failed=True, reason_code=DeferralReason.EXECUTION_FAILED)
                     out_of_time = True
                     break
                 self.cache.put(key, to_ipc(result.table))
@@ -853,8 +855,6 @@ class Agent:
             # The refusal is the answer; nothing was computed from the metric, so none is named.
             return AgentAnswer(answer=deferred.reason, deferred=True, reason_code=deferred.code), None
         approved: Approved = verdict
-        if turn is not None:
-            turn.attempted = True  # what the writer does after this is not the turn's first (M532)
         try:
             with step(emit, Stage.EXECUTE):
                 # The turn's first statement, sent whatever the time; a source that sends it again (a smaller re-ask,

@@ -161,14 +161,15 @@ class SupersetMcp:
 
         A failed call raises one of the exceptions above, and logs its `.detail` once, at WARNING, as it does.
 
-        `before_send` is read once the session is open and its handshake done, right before the tool is called: what
-        withholds it there (`StatementWithheld`) is raised as itself, nothing having reached the tool."""
+        `before_send` is read as the tool call's request is sent, after the handshake and whatever the SDK queued it
+        behind, each redirected request again: what withholds it (`StatementWithheld`) is raised as itself, nothing
+        having reached the tool."""
         import anyio
 
         from mnemiq.execute.runner import StatementWithheld
 
-        exchange = _Exchange(deadline_s=self._timeout_s if timeout_s is None else timeout_s)
-        result = anyio.run(self._exchange, tool, request, exchange, before_send)
+        exchange = _Exchange(deadline_s=self._timeout_s if timeout_s is None else timeout_s, before_send=before_send)
+        result = anyio.run(self._exchange, tool, request, exchange)
         if exchange.withheld:
             raise StatementWithheld()
         if exchange.error is not None:
@@ -181,8 +182,7 @@ class SupersetMcp:
             _log(tool, failure)
             raise
 
-    async def _exchange(self, tool: str, request: dict, exchange: _Exchange,
-                        before_send: Callable[[], None] | None = None):
+    async def _exchange(self, tool: str, request: dict, exchange: _Exchange):
         """The call itself. A failure of the exchange with Superset is kept on `exchange` for `_failure` to read;
         anything that fails before the exchange begins (a call from inside an event loop, a broken install) raises as
         itself, never as Superset being unavailable."""
@@ -208,11 +208,6 @@ class SupersetMcp:
                     async with ClientSession(read, write, message_handler=on_message) as session:
                         with abandon:
                             await session.initialize()
-                            if before_send is not None and _withheld(before_send):
-                                # Kept on the exchange, never raised through the session's tasks, where it would
-                                # arrive wrapped: `call` raises it.
-                                exchange.withheld = True
-                                return None
                             return await session.call_tool(tool, {"request": request})
         except Exception as exc:
             exchange.error = exchange.error or exc
@@ -231,6 +226,12 @@ class SupersetMcp:
         client = create_mcp_http_client(headers={"Authorization": f"Bearer {self._credential.value}"})
 
         async def sent(request) -> None:
+            if exchange.before_send is not None and _jsonrpc_request(request) == "tools/call" \
+                    and _withheld(exchange.before_send):
+                # As the tool call goes, each redirected request again: withheld, it is not sent, and `call` raises
+                # what the exchange keeps rather than the transport's failure.
+                exchange.withheld = True
+                raise RuntimeError("the tool call was withheld")
             # The SDK sends a session's requests one after another, so a request sent after the tool call means the
             # call's result is in: the `tools/list` the SDK sends to read the tool's output schema, say.
             if exchange.call_taken and _jsonrpc_request(request) not in (None, "tools/call"):
@@ -288,7 +289,8 @@ class _Exchange:
     deadline_s: float = DEFAULT_TIMEOUT_S
     statuses: list[int] = field(default_factory=list)
     call_taken: bool = False
-    withheld: bool = False  # the caller's `before_send` withheld the tool call once the session was open
+    withheld: bool = False  # the caller's `before_send` withheld the tool call as it went
+    before_send: Callable[[], None] | None = None  # read as the tool call's request is sent (`_http_client`)
     call_ended: bool = False
     call_answered: bool = False
     timed_out: bool = False

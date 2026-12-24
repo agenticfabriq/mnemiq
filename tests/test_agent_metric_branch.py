@@ -46,11 +46,11 @@ def _reply(request=None) -> str:
 
 
 def _agent(plant, step_replies, *, on=True, verifier=None, writer=(json.dumps({"sql": WRITER_SQL}),), budget=None,
-           **kw):
+           cache=None, **kw):
     synth = FakeSynthesizer("the answer")
     step = FakeMetricStep(list(step_replies))
     agent = Agent(generator=FakeGenerator(list(writer)), synthesizer=synth, adapter=plant,
-                  cache=TwoTierCache(L1Cache()), budget=budget or Budget(), verifier=verifier, metric_step=step,
+                  cache=cache or TwoTierCache(L1Cache()), budget=budget or Budget(), verifier=verifier, metric_step=step,
                   metric_step_on=on, **kw)
     return agent, step, synth
 
@@ -257,12 +257,14 @@ def test_the_writers_statement_after_a_declined_metric_answer_runs_only_in_time(
     agent, _, synth = _agent(plant, [_reply(BY_STATION)], verifier=_Declining(), budget=Budget(wall_clock_s=30.0))
     agent.generator = _Slow([json.dumps({"sql": WRITER_SQL})])
     answer = _ask(agent)
-    assert synth.calls == [] and answer.failed and "time allowed for the question ran out" in answer.answer
+    assert synth.calls == [] and answer.deferred and answer.answer == "judged wrong"
+    assert [use.id for use in answer.metrics] == ["inspection_count"]
 
 
-def test_after_a_failed_metric_query_the_writer_is_asked_only_in_time(plant, monkeypatch):
+def test_after_a_failed_metric_query_the_writers_statement_waits_on_the_deadline(plant, monkeypatch):
     """The metric's query failed with time left; the listener hearing the writer's plan step start takes the turn past
-    the budget. The metric's query was the turn's first attempt, so the writer is not asked (M532)."""
+    the budget. No writer request has gone, so the writer is asked once; a statement has, so the writer's waits on the
+    deadline, is not run, and the metric's failure answers (M532)."""
     clock = _timing_out_after(monkeypatch, 5.0)
     agent, _, synth = _agent(plant, [_reply(BY_STATION)], budget=Budget(wall_clock_s=30.0))
 
@@ -274,7 +276,7 @@ def test_after_a_failed_metric_query_the_writer_is_asked_only_in_time(plant, mon
     asked = packet(snap, question="how many inspections by station?")
     asked.cards = [RetrievedCard(object_id="inspection", card="TABLE inspection", score=1.0)]
     answer = agent.answer(asked, snap, EVERYONE, IDENTITY, emit=listener)
-    assert agent.generator.calls == [] and synth.calls == []
+    assert len(agent.generator.calls) == 1 and synth.calls == []
     # As the metric's query failing past the budget answers: the turn's outcome is the metric's (M532).
     assert answer.failed and answer.reason_code is DeferralReason.EXECUTION_FAILED
     assert [use.id for use in answer.metrics] == ["inspection_count"]
@@ -300,7 +302,7 @@ def test_a_declined_metric_answer_answers_when_the_writer_is_stopped_before_writ
     asked = packet(snap, question="how many inspections by station?")
     asked.cards = [RetrievedCard(object_id="inspection", card="TABLE inspection", score=1.0)]
     answer = agent.answer(asked, snap, EVERYONE, IDENTITY, emit=listener)
-    assert agent.generator.calls == [] and synth.calls == []
+    assert len(agent.generator.calls) == 1 and synth.calls == []  # asked once; its statement waits on the deadline
     assert answer.deferred and answer.answer == "judged wrong" and [use.id for use in answer.metrics] == ["inspection_count"]
 
 
@@ -357,6 +359,28 @@ def test_the_metric_query_is_the_turns_first_statement_whenever_it_comes(plant, 
     step.propose = slow
     answer = _ask(agent)
     assert [use.id for use in answer.metrics] == ["inspection_count"] and not answer.failed and len(synth.calls) == 1
+
+
+def test_after_a_failed_metric_query_a_cached_answer_still_answers_past_the_budget(plant, monkeypatch):
+    """The writer's statement after a failed metric query waits on the deadline only to be sent: one the cache already
+    holds answers whatever the time, sending nothing."""
+    from mnemiq.cache.store import L1Cache, TwoTierCache
+
+    cache = TwoTierCache(L1Cache())
+    seeded, _, _ = _agent(plant, [_reply()], cache=cache)
+    _ask(seeded)  # the writer's statement and its rows in the shared cache
+    clock = _timing_out_after(monkeypatch, 5.0)  # the metric's query fails with time left
+    agent, _, synth = _agent(plant, [_reply(BY_STATION)], budget=Budget(wall_clock_s=30.0), cache=cache)
+
+    def listener(event):
+        if event.get("stage") == "plan" and event.get("phase") == "started":
+            clock.now = 31.0
+
+    snap = snapshot()
+    asked = packet(snap, question="how many inspections by station?")
+    asked.cards = [RetrievedCard(object_id="inspection", card="TABLE inspection", score=1.0)]
+    answer = agent.answer(asked, snap, EVERYONE, IDENTITY, emit=listener)
+    assert not answer.failed and len(synth.calls) == 1 and synth.calls[0]["sql"].startswith("SELECT COUNT(*)")
 
 
 def test_an_empty_result_is_the_answer_with_no_retry(plant):

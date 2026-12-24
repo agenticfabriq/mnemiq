@@ -287,10 +287,10 @@ def _client(sent: list):
 
 
 def test_a_request_the_deadline_forbids_resending_is_not_resent():
-    from mnemiq.llm.client import ModelUnavailable, send_while
+    from mnemiq.llm.client import RequestWithheld, send_while
 
     sent = []
-    with send_while(lambda: False, first_request_free=True), pytest.raises(ModelUnavailable, match="not sent again"):
+    with send_while(lambda: False, first_request_free=True), pytest.raises(RequestWithheld):
         _client(sent).complete("system", "user")
     assert len(sent) == 1
 
@@ -413,10 +413,10 @@ def test_a_later_calls_first_request_is_not_sent_past_the_deadline():
 
 
 def test_the_turns_first_request_goes_and_its_resend_is_held_to_the_deadline():
-    from mnemiq.llm.client import ModelUnavailable, send_while
+    from mnemiq.llm.client import RequestWithheld, send_while
 
     sent = []
-    with send_while(lambda: False, first_request_free=True), pytest.raises(ModelUnavailable):
+    with send_while(lambda: False, first_request_free=True), pytest.raises(RequestWithheld):
         _client(sent).complete("system", "user")
     assert len(sent) == 1
 
@@ -608,3 +608,171 @@ def test_a_withheld_writer_or_corrector_request_stops_the_plan():
     outcome = plan_query(_packet(), snapshot, _GRANTS, generator, dialect="oracle", target="oracle",
                          corrector=_WithheldCorrection(), deadline=deadline)
     assert isinstance(outcome, Deferred) and outcome.out_of_time and len(generator.calls) == 1
+
+
+# --- the seventh look: each HTTP request, a withheld retry's outcome, a zero wait --------------------------------
+
+
+def test_a_retry_withheld_for_time_is_a_stop_not_a_model_outage():
+    """The provider failed a request in a way worth retrying and the deadline withholds the retry: the call is stopped
+    for time (`RequestWithheld`), the provider's error kept as its cause, not reported as the model being down."""
+    from openai import APIError
+
+    from mnemiq.llm.client import RequestWithheld, send_while
+
+    sent = []
+    refused = httpx.Response(429, headers={"retry-after-ms": "1"}, json={"error": {"message": "slow down"}})
+    with send_while(lambda: False, first_request_free=True), pytest.raises(RequestWithheld) as caught:
+        _client_answering(sent, refused).complete("system", "user")
+    assert len(sent) == 1 and isinstance(caught.value.__cause__, APIError)
+
+
+def test_a_turn_whose_writer_retry_is_withheld_ends_out_of_time():
+    """Through the agent: the writer's first request is rate-limited and the budget is spent, so its retry is withheld.
+    The turn ends as one that ran out of time, not as a model outage."""
+    from mnemiq.agent.budget import Budget
+    from mnemiq.agent.loop import Agent
+    from mnemiq.agent.synthesize import FakeSynthesizer
+    from mnemiq.cache.store import L1Cache, TwoTierCache
+    from mnemiq.contract import DeferralReason
+    from mnemiq.generate.generator import LLMGenerator
+    from tests.test_agent import _GRANTS, _IDENTITY, _FakeAdapter, _packet, _snapshot
+
+    sent = []
+    refused = httpx.Response(429, headers={"retry-after-ms": "1"}, json={"error": {"message": "slow down"}})
+    agent = Agent(generator=LLMGenerator(_client_answering(sent, refused)), synthesizer=FakeSynthesizer("x"),
+                  adapter=_FakeAdapter(), cache=TwoTierCache(L1Cache()), budget=Budget(wall_clock_s=0.0))
+    answer = agent.answer(_packet(), _snapshot(), _GRANTS, _IDENTITY)
+    assert len(sent) == 1
+    assert answer.failed and answer.reason_code is DeferralReason.EXECUTION_FAILED
+
+
+@pytest.mark.parametrize("retry_after", ["0", "Thu, 01 Jan 2026 00:00:00 GMT"])
+def test_a_zero_or_past_retry_after_waits_as_the_provider_client_does(retry_after):
+    """A wait of nothing, or a date already past, is no wait the provider client takes: it waits its own jittered time,
+    so a passing rate limit is not spent through in milliseconds."""
+    from mnemiq.llm.client import _backoff
+
+    class _Refused:
+        response = httpx.Response(429, headers={"retry-after": retry_after})
+
+    assert _backoff(_Refused(), 0) >= 0.3
+
+
+def _held_openai(handler):
+    from openai import OpenAI
+
+    from mnemiq.config import Settings
+    from mnemiq.llm.client import LLMClient, held_http_client
+
+    client = LLMClient(Settings(llm_base_url="http://llm.test/v1", llm_api_key="k", llm_model="m",
+                                llm_prompt_cut_check=False))
+    client._client = OpenAI(base_url="http://llm.test/v1", api_key="k",
+                            http_client=held_http_client(local_only=False, transport=httpx.MockTransport(handler)))
+    return client
+
+
+def test_a_redirected_request_is_held_to_the_deadline_at_each_hop():
+    """The provider redirects a request just as the budget runs out: the redirected request is not sent."""
+    from mnemiq.llm.client import RequestWithheld, send_while
+
+    state, seen = {"in_time": True}, []
+
+    def handler(request):
+        seen.append(str(request.url))
+        if len(seen) == 1:
+            state["in_time"] = False  # the budget runs out as the redirect comes back
+            return httpx.Response(307, headers={"location": "http://llm.test/v1/elsewhere/chat/completions"})
+        return httpx.Response(200, json=_COMPLETION)
+
+    with send_while(lambda: state["in_time"]), pytest.raises(RequestWithheld):
+        _held_openai(handler).complete("system", "user")
+    assert len(seen) == 1
+
+
+def test_a_redirect_is_followed_while_time_remains():
+    from mnemiq.llm.client import send_while
+
+    seen = []
+
+    def handler(request):
+        seen.append(str(request.url))
+        if len(seen) == 1:
+            return httpx.Response(307, headers={"location": "http://llm.test/v1/elsewhere/chat/completions"})
+        return httpx.Response(200, json=_COMPLETION)
+
+    with send_while(lambda: True):
+        assert _held_openai(handler).complete("system", "user") == "ok"
+    assert len(seen) == 2
+
+
+@pytest.mark.parametrize("local_only", [True, False])
+def test_the_model_clients_http_client_holds_each_request(local_only):
+    """The client the model is called through carries the hook that reads each request against the allowance."""
+    from mnemiq.config import Settings
+    from mnemiq.llm.client import LLMClient, _held_request
+
+    client = LLMClient(Settings(llm_base_url="http://127.0.0.1:9/v1", llm_api_key="k", llm_model="m",
+                                local_only=local_only))
+    assert _held_request in client._client._client.event_hooks["request"]
+    assert client._client._client.follow_redirects is (not local_only)
+
+
+def test_the_superset_client_checks_as_the_tool_call_is_sent(monkeypatch):
+    """The SDK queues the tool call for its transport: the check is read as that request goes, after `call_tool`
+    handed it over, not before."""
+    import mcp
+
+    from tests.superset_fake import FakeSuperset
+    from tests.test_superset_client import REQUEST, _client
+
+    order = []
+    real = mcp.ClientSession.call_tool
+
+    async def call_tool(self, *args, **kwargs):
+        order.append("queued")
+        return await real(self, *args, **kwargs)
+
+    monkeypatch.setattr(mcp.ClientSession, "call_tool", call_tool)
+    with FakeSuperset(as_rc2=False) as fake:
+        fake.reply("execute_sql", lambda request, authorization: {"rows": [], "columns": []})
+        _client(fake.url).call("execute_sql", REQUEST, before_send=lambda: order.append("checked"))
+        assert order == ["queued", "checked"] and len(fake.calls) == 1
+        with pytest.raises(StatementWithheld):
+            _client(fake.url).call("execute_sql", REQUEST, before_send=_withhold)
+        assert len(fake.calls) == 1
+
+
+def test_the_turns_free_first_request_passes_the_http_hook_past_the_deadline():
+    """The turn's first writer request goes whatever the time, through the HTTP hook as through the client."""
+    from mnemiq.llm.client import send_while
+
+    seen = []
+
+    def handler(request):
+        seen.append(1)
+        return httpx.Response(200, json=_COMPLETION)
+
+    with send_while(lambda: False, first_request_free=True):
+        assert _held_openai(handler).complete("system", "user") == "ok"
+    assert len(seen) == 1
+
+
+def test_a_redirect_withheld_on_the_last_attempt_is_still_a_stop_for_time():
+    """Two rate limits spend the retries; the last attempt is redirected just as the budget runs out, and the hook
+    withholds the redirect. No retry is left to read the allowance, so the withheld request itself says what happened:
+    a stop for time, not a model outage."""
+    from mnemiq.llm.client import RequestWithheld, send_while
+
+    state, seen = {"in_time": True}, []
+
+    def handler(request):
+        seen.append(1)
+        if len(seen) <= 2:
+            return httpx.Response(429, headers={"retry-after-ms": "1"}, json={"error": {"message": "slow down"}})
+        state["in_time"] = False
+        return httpx.Response(307, headers={"location": "http://llm.test/v1/elsewhere/chat/completions"})
+
+    with send_while(lambda: state["in_time"]), pytest.raises(RequestWithheld):
+        _held_openai(handler).complete("system", "user")
+    assert len(seen) == 3

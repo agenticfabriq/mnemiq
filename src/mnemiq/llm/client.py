@@ -13,7 +13,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
 import httpx
-from openai import APIConnectionError, APIError, APIStatusError, OpenAI
+from openai import APIConnectionError, APIError, APIStatusError, DefaultHttpxClient, OpenAI
 
 from mnemiq import http_logs
 from mnemiq.config import Settings
@@ -78,7 +78,8 @@ class _Sends:
 
     allowed: Callable[[], bool]
     first_request_free: bool = False
-    started: bool = False  # a request of this call has been sent
+    started: bool = False  # a request of this call has been made ready (`_create`)
+    requests_sent: int = 0  # HTTP requests of this call, redirect hops and retries included (`_held_request`)
 
 
 # Set by the planner around a writer or corrector call held to the turn's deadline (M533). None, every other call's,
@@ -93,6 +94,27 @@ _MAX_RETRY_AFTER_S = 60.0
 class RequestWithheld(Exception):
     """A request not sent because the deadline its call is held to had passed (`send_while`): nothing reached the
     provider, and the planner settles the call as stopped for time."""
+
+
+def _held_request(request) -> None:
+    """The model client's HTTP request hook: every request of a call held to a deadline (`send_while`) -- its first, a
+    redirect hop, a retry -- is read against it as it goes, the call's first excepted where it is free. Withheld, it
+    raises `RequestWithheld` and the request is not sent."""
+    sends = _SENDS.get()
+    if sends is None:
+        return
+    first, sends.requests_sent = sends.requests_sent == 0, sends.requests_sent + 1
+    if not (first and sends.first_request_free) and not sends.allowed():
+        raise RequestWithheld()
+
+
+def held_http_client(local_only: bool, transport=None) -> httpx.Client:
+    """The HTTP client the model is called through, each request read by `_held_request`. Local-only, it follows no
+    redirect (see `LLMClient`); otherwise it is the provider client's own default, which does."""
+    hooks = {"request": [_held_request]}
+    if local_only:
+        return httpx.Client(follow_redirects=False, event_hooks=hooks, transport=transport)
+    return DefaultHttpxClient(event_hooks=hooks, transport=transport)
 
 
 @contextmanager
@@ -139,8 +161,7 @@ def _backoff(exc: APIError, attempt: int) -> float:
                 wait = (parsedate_to_datetime(raw) - datetime.now(timezone.utc)).total_seconds()
             except (TypeError, ValueError, OverflowError):
                 continue
-        wait = max(wait, 0.0)
-        if wait <= _MAX_RETRY_AFTER_S:
+        if 0 < wait <= _MAX_RETRY_AFTER_S:  # as the provider client reads it: nothing, or a past date, is no wait
             return wait
     return min(0.5 * 2 ** attempt, 8.0) * (1 - 0.25 * random.random())
 
@@ -295,7 +316,8 @@ class LLMClient:
         # default, follow_redirects=False, to close that: openai.OpenAI(http_client=None) (the
         # unset case) is what builds the redirect-following one, so this must be an explicit
         # client, not a kwarg tweak on the default.
-        http_client = httpx.Client(follow_redirects=False) if settings.local_only else None
+        # Our own either way, so each request, a redirect hop included, is read against a call's deadline.
+        http_client = held_http_client(settings.local_only)
         self._client = OpenAI(
             base_url=settings.llm_base_url, api_key=settings.llm_api_key, http_client=http_client
         )
@@ -396,14 +418,16 @@ class LLMClient:
                     **kwargs,
                 )
             except APIError as exc:
+                if isinstance(exc.__cause__, RequestWithheld):
+                    raise RequestWithheld() from exc  # a request the hook withheld: a redirect hop, a resend
                 if sends is not None and attempt < _RESENDS and _retryable(exc) and not _context_too_long(exc):
                     if sends.allowed():
                         time.sleep(_backoff(exc, attempt))
                     attempt += 1
                     if sends.allowed():  # read again after the wait, right before the resend
                         continue
-                    raise ModelUnavailable(f"{exc} (not sent again: the time allowed for the question ran out)",
-                                           kind=model_error_kind(exc)) from exc
+                    # Not a model outage: a retry the deadline withholds stops the call for time, its cause kept.
+                    raise RequestWithheld() from exc
                 # Before the status: a prompt too long for the window arrives as a 400.
                 if _context_too_long(exc):
                     raise ContextTooLong(str(exc)) from exc
