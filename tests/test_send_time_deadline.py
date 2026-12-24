@@ -287,19 +287,19 @@ def _client(sent: list):
 
 
 def test_a_request_the_deadline_forbids_resending_is_not_resent():
-    from mnemiq.llm.client import ModelUnavailable, resend_while
+    from mnemiq.llm.client import ModelUnavailable, send_while
 
     sent = []
-    with resend_while(lambda: False), pytest.raises(ModelUnavailable, match="not sent again"):
+    with send_while(lambda: False, first_request_free=True), pytest.raises(ModelUnavailable, match="not sent again"):
         _client(sent).complete("system", "user")
     assert len(sent) == 1
 
 
 def test_a_request_is_resent_while_the_deadline_allows():
-    from mnemiq.llm.client import resend_while
+    from mnemiq.llm.client import send_while
 
     sent = []
-    with resend_while(lambda: True):
+    with send_while(lambda: True):
         assert _client(sent).complete("system", "user") == "ok"
     assert len(sent) == 2
 
@@ -314,7 +314,7 @@ def test_the_planner_holds_each_writer_call_but_the_turns_first_to_the_deadline(
     """The turn's first writer call is never held; a repair's, and a plan that is not the turn's first, are."""
     from mnemiq.generate.generator import FakeGenerator
     from mnemiq.generate.plan_query import plan_query
-    from mnemiq.llm.client import _RESEND
+    from mnemiq.llm.client import _SENDS
     from tests.test_plan_query import _GRANTS, _Deadline, _packet, _snapshot
 
     class _Seeing(FakeGenerator):
@@ -323,33 +323,55 @@ def test_the_planner_holds_each_writer_call_but_the_turns_first_to_the_deadline(
             self.held = []
 
         def propose(self, packet, feedback=None, strategy=None):
-            self.held.append(_RESEND.get())
+            self.held.append(_SENDS.get())
             return super().propose(packet, feedback, strategy)
 
     deadline = _Deadline()
     generator = _Seeing(['{"sql": "SELECT * FROM CLAIM"}', '{"sql": "SELECT claim_identifier FROM CLAIM"}'])
     plan_query(_packet(), _snapshot(), _GRANTS, generator, target="duckdb", deadline=deadline)
     first, repair = generator.held
-    assert first is None and repair is not None and repair() is True
+    # The turn's first writer call: its first request goes whatever the time, its resends only in time (M533).
+    assert first is not None and first.first_request_free and first.allowed() is True
+    assert repair is not None and not repair.first_request_free and repair.allowed() is True
     deadline.expired = True
-    assert repair() is False
+    assert repair.allowed() is False and first.allowed() is False
     later = _Seeing(['{"sql": "SELECT claim_identifier FROM CLAIM"}'])
     deadline.expired = False
     plan_query(_packet(), _snapshot(), _GRANTS, later, target="duckdb", deadline=deadline, first=False)
-    assert later.held[0] is not None
+    assert later.held[0] is not None and not later.held[0].first_request_free
+
+
+def test_with_no_deadline_the_planner_sets_no_allowance():
+    """No deadline, no allowance: every call keeps the provider client's own retries."""
+    from mnemiq.generate.generator import FakeGenerator
+    from mnemiq.generate.plan_query import plan_query
+    from mnemiq.llm.client import _SENDS
+    from tests.test_plan_query import _GRANTS, _packet, _snapshot
+
+    seen = []
+
+    class _Seeing(FakeGenerator):
+        def propose(self, packet, feedback=None, strategy=None):
+            seen.append(_SENDS.get())
+            return super().propose(packet, feedback, strategy)
+
+    plan_query(_packet(), _snapshot(), _GRANTS,
+               _Seeing(['{"sql": "SELECT * FROM CLAIM"}', '{"sql": "SELECT claim_identifier FROM CLAIM"}']),
+               target="duckdb")
+    assert seen == [None, None]
 
 
 def test_the_planner_holds_a_correction_to_the_deadline():
     from mnemiq.generate.generator import FakeGenerator
     from mnemiq.generate.plan_query import plan_query
-    from mnemiq.llm.client import _RESEND
+    from mnemiq.llm.client import _SENDS
     from tests.test_plan_query import _GRANTS, _Deadline, _packet, _snapshot
 
     seen = []
 
     class _Corrector:
         def correct(self, sql, message):
-            seen.append(_RESEND.get())
+            seen.append(_SENDS.get())
             return "SELECT status FROM CLAIM ORDER BY status DESC NULLS LAST FETCH FIRST 5 ROWS ONLY"
 
     snapshot = _snapshot()
@@ -361,6 +383,228 @@ def test_the_planner_holds_a_correction_to_the_deadline():
                FakeGenerator(['{"sql": "SELECT status FROM CLAIM ORDER BY status DESC FETCH FIRST 5 ROWS ONLY"}']),
                dialect="oracle", target="oracle", corrector=_Corrector(), deadline=deadline)
     (held,) = seen
-    assert held is not None and held() is True
+    assert held is not None and not held.first_request_free and held.allowed() is True
     deadline.expired = True
-    assert held() is False
+    assert held.allowed() is False
+
+
+# --- the look after: each request, each adapter's own wait and resend ---------------------------------------------
+
+
+def _withhold_from(n):
+    """A check that lets `n` sends through and withholds the next."""
+    calls = []
+
+    def check():
+        calls.append(1)
+        if len(calls) > n:
+            raise StatementWithheld()
+    return check, calls
+
+
+def test_a_later_calls_first_request_is_not_sent_past_the_deadline():
+    """The deadline passed while the prompt was built: the request is not sent, and the caller hears it was withheld."""
+    from mnemiq.llm.client import RequestWithheld, send_while
+
+    sent = []
+    with send_while(lambda: False), pytest.raises(RequestWithheld):
+        _client(sent).complete("system", "user")
+    assert sent == []
+
+
+def test_the_turns_first_request_goes_and_its_resend_is_held_to_the_deadline():
+    from mnemiq.llm.client import ModelUnavailable, send_while
+
+    sent = []
+    with send_while(lambda: False, first_request_free=True), pytest.raises(ModelUnavailable):
+        _client(sent).complete("system", "user")
+    assert len(sent) == 1
+
+
+def _client_answering(sent: list, first: httpx.Response):
+    from openai import OpenAI
+
+    from mnemiq.config import Settings
+    from mnemiq.llm.client import LLMClient
+
+    def handler(request):
+        sent.append(request)
+        return first if len(sent) == 1 else httpx.Response(200, json=_COMPLETION)
+
+    client = LLMClient(Settings(llm_base_url="http://llm.test/v1", llm_api_key="k", llm_model="m",
+                                llm_prompt_cut_check=False))
+    client._client = OpenAI(base_url="http://llm.test/v1", api_key="k",
+                            http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+    return client
+
+
+def test_a_provider_that_says_not_to_retry_is_not_retried():
+    """The provider's own word (`x-should-retry: false`) stands, as the provider client reads it."""
+    from mnemiq.llm.client import ModelUnavailable, send_while
+
+    sent = []
+    refusal = httpx.Response(429, headers={"x-should-retry": "false"}, json={"error": {"message": "no"}})
+    with send_while(lambda: True), pytest.raises(ModelUnavailable):
+        _client_answering(sent, refusal).complete("system", "user")
+    assert len(sent) == 1
+
+
+def test_a_retry_after_given_as_a_date_is_read():
+    from email.utils import format_datetime
+    from datetime import datetime, timedelta, timezone
+
+    from mnemiq.llm.client import _backoff
+
+    class _Refused:
+        response = httpx.Response(429, headers={
+            "retry-after": format_datetime(datetime.now(timezone.utc) + timedelta(seconds=3), usegmt=True)})
+
+    assert 1.0 <= _backoff(_Refused(), 0) <= 3.5
+
+
+def test_a_mysql_statement_rerun_after_a_reattach_is_checked_again():
+    """The connection dropped mid-statement; the statement is run again on a new one, which the deadline has passed:
+    withheld there, and the withholding is not cleaned into a source error."""
+    import duckdb
+
+    from tests.test_mysql_source import Killer, Session, adapter
+
+    class DropsOnce(Session):
+        dropped, dead = False, False
+
+        def execute(self, query):
+            if query.startswith("ATTACH"):
+                self.dead = False
+            elif "mysql_query" in query and "CONNECTION_ID()" not in query:
+                if self.dead:
+                    raise duckdb.IOException("MySQL server has gone away")
+                if not self.dropped:
+                    self.dropped = self.dead = True
+                    raise duckdb.IOException("Lost connection to MySQL server during query")
+            return super().execute(query)
+
+    con = DropsOnce(finish_s=0.01)
+    a = adapter(con)
+    a._new_killer = lambda: Killer(con)
+    check, calls = _withhold_from(1)
+    with pytest.raises(StatementWithheld):
+        a.execute_arrow("SELECT 1", before_send=check)
+    assert len(calls) == 2  # before the first run, and before the run on the new connection
+
+
+def test_sqlite_checks_after_starting_its_timeout_and_right_before_the_statement(tmp_path, monkeypatch):
+    import sqlite3
+
+    import mnemiq.adapters.sqlite as sqlite_module
+    from mnemiq.adapters.sqlite import SQLiteAdapter
+
+    path = tmp_path / "claims.sqlite"
+    con = sqlite3.connect(path)
+    con.execute("CREATE TABLE claim (n INTEGER)")
+    con.commit()
+    con.close()
+    order = []
+    real = sqlite_module.threading.Timer
+
+    class _Timer(real):
+        def start(self):
+            order.append("timer")
+            return super().start()
+
+    monkeypatch.setattr(sqlite_module.threading, "Timer", _Timer)
+    SQLiteAdapter(str(path)).execute_arrow("SELECT n FROM claim", timeout_s=5.0,
+                                           before_send=lambda: order.append("checked"))
+    assert order == ["timer", "checked"]
+
+
+def test_a_superset_answer_withheld_after_a_row_was_measured_is_that_row():
+    """Two refusals, then one row measured, then an ask for more that the deadline withholds: the measured row is the
+    answer, marked as a prefix, as when Superset refuses that last ask."""
+    from mnemiq.execute.cut import sent_of
+    from tests.test_superset_adapter import SQL, _adapter, _sent, _sized
+
+    adapter = _adapter(_sized(30, 2000))
+    asked = []
+
+    def check():
+        asked.append(1)
+        if len(_sent(adapter)) >= 3:  # the ask after the one that measured a row
+            raise StatementWithheld()
+
+    table = adapter.execute_answer(SQL, before_send=check)
+    assert table.num_rows == 1 and sent_of(table) == 1
+
+
+def test_the_superset_client_checks_after_its_handshake_and_before_the_tool(monkeypatch):
+    import mcp
+
+    from tests.superset_fake import FakeSuperset
+    from tests.test_superset_client import REQUEST, _client
+
+    order = []
+    real = mcp.ClientSession.initialize
+
+    async def initialize(self, *args, **kwargs):
+        result = await real(self, *args, **kwargs)
+        order.append("handshake")
+        return result
+
+    monkeypatch.setattr(mcp.ClientSession, "initialize", initialize)
+    with FakeSuperset(as_rc2=False) as fake:
+        fake.reply("execute_sql", lambda request, authorization: {"rows": [], "columns": []})
+        _client(fake.url).call("execute_sql", REQUEST, before_send=lambda: order.append(f"checked:{len(fake.calls)}"))
+        assert order == ["handshake", "checked:0"] and len(fake.calls) == 1
+        with pytest.raises(StatementWithheld):
+            _client(fake.url).call("execute_sql", REQUEST, before_send=_withhold)
+        assert len(fake.calls) == 1  # nothing more reached the tool
+
+
+def test_the_superset_adapter_hands_the_check_to_a_client_that_takes_it():
+    from tests.superset_fake import RecordingClient, no_rules
+    from tests.test_superset_adapter import REGION_COUNTS, SQL
+    from mnemiq.superset.adapter import SupersetSqlAdapter
+
+    handed = []
+
+    class _Taking(RecordingClient):
+        def call(self, tool, request, *, timeout_s=None, before_send=None):
+            if tool == "execute_sql":
+                handed.append(before_send)
+            return super().call(tool, request, timeout_s=timeout_s)
+
+    adapter = SupersetSqlAdapter(_Taking(no_rules(REGION_COUNTS)), database_id=7, schema="sales")
+    check = lambda: None  # noqa: E731
+    adapter.execute_arrow(SQL, before_send=check)
+    assert handed == [check]
+
+
+def test_a_withheld_writer_or_corrector_request_stops_the_plan():
+    """A request the deadline withholds (`RequestWithheld`) is the planner's stop for time, not a model failure."""
+    from mnemiq.generate.generator import FakeGenerator
+    from mnemiq.generate.plan_query import Deferred, plan_query
+    from mnemiq.llm.client import RequestWithheld
+    from tests.test_plan_query import _GRANTS, _Deadline, _packet, _snapshot
+
+    class _Withheld(FakeGenerator):
+        def propose(self, packet, feedback=None, strategy=None):
+            raise RequestWithheld()
+
+    outcome = plan_query(_packet(), _snapshot(), _GRANTS, _Withheld([]), target="duckdb", deadline=_Deadline(),
+                         first=False)
+    assert isinstance(outcome, Deferred) and outcome.out_of_time
+
+    deadline = _Deadline()
+
+    class _WithheldCorrection:
+        def correct(self, sql, message):
+            deadline.expired = True  # as a withheld request means: the deadline has passed
+            raise RequestWithheld()
+
+    snapshot = _snapshot()
+    snapshot = snapshot.model_copy(update={"columns": [
+        column.model_copy(update={"name": column.name.upper(), "id": f"{column.object_id}.{column.name.upper()}"})
+        for column in snapshot.columns]})
+    generator = FakeGenerator(['{"sql": "SELECT status FROM CLAIM ORDER BY status DESC FETCH FIRST 5 ROWS ONLY"}'] * 3)
+    outcome = plan_query(_packet(), snapshot, _GRANTS, generator, dialect="oracle", target="oracle",
+                         corrector=_WithheldCorrection(), deadline=deadline)
+    assert isinstance(outcome, Deferred) and outcome.out_of_time and len(generator.calls) == 1

@@ -854,10 +854,17 @@ class Agent:
             return AgentAnswer(answer=deferred.reason, deferred=True, reason_code=deferred.code), None
         approved: Approved = verdict
         if turn is not None:
-            turn.attempted = turn.sent = True  # what the writer does after this is not the turn's first (M532)
+            turn.attempted = True  # what the writer does after this is not the turn's first (M532)
         try:
             with step(emit, Stage.EXECUTE):
-                result = run(self.adapter, approved.target_sql, timeout_s=self.timeout_s, answer=True)
+                # The turn's first statement, sent whatever the time; a source that sends it again (a smaller re-ask,
+                # a reconnect) does so only while time remains, the send recorded as it happens (`_Turn.send_check`).
+                result = run(self.adapter, approved.target_sql, timeout_s=self.timeout_s, answer=True,
+                             before_send=None if turn is None else turn.send_check(approved, deadline))
+        except StatementWithheld:
+            return AgentAnswer(answer=("Could not answer this question: the time allowed for the question ran out "
+                                       "before the metric's query was answered."),
+                               failed=True, reason_code=DeferralReason.EXECUTION_FAILED, metrics=uses), None
         except SourceUnavailableError as exc:
             logger.warning("the source did not answer while a metric's query ran: %s", exc.full_text)
             return AgentAnswer(answer=exc.message, failed=True, reason_code=DeferralReason.SOURCE_UNAVAILABLE,

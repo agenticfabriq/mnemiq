@@ -8,6 +8,9 @@ import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 import httpx
 from openai import APIConnectionError, APIError, APIStatusError, OpenAI
@@ -68,28 +71,51 @@ def seed_offset(n: int) -> Iterator[None]:
         _SEED_OFFSET.reset(token)
 
 
-# Whether a request the provider failed in a way worth retrying may be sent again: set by the planner around a writer or
-# corrector call that is not the turn's first (`resend_while`, M533), read after the backoff and right before each resend.
-# None, every other call's, keeps the provider client's own retries.
-_RESEND: ContextVar[Callable[[], bool] | None] = ContextVar("mnemiq_resend", default=None)
-# The provider client's own retry count and retryable statuses, kept where `_RESEND` makes the client retry itself.
+@dataclass
+class _Sends:
+    """What a writer or corrector call is held to (`send_while`): its requests go only while `allowed()` says so, read
+    right before each is sent, the first excepted where `first_request_free` (the turn's first writer call's, M533)."""
+
+    allowed: Callable[[], bool]
+    first_request_free: bool = False
+    started: bool = False  # a request of this call has been sent
+
+
+# Set by the planner around a writer or corrector call held to the turn's deadline (M533). None, every other call's,
+# keeps the provider client's own retries, unread by any deadline.
+_SENDS: ContextVar[_Sends | None] = ContextVar("mnemiq_sends", default=None)
+# The provider client's own retry count and retryable statuses, kept where `_SENDS` makes the client retry itself.
 _RESENDS = 2
 _RETRY_STATUSES = frozenset({408, 409, 429})
 _MAX_RETRY_AFTER_S = 60.0
 
 
+class RequestWithheld(Exception):
+    """A request not sent because the deadline its call is held to had passed (`send_while`): nothing reached the
+    provider, and the planner settles the call as stopped for time."""
+
+
 @contextmanager
-def resend_while(allowed: Callable[[], bool] | None) -> Iterator[None]:
-    """Calls made inside send a failed request again only while `allowed()` says so; None leaves the provider
-    client's own retries."""
-    token = _RESEND.set(allowed)
+def send_while(allowed: Callable[[], bool], *, first_request_free: bool = False) -> Iterator[None]:
+    """Calls made inside send each request, resends included, only while `allowed()` says so, read right before it is
+    sent; with `first_request_free`, the call's first request goes whatever the time."""
+    token = _SENDS.set(_Sends(allowed, first_request_free))
     try:
         yield
     finally:
-        _RESEND.reset(token)
+        _SENDS.reset(token)
+
+
+def _headers(exc: APIError):
+    return getattr(getattr(exc, "response", None), "headers", None) or {}
 
 
 def _retryable(exc: APIError) -> bool:
+    """As the provider client decides: the provider's own word first (`x-should-retry`), then a connection failure or
+    a timeout, a retryable status, or a server error."""
+    said = str(_headers(exc).get("x-should-retry", "")).lower()
+    if said in ("true", "false"):
+        return said == "true"
     if isinstance(exc, APIConnectionError):  # a timeout included
         return True
     status = getattr(exc, "status_code", None)
@@ -97,15 +123,24 @@ def _retryable(exc: APIError) -> bool:
 
 
 def _backoff(exc: APIError, attempt: int) -> float:
-    """The wait before resend `attempt`: the provider's own `retry-after` where it gives a sane one, else an
-    exponential wait with jitter, as the provider client waits."""
-    headers = getattr(getattr(exc, "response", None), "headers", None) or {}
+    """The wait before resend `attempt`: the provider's own `retry-after` (milliseconds, seconds, or an HTTP date)
+    where it gives a sane one, else an exponential wait with jitter, as the provider client waits."""
+    headers = _headers(exc)
     for name, scale in (("retry-after-ms", 0.001), ("retry-after", 1.0)):
-        try:
-            wait = float(headers.get(name)) * scale
-        except (TypeError, ValueError):
+        raw = headers.get(name)
+        if raw is None:
             continue
-        if 0 <= wait <= _MAX_RETRY_AFTER_S:
+        try:
+            wait = float(raw) * scale
+        except (TypeError, ValueError):
+            if name != "retry-after":
+                continue
+            try:
+                wait = (parsedate_to_datetime(raw) - datetime.now(timezone.utc)).total_seconds()
+            except (TypeError, ValueError, OverflowError):
+                continue
+        wait = max(wait, 0.0)
+        if wait <= _MAX_RETRY_AFTER_S:
             return wait
     return min(0.5 * 2 ** attempt, 8.0) * (1 - 0.25 * random.random())
 
@@ -339,11 +374,16 @@ class LLMClient:
         return kwargs
 
     def _create(self, system: str, user: str, kwargs: dict):
-        allowed = _RESEND.get()
-        # Under `resend_while` the client retries itself, so each resend is held to the caller's word; otherwise the
+        sends = _SENDS.get()
+        if sends is not None:
+            # Read right before the request, after the prompt was built: only the turn's first request goes late.
+            first, sends.started = not sends.started, True
+            if not (first and sends.first_request_free) and not sends.allowed():
+                raise RequestWithheld()
+        # Under `send_while` the client retries itself, so each resend is held to the caller's word too; otherwise the
         # provider client's own retries, as before.
         with_options = getattr(self._client, "with_options", None)  # a stand-in client has no retries to turn off
-        client = self._client if allowed is None or with_options is None else with_options(max_retries=0)
+        client = self._client if sends is None or with_options is None else with_options(max_retries=0)
         attempt = 0
         while True:
             try:
@@ -356,11 +396,11 @@ class LLMClient:
                     **kwargs,
                 )
             except APIError as exc:
-                if allowed is not None and attempt < _RESENDS and _retryable(exc) and not _context_too_long(exc):
-                    if allowed():
+                if sends is not None and attempt < _RESENDS and _retryable(exc) and not _context_too_long(exc):
+                    if sends.allowed():
                         time.sleep(_backoff(exc, attempt))
                     attempt += 1
-                    if allowed():  # read again after the wait, right before the resend
+                    if sends.allowed():  # read again after the wait, right before the resend
                         continue
                     raise ModelUnavailable(f"{exc} (not sent again: the time allowed for the question ran out)",
                                            kind=model_error_kind(exc)) from exc

@@ -74,6 +74,7 @@ from mnemiq.superset.client import (
     SupersetUnavailable,
 )
 from mnemiq.execute.cut import mark_sent
+from mnemiq.execute.runner import StatementWithheld, takes_before_send
 from mnemiq.sql.guard import MAX_ROWS
 from mnemiq.superset.binding import ConnectionNotBound
 from mnemiq.superset.executed import (
@@ -303,6 +304,10 @@ class SupersetSqlAdapter:
             try:
                 # Each ask is a statement sent, checked right before it is (`before_send`).
                 payload = self._execute_sql(sql, timeout_s, row_limit=limit, before_send=before_send)
+            except StatementWithheld:
+                if measured is not None:
+                    return mark_sent(measured, measured.num_rows)  # the rows already in hand, as a refusal leaves them
+                raise
             except SupersetResponseTooLarge as refused:
                 sizes = _refused_size(refused)
                 if sizes is None or bound is None or asked == _RE_ASKS or limit == 1:
@@ -663,9 +668,8 @@ class SupersetSqlAdapter:
                 raise SupersetQueryFailed(str(exc)) from exc
             if dry_run:
                 return checked  # the dry run asked for is the one the statement was checked by
-        if before_send is not None:
-            before_send()  # the statement itself, after every check and Oracle's dry run: what it raises sends nothing
-        payload = self._call(request, timeout)
+        # The statement itself, after every check and Oracle's dry run: `before_send` is read as it is sent.
+        payload = self._call(request, timeout, before_send)
         if whole:
             _taken_whole(sql, payload, dialect=self.dialect)
         return self._class_only(payload, withheld=bool(ruled), sent=sql)
@@ -711,9 +715,16 @@ class SupersetSqlAdapter:
             return True
         return False
 
-    def _call(self, request: dict, timeout: int) -> dict:
-        """`execute_sql` with `request`, its answer as Superset sent it; `timeout` is the request's time limit."""
+    def _call(self, request: dict, timeout: int, before_send: Callable[[], None] | None = None) -> dict:
+        """`execute_sql` with `request`, its answer as Superset sent it; `timeout` is the request's time limit.
+        `before_send` goes to a client that reads it once its session is open, right before the tool is called, and
+        is read right before the call for one that cannot."""
         try:
+            if before_send is not None and takes_before_send(self.client.call):
+                return self.client.call("execute_sql", request, timeout_s=timeout + TRANSPORT_MARGIN_S,
+                                        before_send=before_send)
+            if before_send is not None:
+                before_send()
             return self.client.call("execute_sql", request, timeout_s=timeout + TRANSPORT_MARGIN_S)
         except SupersetCallTimedOut as exc:
             # Superset took the statement and was still running it at the time limit plus the margin: its own limit

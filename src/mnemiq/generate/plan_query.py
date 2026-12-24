@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from contextlib import nullcontext
 
 from dataclasses import dataclass, replace
 
@@ -12,7 +13,7 @@ from mnemiq.authz.grants import GrantSet
 from mnemiq.contract import DeferralReason, Snapshot
 from mnemiq.generate.undefined_terms import ungrounded_terms
 from mnemiq.generate.generator import Generator
-from mnemiq.llm.client import resend_while
+from mnemiq.llm.client import RequestWithheld, send_while
 from mnemiq.semantic.retrieval import ContextPacket
 from mnemiq.sql.decide import decide
 from mnemiq.sql.fanout_check import guard_on, key_facts
@@ -253,6 +254,13 @@ def plan_query(
     def out_of_time() -> bool:
         return deadline is not None and deadline.expired
 
+    def held_to_the_deadline(first_request_free: bool = False):
+        """What a writer or corrector call is held to: each of its requests, resends included, goes only while time
+        remains, read right before it is sent (M533). With no deadline, nothing: the provider client's own retries."""
+        if deadline is None:
+            return nullcontext()
+        return send_while(lambda: not out_of_time(), first_request_free=first_request_free)
+
     inputs = decider_inputs(snapshot, grants, adapter=adapter, guard_fanout=guard_fanout)
     visible, policy, registry = inputs.visible, inputs.policy, inputs.registry
     # A view's body is what makes a filter on its base tables reach anything (M27). It comes
@@ -308,9 +316,14 @@ def plan_query(
         if held and out_of_time():
             stopped = True
             break
-        # Its resends too, should the provider fail it: each is read against the deadline before it is sent.
-        with resend_while((lambda: not out_of_time()) if held else None):
-            proposal = generator.propose(packet, feedback.text if feedback else None)
+        # Each of its requests too, read right before it is sent: the turn's first writer call's first request alone
+        # goes whatever the time.
+        try:
+            with held_to_the_deadline(first_request_free=not held):
+                proposal = generator.propose(packet, feedback.text if feedback else None)
+        except RequestWithheld:
+            stopped = True
+            break
         from_repair = bool(_attempt)  # the first proposal is the plan's own
 
         # M35, and OFF BY DEFAULT -- withdrawn on its own pre-registered criterion.
@@ -397,8 +410,12 @@ def plan_query(
         # The corrector is a model call, and its statement is decided again, EXPLAIN included: not past the deadline.
         stopped = correctable and out_of_time()
         if correctable and not stopped:
-            with resend_while(lambda: not out_of_time()):
-                correction = corrector.correct(proposal.sql, verdict.repair_text)
+            try:
+                with held_to_the_deadline():
+                    correction = corrector.correct(proposal.sql, verdict.repair_text)
+            except RequestWithheld:
+                stopped = True
+        if correctable and not stopped:
             from_repair = True
             rewritten = True
             # one surgical pass: fix only the flagged problem, then re-decide (which re-runs

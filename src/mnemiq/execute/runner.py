@@ -19,9 +19,10 @@ class StatementWithheld(Exception):
     `run` does not read it as one."""
 
 
-def _takes_before_send(read) -> bool:
+def takes_before_send(call) -> bool:
+    """Whether `call` takes a `before_send` check."""
     try:
-        return "before_send" in inspect.signature(read).parameters
+        return "before_send" in inspect.signature(call).parameters
     except (TypeError, ValueError):
         return False
 
@@ -105,7 +106,7 @@ def run(adapter, sql: str, timeout_s: float = DEFAULT_TIMEOUT_S, *, answer: bool
     try:
         if before_send is None:
             table = read(sql, timeout_s=timeout_s)
-        elif _takes_before_send(read):
+        elif takes_before_send(read):
             table = read(sql, timeout_s=timeout_s, before_send=before_send)
         else:
             before_send()

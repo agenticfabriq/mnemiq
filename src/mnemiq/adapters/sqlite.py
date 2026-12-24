@@ -94,15 +94,14 @@ class SQLiteAdapter:
 
     def execute_arrow(self, sql: str, timeout_s: float | None = None, *,
                       before_send: Callable[[], None] | None = None) -> pa.Table:
-        if before_send is not None:
-            before_send()  # right before the statement: SQLite has no wait to be let in
-        names, rows = self._interruptible(sql, timeout_s)
+        names, rows = self._interruptible(sql, timeout_s, before_send)
         # Column-major, by position -- so duplicate output names survive (a dict would not).
         columns = list(zip(*rows)) if rows else [() for _ in names]
         arrays = [_column(col) for col in columns]
         return pa.Table.from_arrays(arrays, names=names)
 
-    def _interruptible(self, sql: str, timeout_s: float | None) -> tuple[list[str], list[tuple]]:
+    def _interruptible(self, sql: str, timeout_s: float | None,
+                       before_send: Callable[[], None] | None = None) -> tuple[list[str], list[tuple]]:
         """Column names and rows, the statement interrupted past `timeout_s` and the interrupt raised as
         `QueryTimedOut`: one body for `execute` and `execute_arrow`."""
         timer = None
@@ -110,6 +109,8 @@ class SQLiteAdapter:
             timer = threading.Timer(timeout_s, self._con.interrupt)
             timer.start()
         try:
+            if before_send is not None:
+                before_send()  # after the timer starts, the last thing before the statement
             cursor = self._con.execute(sql)
             names = [d[0] for d in cursor.description] if cursor.description else []
             return names, cursor.fetchall()

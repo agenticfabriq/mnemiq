@@ -153,6 +153,8 @@ def _timing_out_after(monkeypatch, spend: float):
 
     def timing_out(adapter, sql, **kw):
         if "station_name" in sql:
+            if kw.get("before_send") is not None:
+                kw["before_send"]()  # the statement is sent, as `run` sends it, before the source fails it
             clock.now += spend
             raise ExecutionError("The query ran past the time the source allows a statement.",
                                  source_detail="canceling statement due to statement timeout")
@@ -300,6 +302,61 @@ def test_a_declined_metric_answer_answers_when_the_writer_is_stopped_before_writ
     answer = agent.answer(asked, snap, EVERYONE, IDENTITY, emit=listener)
     assert agent.generator.calls == [] and synth.calls == []
     assert answer.deferred and answer.answer == "judged wrong" and [use.id for use in answer.metrics] == ["inspection_count"]
+
+
+def test_the_metric_querys_own_resend_is_held_to_the_deadline(plant, monkeypatch):
+    """The metric's query is the turn's first statement and goes whatever the time; a source that asks it again (a
+    smaller re-ask, a reconnect) is held to the deadline, and a withheld one ends as the metric's time outcome."""
+    import types
+
+    import mnemiq.agent.budget as budget
+
+    clock = types.SimpleNamespace(now=0.0)
+    monkeypatch.setattr(budget, "time", types.SimpleNamespace(perf_counter=lambda: clock.now))
+    checks = []
+
+    class _AsksAgain:
+        """`plant`, its metric statement sent, then sent again past the budget (a re-ask, say)."""
+
+        def __getattr__(self, name):
+            return getattr(plant, name)
+
+        def execute_arrow(self, sql, timeout_s=None, *, before_send=None):
+            checks.append(before_send)
+            if before_send is not None and "station_name" in sql:
+                before_send()  # the first send
+                clock.now = 31.0
+                before_send()  # the re-ask, past the budget
+            return plant.execute_arrow(sql, timeout_s)
+
+    agent, _, synth = _agent(plant, [_reply(BY_STATION)], budget=Budget(wall_clock_s=30.0))
+    agent.adapter = _AsksAgain()
+    answer = _ask(agent)
+    assert checks and checks[0] is not None
+    assert answer.failed and answer.reason_code is DeferralReason.EXECUTION_FAILED
+    assert [use.id for use in answer.metrics] == ["inspection_count"] and agent.generator.calls == []
+    assert "time allowed for the question ran out" in answer.answer
+
+
+def test_the_metric_query_is_the_turns_first_statement_whenever_it_comes(plant, monkeypatch):
+    """The metric step's model call ran past the budget; nothing has been sent, so its query is the turn's first
+    statement and goes (M510's rule), and the answer is the metric's."""
+    import types
+
+    import mnemiq.agent.budget as budget
+
+    clock = types.SimpleNamespace(now=0.0)
+    monkeypatch.setattr(budget, "time", types.SimpleNamespace(perf_counter=lambda: clock.now))
+    agent, step, synth = _agent(plant, [_reply(BY_STATION)], budget=Budget(wall_clock_s=30.0))
+    real = step.propose
+
+    def slow(*args, **kwargs):
+        clock.now = 31.0
+        return real(*args, **kwargs)
+
+    step.propose = slow
+    answer = _ask(agent)
+    assert [use.id for use in answer.metrics] == ["inspection_count"] and not answer.failed and len(synth.calls) == 1
 
 
 def test_an_empty_result_is_the_answer_with_no_retry(plant):

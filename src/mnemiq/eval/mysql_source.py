@@ -33,7 +33,7 @@ import pyarrow as pa
 
 from mnemiq.adapters.base import QueryCancelled, QueryTimedOut
 from mnemiq.duckdb_extensions import connect_duckdb, load_extension
-from mnemiq.execute.runner import ExecutionError
+from mnemiq.execute.runner import ExecutionError, StatementWithheld
 from mnemiq.redact import scrub_credentials
 
 DSN_ENV = "MNEMIQ_MYSQL_DSN"
@@ -288,15 +288,18 @@ class MySQLSource:
 
     # -- the passthrough ---------------------------------------------------------------------
 
-    def _table(self, sql: str, timeout_s: float | None = None) -> pa.Table:
-        """`sql` run on MySQL as it stands. Whatever it raises is rebuilt by `_clean` first."""
+    def _table(self, sql: str, timeout_s: float | None = None, before_send=None) -> pa.Table:
+        """`sql` run on MySQL as it stands. Whatever it raises is rebuilt by `_clean` first, but a statement the turn
+        withheld, which carries nothing of MySQL's."""
         try:
-            return self._passthrough(sql, timeout_s)
+            return self._passthrough(sql, timeout_s, before_send)
+        except StatementWithheld:
+            raise
         except Exception as exc:  # noqa: BLE001 -- rebuilt and raised, not handled
             failure = self._clean(exc)
         raise failure  # outside the handler: see _clean
 
-    def _passthrough(self, sql: str, timeout_s: float | None) -> pa.Table:
+    def _passthrough(self, sql: str, timeout_s: float | None, before_send=None) -> pa.Table:
         statement = sql.strip().rstrip(";")
         literal = "'" + statement.replace("'", "''") + "'"
         query = f"SELECT * FROM mysql_query('src', {literal})"
@@ -304,13 +307,13 @@ class MySQLSource:
             if self._retired:
                 self._reattach()  # see _run: the old session may yet receive a stalled KILL
             try:
-                return self._run(query, timeout_s, statement)
+                return self._run(query, timeout_s, statement, before_send)
             except duckdb.Error as exc:
                 if not self._lost(exc, statement, literal):
                     raise  # a statement MySQL rejected: the caller's error, never retried
             self._reattach()  # outside any timer: the outage is not the statement's time
             try:
-                return self._run(query, timeout_s, statement)
+                return self._run(query, timeout_s, statement, before_send)  # checked again: a second send
             except duckdb.Error as exc:
                 if self._lost(exc, statement, literal):
                     raise self._unavailable(exc) from None
@@ -377,13 +380,15 @@ class MySQLSource:
             except duckdb.Error:
                 pass
 
-    def _run(self, query: str, timeout_s: float | None, statement: str = "") -> pa.Table:
+    def _run(self, query: str, timeout_s: float | None, statement: str = "", before_send=None) -> pa.Table:
         run = self._current = _Run(self._mysql_id)
         timer = threading.Timer(timeout_s, self._cancel, args=(run,)) if timeout_s else None
         if timer:
             timer.daemon = True  # a cancel stuck reaching a dead server must not keep us alive
             timer.start()
         try:
+            if before_send is not None:
+                before_send()  # after the lock, any reattach and the timer: the last thing before the statement
             table = self._con.execute(query).to_arrow_table()
             if run.timed_out:  # ended past its deadline, possibly by the kill
                 raise QueryTimedOut(f"query timed out after {timeout_s}s")
@@ -507,9 +512,9 @@ class MySQLSource:
     def execute(self, sql: str) -> list[tuple]:
         return self._rows(sql)
 
-    def execute_arrow(self, sql: str, timeout_s: float | None = None) -> pa.Table:
+    def execute_arrow(self, sql: str, timeout_s: float | None = None, *, before_send=None) -> pa.Table:
         try:
-            return self._table(sql, timeout_s)
+            return self._table(sql, timeout_s, before_send)
         except duckdb.InterruptException:
             raise  # the runner reads DuckDB's interrupt by its type, as a timeout
         except duckdb.Error as exc:  # already scrubbed, with no context, by `_table`

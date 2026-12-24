@@ -123,6 +123,17 @@ class SupersetResponseTooLarge(SupersetToolError):
     request is the caller's to make smaller."""
 
 
+def _withheld(before_send: Callable[[], None]) -> bool:
+    """Whether `before_send` withholds the call, read once the session is open (`SupersetMcp.call`)."""
+    from mnemiq.execute.runner import StatementWithheld
+
+    try:
+        before_send()
+    except StatementWithheld:
+        return True
+    return False
+
+
 class SupersetMcp:
     """Calls Superset's MCP tools at `url`, carrying `credential` and nothing else, each call within `timeout_s`
     unless the call names a deadline of its own."""
@@ -139,7 +150,8 @@ class SupersetMcp:
     def credential(self) -> Bearer:
         return self._credential
 
-    def call(self, tool: str, request: dict, *, timeout_s: float | None = None) -> dict:
+    def call(self, tool: str, request: dict, *, timeout_s: float | None = None,
+             before_send: Callable[[], None] | None = None) -> dict:
         """Call `tool` with the arguments `{"request": request}`, as Superset's tools take them, and return its
         payload: the structured content when Superset sends it, else the first text content read as a JSON object.
 
@@ -147,11 +159,18 @@ class SupersetMcp:
         of its own waits longer than that limit, so Superset's answer that the statement ran out of time arrives
         before the transport gives up on it.
 
-        A failed call raises one of the exceptions above, and logs its `.detail` once, at WARNING, as it does."""
+        A failed call raises one of the exceptions above, and logs its `.detail` once, at WARNING, as it does.
+
+        `before_send` is read once the session is open and its handshake done, right before the tool is called: what
+        withholds it there (`StatementWithheld`) is raised as itself, nothing having reached the tool."""
         import anyio
 
+        from mnemiq.execute.runner import StatementWithheld
+
         exchange = _Exchange(deadline_s=self._timeout_s if timeout_s is None else timeout_s)
-        result = anyio.run(self._exchange, tool, request, exchange)
+        result = anyio.run(self._exchange, tool, request, exchange, before_send)
+        if exchange.withheld:
+            raise StatementWithheld()
         if exchange.error is not None:
             failure = self._failure(tool, exchange)
             _log(tool, failure)
@@ -162,7 +181,8 @@ class SupersetMcp:
             _log(tool, failure)
             raise
 
-    async def _exchange(self, tool: str, request: dict, exchange: _Exchange):
+    async def _exchange(self, tool: str, request: dict, exchange: _Exchange,
+                        before_send: Callable[[], None] | None = None):
         """The call itself. A failure of the exchange with Superset is kept on `exchange` for `_failure` to read;
         anything that fails before the exchange begins (a call from inside an event loop, a broken install) raises as
         itself, never as Superset being unavailable."""
@@ -188,6 +208,11 @@ class SupersetMcp:
                     async with ClientSession(read, write, message_handler=on_message) as session:
                         with abandon:
                             await session.initialize()
+                            if before_send is not None and _withheld(before_send):
+                                # Kept on the exchange, never raised through the session's tasks, where it would
+                                # arrive wrapped: `call` raises it.
+                                exchange.withheld = True
+                                return None
                             return await session.call_tool(tool, {"request": request})
         except Exception as exc:
             exchange.error = exchange.error or exc
@@ -263,6 +288,7 @@ class _Exchange:
     deadline_s: float = DEFAULT_TIMEOUT_S
     statuses: list[int] = field(default_factory=list)
     call_taken: bool = False
+    withheld: bool = False  # the caller's `before_send` withheld the tool call once the session was open
     call_ended: bool = False
     call_answered: bool = False
     timed_out: bool = False
