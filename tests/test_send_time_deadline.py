@@ -1355,7 +1355,7 @@ def test_the_check_a_statements_preliminary_calls_carry_reads_without_recording(
     from mnemiq.superset import client as client_module
     from mnemiq.superset.adapter import SupersetSqlAdapter
 
-    state, seen = {"past": False}, []
+    state, seen, consumed = {"past": False}, [], []
 
     class _Inspecting:
         credential = None
@@ -1363,11 +1363,13 @@ def test_the_check_a_statements_preliminary_calls_carry_reads_without_recording(
         def call(self, tool, request, **options):
             held = client_module._PREPARING.get()
             seen.append(held.peek())
+            held()  # in time: goes, recording nothing
             state["past"] = True
             seen.append(held.peek())
             return _told(request["tables"])
 
     def check():
+        consumed.append(1)
         if state["past"]:
             raise StatementWithheld()
 
@@ -1376,6 +1378,57 @@ def test_the_check_a_statements_preliminary_calls_carry_reads_without_recording(
     with pytest.raises(StatementWithheld):  # its own check is read only once it is sent: withheld before, past it
         adapter._execute_sql("SELECT id FROM orders", 5, before_send=check)
     assert seen == [False, True] and client_module._PREPARING.get() is None
+    assert consumed == [1]  # the statement's own send alone read its check
+
+
+def test_an_oracle_preliminary_call_after_the_table_rules_is_held_at_its_post():
+    """On Oracle the table rules answer in time; the budget then runs out during the handshake of the next call (the
+    table read): that call is withheld before its tool POST, so only the table rules reached Superset."""
+    import time
+
+    from mnemiq.superset.adapter import SupersetSqlAdapter
+    from mnemiq.superset.extension import TOOL_PREFIX
+    from tests.superset_fake import FakeSuperset
+    from tests.test_superset_client import _client
+
+    state = {"expires": float("inf")}
+
+    def rules_then_expire(request, authorization):
+        state["expires"] = time.monotonic() + 2.0  # past during the next call's handshake, held 5 s
+        return _told(request["tables"])
+
+    with FakeSuperset(as_rc2=False) as fake:
+        fake.reply(TOOL_PREFIX + "table_rules", rules_then_expire)
+        fake.hold("initialize", 5.0)
+
+        def check():
+            raise AssertionError("the statement's own send check was read")
+
+        check.peek = lambda: time.monotonic() > state["expires"]
+        adapter = SupersetSqlAdapter(_client(fake.url), database_id=7, schema="shop", dialect="oracle")
+        with pytest.raises(StatementWithheld):
+            adapter._execute_sql("SELECT id FROM orders", 30, before_send=check)
+        assert [call.tool for call in fake.calls] == [TOOL_PREFIX + "table_rules"]
+
+
+def test_a_failed_dry_runs_fresh_rules_withheld_for_time_say_so(caplog):
+    """After a failed dry run, the fresh ask whether a rule applies, withheld for time while the statement is prepared,
+    reads as cannot tell (the error's class only), and the log says time ran out, not that Superset failed."""
+    import logging
+
+    from mnemiq.superset.adapter import SupersetSqlAdapter
+
+    class _Withholding:
+        credential = None
+
+        def call(self, tool, request, **options):
+            raise StatementWithheld()
+
+    adapter = SupersetSqlAdapter(_Withholding(), database_id=7, schema="shop", dialect="oracle")
+    adapter._rules[("shop", "ORDERS")] = False
+    with caplog.at_level(logging.WARNING, logger="mnemiq.superset.adapter"):
+        assert adapter._ruled_now("SELECT id FROM ORDERS") is True
+    assert "time allowed for the question ran out" in caplog.text
 
 
 def test_a_statements_preliminary_calls_through_the_transport_record_no_send():

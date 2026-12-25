@@ -632,8 +632,8 @@ class SupersetSqlAdapter:
             # Read before each of the statement's own calls (each batch of its table rules, Oracle's table read, each
             # offer check and the presence probe that may follow it, and the dry run), recording no send: once the turn
             # withholds the statement, none of them is made, whose failure would read as Superset's. A failed dry run's
-            # error is still classed (`_ruled_now`), whose own failure is never reported, and the statement is not
-            # sent after it.
+            # error is still classed (`_ruled_now`), whose own call is held the same way and, withheld, reads as cannot
+            # tell, so the error's class only is passed on; the statement is not sent after it.
             if peek is not None and peek():
                 raise StatementWithheld()
 
@@ -658,16 +658,17 @@ class SupersetSqlAdapter:
                 if whole:
                     _never_under_a_told_rule(sql, rules, dialect=self.dialect)
                 # A catalogue read is never fenced: it is sent as written, and taken only where no rule narrowed it.
-                ruled = set() if whole else {key for key, (_, _, name) in physical_reads(sql, dialect=self.dialect).items()
-                                             if name and rules.get(key) is not False}
+                ruled = set() if whole else {
+                    key for key, (_, _, name) in physical_reads(sql, dialect=self.dialect).items()
+                    if name and rules.get(key) is not False}
                 sql = fence(sql, dialect=self.dialect,
                             fenced=lambda table: rule_key(table.catalog, table.db, table.name) in ruled)
             except RefusedStatement as exc:
                 raise SupersetQueryFailed(str(exc)) from exc
             except UnreadableStatement as exc:
-                raise SupersetQueryFailed(f"mnemiq could not read the statement to read each table a row rule may apply "
-                                          f"to through a derived table ({exc}), so it was not sent; send one SELECT") \
-                    from exc
+                raise SupersetQueryFailed(f"mnemiq could not read the statement to read each table a row rule may "
+                                          f"apply to through a derived table ({exc}), so it was not sent; send one "
+                                          f"SELECT") from exc
             # The text Superset renders as a template is the text sent: checked again as it is sent.
             _refuse_template_markers(sql)
             timeout = _superset_timeout(self._timeout_s if timeout_s is None else timeout_s)
@@ -680,7 +681,8 @@ class SupersetSqlAdapter:
                 request["force_refresh"] = True
             if self.dialect == "oracle":
                 try:
-                    checked = self._as_superset_runs(sql, request, timeout, rules=rules, withheld=bool(ruled), ahead=ahead)
+                    checked = self._as_superset_runs(sql, request, timeout, rules=rules, withheld=bool(ruled),
+                                                     ahead=ahead)
                 except RefusedStatement as exc:
                     raise SupersetQueryFailed(str(exc)) from exc
                 if dry_run:
@@ -726,6 +728,12 @@ class SupersetSqlAdapter:
                 self._rules.update({(schema, name): applies for name, applies in fresh.items()})
                 if any(applies is not False for applies in fresh.values()):
                     return True
+        except StatementWithheld:
+            # Asked while the statement is prepared (a failed dry run), past the turn's budget: not asked, so cannot
+            # tell, and the error is not shown whole.
+            logger.warning("mnemiq did not ask afresh whether a row rule applies to a failed statement's tables: the "
+                           "time allowed for the question ran out; its error's class only is passed on")
+            return True
         except Exception as exc:  # noqa: BLE001 - whatever stops the fresh answer, the error is not shown whole
             logger.warning("mnemiq could not ask afresh whether a row rule applies to a failed statement's tables "
                            "(%s); its error's class only is passed on", type(exc).__name__)
