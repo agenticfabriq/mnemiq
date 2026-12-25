@@ -1065,3 +1065,96 @@ def test_a_name_written_with_a_letter_outside_ascii_is_held_as_contained_text_th
     """`Straße` folds to `strasse`, all ASCII, but is written with `ß`: it is held as contained text, as `청구액` is, so
     `Straßenbahn` names its column."""
     assert _first(_named_beside_a_join_key(["Straße"]), "Straßenbahn claims by line") == ("claims", "CLM_AMT")
+
+
+# --- M530: every count of the writer's prompt renders the writer's own layout --------------------------------------
+
+
+LAYOUTS = ("question_first", "question_last")
+
+
+def _laid(layout: str, window_tokens: int | None, count) -> PromptFitter:
+    return replace(_fitter(window_tokens, count=count), layout=layout)
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_the_counter_is_handed_the_message_the_writer_sends(layout):
+    """At the first count and in `measure`, the user message counted is the one the writer sends under its layout."""
+    from mnemiq.generate.prompts import writer_user_prompt
+
+    snap, counted = _snapshot(), []
+    packet = _packet(snap)
+    fitter = _laid(layout, None, lambda s, u: counted.append(u) or (len(s + u) // 4, 10**9))
+    fitter.measure(packet, snap, _grants(snap))
+    assert counted and set(counted) == {writer_user_prompt(packet, layout)}
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_a_trimmed_prompt_is_counted_in_the_writers_layout(layout):
+    """Past the window, every candidate the trim counts is laid out as the writer lays it out."""
+    snap, counted = _snapshot(), []
+    packet = _packet(snap)
+    full = (len(_fitter(None).system()) + len(user_prompt(packet))) // 4
+    budget = full + REPLY + FEEDBACK_ALLOWANCE - 200
+    fitter = _laid(layout, None, lambda s, u: counted.append(u) or (len(s + u) // 4, budget))
+    fitted = fitter.fit(packet, snap, _grants(snap))
+    assert fitted is not packet and len(counted) > 1
+    asked = f"QUESTION: {packet.question}"
+    if layout == "question_last":
+        assert all(u.endswith(asked) for u in counted)
+    else:
+        assert all(u.startswith(asked) for u in counted)
+
+
+# A stand-in for a tokenizer that merges a word with the line break after it, as BPE vocabularies do: the two layouts hold
+# the same characters with their separators moved, so they count apart only by such merges (Codex measured 451 against
+# 452 tokens with Qwen2.5's).
+_MERGING = __import__("re").compile(r"[A-Za-z]+\n*|\d|[^\sA-Za-z\d]|\n+")
+
+
+def _merged(system: str, user: str) -> int:
+    return len(_MERGING.findall(system)) + len(_MERGING.findall(user))
+
+
+def test_at_the_budget_boundary_the_writers_layout_decides_whether_the_prompt_fits():
+    """A budget one layout's text just fits and the other's just misses: a fitter counting the default layout's text
+    whatever the writer uses would send the writer's prompt past the window, or trim one that fits (M530)."""
+    from mnemiq.generate.prompts import writer_user_prompt
+
+    snap = _snapshot()
+    packet = _packet(snap)
+    system = _fitter(None).system()
+    size = {layout: _merged(system, writer_user_prompt(packet, layout)) for layout in LAYOUTS}
+    assert size["question_first"] != size["question_last"]
+    smaller, larger = sorted(LAYOUTS, key=size.get)
+    window_tokens = size[smaller] + REPLY + FEEDBACK_ALLOWANCE  # the smaller fits exactly; the larger does not
+    for layout, fits in ((smaller, True), (larger, False)):
+        fitter = _laid(layout, None, lambda s, u: (_merged(s, u), window_tokens))
+        assert (fitter.fit(packet, snap, _grants(snap)) is packet) is fits, layout
+
+
+@pytest.mark.parametrize("layout", LAYOUTS)
+def test_the_window_check_renders_the_writers_layout(layout):
+    """The boot window check sizes the prompt the writer would send under the deployment's layout."""
+    snap = _snapshot()
+    settings = Settings(prompt_layout=layout, retrieval_k=2)
+    _system, bound, real, _cards = window.largest_prompts(duckdb.connect(), snap, settings, "duckdb", _grants(snap))
+    for user in (bound, real):
+        if layout == "question_last":
+            assert user.endswith("QUESTION: ") and not user.startswith("QUESTION:")
+        else:
+            assert user.startswith("QUESTION: ")
+
+
+def test_the_fitter_for_a_deployment_takes_its_layout():
+    from mnemiq.semantic.fit import fitter_for
+
+    assert fitter_for(Settings(prompt_layout="question_last"), "duckdb").layout == "question_last"
+    assert fitter_for(Settings(), "duckdb").layout == "question_first"
+
+
+def test_the_fitters_positional_fields_keep_their_order():
+    """The writer's layout is the fitter's newest field, so a caller building it positionally sets the question limit
+    where it always did."""
+    fitter = PromptFitter("duckdb", "cards", 10, False, False, "none", "full", None, None, 10)
+    assert fitter.max_question_chars == 10 and fitter.layout == "question_first"

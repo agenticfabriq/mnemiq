@@ -8,7 +8,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Protocol
 
-from mnemiq.generate.prompts import question_last_prompt, system_prompt, user_prompt
+from mnemiq.generate.prompts import system_prompt, writer_user_prompt
 from mnemiq.semantic.retrieval import ContextPacket
 
 _JSON_OBJECT = re.compile(r"\{.*\}", re.DOTALL)
@@ -202,10 +202,7 @@ class LLMGenerator:
         system = system_prompt(dialect=self._dialect, strategy=strategy, assertive=self._assertive,
                                declare_assumed_terms=self._declare_assumed_terms, reasoning=self._reasoning,
                                rules=self._rules)
-        if self._layout == "question_last":
-            system, user = question_last_prompt(system, packet, feedback)
-        else:
-            user = user_prompt(packet, feedback)
+        user = writer_user_prompt(packet, self._layout, feedback)  # the system message is the same in either layout
         temperature, floor = self._temperature, _TEMPERATURE_FLOOR.get()
         if temperature is not None and floor is not None:
             temperature = max(temperature, floor)  # raises a temperature that is set, never sends one

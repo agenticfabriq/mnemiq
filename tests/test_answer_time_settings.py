@@ -197,13 +197,16 @@ def test_an_unknown_layout_is_refused():
         _settings(prompt_layout="sideways")
 
 
-def test_the_window_sees_the_same_text_either_way():
-    """The window check and the fit count the default's text. The layout moves it and adds only a separator, which their
-    margin covers, so neither needs to know the layout."""
-    system = system_prompt()
-    first = len(system) + len(user_prompt(_packet()))
-    moved, user = question_last_prompt(system, _packet())
-    assert abs((len(moved) + len(user)) - first) <= 8
+@pytest.mark.parametrize("layout", ["question_first", "question_last"])
+def test_the_writer_sends_the_text_every_count_renders(layout):
+    """The writer sends `writer_user_prompt`'s text under its layout, with a repair's feedback too: the text the prompt
+    fitter and the window check count (M530)."""
+    from mnemiq.generate.prompts import writer_user_prompt
+
+    client = _Client()
+    LLMGenerator(client, layout=layout).propose(_packet(), feedback="the column is n")
+    assert client.calls[0]["user"] == writer_user_prompt(_packet(), layout, "the column is n")
+    assert client.calls[0]["system"] == system_prompt()
 
 
 def test_the_layout_changes_the_version_through_the_prompt_as_well_as_the_setting(monkeypatch):
