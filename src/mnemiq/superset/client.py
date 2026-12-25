@@ -139,9 +139,10 @@ _TOOL_CALL = "mnemiq.tool_call"  # marks a tool call; a redirect keeps it, and i
 
 
 def _is_post(request) -> bool:
-    """Whether `request` is a POST: an httpcore trace event's request (read as one where the event names none, so the
-    check fails closed, and only a request known to be something else, a tunnel's CONNECT, is passed over) or the HTTP
-    client's own (a tool call redirected as a GET is passed over)."""
+    """Whether `request` is a POST: an httpcore trace event's request, read as one where the event names none so the
+    check fails closed, or the HTTP client's own. A request known to be something else is passed over: a tunnel's
+    CONNECT, and a tool call a redirect turns into a GET, which keeps the POST's trace and reaches this check there
+    too."""
     if request is None:
         return True
     method = getattr(request, "method", b"")

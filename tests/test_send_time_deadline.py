@@ -1060,7 +1060,8 @@ def test_a_tool_call_redirected_to_a_get_is_not_read_as_the_call():
         pass
 
     check.peek = lambda: state["past"]
-    exchange = _Exchange(before_send=check)
+    exchange = _Exchange(before_send=lambda: (_ for _ in ()).throw(AssertionError("read for the GET")))
+    exchange.before_send.peek = check.peek
     client, request = _hooked(exchange)
 
     async def go():
@@ -1070,6 +1071,11 @@ def test_a_tool_call_redirected_to_a_get_is_not_read_as_the_call():
         fetched = httpx.Request("GET", "http://superset.test/mcp/answer", extensions=request.extensions)
         for hook in client.event_hooks["request"]:
             await hook(fetched)  # not withheld
+        # The GET keeps the POST's trace too, and its headers are not the statement's send.
+        import httpcore
+
+        await fetched.extensions["trace"]("http11.send_request_headers.started",
+                                          {"request": httpcore.Request(b"GET", b"http://superset.test/mcp/answer")})
 
     anyio.run(go)
     assert not exchange.withheld
