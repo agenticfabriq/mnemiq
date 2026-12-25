@@ -157,26 +157,29 @@ def require_build_tools(client, *, dialect: str | None = None) -> None:
         _require_tool(client, base, needed_by="a build")
 
 
-def require_table_rules(client) -> None:
+def require_table_rules(client, *, ahead: Callable[[], None] | None = None) -> None:
     """Return when Superset offers the extension's `table_rules` (extension 0.3.0 and later), as `require_build_tools`
     asks for a build's tools: one call of it with an empty request, which it refuses without touching Superset, and
-    `ExtensionMissing` or `ExtensionOutdated` when Superset does not offer it."""
-    _require_tool(client, "table_rules", needed_by="Superset mode on Oracle")
+    `ExtensionMissing` or `ExtensionOutdated` when Superset does not offer it. `ahead`, where given, is read before the
+    presence probe that may follow the call, and what it raises is raised as itself."""
+    _require_tool(client, "table_rules", needed_by="Superset mode on Oracle", ahead=ahead)
 
 
-def require_tables_read(client) -> None:
+def require_tables_read(client, *, ahead: Callable[[], None] | None = None) -> None:
     """Return when Superset offers the extension's `tables_read` (extension 0.3.0 and later), as `require_table_rules`
-    asks for `table_rules`."""
-    _require_tool(client, "tables_read", needed_by="Superset mode on Oracle")
+    asks for `table_rules`, `ahead` included."""
+    _require_tool(client, "tables_read", needed_by="Superset mode on Oracle", ahead=ahead)
 
 
-def _require_tool(client, base: str, *, needed_by: str) -> None:
+def _require_tool(client, base: str, *, needed_by: str, ahead: Callable[[], None] | None = None) -> None:
     tool = TOOL_PREFIX + base
     try:
         answer = client.call(tool, {})
     except SupersetToolError as failure:
         if not _is_not_offered(tool, failure):
             raise
+        if ahead is not None:
+            ahead()
         require_extension(client)
         raise ExtensionOutdated(tool, detail=failure.detail, needed_by=needed_by) from None
     if not (isinstance(answer, dict) and "refused" in answer):

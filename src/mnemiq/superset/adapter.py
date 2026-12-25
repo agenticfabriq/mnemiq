@@ -628,9 +628,11 @@ class SupersetSqlAdapter:
         peek = getattr(before_send, "peek", None)
 
         def ahead() -> None:
-            # Read before each of the statement's own calls (each batch of its table rules and the check that the
-            # extension offers them, Oracle's table read, the check that it offers that, and the dry run), recording no
-            # send: once the turn withholds the statement, none of them is made, whose failure would read as Superset's.
+            # Read before each of the statement's own calls (each batch of its table rules, Oracle's table read, each
+            # offer check and the presence probe that may follow it, and the dry run), recording no send: once the turn
+            # withholds the statement, none of them is made, whose failure would read as Superset's. A failed dry run's
+            # error is still classed (`_ruled_now`), whose own failure is never reported, and the statement is not
+            # sent after it.
             if peek is not None and peek():
                 raise StatementWithheld()
 
@@ -800,7 +802,7 @@ class SupersetSqlAdapter:
             read = tables_read(self.client, database_id=self._database_id, schema=self._schema, sql=sent)
             if read is None:
                 ahead()
-                require_tables_read(self.client)
+                require_tables_read(self.client, ahead=ahead)
         except (*TERMINAL_REFUSALS, ExtensionMissing) as exc:
             self._remember(exc)
             raise
@@ -851,7 +853,7 @@ class SupersetSqlAdapter:
             if require and None in rules.values() and not self._rules_offered:
                 if ahead is not None:
                     ahead()
-                require_table_rules(self.client)
+                require_table_rules(self.client, ahead=ahead)
                 self._rules_offered = True
         except (*TERMINAL_REFUSALS, ExtensionMissing) as exc:
             self._remember(exc)

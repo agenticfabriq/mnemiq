@@ -1289,6 +1289,41 @@ def test_an_oracle_statement_whose_time_runs_out_during_its_table_rules_asks_no_
     assert len(calls) == 1
 
 
+@pytest.mark.parametrize("offer", ["table_rules", "tables_read"])
+def test_an_oracle_statement_whose_time_runs_out_during_an_offer_check_sends_no_presence_probe(monkeypatch, offer):
+    """An offer check is two calls: the tool with an empty request, then, where that reads as not offered, the
+    extension's presence probe. A budget that runs out during the first sends no probe: the statement is withheld."""
+    import mnemiq.superset.adapter as adapter_module
+    from mnemiq.superset.adapter import SupersetSqlAdapter
+    from mnemiq.superset.client import SupersetToolError, SupersetUnavailable
+    from mnemiq.superset.extension import PRESENCE_PROBE
+
+    calls, state = [], {"past": False}
+
+    class _Offers:
+        credential = None
+
+        def call(self, tool, request, **options):
+            calls.append(tool)
+            if not request and tool.endswith(offer):  # the offer check's empty request
+                state["past"] = True
+                raise SupersetToolError("not offered", detail="unknown tool")
+            if tool.endswith("table_rules"):
+                return {} if offer == "table_rules" else _told(request["tables"])
+            raise SupersetUnavailable("Superset's MCP service could not be reached")
+
+    def check():
+        raise AssertionError("the statement's own send check was read")
+
+    check.peek = lambda: state["past"]
+    if offer == "tables_read":
+        monkeypatch.setattr(adapter_module, "tables_read", lambda *a, **k: None)
+    adapter = SupersetSqlAdapter(_Offers(), database_id=7, schema="shop", dialect="oracle")
+    with pytest.raises(StatementWithheld):
+        adapter._execute_sql("SELECT id FROM orders", 5, before_send=check)
+    assert not any(tool.endswith(PRESENCE_PROBE[0]) for tool in calls)
+
+
 def test_a_superset_call_already_withheld_opens_no_session():
     """A statement the turn already withholds opens no MCP session: a session that failed to open would read as
     Superset failing."""
