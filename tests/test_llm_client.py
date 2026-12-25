@@ -32,8 +32,9 @@ def test_llm_client_disables_redirects_when_local_only(monkeypatch):
 
 
 def test_llm_client_keeps_default_redirects_when_not_local_only(monkeypatch):
-    # local_only defaults False: an existing hosted deployment must construct the client
-    # byte-identically to before this fix, i.e. no http_client override at all. Same environment
+    # local_only defaults False: a hosted deployment keeps the provider client's own defaults, redirects followed. It is
+    # handed the provider client's own default class (`DefaultHttpxClient`) rather than none, so each request, a
+    # redirect hop included, is read against a call's deadline (`_held_request`, M533). Same environment
     # leak as test_the_check_is_off_unless_asked_for (tests/test_local_only.py) applies here too:
     # `Settings(...)` with no explicit `local_only=` still reads a real MNEMIQ_LOCAL_ONLY from
     # the environment, so this failed under `MNEMIQ_LOCAL_ONLY=1 pytest` until this delenv was
@@ -41,4 +42,10 @@ def test_llm_client_keeps_default_redirects_when_not_local_only(monkeypatch):
     monkeypatch.delenv("MNEMIQ_LOCAL_ONLY", raising=False)
     settings = Settings(llm_base_url="http://127.0.0.1:8000/v1", llm_api_key="k")
     kwargs = _captured_openai_kwargs(monkeypatch, settings)
-    assert kwargs.get("http_client") is None
+    from openai import DefaultHttpxClient
+
+    from mnemiq.llm.client import _held_request
+
+    client = kwargs.get("http_client")
+    assert isinstance(client, DefaultHttpxClient) and client.follow_redirects is True
+    assert client.event_hooks["request"] == [_held_request]

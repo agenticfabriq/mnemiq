@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from contextlib import nullcontext
 
 from dataclasses import dataclass, replace
 
@@ -12,6 +13,7 @@ from mnemiq.authz.grants import GrantSet
 from mnemiq.contract import DeferralReason, Snapshot
 from mnemiq.generate.undefined_terms import ungrounded_terms
 from mnemiq.generate.generator import Generator
+from mnemiq.llm.client import RequestWithheld, send_while
 from mnemiq.semantic.retrieval import ContextPacket
 from mnemiq.sql.decide import decide
 from mnemiq.sql.fanout_check import guard_on, key_facts
@@ -33,6 +35,11 @@ class Deferred:
     # The refusal's own code where refusals ended it (`RefusalCode` value): INVALID_QUERY says only that no valid
     # query came of the attempts, and this says which check refused the last one (EXPLAIN, an unknown column...).
     refusal: str | None = None
+    # The turn's budget ran out before a statement could be written or decided (M533): nothing more was asked or sent.
+    out_of_time: bool = False
+    # Reached before any writer call, so every plan of the question reaches it (no tables, an unreadable policy, a
+    # governance stop): a vote stopped for time answers with it.
+    preflight: bool = False
 
 
 Outcome = Approved | Deferred
@@ -226,8 +233,16 @@ def plan_query(
     guard_undefined_terms: bool = False,
     guard_fanout: bool | None = False,
     repair_hints: bool = False,
+    deadline=None,
+    first: bool = True,
 ) -> Outcome:
     """Propose, decide, repair -- and defer rather than guess.
+
+    `deadline` is the turn's (`Budget.started`): once it has passed, no further writer or corrector call is made and the
+    refusal in hand is settled as the last attempt's would be. A repair or correction is decided whenever it comes
+    back, so a cached result can answer it, and marked `from_repair`, so the caller runs it only while time remains
+    (M529's rule: only a run is withheld). `first` says whether this plan's first writer call is the turn's first,
+    which always goes; any other is not made once the deadline has passed.
 
     The model proposes; `decide` has the final say. A refusal it can act on comes back as
     feedback. An unauthorized reference does not: retrying it would be inviting the model to
@@ -236,6 +251,16 @@ def plan_query(
     `feedback` seeds the loop -- the agent uses it to hand back what the *database* said, a
     thing no amount of static analysis could have known.
     """
+    def out_of_time() -> bool:
+        return deadline is not None and deadline.expired
+
+    def held_to_the_deadline(first_request_free: bool = False):
+        """What a writer or corrector call is held to: each of its requests, resends included, goes only while time
+        remains, read right before it is sent (M533). With no deadline, nothing: the provider client's own retries."""
+        if deadline is None:
+            return nullcontext()
+        return send_while(lambda: not out_of_time(), first_request_free=first_request_free)
+
     inputs = decider_inputs(snapshot, grants, adapter=adapter, guard_fanout=guard_fanout)
     visible, policy, registry = inputs.visible, inputs.policy, inputs.registry
     # A view's body is what makes a filter on its base tables reach anything (M27). It comes
@@ -251,7 +276,7 @@ def plan_query(
     # M146: the declared types, so a date compared with a date column is read as a bound.
     types = inputs.types
     if (deferred := governance_deferral(inputs)) is not None:
-        return deferred
+        return replace(deferred, preflight=True)
     if not packet.cards or not visible:
         if not grants.available:
             # The policy could not be READ. Denying everything is correct; saying "your access"
@@ -260,9 +285,10 @@ def plan_query(
                 reason=("The authorization policy could not be read, so no access could be "
                         "resolved. This is a configuration fault, not a limit on your account."),
                 code=DeferralReason.POLICY_UNAVAILABLE,
+                preflight=True,
             )
         return Deferred(reason="No tables are available to answer this question with your access.",
-                        code=DeferralReason.NO_TABLES)
+                        code=DeferralReason.NO_TABLES, preflight=True)
 
     last: Refusal | None = None
     # Whether the feedback in hand carries words the SOURCE wrote rather than words this engine
@@ -284,8 +310,21 @@ def plan_query(
     # adapter that pins its sessions to it says so, and anything else reads as no.
     gregorian_calendar = inputs.gregorian_calendar
 
+    stopped = False  # the turn's budget ran out before the refusal in hand could be repaired (M533)
     for _attempt in range(max_attempts):
-        proposal = generator.propose(packet, feedback.text if feedback else None)
+        held = bool(_attempt) or not first  # any writer call but the turn's first is held to the deadline
+        if held and out_of_time():
+            stopped = True
+            break
+        # Each of its requests too, read right before it is sent: the turn's first writer call's first request alone
+        # goes whatever the time.
+        try:
+            with held_to_the_deadline(first_request_free=not held):
+                proposal = generator.propose(packet, feedback.text if feedback else None)
+        except RequestWithheld:
+            stopped = True
+            break
+        from_repair = bool(_attempt)  # the first proposal is the plan's own
 
         # M35, and OFF BY DEFAULT -- withdrawn on its own pre-registered criterion.
         #
@@ -367,16 +406,22 @@ def plan_query(
 
         corrected = False
         rewritten = False  # whether the corrector ran: then the refusal is about its statement
-        if (
-            isinstance(verdict, Refusal)
-            and verdict.code in CORRECTABLE
-            and corrector is not None
-        ):
+        correctable = isinstance(verdict, Refusal) and verdict.code in CORRECTABLE and corrector is not None
+        # The corrector is a model call, and its statement is decided again, EXPLAIN included: not past the deadline.
+        stopped = correctable and out_of_time()
+        if correctable and not stopped:
+            try:
+                with held_to_the_deadline():
+                    correction = corrector.correct(proposal.sql, verdict.repair_text)
+            except RequestWithheld:
+                stopped = True
+        if correctable and not stopped:
+            from_repair = True
             rewritten = True
             # one surgical pass: fix only the flagged problem, then re-decide (which re-runs
             # shape/access/lint/values/EXPLAIN, so a bad edit cannot slip through)
             verdict = decide(
-                corrector.correct(proposal.sql, verdict.repair_text),
+                correction,
                 visible,
                 adapter=adapter,
                 dialect=dialect,
@@ -396,7 +441,7 @@ def plan_query(
             corrected = isinstance(verdict, Approved)
 
         if isinstance(verdict, Approved):
-            return replace(verdict, corrected=corrected)
+            return replace(verdict, corrected=corrected, from_repair=from_repair)
 
         if verdict.code == RefusalCode.UNAUTHORIZED_TABLE:
             # Do not retry. A guard that can be retried is a puzzle, not a guard.
@@ -450,6 +495,14 @@ def plan_query(
         return _not_our_sql(last, carries_source_words)
 
     reason = last.message if last else "The query could not be made valid."
+    if stopped:
+        ran_out = "Could not produce a valid query: the time allowed for the question ran out"
+        return Deferred(
+            reason=f"{ran_out} before it could be repaired. {reason}" if last else f"{ran_out}.",
+            code=DeferralReason.INVALID_QUERY,
+            refusal=last.code.value if last else None,
+            out_of_time=True,
+        )
     return Deferred(
         reason=f"Could not produce a valid query after {max_attempts} attempts. {reason}",
         code=DeferralReason.INVALID_QUERY,

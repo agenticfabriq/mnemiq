@@ -17,7 +17,8 @@ import json
 import logging
 import re
 from collections.abc import AsyncGenerator, Callable, Iterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
@@ -123,6 +124,61 @@ class SupersetResponseTooLarge(SupersetToolError):
     request is the caller's to make smaller."""
 
 
+def _checked_as_written(exchange: _Exchange):
+    """An httpcore `trace` reading the caller's `before_send` as the tool call's headers are about to be written:
+    withheld, nothing is sent, and `call` raises what the exchange keeps rather than the transport's failure."""
+    async def trace(name: str, info: dict) -> None:
+        # The POST's own headers: a proxy tunnel's CONNECT, which carries the same trace, sends no statement.
+        if name.endswith(".send_request_headers.started") and _is_post(info.get("request")) \
+                and _withheld(exchange.before_send):
+            exchange.withheld = True
+            raise RuntimeError("the tool call was withheld")
+    return trace
+
+
+# The read-only check of the statement being prepared on this thread (`checked_while_preparing`), or None.
+_PREPARING: ContextVar[Callable[[], None] | None] = ContextVar("mnemiq_superset_preparing", default=None)
+
+
+@contextmanager
+def checked_while_preparing(check: Callable[[], None] | None) -> Iterator[None]:
+    """While a statement is prepared (its table rules, its table read, the extension's checks, its dry run), every call
+    this client makes on the thread that carries no `before_send` of its own is held to `check` as a statement's send
+    is: at the call, before its connection, and as each POST's headers are written, redirects included. `check` reads
+    whether the statement is withheld and records nothing, raising `StatementWithheld` if it is, and has a `peek`. None
+    holds nothing."""
+    token = _PREPARING.set(check)
+    try:
+        yield
+    finally:
+        _PREPARING.reset(token)
+
+
+_TOOL_CALL = "mnemiq.tool_call"  # marks a tool call; a redirect keeps it, and it counts while the request is a POST
+
+
+def _is_post(request) -> bool:
+    """Whether `request` is a POST: an httpcore trace event's request, read as one where the event names none so the
+    check fails closed, or the HTTP client's own. A request known to be something else is passed over: a tunnel's
+    CONNECT, and a tool call a redirect turns into a GET, which keeps the POST's trace and reaches this check there
+    too."""
+    if request is None:
+        return True
+    method = getattr(request, "method", b"")
+    return (method.decode("ascii", "replace") if isinstance(method, bytes) else str(method)).upper() == "POST"
+
+
+def _withheld(before_send: Callable[[], None]) -> bool:
+    """Whether `before_send` withholds the call, read once the session is open (`SupersetMcp.call`)."""
+    from mnemiq.execute.runner import StatementWithheld
+
+    try:
+        before_send()
+    except StatementWithheld:
+        return True
+    return False
+
+
 class SupersetMcp:
     """Calls Superset's MCP tools at `url`, carrying `credential` and nothing else, each call within `timeout_s`
     unless the call names a deadline of its own."""
@@ -139,7 +195,8 @@ class SupersetMcp:
     def credential(self) -> Bearer:
         return self._credential
 
-    def call(self, tool: str, request: dict, *, timeout_s: float | None = None) -> dict:
+    def call(self, tool: str, request: dict, *, timeout_s: float | None = None,
+             before_send: Callable[[], None] | None = None) -> dict:
         """Call `tool` with the arguments `{"request": request}`, as Superset's tools take them, and return its
         payload: the structured content when Superset sends it, else the first text content read as a JSON object.
 
@@ -147,11 +204,25 @@ class SupersetMcp:
         of its own waits longer than that limit, so Superset's answer that the statement ran out of time arrives
         before the transport gives up on it.
 
-        A failed call raises one of the exceptions above, and logs its `.detail` once, at WARNING, as it does."""
+        A failed call raises one of the exceptions above, and logs its `.detail` once, at WARNING, as it does.
+
+        `before_send` is read as the tool call's request is sent, after the handshake and whatever the SDK queued it
+        behind, each request it is redirected as a POST again: what withholds it (`StatementWithheld`) is raised as
+        itself, nothing having reached the tool. A call its `peek` already withholds opens no session at all, and one
+        redirected as a POST waits for no connection."""
         import anyio
 
-        exchange = _Exchange(deadline_s=self._timeout_s if timeout_s is None else timeout_s)
+        from mnemiq.execute.runner import StatementWithheld
+
+        if before_send is None:
+            before_send = _PREPARING.get()  # a statement's preliminary call: held as its send is, recording nothing
+        peek = getattr(before_send, "peek", None)
+        if peek is not None and peek():
+            raise StatementWithheld()  # withheld already: no session opened, whose failure would read as Superset's
+        exchange = _Exchange(deadline_s=self._timeout_s if timeout_s is None else timeout_s, before_send=before_send)
         result = anyio.run(self._exchange, tool, request, exchange)
+        if exchange.withheld:
+            raise StatementWithheld()
         if exchange.error is not None:
             failure = self._failure(tool, exchange)
             _log(tool, failure)
@@ -206,6 +277,20 @@ class SupersetMcp:
         client = create_mcp_http_client(headers={"Authorization": f"Bearer {self._credential.value}"})
 
         async def sent(request) -> None:
+            # A redirected tool call's body is a stream that cannot be read again; httpx gives it the first request's
+            # extensions, so the mark set here tells it for one while it is still a POST (a 303 makes it a GET of the
+            # answer, which sends no statement).
+            if exchange.before_send is not None and ((request.extensions.get(_TOOL_CALL) and _is_post(request))
+                                                     or _jsonrpc_request(request) == "tools/call"):
+                request.extensions[_TOOL_CALL] = True
+                peek = getattr(exchange.before_send, "peek", None)
+                if peek is not None and peek():
+                    # Withheld already: not even waited for a connection, which could fail and read as Superset's.
+                    exchange.withheld = True
+                    raise RuntimeError("the tool call was withheld")
+                # Read once a request, as httpcore writes its headers, after the wait for a connection and its setup:
+                # a redirected call, sent again, is checked again.
+                request.extensions["trace"] = _checked_as_written(exchange)
             # The SDK sends a session's requests one after another, so a request sent after the tool call means the
             # call's result is in: the `tools/list` the SDK sends to read the tool's output schema, say.
             if exchange.call_taken and _jsonrpc_request(request) not in (None, "tools/call"):
@@ -263,6 +348,8 @@ class _Exchange:
     deadline_s: float = DEFAULT_TIMEOUT_S
     statuses: list[int] = field(default_factory=list)
     call_taken: bool = False
+    withheld: bool = False  # the caller's `before_send` withheld the tool call as it went
+    before_send: Callable[[], None] | None = None  # read as the tool call's request is sent (`_http_client`)
     call_ended: bool = False
     call_answered: bool = False
     timed_out: bool = False
