@@ -1047,6 +1047,34 @@ def test_the_turns_send_check_can_be_read_without_recording_a_send():
 # --- the fixes-only look after: the held client, a session opened for a withheld call, a redirected tool call ---------
 
 
+def test_a_tool_call_redirected_to_a_get_is_not_read_as_the_call():
+    """A 301, 302 or 303 turns the tool call's POST into a GET that keeps its extensions, mark included: the GET sends
+    no statement (the POST went), so it is not withheld as one."""
+    import anyio
+
+    from mnemiq.superset.client import _Exchange
+
+    state = {"past": False}
+
+    def check():
+        pass
+
+    check.peek = lambda: state["past"]
+    exchange = _Exchange(before_send=check)
+    client, request = _hooked(exchange)
+
+    async def go():
+        for hook in client.event_hooks["request"]:
+            await hook(request)
+        state["past"] = True
+        fetched = httpx.Request("GET", "http://superset.test/mcp/answer", extensions=request.extensions)
+        for hook in client.event_hooks["request"]:
+            await hook(fetched)  # not withheld
+
+    anyio.run(go)
+    assert not exchange.withheld
+
+
 def test_a_held_superset_clients_call_takes_the_check_and_hands_it_on():
     """A held adapter's client (the one `superset_executor` builds) takes `before_send` and hands it to the client it
     holds, after the wait for the binding, so the check is read as the tool call goes out, not before the handshake."""

@@ -255,8 +255,9 @@ class SupersetMcp:
 
         async def sent(request) -> None:
             # A redirected tool call's body is a stream that cannot be read again; httpx gives it the first request's
-            # extensions, so the mark set here tells it for one.
-            if exchange.before_send is not None and (request.extensions.get(_TOOL_CALL)
+            # extensions, so the mark set here tells it for one while it is still a POST (a 303 makes it a GET of the
+            # answer, which sends no statement).
+            if exchange.before_send is not None and ((request.extensions.get(_TOOL_CALL) and _is_post(request))
                                                      or _jsonrpc_request(request) == "tools/call"):
                 request.extensions[_TOOL_CALL] = True
                 peek = getattr(exchange.before_send, "peek", None)
