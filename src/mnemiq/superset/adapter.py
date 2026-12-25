@@ -626,10 +626,15 @@ class SupersetSqlAdapter:
                      force_refresh: bool = False, row_limit: int | None = None, whole: bool = False,
                      before_send: Callable[[], None] | None = None) -> dict:
         peek = getattr(before_send, "peek", None)
-        if peek is not None and peek():
-            # Withheld already: none of the statement's own calls is made (its table rules, Oracle's dry run), whose
-            # failure would read as Superset's.
-            raise StatementWithheld()
+
+        def ahead() -> None:
+            # Read before each of the statement's own calls (its table rules, Oracle's table read and dry run), and
+            # recording no send: once the turn withholds the statement, none of them is made, whose failure would read
+            # as Superset's.
+            if peek is not None and peek():
+                raise StatementWithheld()
+
+        ahead()
         _refuse_template_markers(sql)
         try:
             # Each table as Superset names it, and sent only when Superset reads the tables mnemiq reads (`names`).
@@ -668,7 +673,7 @@ class SupersetSqlAdapter:
             request["force_refresh"] = True
         if self.dialect == "oracle":
             try:
-                checked = self._as_superset_runs(sql, request, timeout, rules=rules, withheld=bool(ruled))
+                checked = self._as_superset_runs(sql, request, timeout, rules=rules, withheld=bool(ruled), ahead=ahead)
             except RefusedStatement as exc:
                 raise SupersetQueryFailed(str(exc)) from exc
             if dry_run:
@@ -757,7 +762,8 @@ class SupersetSqlAdapter:
             self._terminal_refusal = exc
 
     def _as_superset_runs(self, sent: str, request: dict, timeout: int, *,
-                          rules: dict[str, bool | None] | None = None, withheld: bool = False) -> dict:
+                          rules: dict[str, bool | None] | None = None, withheld: bool = False,
+                          ahead: Callable[[], None] | None = None) -> dict:
         """Superset's dry run of `request` (the statement `sent`, with the options its real call carries; `timeout` its
         time limit), asked only once the extension's `tables_read` (which reads no text the database's own template
         processor would read as more than text, and never renders one) has answered for `sent` and its answer is
@@ -769,11 +775,15 @@ class SupersetSqlAdapter:
         `table_rules` says apply to the caller (`executed.check_executed`): `rules`, where the caller read them already,
         else the request's answers (`_table_rules`). `withheld` gives the dry run's error its class only
         (`_class_only`). Raises `RefusedStatement` when any check fails, what Superset's own refusal of the dry run
-        raises from a run, and `SupersetUnavailable` where Superset does not answer the extension."""
-        read = self._tables_read(sent)
+        raises from a run, and `SupersetUnavailable` where Superset does not answer the extension. `ahead` is read before
+        each call, and raises what withholds the statement."""
+        ahead = ahead or (lambda: None)
+        ahead()
+        read = self._tables_read(sent, ahead)
         check_tables_read(sent, None if read is None else read.tables, schema=self._schema, dialect=self.dialect)
         check_executed(sent, read.ruled, rules=dict.fromkeys(physical_reads(sent, dialect=self.dialect), True),
                        dialect=self.dialect)
+        ahead()
         payload = self._class_only(self._call({**request, "dry_run": True}, timeout), withheld=withheld, sent=sent)
         check_execute_response(payload)
         executed = executed_sql(payload)
@@ -781,7 +791,7 @@ class SupersetSqlAdapter:
                        dialect=self.dialect, limit=request.get("limit"))
         return payload
 
-    def _tables_read(self, sent: str) -> TablesRead | None:
+    def _tables_read(self, sent: str, ahead: Callable[[], None] = lambda: None) -> TablesRead | None:
         """The tables Superset's access check reads in `sent`, and its rendering with a rule on every one of them, as the
         extension's `tables_read` answers, or None where mnemiq cannot tell; for None the extension is asked whether it offers `tables_read` at all, and one that does
         not ends the request (`ExtensionMissing`), as a refusal of the caller does. Superset not answering is raised
@@ -789,6 +799,7 @@ class SupersetSqlAdapter:
         try:
             read = tables_read(self.client, database_id=self._database_id, schema=self._schema, sql=sent)
             if read is None:
+                ahead()
                 require_tables_read(self.client)
         except (*TERMINAL_REFUSALS, ExtensionMissing) as exc:
             self._remember(exc)

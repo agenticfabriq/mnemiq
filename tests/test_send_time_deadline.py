@@ -1183,6 +1183,60 @@ def test_an_oracle_statement_already_withheld_makes_no_preliminary_call():
     assert calls == [] and consumed == []
 
 
+def _oracle_running_out(monkeypatch, step):
+    """An Oracle adapter whose statement enters in time and whose turn's budget runs out at `step` (one of its own calls
+    before it is sent): the calls the client is then asked for, and the check, which records nothing."""
+    from types import SimpleNamespace
+
+    import mnemiq.superset.adapter as adapter_module
+    from mnemiq.superset.adapter import SupersetSqlAdapter
+    from mnemiq.superset.client import SupersetUnavailable
+
+    calls, state = [], {"past": False}
+
+    class _Down:
+        credential = None
+
+        def call(self, tool, request, *, timeout_s=None, before_send=None):
+            calls.append(tool)
+            raise SupersetUnavailable("Superset's MCP service could not be reached")
+
+    def check():
+        raise AssertionError("the statement's own send check was read")
+
+    check.peek = lambda: state["past"]
+
+    def runs_out(answer):
+        def step_taken(*args, **kwargs):
+            state["past"] = True
+            return answer
+        return step_taken
+
+    adapter = SupersetSqlAdapter(_Down(), database_id=7, schema="shop", dialect="oracle")
+    monkeypatch.setattr(adapter_module, "check_tables_read", lambda *a, **k: None)
+    monkeypatch.setattr(adapter_module, "check_executed", lambda *a, **k: None)
+    if step == "table_rules":
+        monkeypatch.setattr(adapter, "_table_rules", runs_out({}))
+    else:
+        monkeypatch.setattr(adapter, "_table_rules", lambda *a, **k: {})
+    if step == "tables_read":
+        monkeypatch.setattr(adapter_module, "tables_read", runs_out(SimpleNamespace(tables=[], ruled=None)))
+    if step == "tables_read_unknown":
+        monkeypatch.setattr(adapter_module, "tables_read", runs_out(None))
+    return adapter, calls, check
+
+
+@pytest.mark.parametrize("step", ["table_rules", "tables_read", "tables_read_unknown"])
+def test_an_oracle_statement_whose_time_runs_out_before_it_is_sent_makes_no_more_calls(monkeypatch, step):
+    """A statement that entered in time, and whose turn's budget then runs out during one of its own calls before it
+    is sent (the table rules, the table read), makes none of the rest (the extension's check that it offers the table
+    read, the dry run): it is withheld, never reported as Superset failing."""
+    adapter, calls, check = _oracle_running_out(monkeypatch, step)
+    with pytest.raises(StatementWithheld):
+        adapter._execute_sql("SELECT id FROM orders", 5, before_send=check)
+    assert calls == []
+
+
 def test_a_superset_call_already_withheld_opens_no_session():
     """A statement the turn already withholds opens no MCP session: a session that failed to open would read as
     Superset failing."""
