@@ -173,6 +173,7 @@ def test_a_metric_query_failing_past_the_budget_is_not_followed_by_the_writer(pl
     assert answer.failed and answer.reason_code is DeferralReason.EXECUTION_FAILED
     # The writer's first request goes (no writer request has), its statement waits on the deadline and is not run.
     assert len(agent.generator.calls) == 1 and synth.calls == []
+    assert answer.metric_fallback is None  # the answer is the metric's own outcome, not a fallback's
     assert [use.id for use in answer.metrics] == ["inspection_count"]
     assert "time allowed for the question ran out" in answer.answer
     assert "the time the source allows a statement" in answer.answer and "canceling statement" not in answer.answer
@@ -337,8 +338,10 @@ def test_the_metric_querys_own_resend_is_held_to_the_deadline(plant, monkeypatch
     answer = _ask(agent)
     assert checks and checks[0] is not None
     assert answer.failed and answer.reason_code is DeferralReason.EXECUTION_FAILED
-    assert [use.id for use in answer.metrics] == ["inspection_count"] and agent.generator.calls == []
-    assert "time allowed for the question ran out" in answer.answer
+    # Handed off as a failed metric query is: the writer's first request goes, its statement waits on the deadline
+    # and is not run, and the kept time outcome answers.
+    assert [use.id for use in answer.metrics] == ["inspection_count"] and len(agent.generator.calls) == 1
+    assert "time allowed for the question ran out" in answer.answer and synth.calls == []
 
 
 def test_the_metric_query_is_the_turns_first_statement_whenever_it_comes(plant, monkeypatch):
@@ -396,6 +399,20 @@ def test_a_metric_query_failing_past_the_budget_still_lets_a_cached_writer_answe
     agent, _, synth = _agent(plant, [_reply(BY_STATION)], budget=Budget(wall_clock_s=30.0), cache=cache)
     answer = _ask(agent)
     assert not answer.failed and len(synth.calls) == 1 and synth.calls[0]["sql"].startswith("SELECT COUNT(*)")
+
+
+def test_a_vote_answered_by_a_kept_deferral_keeps_why_the_metric_fell_back(plant):
+    """A follow-up takes the writer path, so the metric falls back (`follow_up`); with no table to offer and the budget
+    spent, the vote answers with the planner's kept deferral. That answer is not the metric's own, so the reason the
+    metric fell back is kept."""
+    from mnemiq.contract import HistoryTurn
+
+    agent, _, _ = _agent(plant, [_reply(BY_STATION)], budget=Budget(wall_clock_s=0.0), candidates=3)
+    snap = snapshot()
+    asked = packet(snap, question="and by week?")
+    asked.history = [HistoryTurn(question="how many inspections by station?")]
+    answer = agent.answer(asked, snap, EVERYONE, IDENTITY)
+    assert answer.reason_code is DeferralReason.NO_TABLES and answer.metric_fallback == "follow_up"
 
 
 def test_an_empty_result_is_the_answer_with_no_retry(plant):

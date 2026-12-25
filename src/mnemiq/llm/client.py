@@ -381,7 +381,8 @@ class LLMClient:
             again, why = 0, f"the probe failed: {exc}"
         except RequestWithheld:
             # The reply came back; the probe, a second request, waits on the deadline like any other. Undecided, as a
-            # failed probe is, so the reply stands.
+            # failed probe is: the reply stands unless its count alone shows the prompt was cut, which no deadline
+            # makes a reply to trust.
             again, why = 0, "the probe was not sent: the time allowed for the question ran out"
         if why:
             # Undecided. Failing closed would turn a passing 429 into a failed answer on every

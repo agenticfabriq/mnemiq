@@ -127,10 +127,21 @@ def _checked_as_written(exchange: _Exchange):
     """An httpcore `trace` reading the caller's `before_send` as the tool call's headers are about to be written:
     withheld, nothing is sent, and `call` raises what the exchange keeps rather than the transport's failure."""
     async def trace(name: str, info: dict) -> None:
-        if name.endswith(".send_request_headers.started") and _withheld(exchange.before_send):
+        # The POST's own headers: a proxy tunnel's CONNECT, which carries the same trace, sends no statement.
+        if name.endswith(".send_request_headers.started") and _is_post(info.get("request")) \
+                and _withheld(exchange.before_send):
             exchange.withheld = True
             raise RuntimeError("the tool call was withheld")
     return trace
+
+
+def _is_post(request) -> bool:
+    """Whether the traced request is the POST, read as one where the event names no request, so the check fails
+    closed: only a request known to be something else (a tunnel's CONNECT) is passed over."""
+    if request is None:
+        return True
+    method = getattr(request, "method", b"")
+    return (method.decode("ascii", "replace") if isinstance(method, bytes) else str(method)).upper() == "POST"
 
 
 def _withheld(before_send: Callable[[], None]) -> bool:
@@ -237,6 +248,11 @@ class SupersetMcp:
 
         async def sent(request) -> None:
             if exchange.before_send is not None and _jsonrpc_request(request) == "tools/call":
+                peek = getattr(exchange.before_send, "peek", None)
+                if peek is not None and peek():
+                    # Withheld already: not even waited for a connection, which could fail and read as Superset's.
+                    exchange.withheld = True
+                    raise RuntimeError("the tool call was withheld")
                 # Read once a request, as httpcore writes its headers, after the wait for a connection and its setup.
                 # httpx carries a request's extensions to a redirect's request, whose streamed body cannot be read
                 # here again: the trace rides it, so the call sent again is checked again.

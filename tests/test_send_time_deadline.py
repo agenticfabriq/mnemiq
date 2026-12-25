@@ -814,10 +814,12 @@ def test_the_superset_check_is_read_as_the_request_is_written_once_per_request()
         for hook in client.event_hooks["request"]:
             await hook(request)
         assert checks == []  # not at the hook: before the connection
+        import httpcore
+
         trace = request.extensions["trace"]
         await trace("connection.connect_tcp.started", {})
         assert checks == []
-        await trace("http11.send_request_headers.started", {})
+        await trace("http11.send_request_headers.started", {"request": httpcore.Request(b"POST", b"http://s.test/mcp")})
         assert checks == [1]
 
     anyio.run(go)
@@ -916,3 +918,127 @@ def test_a_prompt_cut_probe_withheld_for_time_leaves_the_writers_reply():
     with send_while(lambda: False, first_request_free=True):
         assert client.complete("system", "user") == "ok"
     assert len(sent) == 1  # the probe was not sent
+
+
+# --- the fixes-only look: a proxy's CONNECT, a ceiling-crossing reply, an ineligible call before its connection -----
+
+
+def _hooked(exchange):
+    import httpx as httpx_module
+
+    from mnemiq.superset.client import DelegatedToken, SupersetMcp
+
+    client = SupersetMcp("http://superset.test/mcp", DelegatedToken("t"))._http_client(exchange)
+    request = httpx_module.Request("POST", "http://superset.test/mcp",
+                                   json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {}})
+    return client, request
+
+
+def test_a_proxy_tunnels_connect_is_not_the_tool_calls_send():
+    """Behind an HTTPS proxy, httpcore writes a CONNECT, carrying the request's trace, before the tool call's POST: only
+    the POST is the statement's send, so the CONNECT reads nothing and records nothing."""
+    import anyio
+    import httpcore
+
+    from mnemiq.superset.client import _Exchange
+
+    checks = []
+    exchange = _Exchange(before_send=lambda: checks.append(1))
+    client, request = _hooked(exchange)
+
+    async def go():
+        for hook in client.event_hooks["request"]:
+            await hook(request)
+        trace = request.extensions["trace"]
+        tunnel = httpcore.Request(b"CONNECT", b"https://superset.test:443")
+        await trace("http11.send_request_headers.started", {"request": tunnel})
+        assert checks == []
+        post = httpcore.Request(b"POST", b"https://superset.test/mcp")
+        await trace("http11.send_request_headers.started", {"request": post})
+        assert checks == [1]
+
+    anyio.run(go)
+
+
+def test_a_tool_call_already_past_its_deadline_is_withheld_before_its_connection():
+    """A statement the turn already withholds is withheld at the hook, before any wait for a connection, so a connection
+    that then fails cannot report it as Superset failing. The hook reads, records nothing; the send is read again, and
+    recorded, as its headers are written."""
+    import anyio
+
+    from mnemiq.superset.client import _Exchange
+
+    consumed = []
+
+    def check():
+        consumed.append(1)
+
+    check.peek = lambda: True  # the turn already withholds it
+    exchange = _Exchange(before_send=check)
+    client, request = _hooked(exchange)
+
+    async def go():
+        with pytest.raises(RuntimeError):
+            for hook in client.event_hooks["request"]:
+                await hook(request)
+
+    anyio.run(go)
+    assert exchange.withheld and consumed == []
+
+
+def test_a_withheld_probe_past_the_ratio_ceiling_is_still_a_cut_prompt():
+    """A withheld probe is undecided, as a failed one is: a reply whose token count alone shows a cut prompt (past 12
+    characters a token) is refused as one whatever the time, since a reply to a cut prompt is not one to trust."""
+    from openai import OpenAI
+
+    from mnemiq.config import Settings
+    from mnemiq.llm.client import LLMClient, PromptCut, send_while
+
+    sent = []
+    edge = {**_COMPLETION, "usage": {"prompt_tokens": 2048, "completion_tokens": 1, "total_tokens": 2049}}
+
+    def handler(request):
+        sent.append(request)
+        return httpx.Response(200, json=edge)
+
+    client = LLMClient(Settings(llm_base_url="http://llm.test/v1", llm_api_key="k", llm_model="m",
+                                llm_prompt_cut_check=True))
+    client._client = OpenAI(base_url="http://llm.test/v1", api_key="k",
+                            http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+    with send_while(lambda: False, first_request_free=True), pytest.raises(PromptCut):
+        client.complete("system", "u" * 26_000)  # 26,006 characters, 2,048 tokens: past 12 a token
+    assert len(sent) == 1  # the probe was not sent
+
+
+def test_a_superset_trace_event_naming_no_request_is_read_as_the_post():
+    """The check fails closed: an event with no request is read as the POST's."""
+    import anyio
+
+    from mnemiq.superset.client import _Exchange
+
+    checks = []
+    exchange = _Exchange(before_send=lambda: checks.append(1))
+    client, request = _hooked(exchange)
+
+    async def go():
+        for hook in client.event_hooks["request"]:
+            await hook(request)
+        await request.extensions["trace"]("http11.send_request_headers.started", {})
+        assert checks == [1]
+
+    anyio.run(go)
+
+
+def test_the_turns_send_check_can_be_read_without_recording_a_send():
+    """`send_check`'s `peek` reads whether the statement would be withheld, and records nothing."""
+    from mnemiq.agent.loop import _Turn
+    from mnemiq.sql.verdict import Approved
+
+    class _Past:
+        expired = True
+
+    turn, approved = _Turn(), Approved(plan_sql="SELECT 1", target_sql="SELECT 1")
+    check = turn.send_check(approved, _Past())
+    assert check.peek() is False and turn.sent is False  # the turn's first goes whatever the time
+    check()
+    assert turn.sent is True and turn.send_check(approved, _Past()).peek() is True

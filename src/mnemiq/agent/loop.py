@@ -286,7 +286,8 @@ class _Turn:
     # What answers the turn should time stop everything after it: a metric's failed query or declined answer, or a
     # deferral every plan reaches before writing (no tables, an unreadable policy).
     fallback_answer: AgentAnswer | None = None
-    kept_answered: bool = False  # the kept answer is the turn's: it says nothing of a metric falling back
+    fallback_is_metric: bool = False  # the kept answer is the metric's own outcome, not a planner's deferral
+    kept_answered: bool = False  # the kept answer is the turn's
 
     def kept(self, **update) -> AgentAnswer:
         """The kept answer as the turn's own, with `update`."""
@@ -311,6 +312,9 @@ class _Turn:
             if self.withheld(approved, deadline, repair):
                 raise StatementWithheld()
             self.sent = True
+
+        # Whether it would be withheld, recording nothing: for a transport that reads it before a connection's wait.
+        check.peek = lambda: self.withheld(approved, deadline, repair)
         return check
 
 
@@ -535,7 +539,8 @@ class Agent:
                 written = self._answer_consistent(packet, snapshot, grants, identity, deadline, emit, executed, fates,
                                                   turn)
             # The metric fell back and the writer answered; not where the metric's own kept outcome is the answer.
-            return replace(written, metric_fallback=fallback) if fallback is not None and not turn.kept_answered \
+            metric_answered = turn.kept_answered and turn.fallback_is_metric
+            return replace(written, metric_fallback=fallback) if fallback is not None and not metric_answered \
                 else written
         except ModelUnavailable as exc:
             ran = None if executed is None else len(executed)
@@ -870,9 +875,14 @@ class Agent:
                 result = run(self.adapter, approved.target_sql, timeout_s=self.timeout_s, answer=True,
                              before_send=None if turn is None else turn.send_check(approved, deadline))
         except StatementWithheld:
-            return AgentAnswer(answer=("Could not answer this question: the time allowed for the question ran out "
-                                       "before the metric's query was answered."),
-                               failed=True, reason_code=DeferralReason.EXECUTION_FAILED, metrics=uses), None
+            # Its resend withheld for time: kept, and handed off as a failed query is (M532).
+            ran_out = AgentAnswer(answer=("Could not answer this question: the time allowed for the question ran out "
+                                          "before the metric's query was answered."),
+                                  failed=True, reason_code=DeferralReason.EXECUTION_FAILED, metrics=uses)
+            if turn is None:
+                return ran_out, None
+            turn.fallback_answer, turn.fallback_is_metric = ran_out, True
+            return None, "out_of_time"
         except SourceUnavailableError as exc:
             logger.warning("the source did not answer while a metric's query ran: %s", exc.full_text)
             return AgentAnswer(answer=exc.message, failed=True, reason_code=DeferralReason.SOURCE_UNAVAILABLE,
@@ -893,7 +903,7 @@ class Agent:
                 return ran_out, None  # no turn to keep it for the writer
             # Kept, and the writer still asked: no writer request has gone, so its first does whatever the time, and
             # a statement it writes waits on the deadline, a cached one answering (M532).
-            turn.fallback_answer = ran_out
+            turn.fallback_answer, turn.fallback_is_metric = ran_out, True
             logger.warning("a metric's query failed, so the writer answers; the source said: %s", exc.full_text)
             return None, "execution_error"
         table = result.table
@@ -906,7 +916,7 @@ class Agent:
             declined = replace(blocked, metrics=uses)
             if turn is None:
                 return declined, None
-            turn.fallback_answer = declined  # kept; the writer still asked, as for a failed query
+            turn.fallback_answer, turn.fallback_is_metric = declined, True  # kept; the writer still asked
             return None, "verify_declined"
         answered = _stamp(self._synthesize(
             packet, approved, identity, table, deadline, cached=False, forced=deadline.expired,
