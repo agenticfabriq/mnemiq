@@ -1151,3 +1151,10 @@ def test_the_fitter_for_a_deployment_takes_its_layout():
 
     assert fitter_for(Settings(prompt_layout="question_last"), "duckdb").layout == "question_last"
     assert fitter_for(Settings(), "duckdb").layout == "question_first"
+
+
+def test_the_fitters_positional_fields_keep_their_order():
+    """The writer's layout is the fitter's newest field, so a caller building it positionally sets the question limit
+    where it always did."""
+    fitter = PromptFitter("duckdb", "cards", 10, False, False, "none", "full", None, None, 10)
+    assert fitter.max_question_chars == 10 and fitter.layout == "question_first"

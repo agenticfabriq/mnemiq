@@ -238,11 +238,12 @@ class PromptFitter:
     rules: str = "full"
     window: int | None = None
     count: object = None
-    # The writer's `prompt_layout`: every count renders the user message the writer sends (M530).
-    layout: str = "question_first"
     # Both doors decline a longer question before retrieval (M147). The fitter skips one too, for a caller that fits
     # without asking first: counting it would send it whole to the server and warn about a prompt nobody will send.
     max_question_chars: int = DEFAULT_MAX_QUESTION_CHARS
+    # The writer's `prompt_layout`: every count renders the user message the writer sends (M530). Last, so a caller
+    # building the fitter positionally sets the fields before it where it always did.
+    layout: str = "question_first"
     _server_window: int | None = field(default=None, init=False, repr=False)
     _no_count_until: float | None = field(default=None, init=False, repr=False)
     _window_seen_at: float = field(default=0.0, init=False, repr=False)
