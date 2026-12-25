@@ -119,6 +119,24 @@ def test_a_writer_model_failure_after_a_metric_fell_back_says_why_it_fell_back(p
     assert answer.metric_fallback == "model_unavailable"
 
 
+def test_a_writer_stopped_for_time_before_writing_after_a_metric_fell_back_says_why_it_fell_back(plant, monkeypatch):
+    """The metric fell back without running a query, and the writer's first call stopped for time before it wrote (a
+    resend withheld): the turn ends for want of time, and still says why it took the writer's path."""
+    from mnemiq.llm.client import RequestWithheld
+    from mnemiq.metrics.step import StepOutcome
+
+    class _Withheld(FakeGenerator):
+        def propose(self, packet, feedback=None, strategy=None):
+            raise RequestWithheld()
+
+    agent, step, _ = _agent(plant, [_reply()])
+    agent.generator = _Withheld([])
+    monkeypatch.setattr(step, "propose", lambda q, o: StepOutcome(request=None, reason="model_unavailable"))
+    answer = _ask(agent)
+    assert answer.failed and answer.reason_code is DeferralReason.EXECUTION_FAILED
+    assert answer.metric_fallback == "model_unavailable"
+
+
 def test_only_upstream_ruled_metrics_offer_nothing(plant):
     snap = snapshot(metrics=[metric("ruled", upstream_access_rules=True)], certified=("ruled",))
     agent, step, _ = _agent(plant, [_reply()])

@@ -531,9 +531,11 @@ class Agent:
                 try:
                     written = self._answer_single(packet, snapshot, grants, identity, deadline, emit, turn)
                 except _NothingStarted:
-                    # After a metric's query, whose failure or decline then answers, as one past the budget does.
+                    # After a metric's query, whose failure or decline then answers, as one past the budget does;
+                    # else the writer's path ran out of time, and says why it was taken.
                     return (turn.kept() if turn.fallback_answer is not None else None) or AgentAnswer(
-                        answer=_RAN_OUT, failed=True, reason_code=DeferralReason.EXECUTION_FAILED)
+                        answer=_RAN_OUT, failed=True, reason_code=DeferralReason.EXECUTION_FAILED,
+                        metric_fallback=fallback)
             else:
                 executed, fates = [], []
                 written = self._answer_consistent(packet, snapshot, grants, identity, deadline, emit, executed, fates,
