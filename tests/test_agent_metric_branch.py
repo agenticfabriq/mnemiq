@@ -97,6 +97,28 @@ def test_a_model_outage_in_the_step_takes_the_writer_path(plant, monkeypatch):
     assert _ask(agent).metric_fallback == "model_unavailable"
 
 
+@pytest.mark.parametrize("failure", ["outage", "prompt_cut", "context_too_long"])
+def test_a_writer_model_failure_after_a_metric_fell_back_says_why_it_fell_back(plant, monkeypatch, failure):
+    """The metric fell back and the writer's model then failed: the turn ends as the model's failure, and still says why
+    it took the writer's path, as it does when the writer answers."""
+    from mnemiq.llm.client import ContextTooLong, ModelUnavailable, PromptCut
+    from mnemiq.metrics.step import StepOutcome
+
+    raised = {"outage": ModelUnavailable("the provider went away", kind="connect"),
+              "prompt_cut": PromptCut("cut"), "context_too_long": ContextTooLong("too long")}[failure]
+
+    class _Down(FakeGenerator):
+        def propose(self, packet, feedback=None, strategy=None):
+            raise raised
+
+    agent, step, _ = _agent(plant, [_reply()])
+    agent.generator = _Down([])
+    monkeypatch.setattr(step, "propose", lambda q, o: StepOutcome(request=None, reason="model_unavailable"))
+    answer = _ask(agent)
+    assert answer.failed and answer.reason_code is DeferralReason.MODEL_UNAVAILABLE
+    assert answer.metric_fallback == "model_unavailable"
+
+
 def test_only_upstream_ruled_metrics_offer_nothing(plant):
     snap = snapshot(metrics=[metric("ruled", upstream_access_rules=True)], certified=("ruled",))
     agent, step, _ = _agent(plant, [_reply()])

@@ -565,7 +565,7 @@ class Agent:
                     reason_code=DeferralReason.MODEL_UNAVAILABLE,
                     model_error=exc.kind,
                     narrowed=getattr(exc, _ACCESS, None),
-                    candidates_executed=ran, candidate_fates=fated,
+                    candidates_executed=ran, candidate_fates=fated, metric_fallback=fallback,
                 )
             if isinstance(exc, ContextTooLong):
                 # Refused rather than cut: the same configuration problem, told the same way.
@@ -582,7 +582,7 @@ class Agent:
                     reason_code=DeferralReason.MODEL_UNAVAILABLE,
                     model_error=exc.kind,
                     narrowed=getattr(exc, _ACCESS, None),
-                    candidates_executed=ran, candidate_fates=fated,
+                    candidates_executed=ran, candidate_fates=fated, metric_fallback=fallback,
                 )
             return AgentAnswer(
                 answer=(
@@ -594,7 +594,7 @@ class Agent:
                 reason_code=DeferralReason.MODEL_UNAVAILABLE,
                 model_error=exc.kind,
                 narrowed=getattr(exc, _ACCESS, None),
-                candidates_executed=ran, candidate_fates=fated,
+                candidates_executed=ran, candidate_fates=fated, metric_fallback=fallback,
             )
 
     def _answer_single(
