@@ -1042,3 +1042,134 @@ def test_the_turns_send_check_can_be_read_without_recording_a_send():
     assert check.peek() is False and turn.sent is False  # the turn's first goes whatever the time
     check()
     assert turn.sent is True and turn.send_check(approved, _Past()).peek() is True
+
+
+# --- the fixes-only look after: the held client, a session opened for a withheld call, a redirected tool call ---------
+
+
+def test_a_held_superset_clients_call_takes_the_check_and_hands_it_on():
+    """A held adapter's client (the one `superset_executor` builds) takes `before_send` and hands it to the client it
+    holds, after the wait for the binding, so the check is read as the tool call goes out, not before the handshake."""
+    from mnemiq.execute.runner import takes_before_send
+    from mnemiq.superset.adapter import SupersetSqlAdapter
+
+    class _Inner:
+        credential = None
+
+        def __init__(self):
+            self.calls = []
+
+        def call(self, tool, request, *, timeout_s=None, before_send=None):
+            self.calls.append(before_send)
+            return {}
+
+    inner, checks = _Inner(), []
+
+    def check():
+        checks.append(1)
+
+    adapter = SupersetSqlAdapter(inner, database_id=7, schema="shop", held=True)
+    assert takes_before_send(adapter.client.call)
+    adapter._call({"sql": "SELECT 1"}, 5, before_send=check)
+    assert inner.calls == [check] and checks == []  # handed on, not read before the client's own session
+
+
+def test_a_held_superset_client_reads_the_check_for_a_client_that_cannot_take_it():
+    """Held over a client with no `before_send`, the check is read once, after the wait for the binding, then the call
+    is made."""
+    from mnemiq.superset.adapter import SupersetSqlAdapter
+
+    order = []
+
+    class _Plain:
+        credential = None
+
+        def call(self, tool, request, *, timeout_s=None):
+            order.append("called")
+            return {}
+
+    adapter = SupersetSqlAdapter(_Plain(), database_id=7, schema="shop", held=True)
+    adapter._call({"sql": "SELECT 1"}, 5, before_send=lambda: order.append("checked"))
+    assert order == ["checked", "called"]
+
+
+@pytest.mark.parametrize("takes_it", [True, False])
+def test_a_held_superset_client_on_oracle_reads_no_check_before_its_binding(takes_it):
+    """On Oracle, a call before the binding is refused (`ConnectionNotBound`) before the check is read or handed on,
+    so a statement never sent is never recorded as the turn's send."""
+    from mnemiq.superset.adapter import SupersetSqlAdapter
+    from mnemiq.superset.binding import ConnectionNotBound
+
+    seen = []
+
+    class _Taking:
+        credential = None
+
+        def call(self, tool, request, *, timeout_s=None, before_send=None):
+            seen.append("called")
+            return {}
+
+    class _Plain:
+        credential = None
+
+        def call(self, tool, request, *, timeout_s=None):
+            seen.append("called")
+            return {}
+
+    adapter = SupersetSqlAdapter(_Taking() if takes_it else _Plain(), database_id=7, schema="shop", dialect="oracle",
+                                 held=True)
+    with pytest.raises(ConnectionNotBound):
+        adapter._call({"sql": "SELECT 1"}, 5, before_send=lambda: seen.append("checked"))
+    assert seen == []
+
+
+def test_a_superset_call_already_withheld_opens_no_session():
+    """A statement the turn already withholds opens no MCP session: a session that failed to open would read as
+    Superset failing."""
+    from mnemiq.superset.client import DelegatedToken, SupersetMcp
+
+    requests, consumed = [], []
+
+    def handler(request):
+        requests.append(request)
+        return httpx.Response(503)
+
+    def check():
+        consumed.append(1)
+
+    check.peek = lambda: True
+    client = SupersetMcp("http://superset.test/mcp", DelegatedToken("t"), timeout_s=5)
+    client._http_client = lambda exchange: httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    with pytest.raises(StatementWithheld):
+        client.call("execute_sql", {"sql": "SELECT 1"}, before_send=check)
+    assert requests == [] and consumed == []
+
+
+def test_a_redirected_tool_call_already_withheld_waits_for_no_connection():
+    """httpx sends a redirected POST with the first request's body as a stream, which cannot be read again, and with
+    its extensions: the tool call's mark rides there, so the redirected call is read before its connection too."""
+    import anyio
+
+    from mnemiq.superset.client import _Exchange
+
+    consumed, state = [], {"past": False}
+
+    def check():
+        consumed.append(1)
+
+    check.peek = lambda: state["past"]
+    exchange = _Exchange(before_send=check)
+    client, request = _hooked(exchange)
+
+    async def go():
+        for hook in client.event_hooks["request"]:
+            await hook(request)
+        state["past"] = True
+        redirect = httpx.Request("POST", "http://superset.test/mcp/", stream=request.stream,
+                                 extensions=request.extensions)
+        with pytest.raises(RuntimeError):
+            for hook in client.event_hooks["request"]:
+                await hook(redirect)
+
+    anyio.run(go)
+    assert exchange.withheld and consumed == []

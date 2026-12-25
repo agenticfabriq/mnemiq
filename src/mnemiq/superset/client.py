@@ -135,6 +135,9 @@ def _checked_as_written(exchange: _Exchange):
     return trace
 
 
+_TOOL_CALL = "mnemiq.tool_call"  # the request extension that marks a tool call, its redirects included
+
+
 def _is_post(request) -> bool:
     """Whether the traced request is the POST, read as one where the event names no request, so the check fails
     closed: only a request known to be something else (a tunnel's CONNECT) is passed over."""
@@ -184,11 +187,15 @@ class SupersetMcp:
 
         `before_send` is read as the tool call's request is sent, after the handshake and whatever the SDK queued it
         behind, each redirected request again: what withholds it (`StatementWithheld`) is raised as itself, nothing
-        having reached the tool."""
+        having reached the tool. A call its `peek` already withholds opens no session at all, and a redirected one waits
+        for no connection."""
         import anyio
 
         from mnemiq.execute.runner import StatementWithheld
 
+        peek = getattr(before_send, "peek", None)
+        if peek is not None and peek():
+            raise StatementWithheld()  # withheld already: no session opened, whose failure would read as Superset's
         exchange = _Exchange(deadline_s=self._timeout_s if timeout_s is None else timeout_s, before_send=before_send)
         result = anyio.run(self._exchange, tool, request, exchange)
         if exchange.withheld:
@@ -247,15 +254,18 @@ class SupersetMcp:
         client = create_mcp_http_client(headers={"Authorization": f"Bearer {self._credential.value}"})
 
         async def sent(request) -> None:
-            if exchange.before_send is not None and _jsonrpc_request(request) == "tools/call":
+            # A redirected tool call's body is a stream that cannot be read again; httpx gives it the first request's
+            # extensions, so the mark set here tells it for one.
+            if exchange.before_send is not None and (request.extensions.get(_TOOL_CALL)
+                                                     or _jsonrpc_request(request) == "tools/call"):
+                request.extensions[_TOOL_CALL] = True
                 peek = getattr(exchange.before_send, "peek", None)
                 if peek is not None and peek():
                     # Withheld already: not even waited for a connection, which could fail and read as Superset's.
                     exchange.withheld = True
                     raise RuntimeError("the tool call was withheld")
-                # Read once a request, as httpcore writes its headers, after the wait for a connection and its setup.
-                # httpx carries a request's extensions to a redirect's request, whose streamed body cannot be read
-                # here again: the trace rides it, so the call sent again is checked again.
+                # Read once a request, as httpcore writes its headers, after the wait for a connection and its setup:
+                # a redirected call, sent again, is checked again.
                 request.extensions["trace"] = _checked_as_written(exchange)
             # The SDK sends a session's requests one after another, so a request sent after the tool call means the
             # call's result is in: the `tools/list` the SDK sends to read the tool's output schema, say.

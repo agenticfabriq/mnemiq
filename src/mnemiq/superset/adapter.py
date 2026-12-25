@@ -855,9 +855,16 @@ class _HeldClient:
     def credential(self):
         return self._client.credential
 
-    def call(self, tool: str, request: dict, **options) -> dict:
+    def call(self, tool: str, request: dict, before_send: Callable[[], None] | None = None, **options) -> dict:
         if tool != _BINDING_TOOL and (tool, request) != _PRESENCE_PROBE:
             self._adapter._hold()
+        # After the wait for the binding, the check goes on to the client held, which reads it as its tool call goes
+        # out; one that cannot take it has it read here.
+        if before_send is None:
+            return self._client.call(tool, request, **options)
+        if takes_before_send(self._client.call):
+            return self._client.call(tool, request, before_send=before_send, **options)
+        before_send()
         return self._client.call(tool, request, **options)
 
 
