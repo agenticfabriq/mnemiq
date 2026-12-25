@@ -1123,6 +1123,32 @@ def test_a_held_superset_client_on_oracle_reads_no_check_before_its_binding(take
     assert seen == []
 
 
+def test_an_oracle_statement_already_withheld_makes_no_preliminary_call():
+    """On Oracle a statement is preceded by calls of its own (the request's table rules, the dry run it is checked by):
+    one the turn already withholds makes none of them, so a session that fails to open cannot read as Superset
+    failing."""
+    from mnemiq.superset.adapter import SupersetSqlAdapter
+    from mnemiq.superset.client import SupersetUnavailable
+
+    calls, consumed = [], []
+
+    class _Down:
+        credential = None
+
+        def call(self, tool, request, *, timeout_s=None, before_send=None):
+            calls.append(tool)
+            raise SupersetUnavailable("Superset's MCP service could not be reached")
+
+    def check():
+        consumed.append(1)
+
+    check.peek = lambda: True
+    adapter = SupersetSqlAdapter(_Down(), database_id=7, schema="shop", dialect="oracle")
+    with pytest.raises(StatementWithheld):
+        adapter._execute_sql("SELECT id FROM orders", 5, before_send=check)
+    assert calls == [] and consumed == []
+
+
 def test_a_superset_call_already_withheld_opens_no_session():
     """A statement the turn already withholds opens no MCP session: a session that failed to open would read as
     Superset failing."""

@@ -625,6 +625,11 @@ class SupersetSqlAdapter:
     def _execute_sql(self, sql: str, timeout_s: float | None, *, dry_run: bool = False,
                      force_refresh: bool = False, row_limit: int | None = None, whole: bool = False,
                      before_send: Callable[[], None] | None = None) -> dict:
+        peek = getattr(before_send, "peek", None)
+        if peek is not None and peek():
+            # Withheld already: none of the statement's own calls is made (its table rules, Oracle's dry run), whose
+            # failure would read as Superset's.
+            raise StatementWithheld()
         _refuse_template_markers(sql)
         try:
             # Each table as Superset names it, and sent only when Superset reads the tables mnemiq reads (`names`).
