@@ -241,6 +241,9 @@ class Approved:
     # SQL the model first proposed. Without it the corrector is the one mode difference nobody
     # can observe (M33).
     corrected: bool = False
+    # A repair (a later attempt of the planner, or a correction): run only while the turn's budget remains, read just
+    # before its statement, as the agent's own repairs are (M533). A result already cached answers it whatever the time.
+    from_repair: bool = False
     # The row limit the guard imposed, when the query did not bound itself tighter (M118). A
     # result with this many rows may have been cut; `None` means any limit is the query's own.
     row_cap: int | None = None

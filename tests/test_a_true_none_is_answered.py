@@ -653,7 +653,7 @@ def test_an_answered_empty_result_is_tried_again_only_when_asked(source):
 
 
 def test_a_retry_written_past_the_budget_is_not_run_and_the_result_before_it_stands(source, monkeypatch):
-    """A retry runs under the statement timeout, so one written after the turn's budget ran out is not run (M470): the
+    """A retry runs under the statement timeout, so one written after the turn's budget ran out is not run (M529): the
     result it would have retried stands, as when a retry produces nothing to answer with."""
     import types
 

@@ -157,26 +157,29 @@ def require_build_tools(client, *, dialect: str | None = None) -> None:
         _require_tool(client, base, needed_by="a build")
 
 
-def require_table_rules(client) -> None:
+def require_table_rules(client, *, ahead: Callable[[], None] | None = None) -> None:
     """Return when Superset offers the extension's `table_rules` (extension 0.3.0 and later), as `require_build_tools`
     asks for a build's tools: one call of it with an empty request, which it refuses without touching Superset, and
-    `ExtensionMissing` or `ExtensionOutdated` when Superset does not offer it."""
-    _require_tool(client, "table_rules", needed_by="Superset mode on Oracle")
+    `ExtensionMissing` or `ExtensionOutdated` when Superset does not offer it. `ahead`, where given, is read before the
+    presence probe that may follow the call, and what it raises is raised as itself."""
+    _require_tool(client, "table_rules", needed_by="Superset mode on Oracle", ahead=ahead)
 
 
-def require_tables_read(client) -> None:
+def require_tables_read(client, *, ahead: Callable[[], None] | None = None) -> None:
     """Return when Superset offers the extension's `tables_read` (extension 0.3.0 and later), as `require_table_rules`
-    asks for `table_rules`."""
-    _require_tool(client, "tables_read", needed_by="Superset mode on Oracle")
+    asks for `table_rules`, `ahead` included."""
+    _require_tool(client, "tables_read", needed_by="Superset mode on Oracle", ahead=ahead)
 
 
-def _require_tool(client, base: str, *, needed_by: str) -> None:
+def _require_tool(client, base: str, *, needed_by: str, ahead: Callable[[], None] | None = None) -> None:
     tool = TOOL_PREFIX + base
     try:
         answer = client.call(tool, {})
     except SupersetToolError as failure:
         if not _is_not_offered(tool, failure):
             raise
+        if ahead is not None:
+            ahead()
         require_extension(client)
         raise ExtensionOutdated(tool, detail=failure.detail, needed_by=needed_by) from None
     if not (isinstance(answer, dict) and "refused" in answer):
@@ -257,7 +260,8 @@ def row_rule_applies(client, dataset_id: int) -> bool | None:
 
 
 def table_rules_apply(client, *, database_id: int, schema: str, tables: Sequence[str],
-                      raise_unavailable: bool = False) -> dict[str, bool | None]:
+                      raise_unavailable: bool = False,
+                      ahead: Callable[[], None] | None = None) -> dict[str, bool | None]:
     """Whether a row rule applies to the caller on each of `tables`, each name in Superset's spelling, in `schema` (in
     Superset's spelling too) on the database, as the extension's `table_rules` answers it: Superset's own lookup of
     the rules a statement reading the table takes. Asked `TABLE_RULES_BATCH` names a call, each name once, in order;
@@ -270,11 +274,14 @@ def table_rules_apply(client, *, database_id: int, schema: str, tables: Sequence
     logged: an extension older than the tool fails it. With `raise_unavailable`, a call Superset did not answer
     (`SupersetUnavailable`) is raised instead, as the client raises it: Superset not answering is not an answer mnemiq
     cannot read. A refusal of the caller's roles or scopes for the tool itself (`SupersetPermissionDenied`) reads
-    as cannot tell; any other refusal of the caller is raised, as the client raises it."""
+    as cannot tell; any other refusal of the caller is raised, as the client raises it. `ahead`, where given, is read
+    before each call, and what it raises (a statement the turn now withholds) is raised as itself."""
     names = list(dict.fromkeys(tables))
     found: dict[str, bool | None] = {}
     for start in range(0, len(names), TABLE_RULES_BATCH):
         asked = names[start:start + TABLE_RULES_BATCH]
+        if ahead is not None:
+            ahead()
         found.update(zip(asked, _table_rules(client, database_id, schema, asked, raise_unavailable), strict=True))
     return found
 

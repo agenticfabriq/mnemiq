@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import pyarrow as pa
 
 from mnemiq.adapters.base import QueryTimedOut
@@ -157,10 +159,13 @@ class PostgresAdapter:
             cur.execute(sql)
             return cur.fetchall()
 
-    def execute_arrow(self, sql: str, timeout_s: float | None = None) -> pa.Table:
+    def execute_arrow(self, sql: str, timeout_s: float | None = None, *,
+                      before_send: Callable[[], None] | None = None) -> pa.Table:
         with self._con.cursor() as cur:
             if timeout_s is not None:
                 cur.execute(f"SET statement_timeout = {int(timeout_s * 1000)}")
+            if before_send is not None:
+                before_send()  # right before the statement, after its timeout is set
             cur.execute(sql)
             names = [d.name for d in cur.description] if cur.description else []
             rows = cur.fetchall()

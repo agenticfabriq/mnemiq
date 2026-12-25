@@ -1696,8 +1696,10 @@ class OracleAdapter:
         """The proof seam's question: did the source not answer, rather than answer no."""
         return unavailable_fault(exc)
 
-    def execute_arrow(self, sql: str, timeout_s: float | None = None) -> pa.Table:
-        """Run a query and return Arrow, bounding it by the driver's own call timeout.
+    def execute_arrow(self, sql: str, timeout_s: float | None = None, *,
+                      before_send: Callable[[], None] | None = None) -> pa.Table:
+        """Run a query and return Arrow, bounding it by the driver's own call timeout. `before_send` runs once the
+        connection is leased and set up, right before the statement, on every attempt.
 
         `Connection.call_timeout` is milliseconds and is the driver's supported way to bound a
         round trip; a `threading.Timer` calling `cancel()` -- the shape the SQLite and DuckDB
@@ -1720,6 +1722,8 @@ class OracleAdapter:
         def _fetch(cur):
             if timeout_s is not None:
                 _set_call_timeout(cur.connection, int(timeout_s * 1000))
+            if before_send is not None:
+                before_send()
             cur.execute(sql)
             names = [d[0] for d in cur.description] if cur.description else []
             return names, cur.fetchall()

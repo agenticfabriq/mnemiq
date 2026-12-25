@@ -246,7 +246,7 @@ _SQL3 = ['{"sql": "SELECT n FROM claim"}'] * 3
 
 def test_a_rejection_after_the_budget_is_not_repaired(monkeypatch):
     """Each attempt runs under the statement timeout, so a repair started past the turn's budget spends up to another
-    timeout past it (M470): a query the source rejects once the budget is spent is not written or run again."""
+    timeout past it (M529): a query the source rejects once the budget is spent is not written or run again."""
     clock = _Clock(monkeypatch)
     source = _Rejecting(clock, [31.0])
     agent = _agent(_SQL3, adapter=source, budget=Budget(wall_clock_s=30.0, max_attempts=3))
@@ -1091,12 +1091,108 @@ def test_a_vote_where_none_ran_re_asks_before_it_falls_back():
 
 
 def test_an_expired_turn_asks_no_candidate_again():
+    """A turn whose budget is spent runs its first candidate and no further one, so none is re-asked either."""
     agent = _reasking([_sql("count(*)"), _DECLINE, _sql("count(*)"), _sql("count(*)")], 3,
                       budget=Budget(wall_clock_s=0.0))
     ans = _answer(agent)
-    assert len(agent.generator.calls) == 3
-    assert ans.candidate_fates == ("ran", "unanswerable", "ran")
+    assert len(agent.generator.calls) == 1
+    assert ans.candidate_fates == ("ran",)
     assert ans.deferred and ans.reason_code is DeferralReason.DISAGREEMENT
+
+
+# --- M531: the vote starts no database work after the turn's budget ----------------------------------------------
+
+
+class _SpendingVote(_VotingAdapter):
+    """`_VotingAdapter`, each statement spending `spend` seconds of the turn's clock."""
+
+    def __init__(self, clock, spend):
+        self.clock, self.spend, self.queries = clock, spend, []
+
+    def execute_arrow(self, sql, timeout_s=None):
+        self.queries.append(sql)
+        self.clock.now += self.spend
+        return super().execute_arrow(sql, timeout_s)
+
+
+def test_a_vote_starts_no_further_candidate_once_the_budget_is_spent(monkeypatch):
+    """Each candidate runs under the statement timeout, so one started past the budget spends up to another timeout
+    past it (M531): the first pass stops at the deadline, and the vote settles on the fates recorded so far."""
+    clock = _Clock(monkeypatch)
+    agent = _gated([_sql("count(*)"), _sql("count(1)"), _sql("count(2)")], 3, "decline")
+    agent.adapter, agent.budget = _SpendingVote(clock, 31.0), Budget(wall_clock_s=30.0)
+    ans = _answer(agent)
+    assert len(agent.adapter.queries) == 1 and len(agent.generator.calls) == 1
+    assert ans.candidate_fates == ("ran",) and ans.reason_code is DeferralReason.DISAGREEMENT
+
+
+def test_a_short_vote_past_the_budget_is_not_answered_by_the_single_path(monkeypatch):
+    """Under `fallback` a short vote is answered by the single repairing path, whose first attempt always runs: past the
+    budget it is not entered, and the vote's own gate settles what ran."""
+    clock = _Clock(monkeypatch)
+    agent = _gated([_sql("count(*)"), _DECLINE, _sql("count(1)")], 3, "fallback")
+    agent.adapter, agent.budget = _SpendingVote(clock, 16.0), Budget(wall_clock_s=30.0)
+    ans = _answer(agent)
+    assert len(agent.adapter.queries) == 2 and len(agent.generator.calls) == 3
+    assert ans.reason_code is DeferralReason.DISAGREEMENT and ans.candidate_fates == ("ran", "unanswerable", "ran")
+
+
+def test_a_vote_none_of_whose_candidates_ran_is_not_answered_by_the_single_path_past_the_budget(monkeypatch):
+    """No candidate ran and the budget is spent: the single path would write and run a first attempt, so the turn ends
+    as failed for want of time, its fates kept."""
+    clock = _Clock(monkeypatch)
+    agent = _gated([], 3, "decline")
+    agent.generator = _SlowWriter([_DECLINE] * 4, clock, [16.0] * 4)
+    agent.budget = Budget(wall_clock_s=30.0)
+    ans = _answer(agent)
+    assert len(agent.generator.calls) == 2  # two candidates, then the budget: no third, no single path
+    assert ans.failed and ans.reason_code is DeferralReason.EXECUTION_FAILED
+    assert ans.candidates_executed == 0 and ans.candidate_fates == ("unanswerable", "unanswerable")
+    assert "time allowed for the question ran out" in ans.answer
+
+
+def test_a_vote_with_time_left_still_falls_back_to_the_single_path(monkeypatch):
+    clock = _Clock(monkeypatch)
+    agent = _gated([], 3, "decline")
+    agent.generator = _SlowWriter([_DECLINE] * 3 + [_sql("sum(n)")], clock, [1.0] * 4)
+    agent.budget = Budget(wall_clock_s=30.0)
+    ans = _answer(agent)
+    assert not ans.deferred and not ans.failed and "SUM" in ans.trace.target_sql.upper()
+    assert ans.candidates_executed == 0 and len(agent.generator.calls) == 4
+
+
+# --- M533: a statement the decider refuses is not written again past the turn's budget -------------------------
+
+
+def test_a_refused_statement_written_past_the_budget_is_not_written_again(monkeypatch):
+    """`plan_query`'s own repair loop (the decider refusing a statement: a star, an unknown column) stops once the
+    turn's budget is spent (M533): no further writer call, nor the EXPLAIN its repair would send."""
+    clock = _Clock(monkeypatch)
+    agent = _agent([], budget=Budget(wall_clock_s=30.0, max_attempts=3))
+    agent.generator = _SlowWriter(['{"sql": "SELECT * FROM claim"}', '{"sql": "SELECT n FROM claim"}'], clock, [31.0])
+    result = _answer(agent)
+    assert len(agent.generator.calls) == 1 and agent.adapter.queries == []
+    assert result.deferred and result.reason_code is DeferralReason.INVALID_QUERY
+    assert "time allowed for the question ran out" in result.answer
+
+
+def test_a_refused_statement_is_written_again_while_time_remains(monkeypatch):
+    clock = _Clock(monkeypatch)
+    agent = _agent([], budget=Budget(wall_clock_s=30.0, max_attempts=3))
+    agent.generator = _SlowWriter(['{"sql": "SELECT * FROM claim"}', '{"sql": "SELECT n FROM claim"}'], clock, [5.0])
+    assert _answer(agent).answer == "There are 7 claims." and len(agent.generator.calls) == 2
+
+
+def test_a_candidate_refused_past_the_budget_is_the_votes_last(monkeypatch):
+    """A candidate whose writing ran past the budget, its statement refused, is the last the first pass asks (M531)."""
+    clock = _Clock(monkeypatch)
+    agent = _gated([], 3, "decline")
+    agent.generator = _SlowWriter(['{"sql": "SELECT * FROM claim"}', _sql("count(*)"), _sql("count(1)")], clock,
+                                  [31.0])
+    agent.adapter, agent.budget = _SpendingVote(clock, 0.0), Budget(wall_clock_s=30.0)
+    ans = _answer(agent)
+    assert len(agent.generator.calls) == 1 and agent.adapter.queries == []
+    assert ans.failed and ans.candidate_fates == ("invalid_query:select_star",)
 
 
 def test_a_model_failure_in_a_re_ask_keeps_the_fates_so_far():
@@ -1111,3 +1207,288 @@ def test_decline_asks_no_candidate_again():
     agent = _gated([_sql("count(*)"), _DECLINE, _sql("count(*)"), _sql("count(*)")], 3, "decline")
     _answer(agent)
     assert len(agent.generator.calls) == 3
+
+
+
+def test_a_candidate_written_past_the_budget_is_not_run(monkeypatch):
+    """A later candidate whose writing ran past the budget is not run (M531): the deadline is read again just before its
+    statement, as the single path reads it before a repair's. It is not counted as having run."""
+    clock = _Clock(monkeypatch)
+    agent = _gated([], 3, "decline")
+    agent.generator = _SlowWriter([_sql("count(*)"), _sql("count(1)"), _sql("count(2)")], clock, [1.0, 30.0])
+    agent.adapter, agent.budget = _SpendingVote(clock, 0.0), Budget(wall_clock_s=30.0)
+    ans = _answer(agent)
+    assert len(agent.adapter.queries) == 1 and len(agent.generator.calls) == 2
+    assert ans.candidate_fates == ("ran", "out_of_time") and ans.candidates_executed == 1
+
+
+def test_a_late_candidate_whose_statement_is_cached_still_counts(monkeypatch):
+    """A cached table costs the source nothing: a candidate written past the budget whose statement an earlier one ran
+    is taken from the cache and counted, as the single path takes a cached result whatever the time."""
+    clock = _Clock(monkeypatch)
+    agent = _gated([], 3, "decline")
+    agent.generator = _SlowWriter([_sql("count(*)"), _sql("count(*)")], clock, [1.0, 30.0])
+    agent.adapter, agent.budget = _SpendingVote(clock, 0.0), Budget(wall_clock_s=30.0)
+    ans = _answer(agent)
+    assert len(agent.adapter.queries) == 1 and ans.candidate_fates == ("ran", "ran") and ans.candidates_executed == 2
+
+
+def test_a_re_ask_written_past_the_budget_is_not_run(monkeypatch):
+    """A re-ask of the first candidate is not the turn's first statement: written past the budget, it is not run."""
+    clock = _Clock(monkeypatch)
+    agent = _reasking([], 3, budget=Budget(wall_clock_s=30.0))
+    agent.generator = _SlowWriter([_DECLINE, _sql("count(*)"), _sql("count(1)"), _sql("count(2)")], clock,
+                                  [0.0, 0.0, 0.0, 31.0])
+    agent.adapter = _SpendingVote(clock, 0.0)
+    ans = _answer(agent)
+    assert len(agent.adapter.queries) == 2
+    assert ans.candidate_fates == ("unanswerable", "ran", "ran", "reask:out_of_time")
+
+
+def test_a_repair_the_writer_returns_past_the_budget_is_not_run(monkeypatch):
+    """`plan_query` repairs a refused statement; the repair comes back past the budget: decided, as a repair the single
+    path writes late is (a cached result could answer it), but not run (M533), and the turn fails for want of time."""
+    clock = _Clock(monkeypatch)
+    agent = _agent([], budget=Budget(wall_clock_s=30.0, max_attempts=3))
+    agent.generator = _SlowWriter(['{"sql": "SELECT * FROM claim"}', '{"sql": "SELECT n FROM claim"}'], clock,
+                                  [1.0, 30.0])
+    result = _answer(agent)
+    assert len(agent.generator.calls) == 2 and agent.adapter.queries == []
+    assert result.failed and result.reason_code is DeferralReason.EXECUTION_FAILED
+    assert "time allowed for the question ran out" in result.answer
+
+
+def test_each_candidate_is_planned_under_the_turns_deadline(monkeypatch):
+    """A candidate's plan may ask the corrector, a model call whose statement is decided again, EXPLAIN included: each
+    is planned under the turn's deadline (M533), re-asks included, so none is asked past it."""
+    from mnemiq.agent import loop
+
+    real, given = loop.plan_query, []
+
+    def spy(*args, **kw):
+        given.append(kw.get("deadline"))
+        return real(*args, **kw)
+
+    monkeypatch.setattr(loop, "plan_query", spy)
+    agent = _reasking([_sql("count(*)"), _DECLINE, _sql("count(1)"), _sql("count(2)")], 3)
+    _answer(agent)
+    assert len(given) == 4 and all(deadline is not None and hasattr(deadline, "expired") for deadline in given)
+    assert len({id(deadline) for deadline in given}) == 1  # the one turn's
+
+
+def test_a_first_candidate_corrected_past_the_budget_is_not_run(monkeypatch):
+    """The turn's first candidate always runs, but a correction of it the model returned past the budget is a repair,
+    and is not (M533)."""
+    from dataclasses import replace
+
+    from mnemiq.agent import loop
+    from mnemiq.sql.verdict import Approved
+
+    real = loop.plan_query
+
+    def corrected_late(*args, **kw):
+        outcome = real(*args, **kw)
+        return replace(outcome, from_repair=True) if isinstance(outcome, Approved) else outcome
+
+    monkeypatch.setattr(loop, "plan_query", corrected_late)
+    clock = _Clock(monkeypatch)
+    agent = _gated([], 3, "decline")
+    agent.generator = _SlowWriter([_sql("count(*)")], clock, [31.0])
+    agent.adapter, agent.budget = _SpendingVote(clock, 0.0), Budget(wall_clock_s=30.0)
+    ans = _answer(agent)
+    assert agent.adapter.queries == [] and ans.candidate_fates == ("out_of_time",)
+
+
+def test_a_candidate_the_planner_stopped_for_time_is_out_of_time(monkeypatch):
+    """A candidate whose correction the planner could not ask for in time is recorded as such, not as a refusal."""
+    from mnemiq.agent import loop
+    from mnemiq.generate.plan_query import Deferred
+
+    real, calls = loop.plan_query, []
+
+    def stopping_the_second(*args, **kw):
+        calls.append(1)
+        if len(calls) == 2:
+            return Deferred(reason="out of time", code=DeferralReason.INVALID_QUERY, refusal="logic_lint",
+                            out_of_time=True)
+        return real(*args, **kw)
+
+    monkeypatch.setattr(loop, "plan_query", stopping_the_second)
+    agent = _gated([_sql("count(*)"), _sql("count(1)"), _sql("count(2)")], 3, "decline")
+    ans = _answer(agent)
+    assert ans.candidate_fates == ("ran", "out_of_time", "ran")
+
+
+def test_a_vote_whose_only_run_failed_says_no_query_returned_a_result(monkeypatch):
+    """The source rejected the one candidate that ran, and the budget is spent: no query of the vote returned a result,
+    which is what the answer says (one did run)."""
+    clock = _Clock(monkeypatch)
+
+    class _RejectingVote(_SpendingVote):
+        def execute_arrow(self, sql, timeout_s=None):
+            self.queries.append(sql)
+            self.clock.now += self.spend
+            raise ExecutionError("The source rejected this query.")
+
+    agent = _gated([_sql("count(*)"), _sql("count(1)"), _sql("count(2)")], 3, "decline")
+    agent.adapter, agent.budget = _RejectingVote(clock, 31.0), Budget(wall_clock_s=30.0)
+    ans = _answer(agent)
+    assert ans.candidate_fates == ("failed",) and ans.failed
+    assert ans.answer == ("Could not answer this question: the time allowed for the question ran out before any query "
+                          "it wrote returned a result.")
+
+
+def test_a_repair_the_planner_stops_after_a_run_ends_as_a_repair_past_the_budget(monkeypatch):
+    """The source rejected the first query with time left; the repair's own first statement is refused and written past
+    the budget, so the planner stops before writing again (M533). A query of this turn ran, so the turn ends as one
+    whose repair ran out of time (M529), not as a plan that could not be written."""
+    clock = _Clock(monkeypatch)
+    source = _Rejecting(clock, [10.0])
+    agent = _agent([], adapter=source, budget=Budget(wall_clock_s=30.0, max_attempts=3))
+    agent.generator = _SlowWriter(['{"sql": "SELECT n FROM claim"}', '{"sql": "SELECT * FROM claim"}',
+                                   '{"sql": "SELECT n FROM claim"}'], clock, [0.0, 25.0])
+    result = _answer(agent)
+    assert len(source.queries) == 1 and len(agent.generator.calls) == 2
+    assert result.failed is True and result.reason_code is DeferralReason.EXECUTION_FAILED
+    assert _OUT_OF_TIME in result.answer
+
+
+class _SlowProof(_FakeAdapter):
+    """A source whose EXPLAIN spends `proof` seconds of the turn's clock."""
+
+    def __init__(self, clock, proof):
+        super().__init__()
+        self.clock, self.proof = clock, proof
+
+    def execute(self, sql):
+        self.clock.now += self.proof
+        return []
+
+
+def test_a_repair_whose_proof_runs_past_the_budget_is_not_run(monkeypatch):
+    """The planner's repair is written in time, but its EXPLAIN ends past the budget: a repair runs only while time
+    remains, read just before its statement (M533), so it is not run."""
+    clock = _Clock(monkeypatch)
+    agent = _agent([], adapter=_SlowProof(clock, 2.0), budget=Budget(wall_clock_s=30.0, max_attempts=3))
+    agent.generator = _SlowWriter(['{"sql": "SELECT * FROM claim"}', '{"sql": "SELECT n FROM claim"}'], clock,
+                                  [1.0, 28.0])  # the repair is ready at 29 s; its EXPLAIN ends at 31 s
+    result = _answer(agent)
+    assert agent.adapter.queries == [] and len(agent.generator.calls) == 2
+    assert result.failed and result.reason_code is DeferralReason.EXECUTION_FAILED
+    assert "time allowed for the question ran out" in result.answer
+
+
+def test_a_fallback_written_past_the_budget_after_a_candidate_ran_is_not_run(monkeypatch):
+    """A short vote under `fallback` enters the single path with time left; its writing runs past the budget. A
+    candidate already ran, so its statement is not the turn's first, and is not run (M531)."""
+    clock = _Clock(monkeypatch)
+    agent = _gated([], 3, "fallback")
+    agent.generator = _SlowWriter([_sql("count(*)"), _DECLINE, _DECLINE, _sql("count(1)")], clock,
+                                  [1.0, 1.0, 1.0, 30.0])
+    agent.adapter, agent.budget = _SpendingVote(clock, 0.0), Budget(wall_clock_s=30.0)
+    ans = _answer(agent)
+    assert len(agent.adapter.queries) == 1 and len(agent.generator.calls) == 4
+    assert ans.failed and "time allowed for the question ran out" in ans.answer
+
+
+def test_a_fallback_after_a_vote_where_nothing_ran_runs_as_the_turns_first(monkeypatch):
+    """No candidate's statement reached the source: the fallback's is the turn's first, and runs whenever it is
+    written."""
+    clock = _Clock(monkeypatch)
+    agent = _gated([], 3, "decline")
+    agent.generator = _SlowWriter([_DECLINE, _DECLINE, _DECLINE, _sql("count(1)")], clock, [1.0, 1.0, 1.0, 30.0])
+    agent.adapter, agent.budget = _SpendingVote(clock, 0.0), Budget(wall_clock_s=30.0)
+    ans = _answer(agent)
+    assert len(agent.adapter.queries) == 1 and not ans.failed and not ans.deferred
+
+
+def test_a_retry_whose_plan_step_runs_past_the_budget_asks_the_writer_nothing(monkeypatch):
+    """The source rejects the first query with time left; the listener hearing the retry's plan step start takes the
+    turn past the budget. The writer is not asked again (M533): only the turn's first writer call goes whatever the time,
+    and the failure stands."""
+    clock = _Clock(monkeypatch)
+    source = _Rejecting(clock, [5.0])
+    agent = _agent(_SQL3, adapter=source, budget=Budget(wall_clock_s=30.0, max_attempts=3))
+    plans = []
+
+    def listener(event):
+        if event.get("stage") == "plan" and event.get("phase") == "started":
+            plans.append(event)
+            if len(plans) == 2:
+                clock.now += 26.0  # the retry's plan step starts at 5 s and the listener takes it to 31 s
+
+    result = agent.answer(_packet(), _snapshot(), _GRANTS, _IDENTITY, emit=listener)
+    assert len(plans) == 2 and len(agent.generator.calls) == 1 and len(source.queries) == 1
+    assert result.failed and _OUT_OF_TIME in result.answer
+
+
+def test_the_turns_first_statement_runs_when_an_earlier_candidate_wrote_none(monkeypatch):
+    """The first candidate declines without writing SQL; the second writes the turn's first statement, which comes back
+    past the budget. It is the first statement sent to the source, so it runs."""
+    clock = _Clock(monkeypatch)
+    agent = _gated([], 3, "decline")
+    agent.generator = _SlowWriter([_DECLINE, _sql("count(*)"), _sql("count(1)")], clock, [1.0, 30.0])
+    agent.adapter, agent.budget = _SpendingVote(clock, 0.0), Budget(wall_clock_s=30.0)
+    ans = _answer(agent)
+    assert len(agent.adapter.queries) == 1 and ans.candidate_fates == ("unanswerable", "ran")
+
+
+def test_a_cached_candidate_leaves_the_fallback_the_turns_first_statement(monkeypatch):
+    """A candidate answered from the cache sent nothing to the source: the fallback's statement, written past the
+    budget, is the turn's first sent and runs."""
+    clock = _Clock(monkeypatch)
+    cache = TwoTierCache(L1Cache())
+    seeded = _gated([_sql("count(*)")] * 3, 3, "decline")
+    seeded.cache = cache
+    _answer(seeded)  # the count's rows in the shared cache
+    agent = _gated([], 3, "fallback")
+    agent.cache = cache
+    agent.generator = _SlowWriter([_sql("count(*)"), _DECLINE, _DECLINE, _sql("count(1)")], clock,
+                                  [1.0, 1.0, 1.0, 30.0])
+    agent.adapter, agent.budget = _SpendingVote(clock, 0.0), Budget(wall_clock_s=30.0)
+    ans = _answer(agent)
+    assert agent.adapter.queries == ["SELECT COUNT(1) AS n FROM claim LIMIT 1000"] and not ans.failed
+
+
+def _crossing_at_the_first_plan(clock):
+    """A listener that takes the turn past a 30 s budget when the single path's first plan step starts: a fallback's,
+    since a vote's candidates start no plan step of their own."""
+    def listener(event):
+        if event.get("stage") == "plan" and event.get("phase") == "started":
+            clock.now = max(clock.now, 31.0)
+    return listener
+
+
+def test_a_fallback_stopped_before_writing_ends_as_a_vote_past_the_budget_does(monkeypatch):
+    """No candidate ran; the fallback is entered with time left, and its plan step starts past the budget, so it writes
+    nothing. The turn ends as the vote ends when the budget is spent before the fallback, not as a refused plan."""
+    clock = _Clock(monkeypatch)
+    agent = _gated([], 3, "decline")
+    agent.generator = _SlowWriter([_DECLINE] * 4, clock, [1.0, 1.0, 1.0])
+    agent.adapter, agent.budget = _SpendingVote(clock, 0.0), Budget(wall_clock_s=30.0)
+    ans = agent.answer(_packet(), _snapshot(), _GRANTS, _IDENTITY, emit=_crossing_at_the_first_plan(clock))
+    assert len(agent.generator.calls) == 3
+    assert ans.failed and ans.reason_code is DeferralReason.EXECUTION_FAILED and not ans.deferred
+    assert ans.candidate_fates == ("unanswerable",) * 3
+
+
+def test_a_short_votes_fallback_stopped_before_writing_is_settled_by_the_gate(monkeypatch):
+    clock = _Clock(monkeypatch)
+    agent = _gated([], 3, "fallback")
+    agent.generator = _SlowWriter([_sql("count(*)"), _DECLINE, _DECLINE, _sql("count(1)")], clock, [1.0, 1.0, 1.0])
+    agent.adapter, agent.budget = _SpendingVote(clock, 0.0), Budget(wall_clock_s=30.0)
+    ans = agent.answer(_packet(), _snapshot(), _GRANTS, _IDENTITY, emit=_crossing_at_the_first_plan(clock))
+    assert len(agent.generator.calls) == 3 and len(agent.adapter.queries) == 1
+    assert ans.deferred and ans.reason_code is DeferralReason.DISAGREEMENT
+
+
+def test_an_expired_vote_keeps_a_deferral_every_plan_reaches_before_writing():
+    """With no tables to offer, the planner defers before any writer call: a vote whose budget then runs out answers
+    with that deferral, not as a turn that ran out of time."""
+    from dataclasses import replace
+
+    agent = _gated([], 3, "decline")
+    agent.budget = Budget(wall_clock_s=0.0)
+    ans = agent.answer(replace(_packet(), cards=[]), _snapshot(), _GRANTS, _IDENTITY)
+    assert ans.deferred and ans.reason_code is DeferralReason.NO_TABLES
+    assert ans.candidate_fates == ("no_tables",) and agent.generator.calls == []

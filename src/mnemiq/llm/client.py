@@ -2,13 +2,18 @@ from __future__ import annotations
 
 import threading
 import logging
+import random
 import re
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 import httpx
-from openai import APIConnectionError, APIError, APIStatusError, OpenAI
+from openai import APIConnectionError, APIError, APIStatusError, DefaultHttpxClient, OpenAI
 
 from mnemiq import http_logs
 from mnemiq.config import Settings
@@ -64,6 +69,122 @@ def seed_offset(n: int) -> Iterator[None]:
         yield
     finally:
         _SEED_OFFSET.reset(token)
+
+
+@dataclass
+class _Sends:
+    """What a writer or corrector call is held to (`send_while`): its requests go only while `allowed()` says so, read
+    right before each is sent, the first excepted where `first_request_free` (the turn's first writer call's, M533)."""
+
+    allowed: Callable[[], bool]
+    first_request_free: bool = False
+    started: bool = False  # a request of this call has been made ready (`_create`)
+    requests_sent: int = 0  # HTTP requests of this call, redirect hops and retries included (`_held_request`)
+
+
+# Set by the planner around a writer or corrector call held to the turn's deadline (M533). None, every other call's,
+# keeps the provider client's own retries, unread by any deadline.
+_SENDS: ContextVar[_Sends | None] = ContextVar("mnemiq_sends", default=None)
+# The provider client's own retry count and retryable statuses, kept where `_SENDS` makes the client retry itself.
+_RESENDS = 2
+_RETRY_STATUSES = frozenset({408, 409, 429})
+_MAX_RETRY_AFTER_S = 60.0
+
+
+class RequestWithheld(Exception):
+    """A request not sent because the deadline its call is held to had passed (`send_while`): nothing reached the
+    provider, and the planner settles the call as stopped for time."""
+
+
+def _held_request(request) -> None:
+    """The model client's HTTP request hook: every request of a call held to a deadline (`send_while`) -- its first, a
+    redirect hop, a retry -- is read against it as it goes, the call's first excepted where it is free. Withheld, it
+    raises `RequestWithheld` and the request is not sent."""
+    sends = _SENDS.get()
+    if sends is None:
+        return
+    first, sends.requests_sent = sends.requests_sent == 0, sends.requests_sent + 1
+    free = first and sends.first_request_free
+
+    def check() -> None:
+        if not free and not sends.allowed():
+            raise RequestWithheld()
+
+    check()  # before the wait for a connection
+    request.extensions["trace"] = _checked_at_headers(check)  # a redirect's request gets its own
+
+
+def _checked_at_headers(check):
+    """An httpcore `trace` that runs `check` as the request's headers are about to be written, after the wait for a
+    connection and its setup, so a slow connect cannot carry a request past the deadline."""
+    def trace(name: str, info: dict) -> None:
+        if name.endswith(".send_request_headers.started"):
+            check()
+    return trace
+
+
+def held_http_client(local_only: bool, transport=None) -> httpx.Client:
+    """The HTTP client the model is called through, each request read by `_held_request`. Local-only, it follows no
+    redirect (see `LLMClient`); otherwise it is the provider client's own default, which does."""
+    options = {"event_hooks": {"request": [_held_request]}}
+    if transport is not None:  # a test's; otherwise the client's own, as before
+        options["transport"] = transport
+    if local_only:
+        return httpx.Client(follow_redirects=False, **options)
+    return DefaultHttpxClient(**options)
+
+
+@contextmanager
+def send_while(allowed: Callable[[], bool], *, first_request_free: bool = False) -> Iterator[None]:
+    """Calls made inside send each request, resends included, only while `allowed()` says so, read right before it is
+    sent; with `first_request_free`, the call's first request goes whatever the time.
+
+    The hold rides a context variable, so it reaches requests made on the thread (or task) that set it: a call that
+    hands its request to a thread pool does not carry it, and is not held. The writer and corrector call the model on
+    their caller's thread."""
+    token = _SENDS.set(_Sends(allowed, first_request_free))
+    try:
+        yield
+    finally:
+        _SENDS.reset(token)
+
+
+def _headers(exc: APIError):
+    return getattr(getattr(exc, "response", None), "headers", None) or {}
+
+
+def _retryable(exc: APIError) -> bool:
+    """As the provider client decides: the provider's own word first (`x-should-retry`), then a connection failure or
+    a timeout, a retryable status, or a server error."""
+    said = str(_headers(exc).get("x-should-retry", "")).lower()
+    if said in ("true", "false"):
+        return said == "true"
+    if isinstance(exc, APIConnectionError):  # a timeout included
+        return True
+    status = getattr(exc, "status_code", None)
+    return status in _RETRY_STATUSES or (status is not None and status >= 500)
+
+
+def _backoff(exc: APIError, attempt: int) -> float:
+    """The wait before resend `attempt`: the provider's own `retry-after` (milliseconds, seconds, or an HTTP date)
+    where it gives a sane one, else an exponential wait with jitter, as the provider client waits."""
+    headers = _headers(exc)
+    for name, scale in (("retry-after-ms", 0.001), ("retry-after", 1.0)):
+        raw = headers.get(name)
+        if raw is None:
+            continue
+        try:
+            wait = float(raw) * scale
+        except (TypeError, ValueError):
+            if name != "retry-after":
+                continue
+            try:
+                wait = (parsedate_to_datetime(raw) - datetime.now(timezone.utc)).total_seconds()
+            except (TypeError, ValueError, OverflowError):
+                continue
+        if 0 < wait <= _MAX_RETRY_AFTER_S:  # as the provider client reads it: nothing, or a past date, is no wait
+            return wait
+    return min(0.5 * 2 ** attempt, 8.0) * (1 - 0.25 * random.random())
 
 
 class ContextTooLong(ModelUnavailable):
@@ -216,7 +337,8 @@ class LLMClient:
         # default, follow_redirects=False, to close that: openai.OpenAI(http_client=None) (the
         # unset case) is what builds the redirect-following one, so this must be an explicit
         # client, not a kwarg tweak on the default.
-        http_client = httpx.Client(follow_redirects=False) if settings.local_only else None
+        # Our own either way, so each request, a redirect hop included, is read against a call's deadline.
+        http_client = held_http_client(settings.local_only)
         self._client = OpenAI(
             base_url=settings.llm_base_url, api_key=settings.llm_api_key, http_client=http_client
         )
@@ -257,6 +379,11 @@ class LLMClient:
                    "the probe itself reached the window" if 0 < again - read < _MIN_GROWTH else "")
         except ModelUnavailable as exc:
             again, why = 0, f"the probe failed: {exc}"
+        except RequestWithheld:
+            # The reply came back; the probe, a second request, waits on the deadline like any other. Undecided, as a
+            # failed probe is: the reply stands unless its count alone shows the prompt was cut, which no deadline
+            # makes a reply to trust.
+            again, why = 0, "the probe was not sent: the time allowed for the question ran out"
         if why:
             # Undecided. Failing closed would turn a passing 429 into a failed answer on every
             # suspicious count, so this answers -- unless the ratio alone is past doubt -- and
@@ -295,21 +422,42 @@ class LLMClient:
         return kwargs
 
     def _create(self, system: str, user: str, kwargs: dict):
-        try:
-            resp = self._client.chat.completions.create(
-                model=self._model,
-                messages=[
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user},
-                ],
-                **kwargs,
-            )
-        except APIError as exc:
-            # Before the status: a prompt too long for the window arrives as a 400.
-            if _context_too_long(exc):
-                raise ContextTooLong(str(exc)) from exc
-            raise ModelUnavailable(str(exc), kind=model_error_kind(exc)) from exc
-        return resp
+        sends = _SENDS.get()
+        if sends is not None:
+            # Read right before the request, after the prompt was built: only the turn's first request goes late.
+            first, sends.started = not sends.started, True
+            if not (first and sends.first_request_free) and not sends.allowed():
+                raise RequestWithheld()
+        # Under `send_while` the client retries itself, so each resend is held to the caller's word too; otherwise the
+        # provider client's own retries, as before.
+        with_options = getattr(self._client, "with_options", None)  # a stand-in client has no retries to turn off
+        client = self._client if sends is None or with_options is None else with_options(max_retries=0)
+        attempt = 0
+        while True:
+            try:
+                return client.chat.completions.create(
+                    model=self._model,
+                    messages=[
+                        {"role": "system", "content": system},
+                        {"role": "user", "content": user},
+                    ],
+                    **kwargs,
+                )
+            except APIError as exc:
+                if isinstance(exc.__cause__, RequestWithheld):
+                    raise RequestWithheld() from exc  # a request the hook withheld: a redirect hop, a resend
+                if sends is not None and attempt < _RESENDS and _retryable(exc) and not _context_too_long(exc):
+                    if sends.allowed():
+                        time.sleep(_backoff(exc, attempt))
+                    attempt += 1
+                    if sends.allowed():  # read again after the wait, right before the resend
+                        continue
+                    # Not a model outage: a retry the deadline withholds stops the call for time, its cause kept.
+                    raise RequestWithheld() from exc
+                # Before the status: a prompt too long for the window arrives as a 400.
+                if _context_too_long(exc):
+                    raise ContextTooLong(str(exc)) from exc
+                raise ModelUnavailable(str(exc), kind=model_error_kind(exc)) from exc
 
     def _count(self, resp) -> int:
         """Add one response to the running totals; return the prompt tokens the server read."""

@@ -213,8 +213,9 @@ class FederatedAdapter:
         return execute_rows_bounded(self._con, sql, timeout_s, (*setup, "RESET search_path") if setup else (),
                                     admission=self._admission, before_send=before_send)
 
-    def execute_arrow(self, sql: str, timeout_s: float | None = None) -> pa.Table:
-        return execute_bounded(self._con, sql, timeout_s, admission=self._admission)
+    def execute_arrow(self, sql: str, timeout_s: float | None = None, *,
+                      before_send: Callable[[], None] | None = None) -> pa.Table:
+        return execute_bounded(self._con, sql, timeout_s, admission=self._admission, before_send=before_send)
 
     def source_unavailable(self, exc: BaseException) -> bool:
         """The proof seam's question, answered as DuckDB's: one connection runs every source."""

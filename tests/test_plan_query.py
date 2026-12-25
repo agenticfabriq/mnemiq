@@ -251,6 +251,142 @@ def test_a_correction_that_still_refuses_is_not_reported_as_corrected():
     assert isinstance(outcome, Deferred)
 
 
+# --- M533: past the turn's deadline, no further writer or corrector call -----------------------------------------
+
+
+class _Deadline:
+    """A turn's deadline, which the writer's first call spends."""
+
+    expired = False
+
+
+class _Spending(FakeGenerator):
+    def __init__(self, replies, deadline):
+        super().__init__(replies)
+        self.deadline = deadline
+
+    def propose(self, packet, feedback=None, strategy=None):
+        proposal = super().propose(packet, feedback, strategy)
+        self.deadline.expired = True
+        return proposal
+
+
+def test_a_refusal_past_the_deadline_is_not_written_again():
+    deadline = _Deadline()
+    generator = _Spending(['{"sql": "SELECT * FROM CLAIM"}', '{"sql": "SELECT claim_identifier FROM CLAIM"}'],
+                          deadline)
+    outcome = plan_query(_packet(), _snapshot(), _GRANTS, generator, target="duckdb", deadline=deadline)
+    assert len(generator.calls) == 1
+    assert isinstance(outcome, Deferred) and outcome.code is DeferralReason.INVALID_QUERY
+    assert "time allowed for the question ran out" in outcome.reason
+
+
+def test_a_refusal_with_time_left_is_written_again():
+    deadline = _Deadline()
+    generator = FakeGenerator(['{"sql": "SELECT * FROM CLAIM"}', '{"sql": "SELECT claim_identifier FROM CLAIM"}'])
+    outcome = plan_query(_packet(), _snapshot(), _GRANTS, generator, target="duckdb", deadline=deadline)
+    assert isinstance(outcome, Approved) and len(generator.calls) == 2
+
+
+def test_no_correction_is_asked_for_past_the_deadline():
+    """The corrector is a model call, and its statement is decided again, EXPLAIN included: not past the deadline."""
+    asked = []
+
+    class _Corrector:
+        def correct(self, sql, message):
+            asked.append(sql)
+            return "SELECT status FROM CLAIM ORDER BY status DESC NULLS LAST FETCH FIRST 5 ROWS ONLY"
+
+    deadline = _Deadline()
+    snapshot = _snapshot()
+    snapshot = snapshot.model_copy(update={"columns": [
+        column.model_copy(update={"name": column.name.upper(), "id": f"{column.object_id}.{column.name.upper()}"})
+        for column in snapshot.columns]})
+    generator = _Spending(['{"sql": "SELECT status FROM CLAIM ORDER BY status DESC FETCH FIRST 5 ROWS ONLY"}'] * 3,
+                          deadline)
+    outcome = plan_query(_packet(), snapshot, _GRANTS, generator, dialect="oracle", target="oracle",
+                         corrector=_Corrector(), deadline=deadline)
+    assert asked == [] and len(generator.calls) == 1
+    assert isinstance(outcome, Deferred) and "time allowed for the question ran out" in outcome.reason
+
+
+class _ExpiringOn(FakeGenerator):
+    """A writer whose `n`th call (from 1) returns past the deadline."""
+
+    def __init__(self, replies, deadline, n):
+        super().__init__(replies)
+        self.deadline, self.n = deadline, n
+
+    def propose(self, packet, feedback=None, strategy=None):
+        proposal = super().propose(packet, feedback, strategy)
+        if len(self.calls) == self.n:
+            self.deadline.expired = True
+        return proposal
+
+
+class _Explaining:
+    """A source recording each statement it is asked to EXPLAIN."""
+
+    dialect = "duckdb"
+
+    def __init__(self):
+        self.explained = []
+
+    def execute(self, sql):
+        self.explained.append(sql)
+        return []
+
+
+def test_a_repair_returned_past_the_deadline_is_decided_and_marked_late():
+    """Decided, so a cached result can answer it, and marked, so no caller runs it (M533; M529's rule)."""
+    deadline, source = _Deadline(), _Explaining()
+    generator = _ExpiringOn(['{"sql": "SELECT * FROM CLAIM"}', '{"sql": "SELECT claim_identifier FROM CLAIM"}'],
+                            deadline, 2)
+    outcome = plan_query(_packet(), _snapshot(), _GRANTS, generator, adapter=source, target="duckdb",
+                         deadline=deadline)
+    assert len(generator.calls) == 2 and len(source.explained) == 1
+    assert isinstance(outcome, Approved) and outcome.from_repair is True
+
+
+def test_the_first_proposal_is_never_marked_late():
+    """The turn's first statement always runs, whenever the writer returns it."""
+    deadline = _Deadline()
+    generator = _ExpiringOn(['{"sql": "SELECT claim_identifier FROM CLAIM"}'], deadline, 1)
+    outcome = plan_query(_packet(), _snapshot(), _GRANTS, generator, target="duckdb", deadline=deadline)
+    assert isinstance(outcome, Approved) and outcome.from_repair is False
+
+
+def test_a_correction_returned_past_the_deadline_is_marked_late():
+    deadline = _Deadline()
+
+    class _Late:
+        def correct(self, sql, message):
+            deadline.expired = True
+            return "SELECT status FROM CLAIM ORDER BY status DESC NULLS LAST FETCH FIRST 5 ROWS ONLY"
+
+    snapshot = _snapshot()
+    snapshot = snapshot.model_copy(update={"columns": [
+        column.model_copy(update={"name": column.name.upper(), "id": f"{column.object_id}.{column.name.upper()}"})
+        for column in snapshot.columns]})
+    generator = FakeGenerator(['{"sql": "SELECT status FROM CLAIM ORDER BY status DESC FETCH FIRST 5 ROWS ONLY"}'] * 3)
+    outcome = plan_query(_packet(), snapshot, _GRANTS, generator, dialect="oracle", target="oracle",
+                         corrector=_Late(), deadline=deadline)
+    assert len(generator.calls) == 1
+    assert isinstance(outcome, Approved) and outcome.corrected is True and outcome.from_repair is True
+
+
+def test_a_plan_that_is_not_the_turns_first_asks_no_writer_past_the_deadline():
+    """A retry, a later candidate or a fallback is not the turn's first writer call: past the deadline its plan asks the
+    writer nothing."""
+    deadline = _Deadline()
+    deadline.expired = True
+    generator = FakeGenerator(['{"sql": "SELECT claim_identifier FROM CLAIM"}'])
+    outcome = plan_query(_packet(), _snapshot(), _GRANTS, generator, target="duckdb", deadline=deadline, first=False)
+    assert generator.calls == [] and isinstance(outcome, Deferred) and outcome.out_of_time
+    first = plan_query(_packet(), _snapshot(), _GRANTS, generator, target="duckdb", deadline=deadline)
+    assert isinstance(first, Approved) and len(generator.calls) == 1  # the turn's first goes whatever the time
+
+
 def test_decide_never_sets_corrected_because_the_decider_does_not_repair():
     from mnemiq.sql.decide import decide
 
