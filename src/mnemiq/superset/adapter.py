@@ -715,8 +715,8 @@ class SupersetSqlAdapter:
         """Whether a table `sent` reads that the request's answers say no rule applies to (`_rules`, kept for the
         request) is now, asked afresh, one a rule applies to or one mnemiq cannot tell of: so a statement that failed
         under a rule added since its table was asked about gives its error's class only, though it was not fenced. The
-        fresh answers replace the kept ones. An answer that cannot be had (Superset not answering, a refusal) reads as
-        cannot tell."""
+        fresh answers replace the kept ones. An answer that cannot be had (Superset not answering, a refusal, or the ask
+        withheld for time while the statement is prepared, after a failed dry run) reads as cannot tell."""
         try:
             told_none = {}
             for catalog, schema, name in physical_reads(sent, dialect=self.dialect).values():
