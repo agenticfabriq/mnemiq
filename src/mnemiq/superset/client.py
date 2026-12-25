@@ -17,7 +17,8 @@ import json
 import logging
 import re
 from collections.abc import AsyncGenerator, Callable, Iterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 logger = logging.getLogger(__name__)
@@ -135,6 +136,24 @@ def _checked_as_written(exchange: _Exchange):
     return trace
 
 
+# The read-only check of the statement being prepared on this thread (`checked_while_preparing`), or None.
+_PREPARING: ContextVar[Callable[[], None] | None] = ContextVar("mnemiq_superset_preparing", default=None)
+
+
+@contextmanager
+def checked_while_preparing(check: Callable[[], None] | None) -> Iterator[None]:
+    """While a statement is prepared (its table rules, its table read, the extension's checks, its dry run), every call
+    this client makes on the thread that carries no `before_send` of its own is held to `check` as a statement's send
+    is: at the call, before its connection, and as each POST's headers are written, redirects included. `check` reads
+    whether the statement is withheld and records nothing, raising `StatementWithheld` if it is, and has a `peek`. None
+    holds nothing."""
+    token = _PREPARING.set(check)
+    try:
+        yield
+    finally:
+        _PREPARING.reset(token)
+
+
 _TOOL_CALL = "mnemiq.tool_call"  # marks a tool call; a redirect keeps it, and it counts while the request is a POST
 
 
@@ -195,6 +214,8 @@ class SupersetMcp:
 
         from mnemiq.execute.runner import StatementWithheld
 
+        if before_send is None:
+            before_send = _PREPARING.get()  # a statement's preliminary call: held as its send is, recording nothing
         peek = getattr(before_send, "peek", None)
         if peek is not None and peek():
             raise StatementWithheld()  # withheld already: no session opened, whose failure would read as Superset's

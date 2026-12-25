@@ -65,6 +65,7 @@ from mnemiq.enrichment.profiling import _UNAGGREGATABLE
 from mnemiq.sql.marks import parse_one
 from mnemiq.superset.client import (
     SupersetCallTimedOut,
+    checked_while_preparing,
     SupersetDenied,
     SupersetMcp,
     SupersetPermissionDenied,
@@ -637,49 +638,53 @@ class SupersetSqlAdapter:
                 raise StatementWithheld()
 
         ahead()
-        _refuse_template_markers(sql)
-        try:
-            # Each table as Superset names it, and sent only when Superset reads the tables mnemiq reads (`names`).
-            sql = for_superset(sql)
-        except RefusedStatement as exc:
-            raise SupersetQueryFailed(str(exc)) from exc
-        except UnreadableStatement as exc:
-            raise SupersetQueryFailed(f"mnemiq could not read the statement to name its tables as Superset does "
-                                      f"({exc}), so it was not sent; send one SELECT") from exc
-        # Each table read a row rule may apply to, read through the fence (`mnemiq.superset.fence`): the request's
-        # `table_rules` answers, which on Oracle the statement is held to as well.
-        try:
-            rules = self._table_rules(sql, require=self.dialect == "oracle", ahead=ahead)
-            if whole:
-                _never_under_a_told_rule(sql, rules, dialect=self.dialect)
-            # A catalogue read is never fenced: it is sent as written, and taken only where no rule narrowed it.
-            ruled = set() if whole else {key for key, (_, _, name) in physical_reads(sql, dialect=self.dialect).items()
-                                         if name and rules.get(key) is not False}
-            sql = fence(sql, dialect=self.dialect,
-                        fenced=lambda table: rule_key(table.catalog, table.db, table.name) in ruled)
-        except RefusedStatement as exc:
-            raise SupersetQueryFailed(str(exc)) from exc
-        except UnreadableStatement as exc:
-            raise SupersetQueryFailed(f"mnemiq could not read the statement to read each table a row rule may apply "
-                                      f"to through a derived table ({exc}), so it was not sent; send one SELECT") \
-                from exc
-        # The text Superset renders as a template is the text sent: checked again as it is sent.
-        _refuse_template_markers(sql)
-        timeout = _superset_timeout(self._timeout_s if timeout_s is None else timeout_s)
-        request = {"database_id": self._database_id, "sql": sql, "schema": self._schema, "timeout": timeout}
-        if dry_run:
-            request["dry_run"] = True
-        if row_limit is not None:
-            request["limit"] = row_limit  # Superset sets it as the statement's LIMIT, in place
-        if force_refresh or self._refresh_every_statement:
-            request["force_refresh"] = True
-        if self.dialect == "oracle":
+        # Every call made while it is prepared reads the same check at its own POST too (`checked_while_preparing`),
+        # so a budget that runs out during a call's handshake still withholds it.
+        ahead.peek = peek or (lambda: False)
+        with checked_while_preparing(ahead if peek is not None else None):
+            _refuse_template_markers(sql)
             try:
-                checked = self._as_superset_runs(sql, request, timeout, rules=rules, withheld=bool(ruled), ahead=ahead)
+                # Each table as Superset names it, and sent only when Superset reads the tables mnemiq reads (`names`).
+                sql = for_superset(sql)
             except RefusedStatement as exc:
                 raise SupersetQueryFailed(str(exc)) from exc
+            except UnreadableStatement as exc:
+                raise SupersetQueryFailed(f"mnemiq could not read the statement to name its tables as Superset does "
+                                          f"({exc}), so it was not sent; send one SELECT") from exc
+            # Each table read a row rule may apply to, read through the fence (`mnemiq.superset.fence`): the request's
+            # `table_rules` answers, which on Oracle the statement is held to as well.
+            try:
+                rules = self._table_rules(sql, require=self.dialect == "oracle", ahead=ahead)
+                if whole:
+                    _never_under_a_told_rule(sql, rules, dialect=self.dialect)
+                # A catalogue read is never fenced: it is sent as written, and taken only where no rule narrowed it.
+                ruled = set() if whole else {key for key, (_, _, name) in physical_reads(sql, dialect=self.dialect).items()
+                                             if name and rules.get(key) is not False}
+                sql = fence(sql, dialect=self.dialect,
+                            fenced=lambda table: rule_key(table.catalog, table.db, table.name) in ruled)
+            except RefusedStatement as exc:
+                raise SupersetQueryFailed(str(exc)) from exc
+            except UnreadableStatement as exc:
+                raise SupersetQueryFailed(f"mnemiq could not read the statement to read each table a row rule may apply "
+                                          f"to through a derived table ({exc}), so it was not sent; send one SELECT") \
+                    from exc
+            # The text Superset renders as a template is the text sent: checked again as it is sent.
+            _refuse_template_markers(sql)
+            timeout = _superset_timeout(self._timeout_s if timeout_s is None else timeout_s)
+            request = {"database_id": self._database_id, "sql": sql, "schema": self._schema, "timeout": timeout}
             if dry_run:
-                return checked  # the dry run asked for is the one the statement was checked by
+                request["dry_run"] = True
+            if row_limit is not None:
+                request["limit"] = row_limit  # Superset sets it as the statement's LIMIT, in place
+            if force_refresh or self._refresh_every_statement:
+                request["force_refresh"] = True
+            if self.dialect == "oracle":
+                try:
+                    checked = self._as_superset_runs(sql, request, timeout, rules=rules, withheld=bool(ruled), ahead=ahead)
+                except RefusedStatement as exc:
+                    raise SupersetQueryFailed(str(exc)) from exc
+                if dry_run:
+                    return checked  # the dry run asked for is the one the statement was checked by
         # The statement itself, after every check and Oracle's dry run: `before_send` is read as it is sent.
         payload = self._call(request, timeout, before_send)
         if whole:

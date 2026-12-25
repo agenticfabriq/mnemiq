@@ -1324,6 +1324,83 @@ def test_an_oracle_statement_whose_time_runs_out_during_an_offer_check_sends_no_
     assert not any(tool.endswith(PRESENCE_PROBE[0]) for tool in calls)
 
 
+def test_a_preliminary_call_whose_time_runs_out_during_its_handshake_is_withheld_before_its_post():
+    """A statement's preliminary call (the first batch of its table rules) opens an MCP session: a budget that runs out
+    during the handshake withholds the call before its tool POST, so nothing reaches Superset to fail."""
+    import time
+
+    from mnemiq.superset.adapter import SupersetSqlAdapter
+    from mnemiq.superset.extension import TOOL_PREFIX
+    from tests.superset_fake import FakeSuperset
+    from tests.test_superset_client import _client
+
+    with FakeSuperset(as_rc2=False) as fake:
+        fake.reply(TOOL_PREFIX + "table_rules", lambda request, authorization: _told(request["tables"]))
+        fake.hold("initialize", 1.0)
+        expires = time.monotonic() + 0.5
+
+        def check():
+            raise AssertionError("the statement's own send check was read")
+
+        check.peek = lambda: time.monotonic() > expires
+        adapter = SupersetSqlAdapter(_client(fake.url), database_id=7, schema="shop", dialect="oracle")
+        with pytest.raises(StatementWithheld):
+            adapter._execute_sql("SELECT id FROM orders", 5, before_send=check)
+        assert fake.calls == []
+
+
+def test_the_check_a_statements_preliminary_calls_carry_reads_without_recording():
+    """What a preliminary call is held to, while the statement is prepared, is read before its connection by its `peek`,
+    which follows the statement's own, and records nothing when called."""
+    from mnemiq.superset import client as client_module
+    from mnemiq.superset.adapter import SupersetSqlAdapter
+
+    state, seen = {"past": False}, []
+
+    class _Inspecting:
+        credential = None
+
+        def call(self, tool, request, **options):
+            held = client_module._PREPARING.get()
+            seen.append(held.peek())
+            state["past"] = True
+            seen.append(held.peek())
+            return _told(request["tables"])
+
+    def check():
+        if state["past"]:
+            raise StatementWithheld()
+
+    check.peek = lambda: state["past"]
+    adapter = SupersetSqlAdapter(_Inspecting(), database_id=7, schema="shop", dialect="postgres")
+    with pytest.raises(StatementWithheld):  # its own check is read only once it is sent: withheld before, past it
+        adapter._execute_sql("SELECT id FROM orders", 5, before_send=check)
+    assert seen == [False, True] and client_module._PREPARING.get() is None
+
+
+def test_a_statements_preliminary_calls_through_the_transport_record_no_send():
+    """With time remaining, the preliminary calls go and record nothing: the statement's own check is read once, as its
+    own POST is written, so the turn's first statement keeps its allowance."""
+    from mnemiq.superset.adapter import SupersetSqlAdapter
+    from mnemiq.superset.extension import TOOL_PREFIX
+    from tests.superset_fake import FakeSuperset
+    from tests.test_superset_client import _client
+
+    read = []
+
+    def check():
+        read.append(1)
+
+    check.peek = lambda: False
+    with FakeSuperset(as_rc2=False) as fake:
+        fake.reply(TOOL_PREFIX + "table_rules", lambda request, authorization: _told(request["tables"]))
+        fake.reply("execute_sql", lambda request, authorization: {"rows": [], "columns": []})
+        adapter = SupersetSqlAdapter(_client(fake.url), database_id=7, schema="shop", dialect="postgres")
+        adapter._execute_sql("SELECT id FROM orders", 5, before_send=check)
+        assert [call.tool for call in fake.calls] == [TOOL_PREFIX + "table_rules", "execute_sql"]
+    assert read == [1]
+
+
 def test_a_superset_call_already_withheld_opens_no_session():
     """A statement the turn already withholds opens no MCP session: a session that failed to open would read as
     Superset failing."""
