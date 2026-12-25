@@ -135,12 +135,13 @@ def _checked_as_written(exchange: _Exchange):
     return trace
 
 
-_TOOL_CALL = "mnemiq.tool_call"  # the request extension that marks a tool call, its redirects included
+_TOOL_CALL = "mnemiq.tool_call"  # marks a tool call; a redirect keeps it, and it counts while the request is a POST
 
 
 def _is_post(request) -> bool:
-    """Whether the traced request is the POST, read as one where the event names no request, so the check fails
-    closed: only a request known to be something else (a tunnel's CONNECT) is passed over."""
+    """Whether `request` is a POST: an httpcore trace event's request (read as one where the event names none, so the
+    check fails closed, and only a request known to be something else, a tunnel's CONNECT, is passed over) or the HTTP
+    client's own (a tool call redirected as a GET is passed over)."""
     if request is None:
         return True
     method = getattr(request, "method", b"")
@@ -186,9 +187,9 @@ class SupersetMcp:
         A failed call raises one of the exceptions above, and logs its `.detail` once, at WARNING, as it does.
 
         `before_send` is read as the tool call's request is sent, after the handshake and whatever the SDK queued it
-        behind, each redirected request again: what withholds it (`StatementWithheld`) is raised as itself, nothing
-        having reached the tool. A call its `peek` already withholds opens no session at all, and a redirected one waits
-        for no connection."""
+        behind, each request it is redirected as a POST again: what withholds it (`StatementWithheld`) is raised as
+        itself, nothing having reached the tool. A call its `peek` already withholds opens no session at all, and one
+        redirected as a POST waits for no connection."""
         import anyio
 
         from mnemiq.execute.runner import StatementWithheld
