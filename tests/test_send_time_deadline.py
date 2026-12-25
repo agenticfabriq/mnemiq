@@ -1237,6 +1237,58 @@ def test_an_oracle_statement_whose_time_runs_out_before_it_is_sent_makes_no_more
     assert calls == []
 
 
+def _oracle_rules_running_out(monkeypatch, answer):
+    """An Oracle adapter whose turn's budget runs out during the statement's first `table_rules` call, which answers
+    `answer` for the names asked; every other call fails as Superset not answering."""
+    from mnemiq.superset.adapter import SupersetSqlAdapter
+    from mnemiq.superset.client import SupersetUnavailable
+
+    calls, state = [], {"past": False}
+
+    class _Rules:
+        credential = None
+
+        def call(self, tool, request, **options):
+            calls.append((tool, request.get("schema"), tuple(request.get("tables") or ())))
+            if tool.endswith("table_rules") and not state["past"]:
+                state["past"] = True
+                return answer(request["tables"])
+            raise SupersetUnavailable("Superset's MCP service could not be reached")
+
+    def check():
+        raise AssertionError("the statement's own send check was read")
+
+    check.peek = lambda: state["past"]
+    return SupersetSqlAdapter(_Rules(), database_id=7, schema="shop", dialect="oracle"), calls, check
+
+
+def _told(tables):
+    return {"tables": [{"table": name, "applies": False} for name in tables]}
+
+
+@pytest.mark.parametrize("sql", ["SELECT o.id FROM orders o JOIN items i ON o.id = i.id",
+                                 "SELECT o.id FROM shop.orders o JOIN other.items i ON o.id = i.id"])
+def test_an_oracle_statement_whose_time_runs_out_during_its_table_rules_asks_no_more_of_them(monkeypatch, sql):
+    """The table rules are asked in batches, one schema at a time: once the turn's budget runs out during the first
+    call, no further batch or schema is asked, and the statement is withheld."""
+    import mnemiq.superset.extension as extension
+
+    monkeypatch.setattr(extension, "TABLE_RULES_BATCH", 1)
+    adapter, calls, check = _oracle_rules_running_out(monkeypatch, _told)
+    with pytest.raises(StatementWithheld):
+        adapter._execute_sql(sql, 5, before_send=check)
+    assert len(calls) == 1
+
+
+def test_an_oracle_statement_whose_time_runs_out_during_its_table_rules_asks_no_offer_check(monkeypatch):
+    """An answer mnemiq cannot read sends the extension's check that it offers `table_rules`: not once the turn's
+    budget has run out."""
+    adapter, calls, check = _oracle_rules_running_out(monkeypatch, lambda tables: {})
+    with pytest.raises(StatementWithheld):
+        adapter._execute_sql("SELECT id FROM orders", 5, before_send=check)
+    assert len(calls) == 1
+
+
 def test_a_superset_call_already_withheld_opens_no_session():
     """A statement the turn already withholds opens no MCP session: a session that failed to open would read as
     Superset failing."""

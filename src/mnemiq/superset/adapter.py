@@ -628,9 +628,9 @@ class SupersetSqlAdapter:
         peek = getattr(before_send, "peek", None)
 
         def ahead() -> None:
-            # Read before each of the statement's own calls (its table rules, Oracle's table read and dry run), and
-            # recording no send: once the turn withholds the statement, none of them is made, whose failure would read
-            # as Superset's.
+            # Read before each of the statement's own calls (each batch of its table rules and the check that the
+            # extension offers them, Oracle's table read, the check that it offers that, and the dry run), recording no
+            # send: once the turn withholds the statement, none of them is made, whose failure would read as Superset's.
             if peek is not None and peek():
                 raise StatementWithheld()
 
@@ -647,7 +647,7 @@ class SupersetSqlAdapter:
         # Each table read a row rule may apply to, read through the fence (`mnemiq.superset.fence`): the request's
         # `table_rules` answers, which on Oracle the statement is held to as well.
         try:
-            rules = self._table_rules(sql, require=self.dialect == "oracle")
+            rules = self._table_rules(sql, require=self.dialect == "oracle", ahead=ahead)
             if whole:
                 _never_under_a_told_rule(sql, rules, dialect=self.dialect)
             # A catalogue read is never fenced: it is sent as written, and taken only where no rule narrowed it.
@@ -824,7 +824,8 @@ class SupersetSqlAdapter:
             self._rules.update({(self._schema, name): applies for name, applies in told.items()})
         return {name: self._rules.get((self._schema, name)) for name in names}
 
-    def _table_rules(self, sent: str, *, require: bool = True) -> dict[str, bool | None]:
+    def _table_rules(self, sent: str, *, require: bool = True,
+                     ahead: Callable[[], None] | None = None) -> dict[str, bool | None]:
         """Whether a row rule applies to the caller on each table `sent` reads (`executed.physical_reads`), as the
         extension's `table_rules` answered in this request: asked only for the tables no statement of the request has
         been answered for, one call for each schema that holds them, a table the statement does not qualify in the
@@ -833,7 +834,8 @@ class SupersetSqlAdapter:
         tell of. Where any reads so and `require` (on Oracle), the extension is asked, once in the request, whether it
         offers `table_rules` at all; one that does not ends the request (`ExtensionMissing`). A refusal of the caller
         ends it too. Superset not answering is raised (`SupersetUnavailable`), never read as cannot tell, and kept for
-        nothing. Raises `RefusedStatement` for a text that is not one statement."""
+        nothing. Raises `RefusedStatement` for a text that is not one statement. `ahead`, where given, is read before
+        each call, and raises what withholds the statement."""
         read = physical_reads(sent, dialect=self.dialect)
         by_schema: dict[str, list[str]] = {}
         for catalog, schema, name in read.values():
@@ -842,11 +844,13 @@ class SupersetSqlAdapter:
         try:
             for schema, names in by_schema.items():
                 told = table_rules_apply(self.client, database_id=self._database_id, schema=schema, tables=names,
-                                         raise_unavailable=True)
+                                         raise_unavailable=True, ahead=ahead)
                 self._rules.update({(schema, name): applies for name, applies in told.items()})
             rules = {key: self._rules.get((schema or self._schema, name)) if not catalog and name else None
                      for key, (catalog, schema, name) in read.items()}
             if require and None in rules.values() and not self._rules_offered:
+                if ahead is not None:
+                    ahead()
                 require_table_rules(self.client)
                 self._rules_offered = True
         except (*TERMINAL_REFUSALS, ExtensionMissing) as exc:

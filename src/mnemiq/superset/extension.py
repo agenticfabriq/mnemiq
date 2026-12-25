@@ -257,7 +257,8 @@ def row_rule_applies(client, dataset_id: int) -> bool | None:
 
 
 def table_rules_apply(client, *, database_id: int, schema: str, tables: Sequence[str],
-                      raise_unavailable: bool = False) -> dict[str, bool | None]:
+                      raise_unavailable: bool = False,
+                      ahead: Callable[[], None] | None = None) -> dict[str, bool | None]:
     """Whether a row rule applies to the caller on each of `tables`, each name in Superset's spelling, in `schema` (in
     Superset's spelling too) on the database, as the extension's `table_rules` answers it: Superset's own lookup of
     the rules a statement reading the table takes. Asked `TABLE_RULES_BATCH` names a call, each name once, in order;
@@ -270,11 +271,14 @@ def table_rules_apply(client, *, database_id: int, schema: str, tables: Sequence
     logged: an extension older than the tool fails it. With `raise_unavailable`, a call Superset did not answer
     (`SupersetUnavailable`) is raised instead, as the client raises it: Superset not answering is not an answer mnemiq
     cannot read. A refusal of the caller's roles or scopes for the tool itself (`SupersetPermissionDenied`) reads
-    as cannot tell; any other refusal of the caller is raised, as the client raises it."""
+    as cannot tell; any other refusal of the caller is raised, as the client raises it. `ahead`, where given, is read
+    before each call, and what it raises (a statement the turn now withholds) is raised as itself."""
     names = list(dict.fromkeys(tables))
     found: dict[str, bool | None] = {}
     for start in range(0, len(names), TABLE_RULES_BATCH):
         asked = names[start:start + TABLE_RULES_BATCH]
+        if ahead is not None:
+            ahead()
         found.update(zip(asked, _table_rules(client, database_id, schema, asked, raise_unavailable), strict=True))
     return found
 
