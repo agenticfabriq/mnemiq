@@ -19,17 +19,22 @@ the same nodes, and reads the parser's places to splice text and to tell where a
   key or not, is never read as a mark.
 - A place is read only where both offsets are ints (`placed`); compared with a text, or spliced into it, only where it
   is the place of a token of that text spelling the node's name (`token_places`), and never for a name inside a type,
-  which sqlglot may have read from another text (a quoted type's), so it stands nowhere in this one.
+  which sqlglot may have read from another text (a quoted type's), so it stands nowhere in this one. A name inside a
+  type has a place of its own reading (`placed_in_a_type`), for a caller that only asks whether a token of the text
+  is held as a type's name, and never splices it. Such a caller asks only of a name whose place the parse of that
+  text set from its own tokens (`own_names`), since a name read from another text can stand at a token's very
+  offsets, spelling it.
 """
 
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass
 
 import sqlglot
 from sqlglot import exp
 from sqlglot.dialects.dialect import Dialect, DialectType
-from sqlglot.errors import ParseError
+from sqlglot.errors import ParseError, SqlglotError
 
 from mnemiq.sql.verdict import Refusal, RefusalCode
 
@@ -249,6 +254,81 @@ def placed(node: object, places: dict | None = None) -> tuple[int, int] | None:
                                or isinstance(node, exp.Identifier) and places[(start, end)] != node.name):
         return None
     return start, end
+
+
+def placed_in_a_type(node: object, places: dict[tuple[int, int], str]) -> tuple[int, int] | None:
+    """Where the parse of a text found `node`, a name inside a type: as `placed` reads a place, both offsets ints and
+    the place of a token of that text (`token_places`) spelling the name; None for any other node. `placed` reads no
+    name inside a type, since sqlglot reads a type from another text too (a quoted name's, or a VECTOR's string
+    modifier), whose names carry offsets into that text: such a name may meet a token of this one spelling it, at its
+    very offsets, so a caller asks this only of a name `own_names` gives. Read only to ask whether a token is held as a
+    type's name (`superset.executed._typed_name`); never spliced."""
+    if not isinstance(node, exp.Identifier) or node.find_ancestor(exp.DataType) is None:
+        return None
+    start, end = node.meta_get("start"), node.meta_get("end")
+    if type(start) is not int or type(end) is not int or places.get((start, end)) != node.name:
+        return None
+    return start, end
+
+
+# The spaces `own_names` reads a text again behind: a name the parse placed from the text's own tokens is found again
+# that many characters on, and one it read from another text, whose offsets are into that text, where it was.
+_SHIFT = 8
+
+
+def own_names(text: str, tree: exp.Expression, dialect: DialectType) -> list[exp.Identifier]:
+    """The names of `tree`, the parse of `text` in `dialect` (`parse`), whose places that parse set from `text`'s own
+    tokens: `text` read again behind `_SHIFT` spaces parses node for node as `tree` does, each node of one kind and each
+    name spelled and quoted alike, and finds each of these names `_SHIFT` characters on, both offsets ints there as
+    here. sqlglot reads some names from another text, the text of a quoted name or of a literal it reads a type from (a
+    VECTOR's element type, from its string modifier), and places them by offsets into that text: the second reading
+    finds such a name where it was, so it is not among these, wherever its offsets stand. None of `tree`'s names, where
+    the second reading does not parse node for node as `tree`, or does not parse: no place can be told to be the
+    text's own."""
+    try:
+        again = [read for read in parse(" " * _SHIFT + text, read=dialect) if read is not None]
+    except SqlglotError:
+        return []
+    if len(again) != 1:
+        return []
+    first, second = list(tree.walk()), list(again[0].walk())
+    if len(first) != len(second):
+        return []
+    own = []
+    for node, read in zip(first, second, strict=True):
+        if type(node) is not type(read):
+            return []
+        if not isinstance(node, exp.Identifier):
+            continue
+        if node.this != read.this or bool(node.args.get("quoted")) != bool(read.args.get("quoted")):
+            return []
+        start, end = node.meta_get("start"), node.meta_get("end")
+        if type(start) is int and type(end) is int and (read.meta_get("start"), read.meta_get("end")) == (
+                start + _SHIFT, end + _SHIFT):
+            own.append(node)
+    return own
+
+
+@functools.cache
+def _reading_hints_as_comments(tokenizer: type) -> type:
+    """`tokenizer`, a dialect's, reading the opening of an optimizer hint (`/*+`) as a comment's (`/*`), so a comment
+    opened so keeps its "+" wherever it stands. In a dialect that does not nest comments (Oracle; PostgreSQL has no
+    `/*+` of its own), every other token is read as `tokenizer` reads it; where comments nest, a comment inside a hint
+    may be read otherwise."""
+    keywords = {key: kind for key, kind in tokenizer.KEYWORDS.items() if key != tokenizer.HINT_START}
+    return type(f"{tokenizer.__name__}ReadingHintsAsComments", (tokenizer,), {"KEYWORDS": keywords})
+
+
+def hints(sql: str, dialect: DialectType) -> list[str]:
+    """The text of each comment `sql` writes that opens with "+" (`/*+ ... */`, `--+`), wherever it stands: the form
+    of an optimizer hint, which an engine may read as one (Oracle after the keyword that takes one, PostgreSQL's hint
+    extensions). Read by `dialect`'s tokenizer, but with a hint's opening read as a comment's
+    (`_reading_hints_as_comments`): the tokenizer itself reads a hint only after SELECT, INSERT, UPDATE or DELETE, and
+    keeps a comment it opens anywhere else (after DISTINCT, before SELECT, a second one after a hint) without its "+".
+    Read from the tokens, never from a node."""
+    reader = Dialect.get_or_raise(dialect)
+    tokens = _reading_hints_as_comments(reader.tokenizer_class)(dialect=reader).tokenize(sql)
+    return [comment for token in tokens for comment in token.comments if comment.startswith("+")]
 
 
 def token_places(sql: str, dialect: DialectType) -> dict[tuple[int, int], str]:

@@ -1,8 +1,10 @@
 # mnemiq extension for Superset
 
-Superset extension `agenticfabriq.mnemiq` (Superset 7.0.0rc2). It lets mnemiq build and edit dashboards as the person
-who asked. It carries a token route and a forwarder for mnemiq's panel on Superset's web server, and write and read tools
-on Superset's MCP service.
+Superset extension `agenticfabriq.mnemiq` (Superset 7.0.0rc2). Superset mode needs it to answer questions as well as
+to build, on PostgreSQL and on Oracle: mnemiq asks its read tools about every statement before it sends one, and has
+Superset dry-run it, but for its own fixed reads of PostgreSQL's catalogue, which it asks only `table_rules` about and
+checks on what Superset ran. It lets mnemiq build and edit dashboards as the person who asked. It carries a token
+route and a forwarder for mnemiq's panel on Superset's web server, and write and read tools on Superset's MCP service.
 
 ## Build
 

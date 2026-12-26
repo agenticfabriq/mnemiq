@@ -12,7 +12,7 @@ A build needs more than an extension: it needs one that makes every object a bui
 `require_build_tools` asks for that, and for every other tool a build calls on its dialect, before a build is planned
 (`ExtensionOutdated`), and `require_table_rules` and
 `require_tables_read` ask for the extension's `table_rules` and `tables_read`, which every statement Superset mode
-sends on Oracle needs.
+sends needs, a read of PostgreSQL's catalogue aside.
 
 On Oracle the catalogue the guards read live on every request, the functions a schema defines, what the names a
 statement calls reach through a synonym, and its virtual columns, is read through the extension's `catalogue_read`
@@ -136,13 +136,13 @@ def require_extension(client) -> None:
 
 
 # The extension's tools a build calls, probed before it is planned (`require_build_tools`): its creates (probed by
-# `create_dataset`) and the plan check's `table_rules`, on either dialect; on Oracle also `tables_read`, which every
-# statement sent there is held to, `session_binding`, which every request asks first, and `catalogue_read`, which the
-# guards read the functions and virtual columns through for every statement a build decides. Not `set_dataset_sql`
+# `create_dataset`), the plan check's `table_rules` and `tables_read`, which every statement sent is held to, on either
+# dialect; on Oracle also `session_binding`, which every request asks first, and `catalogue_read`, which the guards
+# read the functions and virtual columns through for every statement a build decides. Not `set_dataset_sql`
 # (extension 0.4.0), which a build onto a dashboard rewrites earlier builds' virtual datasets with where Superset offers
 # it, and leaves them as built where it does not (`builder._fence_made_datasets`).
-_BUILD_TOOLS = (_BUILD_PROBE, "table_rules")
-_ORACLE_BUILD_TOOLS = ("tables_read", "session_binding", "catalogue_read")
+_BUILD_TOOLS = (_BUILD_PROBE, "table_rules", "tables_read")
+_ORACLE_BUILD_TOOLS = ("session_binding", "catalogue_read")
 
 
 def require_build_tools(client, *, dialect: str | None = None) -> None:
@@ -162,13 +162,13 @@ def require_table_rules(client, *, ahead: Callable[[], None] | None = None) -> N
     asks for a build's tools: one call of it with an empty request, which it refuses without touching Superset, and
     `ExtensionMissing` or `ExtensionOutdated` when Superset does not offer it. `ahead`, where given, is read before the
     presence probe that may follow the call, and what it raises is raised as itself."""
-    _require_tool(client, "table_rules", needed_by="Superset mode on Oracle", ahead=ahead)
+    _require_tool(client, "table_rules", needed_by="Superset mode", ahead=ahead)
 
 
 def require_tables_read(client, *, ahead: Callable[[], None] | None = None) -> None:
     """Return when Superset offers the extension's `tables_read` (extension 0.3.0 and later), as `require_table_rules`
     asks for `table_rules`, `ahead` included."""
-    _require_tool(client, "tables_read", needed_by="Superset mode on Oracle", ahead=ahead)
+    _require_tool(client, "tables_read", needed_by="Superset mode", ahead=ahead)
 
 
 def _require_tool(client, base: str, *, needed_by: str, ahead: Callable[[], None] | None = None) -> None:
@@ -295,12 +295,13 @@ def _table_rules(client, database_id: int, schema: str, asked: list[str],
         answer = client.call(tool, {"database_id": database_id, "schema": schema, "tables": asked})
     except SupersetPermissionDenied:
         # The caller's roles, or a scoped key's or token's scopes, lack the tool's own permission (Dataset read): mnemiq
-        # cannot tell. On PostgreSQL every table is then fenced and the request goes on; on Oracle the request's probe
-        # of the tool (`require_table_rules`) is refused the same way, and the request ends there.
+        # cannot tell. Every table is then fenced; the request's probe of the tool (`require_table_rules`) is refused the
+        # same way, and a request that sends a statement ends there. On PostgreSQL, mnemiq's own read of the catalogue asks no
+        # probe.
         _log_once("permission", "Superset's roles or scopes for this caller do not permit the mnemiq extension's "
                                 "table_rules (it needs superset:dataset:read): mnemiq cannot tell where a row rule "
-                                "applies, so it reads every table through a derived table; logged once for this "
-                                "process")
+                                "applies, so it sends no statement but, on PostgreSQL, its own read of the catalogue; "
+                                "logged once for this process")
         return unknown
     except (SupersetUnavailable, SupersetToolError) as failure:
         if raise_unavailable and isinstance(failure, SupersetUnavailable):
@@ -308,7 +309,8 @@ def _table_rules(client, database_id: int, schema: str, asked: list[str],
         if isinstance(failure, SupersetToolError) and _is_not_offered(tool, failure):
             _log_once("not_offered", "Superset does not offer the mnemiq extension's table_rules (no extension, or "
                                      "one older than 0.3.0): mnemiq cannot tell where a row rule applies, so it "
-                                     "reads every table through a derived table; logged once for this process")
+                                     "sends no statement but, on PostgreSQL, its own read of the catalogue; logged once "
+                                     "for this process")
         else:
             logger.warning("the extension's table_rules for %d tables failed: %s", len(asked), failure)
         return unknown
@@ -323,8 +325,8 @@ def _table_rules(client, database_id: int, schema: str, asked: list[str],
 
 
 # What this process has logged once of `table_rules` not answering for a caller: Superset not offering it, or the
-# caller's roles or scopes not permitting it. A request without it is still answered on PostgreSQL, each table read
-# fenced, so it is logged once, not for every statement.
+# caller's roles or scopes not permitting it. Every request asks it again, on PostgreSQL mnemiq's own read of the
+# catalogue among them, so it is logged once, not for every statement.
 _LOGGED_ONCE: set[str] = set()
 _LOGGED_ONCE_LOCK = threading.Lock()
 
@@ -356,16 +358,22 @@ def tables_read(client, *, database_id: int, schema: str, sql: str) -> TablesRea
     and the statement as Superset would run it were a rule to apply to every one of them (`ruled`).
 
     Read strictly: the answer must be exactly `{"tables": [...], "ruled": <text>}`, each entry exactly `{"catalog",
-    "schema", "table"}`, the table a name and the catalog and schema each a name or null, the rendering a text. None,
-    where mnemiq cannot tell, for anything else (a database the caller cannot see, a text Superset cannot read as one
-    statement, a size cut, a refusal, a malformed entry, an entry saying more) and for a tool error, which is logged:
-    an extension older than the tool fails it. Superset not answering (`SupersetUnavailable`) and a refusal of the
-    caller are raised, as the client raises them."""
+    "schema", "table"}`, the table a name and the catalog and schema each a name or null, the rendering a text. An entry
+    whose table is the empty text, Superset's reading of a source with no name (a function in FROM, as
+    `generate_series(1, 3)`), names no table, and is left out. None, where mnemiq cannot tell, for anything else (a
+    text Superset cannot read as one statement, a size cut, a refusal, a malformed entry, an entry saying more) and for
+    a tool error, which is logged: an extension older than the tool fails it. A database Superset does not show the
+    caller (`{"not_found": "database"}`) raises `SupersetDenied`, as `catalogue_read` reads it: no statement could be
+    sent there. Superset not answering (`SupersetUnavailable`) and a refusal of the caller are raised, as the client
+    raises them."""
     try:
         answer = client.call(TOOL_PREFIX + "tables_read", {"database_id": database_id, "schema": schema, "sql": sql})
     except SupersetToolError as failure:
         logger.warning("the extension's tables_read failed: %s", failure)
         return None
+    if answer == {"not_found": "database"}:
+        raise SupersetDenied("Superset did not show this person the database Superset mode answers from",
+                             detail=f"database {database_id} not found for this person")
     if not isinstance(answer, dict) or set(answer) != {"tables", "ruled"}:
         return None
     entries, ruled = answer["tables"], answer["ruled"]
@@ -376,10 +384,11 @@ def tables_read(client, *, database_id: int, schema: str, sql: str) -> TablesRea
         if not isinstance(entry, dict) or set(entry) != {"catalog", "schema", "table"}:
             return None
         catalog, read_schema, table = entry["catalog"], entry["schema"], entry["table"]
-        if not (isinstance(table, str) and table) or not all(part is None or isinstance(part, str) and part
-                                                             for part in (catalog, read_schema)):
+        if not isinstance(table, str) or not all(part is None or isinstance(part, str) and part
+                                                 for part in (catalog, read_schema)):
             return None
-        found.add((catalog, read_schema, table))
+        if table:
+            found.add((catalog, read_schema, table))
     return TablesRead(frozenset(found), ruled)
 
 

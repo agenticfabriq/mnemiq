@@ -536,10 +536,10 @@ def test_missing_extension_is_named(served, fake, world, store):
     assert "Error ID" not in r.text and "unexpected" not in r.text
     assert store._builds == {} and _writes(fake) == []
     assert runtime.profiles[runtime.default_profile].planner.goals == []
-    # Settled by the build's probe and then the extension's own, which tells no extension from an older one, each
-    # asked once, after the `table_rules` the grants' dry run asks first, as every statement does.
+    # Settled at the grants' dry run, before the build is asked about: the `table_rules` every statement asks first,
+    # its probe (an empty request), and then the extension's own, which tells no extension from an older one.
     assert [call.tool for call in fake.calls if call.tool.startswith("extensions.")] == [
-        TOOL_PREFIX + "table_rules", TOOL_PREFIX + "create_dataset", TOOL_PREFIX + "dataset_metrics"]
+        TOOL_PREFIX + "table_rules", TOOL_PREFIX + "table_rules", TOOL_PREFIX + "dataset_metrics"]
 
 
 def test_an_extension_without_table_rules_is_refused_before_a_join_is_planned(served, fake, world, store):
@@ -554,9 +554,9 @@ def test_an_extension_without_table_rules_is_refused_before_a_join_is_planned(se
     assert r.status_code == 503, r.text
     assert r.json()["detail"] == EXTENSION_OUTDATED
     assert store._builds == {} and _writes(fake) == [] and planner.goals == []
+    # Settled at the grants' dry run, which asks `table_rules` first, as every statement does, and its probe.
     assert [call.tool for call in fake.calls if call.tool.startswith("extensions.")] == [
-        TOOL_PREFIX + "table_rules", TOOL_PREFIX + "create_dataset", TOOL_PREFIX + "table_rules",
-        TOOL_PREFIX + "dataset_metrics"]
+        TOOL_PREFIX + "table_rules", TOOL_PREFIX + "table_rules", TOOL_PREFIX + "dataset_metrics"]
 
 
 def test_an_outdated_extension_is_refused_before_planning(served, fake, world, store):
@@ -573,13 +573,15 @@ def test_an_outdated_extension_is_refused_before_planning(served, fake, world, s
     assert store._builds == {} and _writes(fake) == []
     assert runtime.profiles[runtime.default_profile].planner.goals == []
     assert [call.tool for call in fake.calls if call.tool.startswith("extensions.")] == [
-        TOOL_PREFIX + "table_rules", TOOL_PREFIX + "create_dataset", TOOL_PREFIX + "dataset_metrics"]
+        TOOL_PREFIX + "table_rules", TOOL_PREFIX + "tables_read", TOOL_PREFIX + "create_dataset",
+        TOOL_PREFIX + "dataset_metrics"]
     assert [call.request for call in fake.calls if call.tool == TOOL_PREFIX + "create_dataset"] == [{}]
 
 
 def test_an_extension_gone_mid_build_is_named(served, fake, world, store):
-    """The extension removed between steps: the next step's first extension call finds it missing, and the step is
-    left to be reconciled once it is back."""
+    """The extension removed between steps: the next request's grants find it missing, since every statement is held
+    to its `table_rules` and `tables_read`, before the step is begun: the step stays pending, to run once it is
+    back, and nothing is written."""
     client, _ = served
     build = _stored(store, client)
     for base in EXTENSION_TOOLS:
@@ -587,8 +589,8 @@ def test_an_extension_gone_mid_build_is_named(served, fake, world, store):
     r = _next(client, build.build_id)
     assert r.status_code == 503, r.text
     assert r.json()["detail"] == EXTENSION_MISSING and "Error ID" not in r.text
-    assert [step["status"] for step in store.raw_steps(build.tenant_id, build.build_id)][0] == "uncertain"
-    assert world.dashboards == {}
+    assert [step["status"] for step in store.raw_steps(build.tenant_id, build.build_id)][0] == "pending"
+    assert world.dashboards == {} and _writes(fake) == []
 
 
 # --- a build, through the routes
@@ -709,14 +711,15 @@ PLANNING = {"list_datasets", "list_metrics", "list_dashboards"}
 
 def _asked_only_who_may_build_and_whether_they_edit(fake, dashboard_id: int) -> None:
     """What Superset was asked, in order, and nothing else: the grants' dry run (whether the builder may build), with
-    the `table_rules` every statement asks first, the build's probes of the extension (`create_dataset` and
-    `table_rules`, each with an empty request, which it refuses), and its read of whether the builder edits the
-    dashboard. No planning call and no create."""
-    assert [call.tool for call in fake.calls] == [TOOL_PREFIX + "table_rules", "execute_sql",
-                                                  TOOL_PREFIX + "create_dataset", TOOL_PREFIX + "table_rules",
+    the `table_rules` and `tables_read` every statement asks first, the build's probes of the extension
+    (`create_dataset`, `table_rules` and `tables_read`, each with an empty request, which it refuses), and its read of
+    whether the builder edits the dashboard. No planning call and no create."""
+    assert [call.tool for call in fake.calls] == [TOOL_PREFIX + "table_rules", TOOL_PREFIX + "tables_read",
+                                                  "execute_sql", TOOL_PREFIX + "create_dataset",
+                                                  TOOL_PREFIX + "table_rules", TOOL_PREFIX + "tables_read",
                                                   TOOL_PREFIX + "editors_of"], [call.tool for call in fake.calls]
-    asked, grants, probe, rules, editors = fake.calls
-    assert grants.request.get("dry_run") is True and probe.request == rules.request == {}
+    asked, _, grants, probe, rules, read, editors = fake.calls
+    assert grants.request.get("dry_run") is True and probe.request == rules.request == read.request == {}
     assert asked.request["tables"]
     assert editors.request == {"dashboard_ids": [dashboard_id]}
     assert not {call.tool for call in fake.calls} & PLANNING and _writes(fake) == []

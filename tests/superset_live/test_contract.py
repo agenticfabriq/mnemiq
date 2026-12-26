@@ -457,16 +457,15 @@ def test_a_grouped_statement_whose_column_mixes_types_is_refused_before_it_runs(
 # --- L4 and L5 --------------------------------------------------------------------------------------------------------
 
 
-def test_gamma_only_is_told_the_roles(live, model, enriched, recorder, monkeypatch):
-    """L4. `gamma_only` (Gamma, no sql_lab) asks through `/v1/ask`: 403 with `NOT_A_BUILDER`, which names Alpha and
-    sql_lab, and the model is never asked. What Superset sent is its role denial, which the client reads as
-    `SupersetPermissionDenied` by its pattern (`_ROLE_DENIAL`): `Permission denied: <permission> on <view>` after the
-    `Error: ` Superset's outermost middleware puts first.
-
-    On Oracle the first thing a request asks of Superset is whether the person's session is the snapshot's (the
-    extension's `session_binding`), and Superset does not show `gamma_only` the database at all: the tool answers
-    `not_found` for it, which mnemiq reads as Superset's refusal (`SupersetDenied`), so 403 with `DENIED`, which does
-    not name the roles, and the model never asked."""
+def test_gamma_only_is_denied_before_execute_sql(live, model, enriched, recorder, monkeypatch):
+    """L4. `gamma_only` (Gamma, no sql_lab) asks through `/v1/ask`: 403, and the model is never asked. Superset does
+    not show `gamma_only` the database at all, and the first thing a request asks of Superset is the extension, which
+    answers `not_found` for it; mnemiq reads that as Superset's refusal (`SupersetDenied`), so 403 with `DENIED`, which
+    does not name the roles. On Oracle that is the question whether the person's session is the snapshot's
+    (`session_binding`); on PostgreSQL, which tables Superset reads in the grants' first dry run (`tables_read`), after
+    the `table_rules` that statement asks (answered `not_found` too, which reads as mnemiq not able to tell) and the
+    probe of that tool, so nothing reaches `execute_sql`. (A builder Superset shows the database but who lacks sql_lab
+    is told the roles, `NOT_A_BUILDER`, by `execute_sql`'s own role denial: see `docs/superset.md`.)"""
     settings, _ = enriched
     client = serve(settings, monkeypatch)
     model.sql = REGION_COUNTS[live.backend]
@@ -474,21 +473,29 @@ def test_gamma_only_is_told_the_roles(live, model, enriched, recorder, monkeypat
     response = client.post("/v1/ask", json={"question": QUESTION}, headers=bearer(live.token("gamma_only")))
     assert response.status_code == 403, response.text
     detail = response.json()["detail"]
-    if live.oracle:
-        assert detail == DENIED, detail
-        assert model.calls == asked
-        refused = [call for call in recorder.calls if call.raised is not None]
-        assert [call.tool for call in recorder.calls] == [f"{TOOL_PREFIX}session_binding"], recorder.calls
-        assert refused == [] and recorder.calls[0].payload == {"not_found": "database"}, recorder.calls[0].payload
-        observe("L4", status=response.status_code, detail=detail, superset_said=recorder.calls[0].payload)
-        return
-    assert detail == NOT_A_BUILDER and "Alpha" in detail and "sql_lab" in detail
+    assert detail == DENIED, detail
     assert model.calls == asked
-    refused = [call.raised for call in recorder.calls if call.raised is not None]
-    assert refused and isinstance(refused[0], SupersetPermissionDenied)
-    said = refused[0].detail
-    assert said.startswith(_ERROR_PREFIX) and _ROLE_DENIAL.match(said.removeprefix(_ERROR_PREFIX)), said
-    observe("L4", status=response.status_code, detail=detail, superset_said=said)
+    refused = [call for call in recorder.calls if call.raised is not None]
+    if live.oracle:
+        assert [call.tool for call in recorder.calls] == [f"{TOOL_PREFIX}session_binding"], recorder.calls
+    else:
+        assert [call.tool for call in recorder.calls] == [f"{TOOL_PREFIX}table_rules", f"{TOOL_PREFIX}table_rules",
+                                                          f"{TOOL_PREFIX}tables_read"], recorder.calls
+        assert recorder.calls[0].payload == {"not_found": "database"}, recorder.calls[0].payload
+    first = recorder.calls[-1].payload
+    assert refused == [] and first == {"not_found": "database"}, first
+    said = None
+    if not live.oracle:
+        # `execute_sql` itself, asked directly, still refuses gamma_only for its roles, in the words the client reads as
+        # `SupersetPermissionDenied` (`_ROLE_DENIAL`), which a builder shown the database but without sql_lab meets.
+        with pytest.raises(SupersetPermissionDenied) as denied:
+            SupersetMcp(live.mcp_url, DelegatedToken(live.token("gamma_only"))).call(
+                "execute_sql", {"database_id": live.database_id, "schema": live.schema, "sql": "SELECT 1",
+                                "timeout": 30, "dry_run": True})
+        said = denied.value.detail
+        assert said.startswith(_ERROR_PREFIX) and _ROLE_DENIAL.match(said.removeprefix(_ERROR_PREFIX)), said
+        assert NOT_A_BUILDER.startswith("Superset refused this user's queries") and "sql_lab" in NOT_A_BUILDER
+    observe("L4", status=response.status_code, detail=detail, superset_said=first, execute_sql_said=said)
 
 
 def test_unknown_user_is_refused(live, model, enriched, recorder, monkeypatch):

@@ -700,25 +700,43 @@ RULED = "SELECT 1 FROM dual"
 
 @pytest.mark.parametrize("answer", [
     SupersetToolError("Internal error in extensions.agenticfabriq.mnemiq.tables_read: An unexpected error occurred."),
-    {"not_found": "database"}, {"too_large": True}, {"unreadable": True}, {"refused": "request", "field": "sql"},
+    {"too_large": True}, {"unreadable": True}, {"refused": "request", "field": "sql"},
     ["not", "an", "object"], {"tables": "orders", "ruled": RULED}, {"tables": [table(), "orders"], "ruled": RULED},
     {"tables": [table(), {"catalog": None, "schema": "public"}], "ruled": RULED},
-    {"tables": [{**table(), "clause": "x"}], "ruled": RULED}, {"tables": [table(name="")], "ruled": RULED},
+    {"tables": [{**table(), "clause": "x"}], "ruled": RULED}, {"tables": [table(name=None)], "ruled": RULED},
     {"tables": [table(name=3)], "ruled": RULED}, {"tables": [table(schema=7)], "ruled": RULED},
-    {"tables": [table(catalog=False)], "ruled": RULED},
+    {"tables": [table(catalog=False)], "ruled": RULED}, {"tables": [table(schema="")], "ruled": RULED},
     {"tables": [table()], "ruled": RULED, "_response_truncated": True},
     {"tables": [table()], "ruled": RULED, "more": True},
     {"tables": [table()]}, {"tables": [table()], "ruled": ""}, {"tables": [table()], "ruled": "  "},
     {"tables": [table()], "ruled": 3}, {"tables": [table()], "ruled": None},
-], ids=["not offered", "database not found", "too large", "unreadable", "refused", "not an object", "not a list",
-        "a malformed entry", "an entry short of a part", "an entry saying more", "a blank name", "a number for a name",
-        "a number for a schema", "a boolean for a catalog", "cut for size", "an envelope saying more",
+], ids=["not offered", "too large", "unreadable", "refused", "not an object", "not a list",
+        "a malformed entry", "an entry short of a part", "an entry saying more", "a null name", "a number for a name",
+        "a number for a schema", "a boolean for a catalog", "a blank schema", "cut for size", "an envelope saying more",
         "no rendering", "an empty rendering", "a blank rendering", "a number for a rendering", "a null rendering"])
 def test_a_tables_read_answer_mnemiq_cannot_read_whole_tells_it_nothing(answer):
     """Read strictly: exactly `{"tables": [...], "ruled": <text>}`, each entry exactly `{catalog, schema, table}`, the
-    table a name, the catalog and schema a name or null, the rendering a text. Anything else, or a call that fails (an
+    table a text, the catalog and schema a name or null, the rendering a text. Anything else, or a call that fails (an
     extension older than the tool among them), is None: mnemiq cannot tell."""
     assert read_by(Reading(answer)) is None
+
+
+def test_an_entry_with_no_name_is_a_function_in_from_and_names_no_table():
+    """rc2 reads a function in FROM (`generate_series(1, 3)`) as a table whose name is the empty text: such an entry
+    names no table, and is left out; the rest of the answer is read as it is."""
+    read = read_by(Reading({"tables": [table(name=""), table()], "ruled": RULED}))
+    assert read is not None and read.tables == frozenset({("live", "public", "orders")}) and read.ruled == RULED
+    assert read_by(Reading({"tables": [table(name="")], "ruled": RULED})).tables == frozenset()
+
+
+def test_a_database_superset_does_not_show_the_caller_is_supersets_refusal():
+    """`{"not_found": "database"}`: Superset does not show the caller the database Superset mode answers from (a
+    person with Gamma alone, say), so no statement could be sent there: raised as Superset's refusal
+    (`SupersetDenied`), as `catalogue_read` reads the same answer, which the request ends as."""
+    from mnemiq.superset.client import SupersetDenied
+
+    with pytest.raises(SupersetDenied):
+        read_by(Reading({"not_found": "database"}))
 
 
 def test_tables_read_raises_superset_not_answering_and_a_refusal_of_the_caller():

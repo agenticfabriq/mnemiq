@@ -44,18 +44,20 @@ def _failed(error: str) -> dict:
 
 class Superset:
     """Answers the adapter's calls: `table_rules` from `applies` (a table's name to whether a rule applies, a table it
-    leaves out answered False), or with `rules` in its place (an answer or an exception); on Oracle the checks a
-    statement is held to, with Superset's dry run showing a rule's wrap on each table `applies` rules, or answered
-    `dry` where given; and every statement run with `answer`."""
+    leaves out answered False), or with `rules` in its place (an answer or an exception, which answers the tool's probe
+    too; any other answer leaves the probe refused, as the extension refuses it); the checks a statement is held to,
+    on either dialect, with Superset's dry run showing a rule's wrap on each table it reads where `applies` rules any
+    (or `wraps` says so), or answered `dry` where given; and every statement run with `answer`."""
 
-    def __init__(self, applies: dict[str, bool] | None = None, *, rules=None, answer=ROWS, dry=None) -> None:
-        self.applies, self.rules, self.answer, self.dry = applies or {}, rules, answer, dry
+    def __init__(self, applies: dict[str, bool] | None = None, *, rules=None, answer=ROWS, dry=None,
+                 wraps: bool | None = None) -> None:
+        self.applies, self.rules, self.answer, self.dry, self.wraps = applies or {}, rules, answer, dry, wraps
 
     def __call__(self, request: dict):
         if "kind" in request:
             return empty_catalogue(request)
         if "sql" not in request:
-            if self.rules is not None:
+            if self.rules is not None and (request or isinstance(self.rules, Exception)):
                 return self.rules
             if "tables" not in request:
                 return {"refused": "the request names no tables"}
@@ -67,7 +69,7 @@ class Superset:
             if self.dry is not None:
                 return self.dry
             ran = dry_run_as_sent(request)
-            if any(self.applies.values()):
+            if any(self.applies.values()) if self.wraps is None else self.wraps:
                 ran["statements"][0]["executed_sql"] = ruled_as_rc2(request["sql"])
             return ran
         return self.answer
@@ -244,20 +246,41 @@ def test_a_statement_no_rule_applies_to_is_sent_as_written():
     adapter = _adapter(Superset({}))
     adapter.execute_arrow(JOINED)
     assert _sent(adapter) == [JOINED]
-    assert [call.tool for call in adapter.client.calls] == [TABLE_RULES, "execute_sql"]
+    assert [call.tool for call in adapter.client.calls] == [TABLE_RULES, TOOL_PREFIX + "tables_read", "execute_sql",
+                                                            "execute_sql"]
 
 
 @pytest.mark.parametrize("rules", [
     SupersetToolError("Internal error in table_rules: An unexpected error occurred"),
     {"tables": []}, {"refused": "request"}, {"not_found": "database"},
     {"tables": [{"table": "orders", "applies": "yes"}, {"table": "items", "applies": False}]}])
-def test_every_read_is_fenced_where_mnemiq_cannot_tell(rules):
-    """No answer from the extension's `table_rules` (none installed, an older one, or an answer mnemiq cannot read)
-    is mnemiq not able to tell, so every read is fenced; on PostgreSQL it does not end the request."""
-    adapter = _adapter(Superset(rules=rules))
-    adapter.execute_arrow(JOINED)
-    assert _sent(adapter) == [JOINED_FENCED]
-    assert len(_asked(adapter)) == 1
+@pytest.mark.parametrize("dialect", ["postgres", "oracle"])
+def test_every_read_is_fenced_where_mnemiq_cannot_tell(rules, dialect, superset_dialect_as):
+    """No answer mnemiq can read from the extension's `table_rules` (a failure of the tool, or an answer mnemiq cannot
+    read) is mnemiq not able to tell, so every read is fenced, and on either dialect the statement is run only where
+    Superset's dry run puts each read under a rule: run where it does, refused where it would run a read bare. A
+    failure of the tool fails its probe too, and nothing is run."""
+    superset_dialect_as(dialect)
+    fenced = JOINED_FENCED if dialect == "postgres" else JOINED_FENCED.replace(
+        "OFFSET 0) AS", "WHERE ROWNUM > 0)")
+    for wraps in (True, False):
+        adapter = _adapter(Superset(rules=rules, wraps=wraps), dialect=dialect)
+        adapter.mark_bound((7, "svc", "SALES"))
+        if isinstance(rules, Exception):
+            with pytest.raises(SupersetToolError):
+                adapter.execute_arrow(JOINED)
+            assert _sent(adapter) == []
+            continue
+        if wraps:
+            adapter.execute_arrow(JOINED)
+            assert _sent(adapter) == [fenced]
+        else:
+            with pytest.raises(SupersetQueryFailed, match="could not tell whether one applies to orders"):
+                adapter.execute_arrow(JOINED)
+            assert _sent(adapter) == []
+        dry = [call.request["sql"] for call in adapter.client.calls if call.request.get("dry_run")]
+        assert dry == [fenced]
+        assert len([request for request in _asked(adapter) if request]) == 1
 
 
 def test_superset_not_answering_table_rules_is_not_read_as_cannot_tell():
@@ -291,7 +314,7 @@ def test_one_name_in_two_schemas_is_two_tables_to_the_request():
         if "tables" in request and "sql" not in request:
             return {"tables": [{"table": name, "applies": applies[(request["schema"], name)]}
                                for name in request["tables"]]}
-        return Superset()(request)
+        return Superset({"orders": True})(request)  # its dry run wraps each read; one with no rule is read under one
 
     for order in ((0, 1), (1, 0)):
         adapter = SupersetSqlAdapter(RecordingClient(answering), database_id=7, schema="sales")
@@ -307,10 +330,10 @@ def test_one_name_in_two_schemas_is_two_tables_to_the_request():
 def test_a_table_mnemiq_could_not_tell_of_is_not_asked_again_in_the_request():
     """An answer mnemiq cannot read is kept for the request as one: the next statement is fenced by it, and asks
     nothing again."""
-    adapter = _adapter(Superset(rules={"tables": []}))
+    adapter = _adapter(Superset(rules={"tables": []}, wraps=True))
     adapter.execute_arrow(JOINED)
     adapter.execute_arrow(JOINED)
-    assert len(_asked(adapter)) == 1
+    assert len([request for request in _asked(adapter) if request]) == 1  # and the tool's probe, once
     assert _sent(adapter) == [JOINED_FENCED, JOINED_FENCED]
 
 
@@ -345,34 +368,26 @@ def test_on_oracle_a_request_asks_once_and_probes_the_tool_once(superset_oracle)
     assert dry == ["SELECT o.id FROM (SELECT * FROM orders WHERE ROWNUM > 0) o"] * 2 and _sent(adapter) == []
 
 
-def test_a_caller_whose_roles_or_scopes_do_not_permit_table_rules_is_fenced_not_stopped(monkeypatch, caplog):
-    """A scoped key without superset:dataset:read (the service key enrichment reads with), refused `table_rules` for
-    its permission: mnemiq cannot tell, so every read is fenced, the statement is sent, and that is logged once."""
+@pytest.mark.parametrize("dialect", ["postgres", "oracle"])
+def test_a_caller_not_permitted_table_rules_ends_the_request(dialect, superset_dialect_as, monkeypatch, caplog):
+    """Every statement is held to `table_rules`, on either dialect: a caller it is refused to for their roles or scopes
+    (a scoped key without superset:dataset:read, say) cannot tell, and the request's probe of the tool
+    (`require_table_rules`) is refused the same way, so the request ends there and nothing is sent, failing closed;
+    that is logged once for the process."""
     import mnemiq.superset.extension as extension
     from mnemiq.superset.client import SupersetPermissionDenied
 
+    superset_dialect_as(dialect)
     monkeypatch.setattr(extension, "_LOGGED_ONCE", set())
     denied = SupersetPermissionDenied("Superset's roles for this user do not permit table_rules", detail="denied")
     for _ in range(2):
-        adapter = _adapter(Superset(rules=denied))
-        adapter.execute_arrow(JOINED)
-        assert _sent(adapter) == [JOINED_FENCED] and adapter.terminal_refusal is None
+        adapter = _adapter(Superset(rules=denied), dialect=dialect)
+        adapter.mark_bound((7, "svc", "SALES"))
+        with pytest.raises(SupersetPermissionDenied):
+            adapter.execute_arrow("SELECT o.id FROM orders o")
+        assert [call.tool for call in adapter.client.calls if call.tool == "execute_sql"] == []
+        assert isinstance(adapter.terminal_refusal, SupersetPermissionDenied)
     assert caplog.text.count("superset:dataset:read") == 1
-
-
-def test_on_oracle_a_caller_not_permitted_table_rules_still_ends_the_request(superset_oracle):
-    """On Oracle every statement is held to `table_rules`: a caller it is refused to cannot tell, and the request's
-    probe of the tool (`require_table_rules`) is refused the same way, so the request ends there and nothing is sent,
-    as decision (c) has it fail closed."""
-    from mnemiq.superset.client import SupersetPermissionDenied
-
-    denied = SupersetPermissionDenied("Superset's roles for this user do not permit table_rules", detail="denied")
-    adapter = _adapter(Superset(rules=denied), dialect="oracle")
-    adapter.mark_bound((7, "svc", "SALES"))
-    with pytest.raises(SupersetPermissionDenied):
-        adapter.execute_arrow("SELECT o.id FROM orders o")
-    assert [call.tool for call in adapter.client.calls if call.tool == "execute_sql"] == []
-    assert isinstance(adapter.terminal_refusal, SupersetPermissionDenied)
 
 
 def test_any_other_refusal_of_table_rules_still_ends_the_request():
@@ -406,16 +421,25 @@ def test_the_table_rules_method_asks_again_for_a_table_mnemiq_could_not_tell_of(
     assert len(_asked(adapter)) == 2 and _sent(adapter) == ["SELECT o.id FROM orders o"]
 
 
-def test_without_the_tool_on_postgresql_the_log_says_so_once(monkeypatch, caplog):
-    """A Superset whose extension does not offer `table_rules` is logged once for the process, not per statement."""
-
+def test_without_the_tool_on_postgresql_the_request_ends_and_the_log_says_so_once(monkeypatch, caplog):
+    """A Superset whose extension does not offer `table_rules` (one older than 0.3.0) ends each request on PostgreSQL
+    too, as an extension too old (`ExtensionOutdated`), with nothing run, and is logged once for the process, not per
+    statement."""
     import mnemiq.superset.extension as extension
+    from mnemiq.superset.extension import ExtensionOutdated
 
     monkeypatch.setattr(extension, "_LOGGED_ONCE", set())
     masked = SupersetToolError("masked", detail=f"Error: Internal error in {TABLE_RULES}: An unexpected error "
                                                 "occurred. Error ID: 1.")
+
+    def older(request):
+        return {"datasets": []} if request == {"dataset_ids": []} else Superset(rules=masked)(request)
+
     for statement in (JOINED, "SELECT p.id FROM payments p", "SELECT s.id FROM shops s"):
-        _adapter(Superset(rules=masked)).execute_arrow(statement)
+        adapter = SupersetSqlAdapter(RecordingClient(older), database_id=7, schema="sales", dialect="postgres")
+        with pytest.raises(ExtensionOutdated):
+            adapter.execute_arrow(statement)
+        assert _sent(adapter) == [] and isinstance(adapter.terminal_refusal, ExtensionOutdated)
     said = [record for record in caplog.records if "table_rules" in record.getMessage()]
     assert len(said) == 1 and "logged once" in said[0].getMessage(), [r.getMessage() for r in said]
 
@@ -547,7 +571,7 @@ def test_a_statement_no_rule_applies_to_keeps_the_databases_words():
 
 
 def test_the_proofs_error_is_class_only_too():
-    adapter = _adapter(Superset(rules={"tables": []}, answer=_failed(SAID_PG)))
+    adapter = _adapter(Superset(rules={"tables": []}, answer=_failed(SAID_PG), wraps=True))
     with pytest.raises(SupersetQueryFailed) as caught:
         adapter.validate(JOINED)
     assert str(caught.value) == "The source's message is not shown."

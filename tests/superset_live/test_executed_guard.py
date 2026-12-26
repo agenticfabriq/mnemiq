@@ -2,10 +2,11 @@
 against what a real Superset 7.0.0rc2 answers: its own dry run (`execute_sql` with `dry_run`) and the extension's own
 `table_rules` and `tables_read`, with a row rule in place.
 
-The adapter makes this check on Oracle only, and Superset mode on Oracle is checked live against an Oracle database in
+The adapter makes this check on either engine; Superset mode on Oracle is checked live against an Oracle database in
 its own task. Here the database behind Superset is the live suite's PostgreSQL one, so the check reads what Superset
-answers in PostgreSQL's dialect: that is the mechanism, proved against the real Superset rather than against fixtures.
-`policy` carries west's Regular row rule (`setup_superset.py`), which Superset applies to west and not to analyst.
+answers in PostgreSQL's dialect: the mechanism, proved against the real Superset rather than against fixtures, and the
+adapter, which sends a statement only where Superset reads it as mnemiq does. `policy` carries west's Regular row rule
+(`setup_superset.py`), which Superset applies to west and not to analyst.
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import json
 
 import pytest
 
+from mnemiq.superset.adapter import SupersetSqlAdapter
 from mnemiq.superset.client import DelegatedToken, SupersetMcp
 from mnemiq.superset.executed import check_executed, check_tables_read, executed_sql, physical_reads
 from mnemiq.superset.extension import TOOL_PREFIX, table_rules_apply, tables_read
@@ -175,3 +177,24 @@ def test_tables_read_of_text_superset_cannot_read_as_one_statement_is_unreadable
         assert _read(live, analyst, sql) is None
     assert analyst.call(TOOL_PREFIX + "tables_read", {"database_id": 2_000_000_000, "schema": SCHEMA,
                                                       "sql": "SELECT 1 FROM policy"}) == {"not_found": "database"}
+
+
+# ---------------------------------------------------------------- the adapter, as a request sends a statement
+
+
+def _adapter(live, username: str) -> SupersetSqlAdapter:
+    """The adapter a request of `username`'s runs on, on the live PostgreSQL database."""
+    return SupersetSqlAdapter(_client(live, username), database_id=live.database_id, schema=SCHEMA,
+                              dialect="postgres")
+
+
+def test_a_statement_superset_reads_as_mnemiq_does_runs_under_wests_rule(live, recorder):
+    """A CTE and the table it reads, which Superset reads as mnemiq does, through the adapter a request sends it on:
+    west's statement is checked (`tables_read`, the dry run) and then run, under west's rule: west's rows alone."""
+    sql = "WITH p AS (SELECT region FROM policy) SELECT region, COUNT(*) AS n FROM p GROUP BY region"
+    mark = recorder.mark()
+    rows = _adapter(live, "west").execute_arrow(sql).to_pylist()
+    tools = [call.tool if not call.request.get("dry_run") else "dry run" for call in recorder.since(mark)]
+    assert tools == [TOOL_PREFIX + "table_rules", TOOL_PREFIX + "tables_read", "dry run", "execute_sql"], tools
+    assert [row["region"] for row in rows] == ["west"], rows
+    observe("read_alike", rows=rows)

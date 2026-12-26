@@ -93,6 +93,73 @@ def test_a_place_is_two_ints_from_a_token():
     assert placed(None) is None and placed(exp.to_identifier("a")) is None
 
 
+def test_a_name_inside_a_type_is_placed_only_at_a_token_spelling_it():
+    """A type's name the parse keeps (a quoted type of the schema's own on PostgreSQL) has the place of its token, as
+    `placed` reads one but inside a type; a name outside a type, one whose offsets are no token's or a token spelling
+    another name, and a built-in type, which holds no name, have none."""
+    from mnemiq.sql.marks import placed, placed_in_a_type, token_places
+
+    text = 'SELECT o.a::public."my_type" AS a FROM t AS o'
+    tree = sqlglot.parse_one(text, read="postgres")
+    places = token_places(text, "postgres")
+    schema, name = [i for i in tree.find_all(exp.Identifier) if i.find_ancestor(exp.DataType) is not None]
+    assert placed_in_a_type(name, places) == (19, 27) and places[(19, 27)] == "my_type"
+    assert placed_in_a_type(schema, places) == (12, 17) and placed(name, places) is None
+    assert placed_in_a_type(name, {(19, 27): "other"}) is None and placed_in_a_type(name, {}) is None
+    assert placed_in_a_type(tree.find(exp.Table).this, places) is None
+    name.meta["start"] = True  # equal to 1 as a key: a place spelling the name there must still be no place
+    assert placed_in_a_type(name, places) is None and placed_in_a_type(name, {(1, 27): "my_type"}) is None
+    name.meta["start"], name.meta["end"] = 19, True
+    assert placed_in_a_type(name, {(19, 1): "my_type"}) is None
+    built_in = 'SELECT o.a::"INTEGER" AS a FROM t AS o'
+    assert not [i for i in sqlglot.parse_one(built_in, read="postgres").find_all(exp.Identifier)
+                if placed_in_a_type(i, token_places(built_in, "postgres")) is not None]
+
+
+def _ids(nodes) -> set[int]:
+    return {id(node) for node in nodes}
+
+
+def test_a_name_is_the_text_s_own_only_where_a_second_reading_finds_it_moved():
+    """`own_names`: the names of a text's parse that the parse placed from the text's own tokens, each found again, by
+    a second reading of the text behind spaces, moved by as many characters. sqlglot reads a VECTOR's element type
+    from its string modifier, so the names of that type carry offsets into the literal: one padded to stand at the
+    offsets of the text's own quoted name, spelling it, is a token's place of the text (`placed_in_a_type` reads it
+    there), but the second reading finds it where it was, so it is not the text's own. A name of a type the text
+    writes is its own; a name whose place was moved is not; and a tree that is not the text's parse, node for node,
+    holds none."""
+    from mnemiq.sql.marks import own_names, parse_one, placed_in_a_type, token_places
+
+    head, inner = "SELECT CAST(o.a AS ", 'STRUCT<"INTEGER" INT>'
+    padded = " " * (len(head) - inner.index('"INTEGER"')) + inner
+    text = f"""{head}"INTEGER") AS a, o.b::VECTOR('{padded}', 3) AS b FROM t AS o"""
+    tree = parse_one(text, read="postgres")
+    places = token_places(text, "postgres")
+    [read_from_the_literal] = [i for i in tree.find_all(exp.Identifier) if i.find_ancestor(exp.DataType) is not None]
+    assert placed_in_a_type(read_from_the_literal, places) == (19, 27) and places[(19, 27)] == "INTEGER"
+    assert _ids(own_names(text, tree, "postgres")) == _ids(tree.find_all(exp.Identifier)) - {id(read_from_the_literal)}
+
+    written = 'SELECT o.a::public."my_type" AS a FROM t AS o'
+    typed = parse_one(written, read="postgres")
+    assert _ids(own_names(written, typed, "postgres")) == _ids(typed.find_all(exp.Identifier))
+    column = typed.find(exp.Column).this
+    column.meta["start"], column.meta["end"] = 7, 7  # a place the parse did not set: the second reading does not move it
+    assert _ids(own_names(written, typed, "postgres")) == _ids(typed.find_all(exp.Identifier)) - {id(column)}
+
+    assert own_names(text, parse_one("SELECT o.a FROM t AS o", read="postgres"), "postgres") == []
+    more = tree.copy()
+    more.select("o.c", copy=False)
+    assert own_names(text, more, "postgres") == []
+    # Trees of the text's own shape that are not its parse: a name spelled otherwise, quoted otherwise, and a node of
+    # another kind (each its own text's, read so).
+    for text, other in (("SELECT o.a FROM t AS o", "SELECT o.b FROM t AS o"),
+                        ("SELECT o.a FROM t AS o", 'SELECT o."a" FROM t AS o'),
+                        ("SELECT TRUE AS a FROM t AS o", "SELECT NULL AS a FROM t AS o")):
+        shaped = parse_one(other, read="postgres")
+        assert len(list(shaped.walk())) == len(list(parse_one(text, read="postgres").walk()))
+        assert own_names(other, shaped, "postgres") and own_names(text, shaped, "postgres") == [], other
+
+
 def test_a_row_filter_is_held_only_where_mnemiq_placed_it():
     """A value under the row filter's key that mnemiq did not mark is no row filter: the tree is printed as it is."""
     from mnemiq.sql.rls import _AS_WRITTEN, with_filters_held

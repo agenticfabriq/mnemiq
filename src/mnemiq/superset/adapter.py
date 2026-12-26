@@ -18,26 +18,30 @@ extension's `catalogue_read` instead (`mnemiq.superset.oracle_catalogue`), the i
 calls, each part once per adapter, on Oracle's data dictionary as the person, and never through `execute_sql`, whose
 access check refuses the dictionary to a person granted datasets rather than the database.
 
-On Oracle a statement is sent only as Superset would run it (`mnemiq.superset.executed`): before anything reaches
-`execute_sql` the adapter asks the extension's `tables_read` which tables Superset's own access check reads in the
-statement and how Superset would run it were a row rule to apply to each, and checks that answer; only then has
+A statement is sent only as Superset would run it (`mnemiq.superset.executed`), on either engine: before anything
+reaches `execute_sql` the adapter asks the extension's `tables_read` which tables Superset's own access check reads in
+the statement and how Superset would run it were a row rule to apply to each, and checks that answer; only then has
 Superset dry-run the statement with the same options the call carries, and holds it to the extension's `table_rules`
 answers of the request (below) on whether a row rule applies to the caller on each table it reads; and it makes the
 call only when every table mnemiq reads is one Superset reads (`executed.check_tables_read`) and what Superset would
-run is the statement sent, each such table under its rule (`executed.check_executed`). That needs extension 0.3.0: a
-Superset without those tools ends the request (`ExtensionMissing`), and one that does not answer them is Superset not
-answering. On PostgreSQL none of that is asked.
+run is the statement sent, each such table under its rule (`executed.check_executed`). So a statement Superset reads
+apart from mnemiq is never sent, whichever way they part: a table mnemiq reads that is not among the tables Superset
+reads, or a table Superset reads where mnemiq reads none. That needs extension 0.3.0: a Superset without those tools
+ends the request (`ExtensionMissing`), and one that does not answer them is Superset not answering. The one exception
+is a read of PostgreSQL's catalogue, a fixed statement of mnemiq's own, which is held instead to how Superset ran it
+(`_catalogue_rows`); on Oracle the catalogue is read through the extension.
 
 On both, each table read on which a row rule applies to the caller, or where mnemiq cannot tell whether one does, is
 sent read through a derived table ending in OFFSET 0 (ROWNUM > 0 on Oracle), `mnemiq.superset.fence`; a read with no
 rule is sent as it was. Whether one applies is the extension's `table_rules`, asked once in a request for each table
 its statements read (one call for each schema a statement's new tables are in) and answered from then on, the same
-answers each statement is held to on Oracle, so a rule added during a request puts its table in a derived table from
-the next request on, on either engine; on PostgreSQL an extension that does not answer it is mnemiq not able to
-tell, and every table read is fenced. Where a read is fenced, the statement's error, should Superset answer it with
-one, is given its class only (`_class_only`): the whole text goes to the operator's log and no further. A statement
-that fails reading a table the request was told no rule applies to asks `table_rules` afresh for that table first
-(`_ruled_now`): a rule added since, or an answer mnemiq cannot read, gives the error its class only too.
+answers each statement is held to, so a rule added during a request puts its table in a derived table from the next
+request on, on either engine; an extension that does not answer it is mnemiq not able to tell, every table read is
+fenced, and a statement is sent only where Superset would put each one under a rule. Where a read is fenced, the
+statement's error, should Superset answer it with one, is given its class only (`_class_only`): the whole text goes to
+the operator's log and no further. A statement that fails reading a table the request was told no rule applies to asks
+`table_rules` afresh for that table first (`_ruled_now`): a rule added since, or an answer mnemiq cannot read, gives
+the error its class only too.
 
 On Oracle the adapter a request runs on (`superset_executor`) is built `held`: its client, the one every statement and
 every tool of the request is called through, calls nothing but the extension's `session_binding` until the runtime
@@ -202,12 +206,22 @@ class SupersetSqlAdapter:
         self._bound_to: tuple[int, str, str] | None = None
         # Whether a row rule applies to the caller on each table, by its schema and its name as Superset shows them, as
         # the extension's `table_rules` answered in the request this adapter serves, None where mnemiq could not tell:
-        # every statement of the request is fenced, and on Oracle held, by these answers, and asks only for a table
-        # none was asked for (`_table_rules`). The `table_rules` method asks again for a table answered None.
+        # every statement of the request is fenced, and held, by these answers, and asks only for a table none was
+        # asked for (`_table_rules`). The `table_rules` method asks again for a table answered None.
         self._rules: dict[tuple[str, str], bool | None] = {}
         # Whether Superset was shown to offer `table_rules` in this request (`require_table_rules`), asked once.
         self._rules_offered = False
+        # Each catalog the extension's `tables_read` has qualified a table by in this request (`catalogs_read`).
+        self._catalogs_read: set[str | None] = set()
         self.client = _HeldClient(client, self) if held else client
+
+    @property
+    def catalogs_read(self) -> frozenset[str | None]:
+        """Each catalog the extension's `tables_read` has answered a table of this request's statements in, None for
+        one it answered with none; empty until it has answered a table. On PostgreSQL a table a statement names no
+        catalog of is in the database's own, whose name a grant probe's parts are sized from
+        (`grants._probe_parts`)."""
+        return frozenset(self._catalogs_read)
 
     @property
     def bound_to(self) -> tuple[int, str, str] | None:
@@ -224,9 +238,9 @@ class SupersetSqlAdapter:
     @property
     def terminal_refusal(self) -> SupersetRefusal | ExtensionMissing | None:
         """The refusal the request this adapter serves ends as, or None: of the `TERMINAL_REFUSALS` any statement it
-        sent was refused with, and on Oracle a Superset without the extension's `table_rules` (`ExtensionMissing`) and a
-        call asked of a held adapter (`ConnectionNotBound`), a refusal of the caller if there was one, else the
-        first.
+        sent was refused with, a Superset without the extension's `table_rules` or `tables_read` (`ExtensionMissing`),
+        and on Oracle a call asked of a held adapter (`ConnectionNotBound`), a refusal of the caller if there was one,
+        else the first.
 
         The query runner reads each of them as a source that did not answer, the proof seam as one it could not ask,
         and the function inventory as one it could not read, so the refusal's own kind survives only here. Each stays
@@ -371,19 +385,17 @@ class SupersetSqlAdapter:
 
     def dry_run(self, sql: str) -> None:
         """Have Superset check `sql` and prepare it without running it. A refusal raises what the same refusal raises
-        from a run; a dry run Superset accepts returns nothing, whatever its payload carries. On Oracle the dry run is
-        the one every statement is checked by, and a statement mnemiq would not send raises as from a run."""
+        from a run; a dry run Superset accepts returns nothing, whatever its payload carries. The dry run is the one
+        every statement is checked by, and a statement mnemiq would not send raises as from a run."""
         check_execute_response(self._execute_sql(sql, None, dry_run=True))
 
     def confirm_sent(self, sent: str, *, before_call: Callable[[], None] | None = None) -> None:
-        """On Oracle, return when Superset would run `sent`, a statement as `names.for_superset` writes it, as mnemiq
-        reads it, each table under the row rules that may apply to the caller, checked as every statement the adapter
-        sends is (`executed.check_executed`), and no real call made: the door for SQL that Superset keeps and runs
-        later, a virtual dataset's. Raises `RefusedStatement` where mnemiq would not send it, and what Superset's own
-        refusal of the dry run raises from a run. `before_call` runs once before the first call. On PostgreSQL nothing
-        is asked and nothing runs."""
-        if self.dialect != "oracle":
-            return
+        """Return when Superset would run `sent`, a statement as `names.for_superset` writes it, as mnemiq reads it,
+        each table under the row rules that may apply to the caller, checked as every statement the adapter sends is
+        (`_as_superset_runs`: the extension's `tables_read`, then Superset's dry run), and no real call made: the door
+        for SQL that Superset keeps and runs later, a virtual dataset's, on either engine. Raises `RefusedStatement`
+        where mnemiq would not send it, and what Superset's own refusal of the dry run raises from a run. `before_call`
+        runs once before the first call."""
         try:
             _refuse_template_markers(sent)  # as every statement the adapter sends, before any call
         except SupersetQueryFailed as exc:
@@ -403,7 +415,10 @@ class SupersetSqlAdapter:
         would not send it, and what a run's failure raises (the error's class only); an error whose class says Oracle
         was not reached (a connection closed or refused, `oracle.code_unavailable`: DPY-4011, ORA-12516 and their
         kind) raises `SupersetUnavailable`, the source not answering, for the caller to ask again later.
-        `before_call` runs once before the first call. On PostgreSQL nothing is asked."""
+        `before_call` runs once before the first call. On PostgreSQL nothing is asked: it keeps no column INVISIBLE,
+        and `SELECT *` there gives every column of the table but its system columns (`ctid`, `xmin` and their kind),
+        which mnemiq's read of PostgreSQL's catalogue lists for no table; `confirm_sent` holds the SQL to Superset's
+        own reading of it, as on Oracle."""
         if self.dialect != "oracle":
             return
         probe = f"SELECT 1 FROM ({sent}) mnemiq_probe WHERE 1 = 0"
@@ -433,8 +448,8 @@ class SupersetSqlAdapter:
         the repair loop. A time limit reached and a cancel are unanswered at the proof too, as `QueryCancelled` has
         it; the runner asks for both before it asks this, so there they stay the statement's cost and the cancel.
         Superset's refusal of a table, a result cut to size, a tool error and a statement mnemiq did not send are
-        answers, which the model repairs. On Oracle a Superset without the extension's `table_rules` is not: no
-        rewrite of a statement gets past it."""
+        answers, which the model repairs. A Superset without the extension's `table_rules` or `tables_read` is not:
+        no rewrite of a statement gets past it."""
         return isinstance(exc, (SupersetUnavailable, SupersetRefusal, QueryTimedOut, QueryCancelled, ExtensionMissing))
 
     def introspect(self) -> list[str]:
@@ -629,7 +644,7 @@ class SupersetSqlAdapter:
         peek = getattr(before_send, "peek", None)
 
         def ahead() -> None:
-            # Read before each of the statement's own calls (each batch of its table rules, Oracle's table read, each
+            # Read before each of the statement's own calls (each batch of its table rules, its `tables_read`, each
             # offer check and the presence probe that may follow it, and the dry run), recording no send: once the turn
             # withholds the statement, none of them is made, whose failure would read as Superset's. A failed dry run's
             # error is still classed (`_ruled_now`), whose own call is held the same way and, withheld, reads as cannot
@@ -652,9 +667,9 @@ class SupersetSqlAdapter:
                 raise SupersetQueryFailed(f"mnemiq could not read the statement to name its tables as Superset does "
                                           f"({exc}), so it was not sent; send one SELECT") from exc
             # Each table read a row rule may apply to, read through the fence (`mnemiq.superset.fence`): the request's
-            # `table_rules` answers, which on Oracle the statement is held to as well.
+            # `table_rules` answers, which every statement but a catalogue read is held to as well.
             try:
-                rules = self._table_rules(sql, require=self.dialect == "oracle", ahead=ahead)
+                rules = self._table_rules(sql, require=not whole, ahead=ahead)
                 if whole:
                     _never_under_a_told_rule(sql, rules, dialect=self.dialect)
                 # A catalogue read is never fenced: it is sent as written, and taken only where no rule narrowed it.
@@ -679,7 +694,9 @@ class SupersetSqlAdapter:
                 request["limit"] = row_limit  # Superset sets it as the statement's LIMIT, in place
             if force_refresh or self._refresh_every_statement:
                 request["force_refresh"] = True
-            if self.dialect == "oracle":
+            # Every statement but a catalogue read is sent only as Superset would run it, on either engine; a
+            # catalogue read is held instead to how Superset ran it (`_taken_whole`), with no table under a rule.
+            if not whole:
                 try:
                     checked = self._as_superset_runs(sql, request, timeout, rules=rules, withheld=bool(ruled),
                                                      ahead=ahead)
@@ -687,7 +704,8 @@ class SupersetSqlAdapter:
                     raise SupersetQueryFailed(str(exc)) from exc
                 if dry_run:
                     return checked  # the dry run asked for is the one the statement was checked by
-        # The statement itself, after every check and Oracle's dry run: `before_send` is read as it is sent.
+        # The statement itself, after every check and its dry run (a catalogue read has none): `before_send` is read
+        # as it is sent.
         payload = self._call(request, timeout, before_send)
         if whole:
             _taken_whole(sql, payload, dialect=self.dialect)
@@ -782,16 +800,16 @@ class SupersetSqlAdapter:
         """Superset's dry run of `request` (the statement `sent`, with the options its real call carries; `timeout` its
         time limit), asked only once the extension's `tables_read` (which reads no text the database's own template
         processor would read as more than text, and never renders one) has answered for `sent` and its answer is
-        checked: every table mnemiq reads in `sent` is one Superset's access check reads in it
-        (`executed.check_tables_read`), and Superset would run it as mnemiq reads it were a row rule to apply to every
-        table it reads, each place a table is read under its rule (`tables_read`'s `ruled`, held by
-        `executed.check_executed` with a rule on every table), so for whoever's rules apply. So nothing reaches
-        `execute_sql`, which renders a statement as a template, before then. The dry run is then held to the rules
-        `table_rules` says apply to the caller (`executed.check_executed`): `rules`, where the caller read them already,
-        else the request's answers (`_table_rules`). `withheld` gives the dry run's error its class only
-        (`_class_only`). Raises `RefusedStatement` when any check fails, what Superset's own refusal of the dry run
-        raises from a run, and `SupersetUnavailable` where Superset does not answer the extension. `ahead` is read before
-        each call, and raises what withholds the statement."""
+        checked: every table mnemiq reads in `sent` is one Superset's access check reads in it, of one catalog, and
+        those `sent` names no catalog of are of one together (`executed.check_tables_read`), and Superset would run it
+        as mnemiq reads it were a row rule to apply to every table it reads, each place a table is read under its rule
+        (`tables_read`'s `ruled`, held by `executed.check_executed` with a rule on every table), so for whoever's
+        rules apply. So nothing reaches `execute_sql`, which renders a statement as a template, before then. The dry
+        run is then held to the rules `table_rules` says apply to the caller (`executed.check_executed`): `rules`,
+        where the caller read them already, else the request's answers (`_table_rules`). `withheld` gives the dry
+        run's error its class only (`_class_only`). Raises `RefusedStatement` when any check fails, what Superset's own
+        refusal of the dry run raises from a run, and `SupersetUnavailable` where Superset does not answer the
+        extension. `ahead` is read before each call, and raises what withholds the statement."""
         ahead = ahead or (lambda: None)
         ahead()
         read = self._tables_read(sent, ahead)
@@ -819,6 +837,8 @@ class SupersetSqlAdapter:
         except (*TERMINAL_REFUSALS, ExtensionMissing) as exc:
             self._remember(exc)
             raise
+        if read is not None:
+            self._catalogs_read.update(catalog for catalog, _, _ in read.tables)
         return read
 
     def table_rules(self, names: Sequence[str]) -> dict[str, bool | None]:
@@ -846,11 +866,12 @@ class SupersetSqlAdapter:
         been answered for, one call for each schema that holds them, a table the statement does not qualify in the
         adapter's schema, as Superset qualifies it, and each answer, None included, kept for the request's later
         statements. A table named by a catalog, or by no plain name, is not asked about, and reads as one mnemiq cannot
-        tell of. Where any reads so and `require` (on Oracle), the extension is asked, once in the request, whether it
-        offers `table_rules` at all; one that does not ends the request (`ExtensionMissing`). A refusal of the caller
-        ends it too. Superset not answering is raised (`SupersetUnavailable`), never read as cannot tell, and kept for
-        nothing. Raises `RefusedStatement` for a text that is not one statement. `ahead`, where given, is read before
-        each call, and raises what withholds the statement."""
+        tell of. Where any reads so and `require` (every statement but a read of PostgreSQL's catalogue), the
+        extension is asked, once in the request, whether it offers `table_rules` at all; one that does not ends the
+        request (`ExtensionMissing`). A refusal of the caller ends it too. Superset not answering is raised
+        (`SupersetUnavailable`), never read as cannot tell, and kept for nothing. Raises `RefusedStatement` for a text
+        that is not one statement. `ahead`, where given, is read before each call, and raises what withholds the
+        statement."""
         read = physical_reads(sent, dialect=self.dialect)
         by_schema: dict[str, list[str]] = {}
         for catalog, schema, name in read.values():

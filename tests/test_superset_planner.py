@@ -57,7 +57,7 @@ from mnemiq.superset.planner import (
     plan_to_json,
     with_made_datasets,
 )
-from tests.superset_fake import as_rc2_answers
+from tests.superset_fake import as_rc2_answers, dry_run_as_sent, ruled_as_rc2, tables_read_as_mnemiq
 from tests.superset_shared import CHANGED_OR_REFUSED_BY_RC2, KEPT_BY_RC2
 
 K = MeasureKind
@@ -107,7 +107,8 @@ class Tools:
         return [tool for tool, _ in self.calls]
 
     def statements(self) -> list[str]:
-        return [request["sql"] for tool, request in self.calls if tool == "execute_sql"]
+        """The statements run: not the dry run each is checked by first."""
+        return [request["sql"] for tool, request in self.calls if tool == "execute_sql" and not request.get("dry_run")]
 
 
 def _dataset(dataset_id: int, table: str, sql: str | None = None, **more) -> dict:
@@ -185,8 +186,9 @@ def _tools(*, metrics=None, extension=None, dashboards=(), execute=None, dataset
     holds each `(table, columns)` key whose values repeat; every other key the plan check measures holds each value
     once. `ruled` holds each table, by the name Superset gives it, on which a row rule applies to the builder, as the
     extension's `table_rules` answers, whatever datasets Superset lists; `rules`, when given, answers it instead: a
-    function of the request, or an answer or exception for any. The extension's `row_rules` is not offered: the plan
-    check never asks it."""
+    function of the request, or an answer or exception for any but the tool's probe, which is refused. Where either is
+    given, Superset's dry run of each statement wraps every table it reads, as it does where a rule applies. The
+    extension's `row_rules` is not offered: the plan check never asks it."""
     metrics = metrics or {}
     extension = extension or {}
     datasets = datasets if datasets is not None else [_dataset(1, "policy"), _dataset(2, "claim"),
@@ -211,6 +213,9 @@ def _tools(*, metrics=None, extension=None, dashboards=(), execute=None, dataset
                 "count": 0, "total_pages": 1}
 
     def table_rules(request):
+        if rules is not None and not callable(rules) and request == {}:
+            # The tool's probe (an empty request), which the extension refuses before it touches Superset.
+            return {"refused": "request", "field": "tables"}
         if rules is not None:
             return rules(request) if callable(rules) else copy.deepcopy(rules)
         return {"tables": [{"table": name, "applies": name in ruled} for name in request["tables"]]}
@@ -220,12 +225,23 @@ def _tools(*, metrics=None, extension=None, dashboards=(), execute=None, dataset
         "list_metrics": list_metrics,
         TOOL_PREFIX + "dataset_metrics": dataset_metrics,
         TABLE_RULES: table_rules,
+        # Which tables Superset reads in each statement sent: the tables mnemiq reads, as Superset reads them.
+        TOOL_PREFIX + "tables_read": tables_read_as_mnemiq,
         "list_dashboards": list_dashboards,
         "get_dataset_info": dataset_info,
-        "execute_sql": lambda request: (_null_answer(request["sql"], nulls) or _unique_answer(request["sql"], repeats)
-                                        or _value_answer(request["sql"], held)
-                                        or (execute or (lambda _: EMPTY))(request)),
+        "execute_sql": lambda request: (_ruled_dry_run(request) if request.get("dry_run") and (ruled or rules is not None)
+                                        else None) or (
+            _null_answer(request["sql"], nulls) or _unique_answer(request["sql"], repeats)
+            or _value_answer(request["sql"], held) or (execute or (lambda _: EMPTY))(request)),
     })
+
+
+def _ruled_dry_run(request: dict) -> dict:
+    """Superset's dry run of a statement where a row rule applies to the builder: each table it reads wrapped, as rc2
+    wraps one (`ruled_as_rc2`)."""
+    ran = dry_run_as_sent(request)
+    ran["statements"][0]["executed_sql"] = ruled_as_rc2(request["sql"])
+    return ran
 
 
 def _adapter(tools: Tools) -> SupersetSqlAdapter:
@@ -1811,7 +1827,8 @@ def test_unknown_keys_measured_unique_are_joined():
     assert [dataset.join for dataset in plan.datasets] == [ORDERS_CUSTOMERS]
     assert _unique_probes(tools) == [("customers", ("customer_id",))]
     asked = [request for tool, request in tools.calls if tool == "execute_sql" and _UNIQUE_PROBE.fullmatch(request["sql"])]
-    assert [request.get("force_refresh") for request in asked] == [True]
+    # The statement, and the dry run it is checked by first, which carries the same options.
+    assert [(request.get("force_refresh"), request.get("dry_run")) for request in asked] == [(True, True), (True, None)]
     both = copy.deepcopy(ORDERS_BY_REGION)
     both["links"] = [{"from": "orders.customer_id", "to": "customers.customer_id"},
                      {"from": "orders.channel", "to": "customers.region"}]
@@ -1844,7 +1861,8 @@ def test_unknown_keys_not_measured_are_refused(monkeypatch):
               f"by columns that do; {JOIN_BY_UNIQUE}")
     failing = _tools(datasets=[])
     failing.handlers["execute_sql"] = lambda request: (
-        SupersetToolError("the statement failed") if _UNIQUE_PROBE.fullmatch(request["sql"]) else EMPTY)
+        SupersetToolError("the statement failed")
+        if _UNIQUE_PROBE.fullmatch(request["sql"]) and not request.get("dry_run") else EMPTY)
     refused = _shop(LLMPlanner(ScriptedModel([json.dumps(ORDERS_BY_REGION)] * 2)), failing,
                     snapshot=CUSTOMER_KEY_UNPROFILED)
     assert isinstance(refused, PlanRefused), refused
@@ -1943,16 +1961,17 @@ def test_a_made_join_between_columns_of_two_kinds_is_refused_before_any_key_fact
 
 def _check_asks(tools: Tools) -> list[dict]:
     """Each call of the extension's `table_rules` the plan check made, in the order asked: every one but those the
-    adapter makes for a statement it sends, each of which the statement's `execute_sql` follows at once and asks
-    exactly the tables the statement reads that no earlier statement of the request asked about (the adapter keeps
-    each answer for the request; the check asks for itself)."""
+    adapter makes for a statement it sends, each of which the statement's `execute_sql` follows at once (after the
+    `tables_read` it is checked by) and asks exactly the tables the statement reads that no earlier statement of the
+    request asked about (the adapter keeps each answer for the request; the check asks for itself)."""
     from mnemiq.superset.executed import physical_reads
 
     calls, told, checks = tools.calls, set(), []
     for index, (tool, request) in enumerate(calls):
         if tool != TABLE_RULES:
             continue
-        following = calls[index + 1] if index + 1 < len(calls) else None
+        after = [call for call in calls[index + 1:index + 3] if call[0] != TOOL_PREFIX + "tables_read"]
+        following = after[0] if after else None
         if following is not None and following[0] == "execute_sql":
             reads = {name for _, _, name in physical_reads(following[1]["sql"], dialect="postgres").values()}
             if reads - told == set(request["tables"]):
@@ -3080,9 +3099,11 @@ def test_a_measure_whose_column_holds_more_than_20_values_names_20_and_more():
 def test_a_value_the_source_does_not_answer_for_refuses_nothing():
     """A probe Superset does not answer leaves the value unchecked, as on the ask path: nothing is refused for it."""
     tools = _tools(held={})
+    # The database refuses the run; Superset's dry run, which never reaches the database, accepts it.
     tools.handlers["execute_sql"] = lambda request: (
         {"success": False, "error": "relation does not exist", "error_type": "GENERIC_DB_ENGINE_ERROR"}
-        if _PROBE.fullmatch(request["sql"]) else _value_answer(request["sql"], {}) or EMPTY)
+        if _PROBE.fullmatch(request["sql"]) and not request.get("dry_run")
+        else _value_answer(request["sql"], {}) or EMPTY)
     assert isinstance(_plan(GOAL, FakePlanner(_won_plan("Won")), tools), BuildPlan)
     assert any(_PROBE.fullmatch(sql) for sql in tools.statements()), "the value was asked"
     assert not any(_HELD_READ.fullmatch(sql) for sql in tools.statements()), "and no values were read"
@@ -3438,9 +3459,11 @@ def test_a_positive_filter_is_never_probed_for_null(op):
 def test_a_null_probe_that_fails_refuses_nothing():
     """Superset does not answer the probe: the source said nothing, so nothing is refused."""
     tools = _tools(held=REGIONS_HELD)
+    # The database refuses the run; Superset's dry run, which never reaches the database, accepts it.
     tools.handlers["execute_sql"] = lambda request: (
         {"success": False, "error": "statement timeout", "error_type": "GENERIC_DB_ENGINE_ERROR"}
-        if _NULL_PROBE.fullmatch(request["sql"]) else _value_answer(request["sql"], REGIONS_HELD) or EMPTY)
+        if _NULL_PROBE.fullmatch(request["sql"]) and not request.get("dry_run")
+        else _value_answer(request["sql"], REGIONS_HELD) or EMPTY)
     assert isinstance(_plan(GOAL, FakePlanner(_region_filtered(Filter("region", "!=", "west"))), tools), BuildPlan)
     assert _null_probes(tools) == [("policy", "region")]
 

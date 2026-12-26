@@ -25,11 +25,11 @@ from mnemiq.enrichment.profiling import _UNAGGREGATABLE, UNSUPPORTED, _unaggrega
 from mnemiq.sql.functions import inventory_from, opaque_columns
 from mnemiq.superset import pg_catalog
 from mnemiq.superset.adapter import JINJA_DELIMITERS, SupersetSqlAdapter
-from mnemiq.superset.client import SupersetResponseTooLarge, SupersetUnavailable
+from mnemiq.superset.client import SupersetPermissionDenied, SupersetResponseTooLarge, SupersetUnavailable
 from mnemiq.superset.payload import ResultCut, SupersetAccessRefused, SupersetQueryFailed
 from mnemiq.adapters.pg_keys import EQ
 from mnemiq.superset.pg_catalog import CATALOGUE_SQL, PAGE_ROWS, SCHEMA_PLACEHOLDER, PostgresCatalogue
-from tests.superset_fake import RecordingClient, no_rules, without_rules
+from tests.superset_fake import RecordingClient, no_rules, statements_run, without_rules
 
 # Copied from Superset's `superset/config.py` at tag 7.0.0rc2: `DISALLOWED_SQL_TABLES["postgresql"]` and
 # `DISALLOWED_SQL_FUNCTIONS["postgresql"]`. `execute_sql` refuses a statement on a Postgres database that reads one of
@@ -760,6 +760,26 @@ def test_catalogue_reads_bypass_superset_cache():
                                 "force_refresh": True}
 
 
+def test_a_catalogue_read_is_sent_where_table_rules_cannot_tell_and_never_asks_whether_it_is_offered():
+    """A caller whose roles or scopes do not permit the extension's `table_rules` (a service key without
+    `superset:dataset:read`, say): mnemiq cannot tell whether a row rule applies to the catalogue's tables, and would
+    send no statement it decides, but its own fixed read of PostgreSQL's catalogue is still sent, and checked instead
+    on what Superset ran. The extension is never asked whether it offers `table_rules`, which that caller would be
+    refused too."""
+    source = Catalogue(user_functions=[("fn_1",), ("fn_2",)])
+
+    def answer(request: dict) -> dict:
+        if "sql" not in request:  # `table_rules`, asked about tables or with the empty request of its probe
+            raise SupersetPermissionDenied("Superset's roles for this user do not permit table_rules")
+        return source(request)
+
+    adapter = SupersetSqlAdapter(RecordingClient(answer), database_id=7, schema="sales")
+    assert adapter.user_functions() == ["fn_1", "fn_2"]
+    asked = [call.request for call in adapter.client.calls if call.tool != "execute_sql"]
+    assert asked and all(request.get("tables") for request in asked), asked  # each about tables; no probe
+    assert len(statements_run(adapter.client.calls)) == 1
+
+
 def test_function_inventory_is_read_once_per_adapter():
     """`decide` reads the function inventory on every decision, and an adapter lives for one request, so each part of
     it is read once per adapter."""
@@ -805,7 +825,7 @@ def test_json_columns_are_left_out_of_counts(data_type):
     counts statement for the whole table. Each is spelled as `format_type` reports it."""
     adapter = _adapter(_counts)
     stats = profile_table(adapter, TableInfo("docs", [ColumnInfo("id", "integer"), ColumnInfo("doc", data_type)]))
-    sent = [call.request["sql"] for call in without_rules(adapter.client.calls)]
+    sent = [call.request["sql"] for call in statements_run(adapter.client.calls)]
     assert sent == ['SELECT pg_catalog.count(*), pg_catalog.count(DISTINCT "id"), pg_catalog.count("id") FROM "docs"']
     assert {s.column: s.measurement for s in stats}["doc"] == UNSUPPORTED
 
@@ -814,7 +834,7 @@ def test_a_type_postgres_can_compare_is_still_counted():
     adapter = _adapter(_counts)
     profile_table(adapter, TableInfo("docs", [ColumnInfo("id", "integer"), ColumnInfo("meta", "jsonb"),
                                               ColumnInfo("body", "text")]))
-    assert 'count(DISTINCT "meta")' in without_rules(adapter.client.calls)[0].request["sql"]
+    assert 'count(DISTINCT "meta")' in statements_run(adapter.client.calls)[0].request["sql"]
 
 
 class _DirectPostgres:

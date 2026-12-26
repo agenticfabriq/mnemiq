@@ -34,7 +34,7 @@ from mnemiq.superset.client import (
 )
 from mnemiq.superset.payload import ResultCut, SupersetAccessRefused, SupersetQueryFailed
 from mnemiq.superset.settings import superset_dialect
-from tests.superset_fake import FakeSuperset, RecordingClient, as_superset_runs, no_rules
+from tests.superset_fake import FakeSuperset, RecordingClient, as_superset_runs
 
 SQL = "SELECT region, count(*) AS policy_count FROM policies GROUP BY region"
 REGION_COUNTS = {"success": True, "rows": [{"region": "west", "policy_count": 16666}],
@@ -54,16 +54,16 @@ def _failed(error_type: str, error: str = "Superset's own words") -> dict:
     return {"success": False, "rows": None, "columns": None, "error": error, "error_type": error_type}
 
 
-def _adapter(answer: dict | Exception | list = REGION_COUNTS, *, oracle_checks: bool = False,
+def _adapter(answer: dict | Exception | list = REGION_COUNTS, *, dry_runs: bool = False,
              **kwargs) -> SupersetSqlAdapter:
-    """The adapter over a recording client answering `answer`, or each of a list of answers in turn. With
-    `oracle_checks`, the dry run an Oracle adapter makes before each statement, and its `table_rules` calls, are
-    answered as Superset answers them for a statement it runs as sent (`as_superset_runs`), and the answers are the statements'
-    own."""
+    """The adapter over a recording client answering `answer`, or each of a list of answers in turn, every statement it
+    runs. The calls the adapter makes before each statement, on either dialect (`table_rules`, `tables_read`, the dry
+    run), are answered as Superset answers them for a statement it runs as sent (`as_superset_runs`), and the answers
+    are the statements' own; with `dry_runs`, `answer` answers each dry run too, for a test of the dry run itself."""
     if isinstance(answer, list):
         pending = list(answer)
         answer = lambda request: pending.pop(0)  # noqa: E731
-    answer = as_superset_runs(answer) if oracle_checks else no_rules(answer)
+    answer = as_superset_runs(answer, dry_runs=dry_runs)
     return SupersetSqlAdapter(RecordingClient(answer), database_id=7, schema="sales", **kwargs)
 
 
@@ -73,17 +73,21 @@ def _runs(adapter: SupersetSqlAdapter) -> list:
 
 
 def _sent(adapter: SupersetSqlAdapter) -> list:
-    """The `execute_sql` calls, dry runs among them: every call but the extension's `table_rules`, which the adapter
-    asks for the tables a statement reads (`no_rules` answers it with no rule)."""
+    """The `execute_sql` calls, dry runs among them: every call but the extension's `table_rules` and `tables_read`,
+    which the adapter asks before each statement (`as_superset_runs` answers them)."""
     return [call for call in adapter.client.calls if call.tool == "execute_sql"]
 
 
 def test_request_names_database_schema_and_timeout():
     adapter = _adapter()
     table = adapter.execute_arrow(SQL)
-    assert [call.tool for call in adapter.client.calls] == [TOOL_PREFIX + "table_rules", "execute_sql"]
+    # `table_rules` for the tables it reads, `tables_read` and the dry run it is checked by, then the statement.
+    assert [call.tool for call in adapter.client.calls] == [TOOL_PREFIX + "table_rules", TOOL_PREFIX + "tables_read",
+                                                            "execute_sql", "execute_sql"]
     # No `limit`, which would replace the statement's own LIMIT, and no `template_params`.
-    assert _sent(adapter)[0].request == {"database_id": 7, "sql": SQL, "schema": "sales", "timeout": 30}
+    dry, real = (call.request for call in _sent(adapter))
+    assert real == {"database_id": 7, "sql": SQL, "schema": "sales", "timeout": 30}
+    assert dry == {**real, "dry_run": True}
     assert table.to_pylist() == [{"region": "west", "policy_count": 16666}]
     assert adapter.dialect == superset_dialect() == "postgres"
 
@@ -106,7 +110,7 @@ def test_data_statements_never_force_refresh():
     adapter.validate(SQL)
     adapter.dry_run(SQL)
     data = [call.request for call in _sent(adapter)[1:]]
-    assert len(data) == 4
+    assert len(data) == 7  # each statement's dry run, and the statement; `dry_run`'s own alone
     for request in data:
         assert "force_refresh" not in request
         assert set(request) - {"dry_run"} == {"database_id", "sql", "schema", "timeout"}
@@ -165,7 +169,7 @@ def test_jinja_delimiters_are_never_sent(delimiter):
 def test_validate_runs_the_statement_as_an_empty_subquery():
     adapter = _adapter(_answer_with_no_rows())
     assert adapter.validate(SQL) is None
-    assert _sent(adapter)[0].request == {
+    assert _runs(adapter)[0].request == {
         "database_id": 7, "sql": f"SELECT * FROM ({SQL}) AS mnemiq_probe WHERE 1 = 0", "schema": "sales",
         "timeout": 30}
 
@@ -198,7 +202,7 @@ TWO_NAMED_ID = "oracle error: ORA-00918: ID: column ambiguously specified - appe
 def test_validate_probe_has_no_as_before_its_alias(dialect):
     """Under Superset mode's Oracle dialect the probe is sent as every statement is, its table aliased by its own name
     (`names.for_superset`)."""
-    adapter = _adapter(_answer_with_no_rows(), oracle_checks=True)
+    adapter = _adapter(_answer_with_no_rows())
     assert adapter.dialect == dialect
     adapter.validate(f"{SQL};\n")
     sent = PROBES["postgres"] if dialect == "postgres" else \
@@ -208,7 +212,7 @@ def test_validate_probe_has_no_as_before_its_alias(dialect):
 
 def test_the_probe_follows_the_adapters_own_dialect():
     """An adapter built for a dialect it names writes that dialect's probe, whatever Superset mode's is."""
-    adapter = _adapter(_answer_with_no_rows(), dialect="oracle", oracle_checks=True)
+    adapter = _adapter(_answer_with_no_rows(), dialect="oracle")
     adapter.validate(SQL)
     assert [call.request["sql"] for call in _runs(adapter)] == [PROBES["oracle"]]
 
@@ -221,7 +225,7 @@ def _on_oracle(sql: str) -> str:
 def test_an_oracle_probe_refused_for_two_columns_of_one_name_is_sent_again_selecting_a_constant(superset_oracle):
     """Oracle refuses `SELECT *` over a subquery whose result holds two columns of one name (ORA-00918), though it runs
     the statement: the probe is sent again selecting a constant, and the statement is proven by that answer."""
-    adapter = _adapter([_failed("failed", TWO_NAMED_ID), _answer_with_no_rows()], oracle_checks=True)
+    adapter = _adapter([_failed("failed", TWO_NAMED_ID), _answer_with_no_rows()])
     assert adapter.validate(SQL) is None
     assert [call.request["sql"] for call in _runs(adapter)] == [_on_oracle(PROBES["oracle"]),
                                                                _on_oracle(CONSTANT_PROBE)]
@@ -230,7 +234,7 @@ def test_an_oracle_probe_refused_for_two_columns_of_one_name_is_sent_again_selec
 def test_an_oracle_statement_whose_own_name_is_ambiguous_is_refused_by_the_second_probe_too(superset_oracle):
     """A name the statement itself leaves ambiguous is ORA-00918 for the constant probe too: refused, with Oracle's
     words, after the two probes."""
-    adapter = _adapter([_failed("failed", TWO_NAMED_ID), _failed("failed", TWO_NAMED_ID)], oracle_checks=True)
+    adapter = _adapter([_failed("failed", TWO_NAMED_ID), _failed("failed", TWO_NAMED_ID)])
     with pytest.raises(SupersetQueryFailed) as caught:
         adapter.validate(SQL)
     assert str(caught.value) == TWO_NAMED_ID
@@ -243,7 +247,7 @@ def test_an_oracle_statement_whose_own_name_is_ambiguous_is_refused_by_the_secon
 def test_an_oracle_probe_refused_for_anything_else_is_not_sent_again(superset_oracle, error):
     """Any other refusal of the probe, a type error in any column included, is the statement's: raised, with no
     second probe."""
-    adapter = _adapter([_failed("failed", error)], oracle_checks=True)
+    adapter = _adapter([_failed("failed", error)])
     with pytest.raises(SupersetQueryFailed) as caught:
         adapter.validate(SQL)
     assert str(caught.value) == error
@@ -254,7 +258,7 @@ def test_an_oracle_refusal_that_only_quotes_ora_00918_is_not_sent_again(superset
     """Only Oracle's own code for the refusal sends the probe again: a type error whose text quotes `ORA-00918` in a
     literal of the statement is the statement's, raised with no second probe."""
     error = "oracle error: ORA-00932: expression ('ORA-00918:') is of data type CHAR, which is incompatible"
-    adapter = _adapter([_failed("failed", error)], oracle_checks=True)
+    adapter = _adapter([_failed("failed", error)])
     with pytest.raises(SupersetQueryFailed) as caught:
         adapter.validate(SQL)
     assert str(caught.value) == error
@@ -285,9 +289,9 @@ def test_dry_run_reads_a_failure_as_a_run_does():
     """A dry run that Superset refuses raises what the same refusal raises from a run; whatever a successful dry run
     carries, it returns nothing."""
     with pytest.raises(SupersetAccessRefused):
-        _adapter(HIDDEN_TABLE_REFUSAL).dry_run(SQL)
+        _adapter(HIDDEN_TABLE_REFUSAL, dry_runs=True).dry_run(SQL)
     with pytest.raises(QueryTimedOut):
-        _adapter(_failed("timed_out")).dry_run(SQL)
+        _adapter(_failed("timed_out"), dry_runs=True).dry_run(SQL)
     doubled = {**REGION_COUNTS, "columns": [{"name": "id", "type": "int64"}] * 2, "_response_truncated": True}
     assert _adapter(doubled).dry_run(SQL) is None
 
@@ -343,7 +347,7 @@ def test_a_dry_run_too_large_to_send_raises_as_itself():
     """A dry run returns no rows to make fewer of, and grants read its failures as Superset's tool errors, so it
     raises as itself."""
     with pytest.raises(SupersetResponseTooLarge):
-        _adapter(TOO_LARGE).dry_run(SQL)
+        _adapter(TOO_LARGE, dry_runs=True).dry_run(SQL)
 
 
 def test_timeout_reads_as_timeout():
@@ -444,9 +448,10 @@ def test_runs_through_the_real_client():
         fake.reply("execute_sql", lambda request, authorization: REGION_COUNTS)
         adapter = SupersetSqlAdapter(SupersetMcp(fake.url, DelegatedToken("tok")), database_id=7, schema="sales")
         assert adapter.execute(SQL) == [("west", 16666)]
-    sent = [call for call in fake.calls if call.tool == "execute_sql"]
-    assert sent[0].request == {"database_id": 7, "sql": SQL, "schema": "sales", "timeout": 30}
-    assert sent[0].authorization == "Bearer tok"
+    dry, real = [call for call in fake.calls if call.tool == "execute_sql"]
+    assert real.request == {"database_id": 7, "sql": SQL, "schema": "sales", "timeout": 30}
+    assert dry.request == {**real.request, "dry_run": True}
+    assert real.authorization == dry.authorization == "Bearer tok"
 
 
 @pytest.mark.parametrize("text", [
@@ -482,7 +487,7 @@ def test_the_adapter_remembers_the_first_terminal_refusal(make):
     the adapter, so the request can end as that refusal. Every call is watched, a dry run, a run and the catalogue
     included, and the first refusal is the one kept."""
     first = make()
-    adapter = _adapter(first)
+    adapter = _adapter(first, dry_runs=True)
     assert adapter.terminal_refusal is None
     with pytest.raises(type(first)):
         adapter.dry_run(SQL)
@@ -498,7 +503,7 @@ def test_the_adapter_remembers_the_first_terminal_refusal(make):
 def test_a_refused_caller_outranks_an_earlier_terminal_refusal(before):
     """Signing in again is the one thing the person can do that might help, so a refusal of the caller met at any
     point is the one kept, over another terminal refusal met before it; nothing met after it replaces it."""
-    adapter = _adapter(TERMINAL[before]())
+    adapter = _adapter(TERMINAL[before](), dry_runs=True)
     with pytest.raises(Exception):
         adapter.execute(SQL)
     caller = TERMINAL["refused-caller"]()
@@ -523,7 +528,7 @@ def test_a_refused_caller_outranks_an_earlier_terminal_refusal(before):
 def test_no_other_failure_is_remembered(answer):
     """A table Superset refuses stays the model's to repair, and an outage, a tool error, a cut result, a time limit
     and a cancel keep the readings they have: none of them is a refusal of the caller."""
-    adapter = _adapter(answer)
+    adapter = _adapter(answer, dry_runs=True)
     for call in (adapter.execute, adapter.dry_run, adapter.validate):
         with pytest.raises(Exception):
             call(SQL)
@@ -547,14 +552,14 @@ def test_a_cut_answer_is_its_prefix_marked():
     adapter = _adapter(CUT)
     table = adapter.execute_answer(SQL)
     assert table.num_rows == 2 and sent_of(table) == 2
-    assert len(_sent(adapter)) == 1
+    assert len(_runs(adapter)) == 1
 
 
 def test_a_refused_answer_is_asked_again_with_a_limit_sized_from_the_refusal():
     """61,234 bytes against a 50,000 limit, for at most the deciders' 1,000 rows: asked again for 653 rows."""
     adapter = _adapter([TOO_LARGE, REGION_COUNTS])
     table = adapter.execute_answer(SQL)
-    first, second = _sent(adapter)
+    first, second = _runs(adapter)
     assert "limit" not in first.request and second.request["limit"] == 653
     assert table.num_rows == 1 and sent_of(table) is None  # fewer rows than asked for: the whole answer
     assert sent_of(_adapter([TOO_LARGE, _rows(653)]).execute_answer(SQL)) == 653
@@ -570,7 +575,7 @@ def test_refused_at_every_size_down_to_one_row_is_a_cut_result():
     adapter = _adapter([TOO_LARGE] * 4)
     with pytest.raises(ResultCut):
         adapter.execute_answer(SQL)
-    assert [call.request.get("limit") for call in _sent(adapter)] == [None, 653, 1]
+    assert [call.request.get("limit") for call in _runs(adapter)] == [None, 653, 1]
 
 
 def test_a_refusal_without_its_sizes_is_a_cut_result():
@@ -579,7 +584,7 @@ def test_a_refusal_without_its_sizes_is_a_cut_result():
     adapter = _adapter([bare])
     with pytest.raises(ResultCut):
         adapter.execute_answer(SQL)
-    assert len(_sent(adapter)) == 1
+    assert len(_runs(adapter)) == 1
 
 
 def test_an_answer_cut_to_no_rows_is_a_cut_result():
@@ -598,7 +603,7 @@ def test_a_re_ask_never_asks_for_more_rows_than_the_statement_limits():
     """`execute_sql`'s limit replaces the statement's own, so a re-ask of `LIMIT 10` asks for fewer than 10, never more."""
     adapter = _adapter([TOO_LARGE, REGION_COUNTS])
     adapter.execute_answer("SELECT region FROM policies LIMIT 10")
-    assert _sent(adapter)[1].request["limit"] == 6  # floor(10 * 50,000 / 61,234 * 0.8)
+    assert _runs(adapter)[1].request["limit"] == 6  # floor(10 * 50,000 / 61,234 * 0.8)
 
 
 @pytest.mark.parametrize(("sql", "bound"), [
@@ -643,7 +648,7 @@ def test_outer_limit_on_postgres_reads_its_limit_as_it_did(sql, bound):
 def test_an_oracle_answer_too_large_is_asked_again_below_its_fetch_first(superset_oracle, sql, asked):
     """On Oracle the deciders bound every statement with FETCH FIRST, so an answer refused as too large is asked again
     below it, as a LIMIT is on PostgreSQL."""
-    adapter = _adapter([TOO_LARGE, _rows(asked)], oracle_checks=True)
+    adapter = _adapter([TOO_LARGE, _rows(asked)])
     table = adapter.execute_answer(sql)
     first, second = _runs(adapter)
     assert "limit" not in first.request and second.request["limit"] == asked
@@ -653,7 +658,7 @@ def test_an_oracle_answer_too_large_is_asked_again_below_its_fetch_first(superse
 def test_an_answer_reads_its_row_limit_in_the_adapters_own_dialect():
     """An adapter built for Oracle reads FETCH FIRST whatever Superset mode's dialect is, as it writes its probe."""
     assert superset_dialect() != "oracle"
-    adapter = _adapter([TOO_LARGE, _rows(6)], dialect="oracle", oracle_checks=True)
+    adapter = _adapter([TOO_LARGE, _rows(6)], dialect="oracle")
     adapter.execute_answer("SELECT region FROM policies FETCH FIRST 10 ROWS ONLY")
     assert _runs(adapter)[1].request["limit"] == 6
 
@@ -662,7 +667,7 @@ def test_a_statement_whose_limit_cannot_be_read_is_not_asked_again():
     adapter = _adapter([TOO_LARGE])
     with pytest.raises(ResultCut):
         adapter.execute_answer("SELECT region FROM policies LIMIT 2 + 3")
-    assert len(_sent(adapter)) == 1
+    assert len(_runs(adapter)) == 1
 
 
 def test_a_statement_mnemiq_cannot_read_is_not_sent():
@@ -698,7 +703,7 @@ def test_a_wide_result_of_few_rows_is_answered_with_the_rows_that_fit():
     next ask is sized from it."""
     adapter = _adapter(_sized(30, 2000))
     table = adapter.execute_answer(SQL)
-    limits = [call.request.get("limit") for call in _sent(adapter)]
+    limits = [call.request.get("limit") for call in _runs(adapter)]
     assert 1 in limits and len(limits) <= 4, limits
     assert sent_of(table) == table.num_rows and 5 <= table.num_rows < 30, (table.num_rows, limits)
 
@@ -708,7 +713,7 @@ def test_a_short_first_row_before_wide_ones_keeps_the_row_it_measured():
     still the answer's first, and it is the answer, said so, rather than none."""
     adapter = _adapter(_sized(30, 2000, first=10))
     table = adapter.execute_answer(SQL)
-    limits = [call.request.get("limit") for call in _sent(adapter)]
+    limits = [call.request.get("limit") for call in _runs(adapter)]
     assert sent_of(table) == table.num_rows >= 1 and table.column("region")[0].as_py() == "r0000", limits
     assert limits[-1] is not None and limits[-1] < limits[1], limits  # the ask after the measure stays below the refused one
 
@@ -718,7 +723,7 @@ def test_the_ask_after_the_measure_stays_below_the_last_refused_one():
     just refused; it stays below them."""
     adapter = _adapter(_sized(5, 20000, first=10))
     adapter.execute_answer("SELECT region, wide FROM policies LIMIT 50")
-    limits = [call.request.get("limit") for call in _sent(adapter)]
+    limits = [call.request.get("limit") for call in _runs(adapter)]
     assert limits[2] == 1 and limits[-1] < limits[1], limits
 
 
@@ -747,7 +752,7 @@ def _counts(request: dict) -> dict:
 def test_profiling_through_an_oracle_adapter_leaves_its_large_objects_out_of_counts(superset_oracle):
     """Profiling reads the adapter's types in place of its own: a CLOB is never counted, a VARCHAR2 is. The table is
     sent as Superset names it (`names.for_superset`)."""
-    adapter = _adapter(_counts, oracle_checks=True)
+    adapter = _adapter(_counts)
     stats = profile_table(adapter, TableInfo("DOCS", [ColumnInfo("ID", "NUMBER"), ColumnInfo("BODY", "CLOB"),
                                                       ColumnInfo("TITLE", "VARCHAR2(200)")]))
     sent = [call.request["sql"] for call in _runs(adapter)]

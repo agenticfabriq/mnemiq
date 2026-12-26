@@ -588,10 +588,15 @@ def test_every_enrichment_statement_forces_a_refresh(tmp_path, model, fake, key_
     statements = _statements(fake)
     assert any(request["sql"].startswith("SELECT pg_catalog.count(*), pg_catalog.count(DISTINCT")
                for request in statements)
+    # Each data statement's dry run, which it is checked by first, carries the same and `dry_run`.
     assert statements and [request for request in statements
-                           if set(request) != {"database_id", "sql", "schema", "timeout", "force_refresh"}] == []
+                           if set(request) - {"dry_run"} != {"database_id", "sql", "schema", "timeout",
+                                                             "force_refresh"}] == []
     assert {(r["database_id"], r["schema"], r["timeout"], r["force_refresh"]) for r in statements} == {
         (DATABASE_ID, SCHEMA, 300, True)}
+    dry_runs = [request for request in statements if request.get("dry_run")]
+    assert dry_runs and all({**request, "dry_run": True} in dry_runs for request in statements
+                            if request["sql"].startswith("SELECT pg_catalog.count(*)") and not request.get("dry_run"))
     assert [call.request for call in fake.calls if call.tool == "get_database_info"] == [{"identifier": DATABASE_ID}]
 
 
@@ -609,8 +614,9 @@ def test_the_ask_path_never_forces_a_refresh_on_a_data_statement(tmp_path):
         adapter.dry_run("SELECT COUNT(*) AS n FROM wide")
         data = [call for call in fake.calls if call.tool == "execute_sql"]
         adapter.introspect()
-    assert len(data) == 4 and [call.request for call in data if "force_refresh" in call.request] == []
-    assert [call.request.get("force_refresh") for call in fake.calls if call.tool == "execute_sql"][4:] == [True]
+    # Each statement and the dry run it is checked by first; `dry_run`'s own alone.
+    assert len(data) == 7 and [call.request for call in data if "force_refresh" in call.request] == []
+    assert [call.request.get("force_refresh") for call in fake.calls if call.tool == "execute_sql"][7:] == [True]
 
 
 def test_the_enrichment_deadlines(tmp_path, model, fake, key_file, monkeypatch):
@@ -629,8 +635,10 @@ def test_the_enrichment_deadlines(tmp_path, model, fake, key_file, monkeypatch):
     assert deadlines == [("get_database_info", DEFAULT_TIMEOUT_S)] and DEFAULT_TIMEOUT_S == 45
     assert adapter.client._timeout_s >= 300 + TRANSPORT_MARGIN_S
     assert adapter.execute('SELECT count(*) FROM "claim"') == [(6,)]
-    # The `table_rules` a statement asks first waits the client's own deadline, as any extension call does.
-    assert deadlines[1:] == [(TOOL_PREFIX + "table_rules", None), ("execute_sql", 300 + TRANSPORT_MARGIN_S)]
+    # The `table_rules` and `tables_read` a statement asks first wait the client's own deadline, as any extension call
+    # does; its dry run waits as the statement does.
+    assert deadlines[1:] == [(TOOL_PREFIX + "table_rules", None), (TOOL_PREFIX + "tables_read", None),
+                             ("execute_sql", 300 + TRANSPORT_MARGIN_S), ("execute_sql", 300 + TRANSPORT_MARGIN_S)]
     assert _statements(fake)[-1]["timeout"] == 300
 
 
