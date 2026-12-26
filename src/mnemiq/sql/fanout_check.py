@@ -711,6 +711,13 @@ def _reads_outer(body: exp.Expression, visible: dict[str, set[str]], outside: se
     return False
 
 
+def _orders_plainly(order: exp.Order | None) -> bool:
+    """Whether an ORDER BY (or none) only reorders rows: no key holds a set-returning expression (`ORDER BY UNNEST([])`
+    can remove them, as Postgres's `generate_series` can) or a function sqlglot does not know, which could be one."""
+    return order is None or not any(key.find(exp.UDTF, exp.ExplodingGenerateSeries, exp.Anonymous)
+                                    for key in order.expressions)
+
+
 def _in_plain_aggregate(col: exp.Column, select: exp.Select) -> bool:
     """Whether `col` is read inside an aggregate of `select` that no window wraps."""
     agg = col.find_ancestor(exp.AggFunc, exp.Select)
@@ -721,9 +728,9 @@ def _standalone(body: exp.Expression) -> exp.Expression | None:
     """A copy of a derived subquery's SELECT as a statement of its own: with each CTE in its reach that it reads,
     directly or through another (matched by a name an engine folding identifiers matches). In reach: every CTE of a
     WITH around it, but of the WITH holding it in one of its CTEs only those before that one; a nearer WITH's shadows a
-    farther one's, and is placed after the CTEs of its own WITH that it may read. None where a CTE it reads reads a
-    name a nearer WITH around it redefines: flattened into one WITH, that read would bind the nearer one. (Its own
-    WITH's CTEs come last, after every one they could shadow, so each binds as written.)"""
+    farther one's, and is placed after the CTEs of its own WITH that it may read; its own WITH's CTEs come last. None
+    where a CTE it reads reads a name a WITH nearer than that CTE's redefines: flattened into one WITH, that read
+    would bind the nearer one."""
     scoped: list[tuple[str, exp.CTE, bool, int]] = []
     deepest: dict[str, int] = {}
     withs = []
@@ -774,17 +781,16 @@ def _within(node: exp.Expression, ancestor: exp.Expression) -> bool:
 
 def _plain_reference(node: exp.Expression, source) -> bool:
     """Whether a derived table's reference is plain: a CTE named with no sample or pivot on it, or a subquery, where
-    every pair of parentheses around its SELECT carries nothing but an alias or an ORDER BY, which removes no row (not
-    `((SELECT ...)) AS x TABLESAMPLE`, nor a CTE's `((SELECT ...) LIMIT 1)`, whose limit is outside the SELECT the
-    grain reads)."""
+    every pair of parentheses around its SELECT carries nothing but an alias or an ORDER BY that only reorders rows
+    (`_orders_plainly`) (not `((SELECT ...)) AS x TABLESAMPLE`, nor a CTE's `((SELECT ...) LIMIT 1)`, whose limit is
+    outside the SELECT the grain reads)."""
     if isinstance(node, exp.Table) and not {arg for arg, value in node.args.items() if value} <= _PLAIN_TABLE_ARGS:
         return False
     wrapper = (source.expression if isinstance(source, Scope) else node).parent
     while isinstance(wrapper, exp.Subquery):
         args = {arg for arg, value in wrapper.args.items() if value}
-        if not args <= {"this", "alias", "order"} or ("order" in args and not all(
-                isinstance(key.this, (exp.Column, exp.Literal)) for key in wrapper.args["order"].expressions)):
-            return False  # `ORDER BY UNNEST([])` can remove rows; a column or a position cannot
+        if not args <= {"this", "alias", "order"} or not _orders_plainly(wrapper.args.get("order")):
+            return False  # `ORDER BY UNNEST([])` can remove rows
         wrapper = wrapper.parent
     return True
 
@@ -905,6 +911,8 @@ def _derived_grain(scope, visible: dict[str, set[str]], facts: KeyFacts) -> _Der
         return None
     if any(value not in (None, [], False) and arg not in _GRAIN_SELECT_ARGS for arg, value in select.args.items()):
         return None
+    if not _orders_plainly(select.args.get("order")):
+        return None  # `ORDER BY UNNEST([])` can remove rows
     outputs = select.expressions
     if any(isinstance(u := e.unalias(), exp.Star) or (isinstance(u, exp.Column) and isinstance(u.this, exp.Star))
            for e in outputs):

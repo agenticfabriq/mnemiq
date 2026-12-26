@@ -2346,8 +2346,11 @@ def test_an_alias_read_outside_an_aggregate_is_the_derived_tables_own(derived):
     "WITH f AS (SELECT k, v FROM f), x AS (SELECT * FROM f) SELECT SUM(y.t) FROM (WITH f AS (SELECT 1 AS dummy) "
     "SELECT SUM(d.total) AS t FROM c JOIN (SELECT k, SUM(v) AS total FROM x WHERE v = id * 10 GROUP BY k) d "
     "ON d.k = c.k) y",
-    # an ORDER BY over a set-returning expression on the CTE body's parentheses can remove rows
+    # an ORDER BY over a set-returning expression can remove rows, on the CTE body's parentheses or on its SELECT
     "WITH d AS ((SELECT DISTINCT k, v FROM f) ORDER BY UNNEST([])) SELECT SUM(c.id) FROM c LEFT JOIN d ON c.k = d.k",
+    "WITH d AS (SELECT DISTINCT k, v FROM f ORDER BY UNNEST([])) SELECT SUM(c.id) FROM c LEFT JOIN d ON c.k = d.k",
+    # a function sqlglot does not know could be one
+    "WITH d AS (SELECT DISTINCT k, v FROM f ORDER BY my_rows(k)) SELECT SUM(c.id) FROM c LEFT JOIN d ON c.k = d.k",
 ])
 def test_a_derived_table_whose_reading_the_query_does_not_fix_is_left_unread(sql):
     assert _on(LATERAL_PROFILE, sql) is None
@@ -2361,3 +2364,41 @@ def test_the_engine_that_runs_the_query_decides_whether_a_subquery_can_read_the_
     assert check_fanout(ast, visible, facts, dialect="postgres", target="duckdb") is None
     refusal = check_fanout(ast, visible, facts, dialect="duckdb", target="postgres")
     assert refusal is not None and refusal.code is RefusalCode.FAN_OUT  # Postgres runs no such subquery
+
+
+@pytest.mark.parametrize("order", ["ORDER BY COUNT(*)", "ORDER BY ALL", "ORDER BY k + 1 DESC"])
+def test_a_derived_select_ordered_by_a_key_that_removes_no_row_keeps_its_grain(order):
+    refusal = _on(LATERAL_PROFILE, f"WITH d AS (SELECT k, SUM(v) AS total FROM f GROUP BY k {order}) "
+                                   "SELECT SUM(d.total) FROM c JOIN d ON d.k = c.k")
+    assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
+
+
+@pytest.mark.parametrize("sql", [
+    # x reads the nearer f(g): flattened, it binds that same f
+    "WITH f AS (SELECT 1 AS dummy) SELECT SUM(y.t) FROM (WITH f AS (SELECT gid AS k, cid AS v FROM g), "
+    "x AS (SELECT * FROM f) SELECT SUM(d.total) AS t FROM c JOIN (SELECT k, SUM(v) AS total FROM x GROUP BY k) d "
+    "ON d.k = c.k) y",
+    # x reads the table f, the CTE f being written after it
+    "WITH x AS (SELECT * FROM f), f AS (SELECT 1 AS dummy) SELECT SUM(d.total) FROM c "
+    "JOIN (SELECT k, SUM(v) AS total FROM x GROUP BY k) d ON d.k = c.k",
+    # a recursive r reading itself, an f reading a schema's f, an f reading its own nested WITH's f
+    "WITH r AS (SELECT 1 AS dummy) SELECT SUM(y.t) FROM (WITH RECURSIVE r AS (SELECT k, v FROM f UNION ALL "
+    "SELECT k, v + 100 FROM r WHERE v < 50) SELECT SUM(d.total) AS t FROM c JOIN (SELECT k, SUM(v) AS total FROM r "
+    "GROUP BY k) d ON d.k = c.k) y",
+    "WITH f AS (SELECT 1 AS dummy) SELECT SUM(y.t) FROM (WITH f AS (SELECT k, v FROM main.f) SELECT SUM(d.total) AS t "
+    "FROM c JOIN (SELECT k, SUM(v) AS total FROM f GROUP BY k) d ON d.k = c.k) y",
+    "WITH f AS (SELECT 1 AS dummy) SELECT SUM(y.t) FROM (WITH f AS (WITH f AS (SELECT gid AS k, cid AS v FROM g) "
+    "SELECT * FROM f) SELECT SUM(d.total) AS t FROM c JOIN (SELECT k, SUM(v) AS total FROM f GROUP BY k) d "
+    "ON d.k = c.k) y",
+])
+def test_a_cte_read_as_written_where_flattening_keeps_its_binding_keeps_its_grain(sql):
+    refusal = _on(LATERAL_PROFILE, sql)
+    assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
+
+
+def test_a_set_returning_sort_key_on_postgres_leaves_the_derived_table_unread():
+    # On Postgres generate_series returns rows: `ORDER BY generate_series(1, 0)` can empty the table
+    sql = ("SELECT SUM(c.id) FROM c LEFT JOIN ((SELECT DISTINCT k, v FROM f) "
+           "ORDER BY generate_series(1, 0)) d ON c.k = d.k")
+    visible, facts = {t: set(c) for t, c in LATERAL_PROFILE.items()}, _facts_of(LATERAL_PROFILE)
+    assert check_fanout(sqlglot.parse_one(sql, read="postgres"), visible, facts, dialect="postgres") is None
