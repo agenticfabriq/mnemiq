@@ -2229,22 +2229,19 @@ def test_a_derived_tables_own_alias_is_no_read_of_the_joining_row(derived):
     assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
 
 
-def test_the_lateral_mark_is_the_guards_own_and_leaves_the_callers_tree_as_it_came():
-    from mnemiq.sql.fanout_check import _LATERAL_META
+def test_the_lateral_mark_is_the_guards_own_and_stays_off_the_callers_tree():
+    from mnemiq.sql.fanout_check import _LATERAL
     sql = ("WITH j AS (SELECT c.id, d.total FROM c JOIN (SELECT k, SUM(v) AS total FROM f GROUP BY k) d ON d.k = c.k) "
            "SELECT SUM(j.total) AS t FROM j WHERE j.id IN (SELECT q.i FROM g JOIN (SELECT f.id AS i, COUNT(*) AS n "
            "FROM f WHERE f.id = g.gid GROUP BY f.id) q ON TRUE)")
     ast = sqlglot.parse_one(sql, read="duckdb")
-    lateral = [s for s in ast.find_all(exp.Select) if "g.gid" in s.sql()][-1]
-    lateral.meta[_LATERAL_META] = "the caller's"
     refusal = check_fanout(ast, {t: set(c) for t, c in LATERAL_PROFILE.items()}, _facts_of(LATERAL_PROFILE))
     assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
-    assert lateral.meta[_LATERAL_META] == "the caller's"
-    assert not any(_LATERAL_META in s.meta for s in ast.find_all(exp.Select) if s is not lateral)
-    # A comment just inside the parentheses sets the SELECT's `meta`, but only to a plain value, which marks nothing
-    forged = sql.replace("JOIN (SELECT k,", f"JOIN (/* sqlglot.meta {_LATERAL_META}=1 */ SELECT k,")
-    assert forged != sql
-    refusal = _on(LATERAL_PROFILE, forged)
+    assert not any(_LATERAL in s.meta for s in ast.find_all(exp.Select))
+    # A value set under the mark's key any other way marks nothing: d is still read
+    ast = sqlglot.parse_one(sql, read="duckdb")
+    next(s for s in ast.find_all(exp.Select) if s.sql().startswith("SELECT k,")).meta[_LATERAL] = True
+    refusal = check_fanout(ast, {t: set(c) for t, c in LATERAL_PROFILE.items()}, _facts_of(LATERAL_PROFILE))
     assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
 
 

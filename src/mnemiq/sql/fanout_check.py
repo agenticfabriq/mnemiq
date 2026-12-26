@@ -14,6 +14,7 @@ from sqlglot.optimizer.scope import Scope, build_scope, traverse_scope
 
 from mnemiq.contract import Column, Snapshot
 from mnemiq.sql.identifiers import resolve_identifier
+from mnemiq.sql.marks import is_marked, mark, unmark
 from mnemiq.sql.qualify import names_one_object, object_key
 from mnemiq.sql.verdict import Refusal, RefusalCode
 
@@ -339,21 +340,16 @@ def check_fanout(
     found = _check_scopes(ast, visible, facts, lambda body: laterals is None or id(body) in laterals)
     if found is None and (ast.find(exp.Subquery) or ast.find(exp.CTE)):
         # The merged SQL is a copy, whose nodes no `id` names: each lateral's SELECT carries a mark into it instead.
-        marked = [(body, body.meta.get(_LATERAL_META, _ABSENT)) for body in ast.find_all(exp.Select)
-                  if laterals and id(body) in laterals]
-        for body, _ in marked:
-            body.meta[_LATERAL_META] = _LateralMark()
+        bodies = [body for body in ast.find_all(exp.Select) if laterals and id(body) in laterals]
+        for body in bodies:
+            mark(body, _LATERAL, True)
         try:
             merged = _merged(ast, visible, dialect)
         finally:
-            for body, prior in marked:  # the caller's tree as it came
-                if prior is _ABSENT:
-                    body.meta.pop(_LATERAL_META, None)
-                else:
-                    body.meta[_LATERAL_META] = prior
+            for body in bodies:  # the caller's tree keeps none of them
+                unmark(body, _LATERAL)
         if merged is not None:
-            found = _check_scopes(merged, visible, facts, lambda body: laterals is None or isinstance(
-                body.meta.get(_LATERAL_META), _LateralMark))
+            found = _check_scopes(merged, visible, facts, lambda body: laterals is None or is_marked(body, _LATERAL))
     return found
 
 
@@ -520,14 +516,9 @@ _DERIVED = "\x00derived:"
 _IMPLICIT_LATERAL_DIALECTS = frozenset({None, "duckdb"})
 
 
-class _LateralMark:
-    """What `check_fanout` sets in a lateral subquery's SELECT's `meta` (under `_LATERAL_META`) for the pass over the
-    merged SQL, whose copy carries it. A private type: SQL text sets `meta` only to strings (`/* sqlglot.meta k=v */`),
-    so no query can mark a subquery and so have it left unread."""
-
-
-_LATERAL_META = "mnemiq_fanout_lateral"
-_ABSENT = object()
+# The mark `check_fanout` keeps on a lateral subquery's SELECT (`marks.mark`) for the pass over the merged SQL, whose copy
+# carries it.
+_LATERAL = "mnemiq_fanout_lateral"
 
 
 def _laterals(ast: exp.Expression, visible: dict[str, set[str]], dialect: str | None) -> frozenset[int] | None:
