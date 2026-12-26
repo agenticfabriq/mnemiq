@@ -333,11 +333,25 @@ def check_fanout(
     sample, a lateral, a star) is opaque, as before. One that only passes a join's rows through is,
     where sqlglot can merge it, merged into its parent and checked flat (`_merged`).
     """
-    found = _check_scopes(ast, visible, facts)
+    laterals = _laterals(ast, visible, dialect) if ast.find(exp.Subquery) else frozenset()
+    found = _check_scopes(ast, visible, facts, lambda body: laterals is None or id(body) in laterals)
     if found is None and (ast.find(exp.Subquery) or ast.find(exp.CTE)):
-        merged = _merged(ast, visible, dialect)
+        # The merged SQL is a copy, whose nodes no `id` names: each lateral's SELECT carries a mark into it instead.
+        marked = [(body, body.meta.get(_LATERAL_META, _ABSENT)) for body in ast.find_all(exp.Select)
+                  if laterals and id(body) in laterals]
+        for body, _ in marked:
+            body.meta[_LATERAL_META] = _LateralMark()
+        try:
+            merged = _merged(ast, visible, dialect)
+        finally:
+            for body, prior in marked:  # the caller's tree as it came
+                if prior is _ABSENT:
+                    body.meta.pop(_LATERAL_META, None)
+                else:
+                    body.meta[_LATERAL_META] = prior
         if merged is not None:
-            found = _check_scopes(merged, visible, facts)
+            found = _check_scopes(merged, visible, facts, lambda body: laterals is None or isinstance(
+                body.meta.get(_LATERAL_META), _LateralMark))
     return found
 
 
@@ -474,8 +488,8 @@ def _merged(ast: exp.Expression, visible: dict[str, set[str]],
     return None
 
 
-def _check_scopes(ast: exp.Expression, visible: dict[str, set[str]],
-                  facts: KeyFacts) -> Refusal | None:
+def _check_scopes(ast: exp.Expression, visible: dict[str, set[str]], facts: KeyFacts,
+                  lateral: Callable[[exp.Expression], bool] = lambda body: False) -> Refusal | None:
     try:
         scopes = traverse_scope(ast)
     except Exception as exc:  # noqa: BLE001 -- an unresolvable scope is not evidence of fan-out
@@ -485,7 +499,7 @@ def _check_scopes(ast: exp.Expression, visible: dict[str, set[str]],
         select = scope.expression
         if not isinstance(select, exp.Select):
             continue
-        sources, seen, derived = _scope_sources(scope, visible, facts)
+        sources, seen, derived = _scope_sources(scope, visible, facts, lateral)
         if len(sources) < 2:
             continue
         found = _check_scope(select, sources, seen, facts, derived)
@@ -498,7 +512,48 @@ def _check_scopes(ast: exp.Expression, visible: dict[str, set[str]],
 _DERIVED = "\x00derived:"
 
 
-def _scope_sources(scope, visible: dict[str, set[str]], facts: KeyFacts):
+# Engines that run a subquery in FROM once per row of the items before it without LATERAL (an implicit lateral); the
+# others reject a reference to them, so no derived subquery a query runs there reads the joining row. None: unknown,
+# read as one that does.
+_IMPLICIT_LATERAL_DIALECTS = frozenset({None, "duckdb"})
+
+
+class _LateralMark:
+    """What `check_fanout` sets in a lateral subquery's SELECT's `meta` (under `_LATERAL_META`) for the pass over the
+    merged SQL, whose copy carries it. A private type: SQL text sets `meta` only to strings (`/* sqlglot.meta k=v */`),
+    so no query can mark a subquery and so have it left unread."""
+
+
+_LATERAL_META = "mnemiq_fanout_lateral"
+_ABSENT = object()
+
+
+def _laterals(ast: exp.Expression, visible: dict[str, set[str]], dialect: str | None) -> frozenset[int] | None:
+    """The SELECTs (by `id`) of the derived subqueries in `ast` that may read the row of the scope joining them
+    (`_reads_outer`), read on the query as written: the merging `_merged` does can move a bare name beside a table that
+    has it and so rebind it (`WITH x AS (... WHERE f.id = cid)` merged into a SELECT beside g, whose cid the engine
+    never reads there). Empty on an engine with no implicit lateral; None where the query's scopes do not resolve or
+    the check itself raises, and no derived subquery is read then."""
+    if (str(dialect).lower() if dialect else None) not in _IMPLICIT_LATERAL_DIALECTS:
+        return frozenset()
+    found: set[int] = set()
+    try:
+        for scope in traverse_scope(ast):
+            for _, (_, source) in scope.selected_sources.items():
+                if not (isinstance(source, Scope) and _cte_of(source) is None):
+                    continue
+                body = source.expression
+                outside = {t.alias_or_name.lower() for t in ast.find_all(exp.Table) if not _within(t, body)}
+                if _reads_outer(body, visible, outside, dialect):
+                    found.add(id(body))
+    except Exception as exc:  # noqa: BLE001 -- unresolvable: read no derived subquery, the safe side
+        logger.debug("fan-out check reads no derived subquery: %s", exc)
+        return None
+    return frozenset(found)
+
+
+def _scope_sources(scope, visible: dict[str, set[str]], facts: KeyFacts,
+                   lateral: Callable[[exp.Expression], bool] = lambda body: False):
     """A scope's sources for the walk: its base tables (`_sources`), and each derived table its FROM and joins read
     that aggregates or de-duplicates (`_derived_grain`), under an object id no table has, with its output columns as
     its visible ones (M539). Returns (sources, visible, derived), `derived` mapping each such id to its grain. `_walk`
@@ -520,6 +575,8 @@ def _scope_sources(scope, visible: dict[str, set[str]], facts: KeyFacts):
             continue  # folds onto a table's alias (`"P"` beside `p`): the table keeps its place
         if _renames_columns(node, source):
             continue  # `AS p(a, b)` or `WITH p(a, b)`: its outputs are not the names its SELECT gives them
+        if isinstance(source, Scope) and _cte_of(source) is None and lateral(source.expression):
+            continue  # an implicit lateral, evaluated once per joining row (`_laterals`): no grain of its own
         if isinstance(source, Scope) and (grain := _derived_grain(source, visible, facts)) is not None:
             definition = _cte_of(source) or node.parent
             every, read = _read_beside(scope.expression, alias.lower(), definition, {a.lower() for a, _ in selected})
@@ -577,6 +634,118 @@ def _read_beside(select: exp.Expression, alias: str, definition, tables: set[str
     for join in select.args.get("joins") or []:
         other.update(ident.name.lower() for ident in join.args.get("using") or [])
     return every, frozenset(other)
+
+
+def _reads_outer(body: exp.Expression, visible: dict[str, set[str]], outside: set[str], dialect: str | None) -> bool:
+    """Whether a derived subquery's SELECT `body` may read the row of the scope joining it: an implicit lateral,
+    evaluated once per joining row, which no grain of its own describes. Asked of sqlglot's own resolver, not read
+    here: `body` is qualified as a statement of its own (`_standalone`), with the CTEs it reads and the columns
+    `visible` gives each table it names, so a column that resolves only to the joining row does not resolve at all.
+    Outer, then, where that fails, or leaves a bare name that is no output of its own SELECT (sqlglot does not check
+    one in HAVING or QUALIFY: `HAVING cid > 1`); where a qualifier names an item `outside` the body and none inside it
+    (`s.k`, the joining row's s, though the body's table has a column s); where an aggregate in its SELECT list (no
+    window) reads one of its own outputs' aliases (a name sqlglot, qualifying without expanding aliases, does not
+    resolve to its own sources): DuckDB reads a joining-row column of that name there, and with none does not bind the
+    query (`f.id AS n, SUM(f.v * n)`; outside an aggregate, and in any other clause, it reads the alias, as sqlglot
+    does); where it has a PIVOT or UNPIVOT, which turns sqlglot's check off; or where a
+    FROM or JOIN item is a table function (`range(c.n) t`, an UNNEST; VALUES aside), whose arguments may read the
+    joining row and beside which sqlglot reads `c.id` as a field of its output.
+
+    Where sqlglot's resolver does not resolve a column within it for any reason (a table `visible` does not give, a
+    catalog whose tables sqlglot cannot nest alike, a name sqlglot normalizes otherwise than the engine), it reads the
+    subquery as outer and leaves it unread, as the guard read every derived table before it had a grain: a refusal its
+    grain would give is lost. Where sqlglot resolves a name the engine binds otherwise, it may read a lateral as its
+    own; the checks above narrow that to the shapes they name (aliases, pivots, table functions). Asked only on an
+    engine that runs an implicit lateral (`_laterals`)."""
+    if body.find(exp.Pivot) is not None or any(
+            not isinstance(u, exp.Values) and isinstance(u.parent, (exp.From, exp.Join)) for u in body.find_all(exp.UDTF)
+    ) or any(isinstance(t.this, exp.Func) for t in body.find_all(exp.Table)):
+        return True  # a VALUES row that reads the joining row does not resolve below
+    inside = {t.alias_or_name.lower() for t in body.find_all(exp.Table)}
+    inside |= {q.alias.lower() for q in body.find_all(exp.Subquery) if q.alias}
+    for col in body.find_all(exp.Column):
+        parts = [q.name.lower() for q in (col.args.get(k) for k in ("catalog", "db", "table")) if q is not None and q.name]
+        if parts and parts[0] in outside and parts[0] not in inside:
+            return True
+    statement = _standalone(body)
+    schema: dict = {}
+    for table in statement.find_all(exp.Table):
+        if (object_id := _visible_table(table, visible)) is not None:
+            alias = table.args.get("alias")
+            if alias is not None and 0 < len(alias.columns) < len(visible[object_id]):
+                return True  # `f AS ff(id)` renames by position, which `visible` does not keep: cannot tell
+            node = schema
+            for part in (table.catalog, table.db):
+                if part:
+                    node = node.setdefault(part, {})
+            node[table.name] = {c: "TEXT" for c in sorted(visible[object_id])}
+    unexpanded = statement.copy()
+    dialect = dialect or "duckdb"  # asked as the engine that runs an implicit lateral binds names (`_laterals`)
+    try:
+        qualified = qualify(statement, schema=schema or None, dialect=dialect, quote_identifiers=False,
+                            validate_qualify_columns=True)
+        # Alias references left as written: every name its own sources supply (through a CTE, a star or a column list)
+        # comes back qualified, so a name still bare in a SELECT list or GROUP BY is one of its outputs' aliases.
+        unexpanded = qualify(unexpanded, schema=schema or None, dialect=dialect, quote_identifiers=False,
+                             expand_alias_refs=False, validate_qualify_columns=False)
+    except Exception:  # noqa: BLE001 -- a column that resolves to nothing within it, or a schema sqlglot rejects
+        return True
+    for select in unexpanded.find_all(exp.Select):
+        if any(not col.table and not isinstance(col.this, exp.Star)
+               and col.find_ancestor(exp.Select) is select and _in_plain_aggregate(col, select)
+               for e in select.expressions for col in e.find_all(exp.Column)):
+            return True  # `f.id AS n, SUM(f.v * n)`: DuckDB reads the joining row's n there, sqlglot the alias
+    for col in qualified.find_all(exp.Column):
+        if not col.table and not isinstance(col.this, exp.Star):
+            select = col.find_ancestor(exp.Select)
+            if select is None or col.name.lower() not in {n.lower() for n in select.named_selects}:
+                return True
+    return False
+
+
+def _in_plain_aggregate(col: exp.Column, select: exp.Select) -> bool:
+    """Whether `col` is read inside an aggregate of `select` that no window wraps."""
+    agg = col.find_ancestor(exp.AggFunc, exp.Select)
+    return isinstance(agg, exp.AggFunc) and not isinstance(agg.find_ancestor(exp.Window, exp.Select), exp.Window)
+
+
+def _standalone(body: exp.Expression) -> exp.Expression:
+    """A copy of a derived subquery's SELECT as a statement of its own: with each CTE in its reach that it reads,
+    directly or through another (matched by a name an engine folding identifiers matches). In reach: every CTE of a
+    WITH around it, but of the WITH holding it in one of its CTEs only those before that one; a nearer WITH's shadows a
+    farther one's, and is placed after the CTEs of its own WITH that it may read."""
+    scoped: list[tuple[str, exp.CTE, bool]] = []
+    withs = []
+    node = body.parent
+    while node is not None:
+        if (with_ := node.args.get("with_")) is not None:
+            withs.append(with_)
+        node = node.parent
+    for with_ in reversed(withs):  # farthest first, so a nearer name replaces a farther one
+        ctes = list(with_.expressions)
+        holder = next((i for i, cte in enumerate(ctes) if _within(body, cte)), len(ctes))
+        for cte in ctes[:holder]:
+            name = cte.alias.lower()
+            scoped = [entry for entry in scoped if entry[0] != name]
+            scoped.append((name, cte, bool(with_.args.get("recursive"))))
+    by_name = {name: cte for name, cte, _ in scoped}
+    wanted: set[str] = set()
+    pending = [t.name.lower() for t in body.find_all(exp.Table)]
+    while pending:
+        name = pending.pop()
+        if name in by_name and name not in wanted:
+            wanted.add(name)
+            pending += [t.name.lower() for t in by_name[name].find_all(exp.Table)]
+    statement = body.copy()
+    if wanted:
+        # Before its own WITH's, which sqlglot reads in place of a same-named one ahead of them
+        own = statement.args.get("with_")
+        ctes = [cte.copy() for name, cte, _ in scoped if name in wanted]
+        recursive = any(r for name, _, r in scoped if name in wanted) or bool(
+            own is not None and own.args.get("recursive"))  # `WITH RECURSIVE s`: s reads itself
+        statement.set("with_", exp.With(expressions=ctes + (list(own.expressions) if own is not None else []),
+                                        recursive=recursive))
+    return statement
 
 
 def _within(node: exp.Expression, ancestor: exp.Expression) -> bool:
@@ -820,8 +989,8 @@ def _folds_onto_a_cte(table: exp.Table) -> bool:
     """Whether a table sqlglot reads as a base table may be a CTE of its statement to the engine: a name matching a
     CTE's but for case (`FROM f` beside `WITH F AS ...`), which an engine folding identifiers reads as the CTE. A name
     matching exactly sqlglot has resolved already. Any other match counts, qualified or not, visible to the table or
-    not, in the CTE's own body or not: the safe side, which leaves the derived table no base here, while the pass over
-    sqlglot's qualified SQL (`_merged`), whose names are folded, reads each table as sqlglot resolves it."""
+    not, in the CTE's own body or not, quoted or not, on any engine: the safe side, which leaves the derived table no
+    base."""
     return any(cte.alias != table.name and cte.alias.lower() == table.name.lower()
                for cte in table.root().find_all(exp.CTE))
 

@@ -1956,6 +1956,31 @@ def test_a_limit_on_a_parenthesized_cte_body_leaves_it_unread():
     assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
 
 
+LATERAL_PROFILE = {"c": {"id": (2, 2, 0), "cid": (2, 2, 0), "k": (2, 1, 0), "n": (2, 2, 0)},
+                   "f": {"id": (4, 2, 0), "k": (4, 2, 0), "v": (4, 4, 0)}, "g": {"gid": (2, 2, 0), "cid": (2, 2, 0)}}
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT SUM(d.total) FROM c JOIN (SELECT f.k, SUM(f.v) AS total FROM f WHERE f.id = c.id GROUP BY f.k) d "
+    "ON d.k = c.k",
+    "SELECT SUM(d.total) FROM c JOIN (SELECT k, SUM(v) AS total FROM f WHERE id = cid GROUP BY k) d ON d.k = c.k",
+    "SELECT SUM(d.total) FROM c JOIN (SELECT k, SUM(v) AS total FROM f "
+    "WHERE EXISTS (SELECT 1 FROM f g WHERE g.id = c.id) GROUP BY k) d ON d.k = c.k",
+])
+def test_a_derived_table_that_reads_the_joining_row_is_left_unread(sql):
+    # Evaluated once per c row (an implicit lateral), it has no grain of its own to read.
+    assert _on(LATERAL_PROFILE, sql) is None
+
+
+@pytest.mark.parametrize("body", ["WHERE EXISTS (SELECT 1 FROM f g WHERE g.id = f.id) GROUP BY k",
+                                  "GROUP BY k HAVING total > 0"])
+def test_a_derived_table_that_reads_only_its_own_sources_is_still_read(body):
+    # A subquery's read of the derived table's own source, or of its own output, is no read of the joining row
+    refusal = _on(LATERAL_PROFILE, f"SELECT SUM(d.total) FROM c JOIN (SELECT k, SUM(v) AS total FROM f {body}) d "
+                                   "ON d.k = c.k")
+    assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
+
+
 CTE_FOLD_PROFILE = {"c": {"k": (2, 2, 0), "amt": (2, 2, 0)}, "f": {"k": (3, 2, 0), "v": (3, 3, 0)},
                 "raw": {"k": (3, 2, 0), "v": (3, 3, 0)}}
 
@@ -1965,6 +1990,14 @@ def test_a_base_table_named_like_a_cte_in_another_case_gives_the_derived_table_n
     assert _on(CTE_FOLD_PROFILE, "WITH F AS (SELECT raw.k, MIN(raw.v) AS v FROM raw GROUP BY raw.k) "
                              "SELECT SUM(c.amt) FROM c JOIN (SELECT DISTINCT k, v FROM f) d ON c.k = d.k") is None
     refusal = _on(CTE_FOLD_PROFILE, "SELECT SUM(c.amt) FROM c JOIN (SELECT DISTINCT k, v FROM f) d ON c.k = d.k")
+    assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
+
+
+@pytest.mark.parametrize("derived", ["(SELECT k, v, MAX(loc) AS m FROM f GROUP BY k, v)",
+                                     "(SELECT DISTINCT k, v AS w FROM f ORDER BY w)"])
+def test_a_bare_name_of_the_derived_tables_own_table_or_output_is_no_read_of_the_joining_row(derived):
+    # `loc` is f's column and `w` the SELECT's own output: neither reads c, so d keeps its grain
+    refusal = _on(CF_PROFILE, f"SELECT d.*, SUM(c.amt) OVER () FROM c JOIN {derived} d ON c.k = d.k")
     assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
 
 
@@ -1980,8 +2013,326 @@ def test_a_cte_named_after_its_own_table_or_ordered_outside_its_select_keeps_its
     assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
 
 
+@pytest.mark.parametrize("sql", [
+    "SELECT SUM(d.total) FROM c JOIN (SELECT k, SUM(v) AS total FROM f GROUP BY k HAVING cid > 1) d ON d.k = c.k",
+    "WITH g AS (SELECT DISTINCT k FROM f) SELECT SUM(d.total) FROM c g "
+    "JOIN (SELECT f.k, SUM(f.v) AS total FROM f WHERE f.id = g.id GROUP BY f.k) d ON d.k = g.k",
+])
+def test_a_joining_row_read_in_having_or_through_a_cte_named_like_it_is_still_a_lateral(sql):
+    assert _on(LATERAL_PROFILE, sql) is None
+
+
 def test_a_cte_the_derived_table_cannot_see_leaves_it_its_base_table():
     # The nested `f` is out of the derived table's reach: its `f` is the physical table, read by its counts
     refusal = _on(CF_PROFILE, f"SELECT SUM(c.amt) FROM c JOIN {W_DISTINCT} d ON c.k = d.k "
                               "WHERE EXISTS (WITH f AS (SELECT 1 AS k) SELECT 1 FROM f)")
+    assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
+
+
+def test_a_derived_table_over_unnamed_subqueries_does_not_crash_the_guard():
+    assert _on(CF_PROFILE, "SELECT SUM(c.amt) FROM c JOIN (SELECT DISTINCT x.k, x.v FROM f x, (SELECT 1), (SELECT 2)) d "
+                           "ON c.k = d.k") is None
+
+
+@pytest.mark.parametrize("join", ["SEMI", "ANTI"])
+def test_a_semi_or_anti_join_inside_a_derived_table_reads_its_own_table_not_the_joining_row(join):
+    refusal = _on(CF_PROFILE, f"SELECT SUM(d.n) FROM f JOIN (SELECT f.k, COUNT(*) AS n FROM f {join} JOIN c "
+                              "ON c.k = f.k GROUP BY f.k) d ON f.k = d.k")
+    assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
+
+
+MIXED_PROFILE = {"main.c": {"k": (2, 1, 0)}, "main.f": {"k": (3, 2, 0), "v": (3, 3, 0), "s": (3, 3, 0)},
+                 "zz": {"a": (1, 1, 0)}}
+
+
+def test_a_having_on_the_derived_tables_own_output_is_no_read_of_the_joining_row():
+    # On a mixed catalog the merged pass has no schema; the lateral check builds its own and reads `n` as the alias
+    refusal = _on(MIXED_PROFILE, "SELECT SUM(d.n) FROM main.f JOIN (SELECT k, SUM(v) AS n FROM main.f GROUP BY k "
+                                 "HAVING n > 0) d ON f.k = d.k")
+    assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
+
+
+@pytest.mark.parametrize("body", [
+    "WHERE EXISTS (SELECT 1 FROM (SELECT k AS kk FROM main.c) z WHERE kk > 0) GROUP BY k",  # a nested output
+    "GROUP BY k HAVING SUM(s.a) > 0",  # a field of f's struct column s
+])
+def test_a_name_the_derived_table_reads_from_its_own_sources_is_no_read_of_the_joining_row(body):
+    # On a mixed catalog the merged pass has no schema; the lateral check builds its own from the tables named
+    refusal = _on(MIXED_PROFILE, f"SELECT SUM(d.n) FROM main.f JOIN (SELECT k, SUM(v) AS n FROM main.f {body}) d "
+                                 "ON f.k = d.k")
+    assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
+
+
+def test_a_qualifier_naming_the_joining_row_is_read_as_it_though_a_column_shares_its_name():
+    # `s` is c's alias here and a column of f: `s.k` is read as the joining row's, an implicit lateral (as it is
+    # unless f's s is a struct with a field k): the safe side
+    assert _on(MIXED_PROFILE, "SELECT SUM(d.n) FROM main.c s JOIN (SELECT k, SUM(v) AS n FROM main.f "
+                              "WHERE f.k = s.k GROUP BY k) d ON s.k = d.k") is None
+
+
+@pytest.mark.parametrize("derived", [
+    # The qualified pass reads `c.id` beside a table function as a field of the function's output
+    "(SELECT f.k, SUM(f.v) AS total FROM f JOIN range(3) t ON t.range = f.id WHERE f.v > c.id GROUP BY f.k)",
+    # A bare name in a table function's arguments is in no scope's columns
+    "(SELECT f.k, SUM(f.v) AS total FROM f JOIN range(n) r ON r.range = f.id GROUP BY f.k)",
+    # A CTE's body cannot see the FROM items of the SELECT around it, nor a derived table those after it: `cid` is c's
+    "(WITH x AS (SELECT f.k, f.v FROM f WHERE f.id = cid) SELECT x.k, SUM(x.v) AS total FROM x "
+    "JOIN g ON g.gid = x.k GROUP BY x.k)",
+    "(SELECT z.k, SUM(z.v) AS total FROM (SELECT f.k, f.v FROM f WHERE f.id = cid) z JOIN g ON g.gid = z.k "
+    "GROUP BY z.k)",
+])
+def test_a_derived_table_reading_the_joining_row_where_no_name_check_can_tell_is_left_unread(derived):
+    assert _on(LATERAL_PROFILE, f"SELECT SUM(d.total) FROM c JOIN {derived} d ON d.k = c.k") is None
+
+
+def test_an_unaliased_lateral_is_left_unread_in_the_merged_pass_too():
+    # The merged SQL names it afresh (`_q_0`): the mark its SELECT carries, not a name, tells that pass
+    assert _on(LATERAL_PROFILE, "SELECT SUM(total) FROM c JOIN (WITH x AS (SELECT f.k, f.v FROM f WHERE f.id = cid) "
+                                "SELECT x.k AS kk, SUM(x.v) AS total FROM x JOIN g ON g.gid = x.k GROUP BY x.k) "
+                                "ON kk = c.k") is None
+
+
+@pytest.mark.parametrize("source", ["s", "(SELECT * FROM f) z"])
+def test_a_star_cte_or_subquery_inside_a_derived_table_reads_its_tables_columns(source):
+    # `SELECT * FROM f` outputs f's columns: k and v read from it are the derived table's own, not the joining row's
+    refusal = _on(LATERAL_PROFILE, f"WITH s AS (SELECT * FROM f) SELECT SUM(d.total) FROM c "
+                                   f"JOIN (SELECT k, SUM(v) AS total FROM {source} GROUP BY k) d ON d.k = c.k")
+    assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
+
+
+@pytest.mark.parametrize("derived", [
+    "(SELECT k, cid, SUM(v) AS total FROM f WHERE id = cid GROUP BY k, cid)",
+    "(SELECT k, SUM(v * cid) AS cid, SUM(v) AS total FROM f GROUP BY k)",
+    "(SELECT z.k, SUM(z.cid) AS total FROM (SELECT f.k, cid FROM f) z GROUP BY z.k)",
+])
+def test_an_outer_name_the_derived_table_projects_does_not_vouch_for_itself(derived):
+    # `cid` is c's column only: projected, or named as an output, it is still read from the joining row
+    assert _on(LATERAL_PROFILE, f"SELECT SUM(d.total) FROM c JOIN {derived} d ON d.k = c.k") is None
+
+
+@pytest.mark.parametrize("sql", [
+    # through a chain of CTEs to f
+    "WITH s1 AS (SELECT * FROM f), s AS (SELECT * FROM s1) SELECT SUM(d.total) FROM c "
+    "JOIN (SELECT k, SUM(v) AS total FROM s GROUP BY k) d ON d.k = c.k",
+    # the nearer WITH's s, not the farther one over g
+    "WITH s AS (SELECT * FROM g) SELECT SUM(x.t) FROM (WITH s AS (SELECT * FROM f) SELECT SUM(d.total) AS t FROM c "
+    "JOIN (SELECT k, SUM(v) AS total FROM s GROUP BY k) d ON d.k = c.k) x",
+    # the derived table's own WITH s, not the statement's
+    "WITH s AS (SELECT * FROM g) SELECT SUM(d.total) FROM c "
+    "JOIN (WITH s AS (SELECT * FROM f) SELECT k, SUM(v) AS total FROM s GROUP BY k) d ON d.k = c.k",
+    # inside the CTE f's own body, f is the physical table
+    "WITH f AS (SELECT SUM(d.total) AS t FROM c JOIN (SELECT k, SUM(v) AS total FROM f GROUP BY k) d ON d.k = c.k) "
+    "SELECT * FROM f",
+])
+def test_a_derived_table_reads_each_cte_in_its_reach_as_the_engine_does(sql):
+    refusal = _on(LATERAL_PROFILE, sql)
+    assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
+
+
+@pytest.mark.parametrize("item", ["range(3) t ON t.range = f.id", "UNNEST([1, 2]) AS u(i) ON u.i = f.id"])
+def test_a_derived_table_with_a_table_function_is_left_unread(item):
+    # Its arguments may read the joining row and sqlglot reads columns beside it unreliably: read as main reads it
+    assert _on(LATERAL_PROFILE, "SELECT SUM(d.total) FROM c JOIN (SELECT f.k, SUM(f.v) AS total FROM f "
+                                f"JOIN {item} GROUP BY f.k) d ON d.k = c.k") is None
+
+
+SCHEMAS_PROFILE = {"a.c": {"k": (2, 1, 0)}, "a.f": {"k": (3, 2, 0), "v": (3, 3, 0)},
+                   "b.f": {"k": (3, 2, 0), "w": (3, 3, 0)}}
+
+
+def test_tables_of_one_name_in_two_schemas_are_each_read_by_their_own_columns():
+    refusal = _on(SCHEMAS_PROFILE, "SELECT SUM(d.total) FROM a.c JOIN (SELECT k, SUM(w) AS total FROM b.f "
+                                   "WHERE k IN (SELECT k FROM a.f) GROUP BY k) d ON d.k = c.k")
+    assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
+
+
+@pytest.mark.parametrize("sql", [
+    "WITH RECURSIVE s AS (SELECT k, v FROM f UNION ALL SELECT k + 1, v FROM s WHERE k < 3) SELECT SUM(d.total) FROM c "
+    "JOIN (SELECT k, SUM(v) AS total FROM s GROUP BY k) d ON d.k = c.k",
+    # the body's own WITH RECURSIVE, beside a CTE of the statement's
+    "WITH s1 AS (SELECT * FROM f) SELECT SUM(d.total) FROM c JOIN (WITH RECURSIVE r AS (SELECT k, v FROM s1 UNION ALL "
+    "SELECT k + 1, v FROM r WHERE k < 3) SELECT k, SUM(v) AS total FROM r GROUP BY k) d ON d.k = c.k",
+    # VALUES is no table function: read as any other source is
+    "SELECT SUM(d.total) FROM c JOIN (SELECT k, SUM(v) AS total FROM (VALUES (1, 2), (1, 3)) z(k, v) GROUP BY k) d "
+    "ON d.k = c.k",
+    # a lateral `d` in one scope leaves another scope's `d` read
+    "SELECT SUM(d.total) FROM c JOIN (SELECT k, SUM(v) AS total FROM f GROUP BY k) d ON d.k = c.k WHERE c.id IN "
+    "(SELECT d.k FROM g JOIN (SELECT f.k, SUM(f.v) AS t FROM f WHERE f.id = g.gid GROUP BY f.k) d ON d.k = g.gid)",
+])
+def test_a_derived_table_no_joining_row_reaches_is_read_by_its_grain(sql):
+    refusal = _on(LATERAL_PROFILE, sql)
+    assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
+
+
+QUOTED_PROFILE = {"orders": {"customerId": (2, 1, 0)}, "payments": {"customerId": (4, 2, 0), "amountCents": (4, 4, 0)}}
+
+
+def test_a_derived_table_reading_quoted_mixed_case_columns_on_postgres_is_read_by_its_grain():
+    # Postgres runs no subquery in FROM per outer row without LATERAL: nothing to check, whatever sqlglot normalizes
+    sql = ('SELECT SUM(d.total) FROM orders o JOIN (SELECT p."customerId", SUM(p."amountCents") AS total '
+           'FROM payments p GROUP BY p."customerId") d ON d."customerId" = o."customerId"')
+    refusal = check_fanout(sqlglot.parse_one(sql, read="postgres"), {t: set(c) for t, c in QUOTED_PROFILE.items()},
+                           _facts_of(QUOTED_PROFILE), dialect="postgres")
+    assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
+
+
+@pytest.mark.parametrize("derived", [
+    # DuckDB reads `n` in the aggregate as the joining row's, sqlglot as the SELECT's own alias
+    "(SELECT f.k, f.id AS n, SUM(f.v * n) AS total FROM f GROUP BY f.k, f.id)",
+    # an UNPIVOT turns sqlglot's check of outer names off: `n` is c's
+    "(SELECT k, SUM(val) AS total FROM f UNPIVOT (val FOR name IN (v)) WHERE val > n * 15 GROUP BY k)",
+])
+def test_a_joining_row_name_sqlglot_would_resolve_inside_leaves_the_derived_table_unread(derived):
+    assert _on(LATERAL_PROFILE, f"SELECT SUM(d.total) FROM c JOIN {derived} d ON d.k = c.k") is None
+
+
+def test_a_cte_defined_after_the_one_holding_the_derived_table_is_out_of_its_reach():
+    # x cannot see the later g, so `n` is c's: the derived table reads the joining row
+    assert _on(LATERAL_PROFILE, "WITH x AS (SELECT SUM(d.total) AS t FROM c JOIN (SELECT gid AS k, COUNT(*) AS total "
+                                "FROM g WHERE gid <= n GROUP BY gid) d ON d.k = c.k), g AS (SELECT gid, cid, 0 AS n "
+                                "FROM g) SELECT * FROM x") is None
+
+
+@pytest.mark.parametrize("sql", [
+    # an UNNEST tested for membership is no FROM item
+    "SELECT SUM(d.total) FROM c JOIN (SELECT k, SUM(v) AS total FROM f WHERE 'x' IN (SELECT UNNEST(['x'])) "
+    "GROUP BY k) d ON d.k = c.k",
+    # a nearer CTE that shadows a farther one, after what it reads
+    "WITH s AS (SELECT * FROM g) SELECT * FROM (WITH b AS (SELECT * FROM f), s AS (SELECT * FROM b) "
+    "SELECT SUM(d.total) AS t FROM c JOIN (SELECT k, SUM(v) AS total FROM s GROUP BY k) d ON d.k = c.k) y",
+])
+def test_a_derived_table_beside_these_shapes_is_still_read(sql):
+    refusal = _on(LATERAL_PROFILE, sql)
+    assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
+
+
+@pytest.mark.parametrize("elsewhere", [
+    "WHERE j.id IN (SELECT r.i FROM (SELECT UNNEST([1, 2]) AS i) r)",
+    "WHERE j.id IN (SELECT r.i FROM (SELECT * FROM UNNEST([1, 2]) AS u(i)) r)",
+    "WHERE j.id IN (SELECT q.i FROM g JOIN (SELECT f.id AS i FROM f WHERE f.id = g.gid) q ON TRUE)",
+])
+def test_a_lateral_elsewhere_leaves_the_merged_pass_reading_every_other_derived_table(elsewhere):
+    # The fan-out shows only once j is merged into its reader: the merged pass skips the lateral, not d
+    refusal = _on(LATERAL_PROFILE, "WITH j AS (SELECT c.id, d.total FROM c JOIN (SELECT k, SUM(v) AS total FROM f "
+                                   f"GROUP BY k) d ON d.k = c.k) SELECT SUM(j.total) AS t FROM j {elsewhere}")
+    assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
+
+
+@pytest.mark.parametrize("derived", [
+    # DuckDB reads a HAVING name as the SELECT's alias before the joining row's column
+    "(SELECT k, SUM(v) AS n, SUM(v) AS total FROM f GROUP BY k HAVING n > 0)",
+    # an alias the joining row has no column for is the SELECT's own
+    "(SELECT k, SUM(v) AS t, t * 2 AS total FROM f GROUP BY k)",
+])
+def test_a_derived_tables_own_alias_is_no_read_of_the_joining_row(derived):
+    refusal = _on(LATERAL_PROFILE, f"SELECT SUM(d.total) FROM c JOIN {derived} d ON d.k = c.k")
+    assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
+
+
+def test_the_lateral_mark_is_the_guards_own_and_leaves_the_callers_tree_as_it_came():
+    from mnemiq.sql.fanout_check import _LATERAL_META
+    sql = ("WITH j AS (SELECT c.id, d.total FROM c JOIN (SELECT k, SUM(v) AS total FROM f GROUP BY k) d ON d.k = c.k) "
+           "SELECT SUM(j.total) AS t FROM j WHERE j.id IN (SELECT q.i FROM g JOIN (SELECT f.id AS i, COUNT(*) AS n "
+           "FROM f WHERE f.id = g.gid GROUP BY f.id) q ON TRUE)")
+    ast = sqlglot.parse_one(sql, read="duckdb")
+    lateral = [s for s in ast.find_all(exp.Select) if "g.gid" in s.sql()][-1]
+    lateral.meta[_LATERAL_META] = "the caller's"
+    refusal = check_fanout(ast, {t: set(c) for t, c in LATERAL_PROFILE.items()}, _facts_of(LATERAL_PROFILE))
+    assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
+    assert lateral.meta[_LATERAL_META] == "the caller's"
+    assert not any(_LATERAL_META in s.meta for s in ast.find_all(exp.Select) if s is not lateral)
+    # A comment just inside the parentheses sets the SELECT's `meta`, but only to a plain value, which marks nothing
+    forged = sql.replace("JOIN (SELECT k,", f"JOIN (/* sqlglot.meta {_LATERAL_META}=1 */ SELECT k,")
+    assert forged != sql
+    refusal = _on(LATERAL_PROFILE, forged)
+    assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
+
+
+def test_a_scope_that_does_not_resolve_leaves_no_derived_subquery_read():
+    # Two unnamed subqueries leave the laterals unknown: the lateral in the IN is not read by its grain either
+    assert _on(LATERAL_PROFILE, "SELECT 1 FROM (SELECT 1), (SELECT 2) WHERE 1 IN (SELECT SUM(d.total) FROM c "
+                                "JOIN (SELECT f.k, SUM(f.v) AS total FROM f WHERE f.id = c.id GROUP BY f.k) d "
+                                "ON d.k = c.k)") is None
+
+
+AMT_PROFILE = {"c": {"id": (2, 2, 0), "k": (2, 1, 0), "amt": (2, 2, 0)},
+               "f": {"id": (4, 2, 0), "k": (4, 2, 0), "amt": (4, 4, 0)}}
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT SUM(d.amt) FROM c JOIN (SELECT k, SUM(amt) AS amt FROM f GROUP BY k) d ON d.k = c.k",
+    "SELECT SUM(d.total) FROM c JOIN (SELECT k AS k, SUM(amt) AS total FROM f GROUP BY k) d ON d.k = c.k",
+    # through its own subquery's output
+    "SELECT SUM(d.amt) FROM c JOIN (SELECT k, SUM(amt) AS amt FROM (SELECT k, amt FROM f) z GROUP BY k) d ON d.k = c.k",
+    # through a CTE, a star CTE, a CTE's column list, its own WITH, a star subquery
+    "WITH s AS (SELECT k, amt FROM f) SELECT SUM(d.amt) FROM c JOIN (SELECT k, SUM(amt) AS amt FROM s GROUP BY k) d "
+    "ON d.k = c.k",
+    "WITH s AS (SELECT * FROM f) SELECT SUM(d.amt) FROM c JOIN (SELECT k, SUM(amt) AS amt FROM s GROUP BY k) d "
+    "ON d.k = c.k",
+    "WITH s(k, amt) AS (SELECT k, amt FROM f) SELECT SUM(d.amt) FROM c JOIN (SELECT k, SUM(amt) AS amt FROM s "
+    "GROUP BY k) d ON d.k = c.k",
+    "WITH s AS (SELECT k, amt FROM f) SELECT SUM(d.total) FROM c JOIN (SELECT k AS k, SUM(amt) AS total FROM s "
+    "GROUP BY k) d ON d.k = c.k",
+    "SELECT SUM(d.amt) FROM c JOIN (WITH s AS (SELECT k, amt FROM f) SELECT k, SUM(amt) AS amt FROM s GROUP BY k) d "
+    "ON d.k = c.k",
+    "SELECT SUM(d.amt) FROM c JOIN (SELECT k, SUM(amt) AS amt FROM (SELECT * FROM f) z GROUP BY k) d ON d.k = c.k",
+])
+def test_an_output_named_after_the_column_it_reads_is_the_derived_tables_own(sql):
+    # `amt` and `k` are f's: the engine reads the body's own table before the joining row
+    refusal = _on(AMT_PROFILE, sql)
+    assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
+
+
+@pytest.mark.parametrize("sql", [
+    # `w` is an outer CTE's output, the outer derived table's, or the outer VALUES' column
+    "WITH x AS (SELECT gid AS w FROM g) SELECT SUM(d.total) FROM c JOIN x ON x.w = c.id "
+    "JOIN (SELECT f.k, f.id AS w, SUM(f.v * w) AS total FROM f GROUP BY f.k, f.id) d ON d.k = c.k",
+    "SELECT SUM(d.total) FROM c JOIN (SELECT gid AS w FROM g) x ON x.w = c.id "
+    "JOIN (SELECT f.k, f.id AS w, SUM(f.v * w) AS total FROM f GROUP BY f.k, f.id) d ON d.k = c.k",
+    "SELECT SUM(d.total) FROM c JOIN (VALUES (1), (2)) x(w) ON x.w = c.id "
+    "JOIN (SELECT f.k, f.id AS w, SUM(f.v * w) AS total FROM f GROUP BY f.k, f.id) d ON d.k = c.k",
+    # `range` is the outer table function's default column
+    "SELECT SUM(d.total) FROM c JOIN range(3) x ON x.range = c.id "
+    "JOIN (SELECT f.k, f.id AS range, SUM(f.v * range) AS total FROM f GROUP BY f.k, f.id) d ON d.k = c.k",
+    # `f AS ff(id, k, x)` renames f's amt away: `amt` is the alias, which the engine reads as c's amt
+    "SELECT SUM(d.total) FROM c JOIN (SELECT k, id AS amt, SUM(x * amt) AS total FROM f AS ff(id, k, x) "
+    "GROUP BY k, id) d ON d.k = c.k",
+])
+def test_an_alias_the_joining_row_also_names_leaves_the_derived_table_unread(sql):
+    assert _on(AMT_PROFILE if " ff(" in sql else LATERAL_PROFILE, sql) is None
+
+
+@pytest.mark.parametrize("derived", ["(SELECT k, SUM(amt) AS amt FROM f AS ff(id) GROUP BY k)",
+                                     "(SELECT k, SUM(x) AS amt FROM f AS ff(x) WHERE id > 0 GROUP BY k)"])
+def test_a_partial_column_list_inside_a_derived_table_leaves_it_unread(derived):
+    # `ff(id)` or `ff(x)` renames f's columns by position, which the profile does not keep: which of f's names are
+    # left (`amt`? `id`?) cannot be told
+    assert _on(AMT_PROFILE, f"SELECT SUM(d.amt) FROM c JOIN {derived} d ON d.k = c.k") is None
+
+
+def test_a_full_column_list_inside_a_derived_table_names_every_column_it_has():
+    refusal = _on(AMT_PROFILE, "SELECT SUM(d.total) FROM c JOIN (SELECT k, SUM(x) AS total FROM f AS ff(id, k, x) "
+                               "GROUP BY k) d ON d.k = c.k")
+    assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
+
+
+def test_a_quoted_name_is_matched_as_duckdb_matches_it_when_no_dialect_is_given():
+    # DuckDB reads "Amt" as f's amt: the derived table's own column, so it is read by its grain
+    refusal = _on(AMT_PROFILE, 'SELECT SUM(d.total) FROM c JOIN (SELECT k, SUM("Amt") AS total FROM f GROUP BY k) d '
+                               'ON d.k = c.k')
+    assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
+
+
+@pytest.mark.parametrize("derived", [
+    # outside an aggregate DuckDB reads the SELECT's own alias, though c has a column n
+    "(SELECT k, SUM(v) AS n, n / 2 AS total FROM f GROUP BY k)",
+    "(SELECT k, SUM(v) AS n, n AS total FROM f GROUP BY k)",
+    "(SELECT k, SUM(v) AS n, ABS(n) AS total FROM f GROUP BY k)",
+    "(SELECT k, SUM(v) AS n, CASE WHEN n > 50 THEN 1 ELSE 0 END AS total FROM f GROUP BY k)",
+    "(SELECT k, SUM(v) AS n, SUM(n) OVER () AS total FROM f GROUP BY k)",
+    # and a plain GROUP BY item that is the alias groups by it
+    "(SELECT k, id AS n, SUM(v) AS total FROM f GROUP BY k, n)",
+])
+def test_an_alias_read_outside_an_aggregate_is_the_derived_tables_own(derived):
+    refusal = _on(LATERAL_PROFILE, f"SELECT SUM(d.total) FROM c JOIN {derived} d ON d.k = c.k")
     assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
