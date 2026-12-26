@@ -646,8 +646,8 @@ def _reads_outer(body: exp.Expression, visible: dict[str, set[str]], outside: se
     (`s.k`, the joining row's s, though the body's table has a column s); where an aggregate in its SELECT list (no
     window) reads one of its own outputs' aliases (a name sqlglot, qualifying without expanding aliases, does not
     resolve to its own sources): DuckDB reads a joining-row column of that name there, and with none does not bind the
-    query (`f.id AS n, SUM(f.v * n)`; outside an aggregate, and in any other clause, it reads the alias, as sqlglot
-    does); where it has a PIVOT or UNPIVOT, which turns sqlglot's check off; or where a
+    query (`f.id AS n, SUM(f.v * n)`; outside an aggregate, and in the clauses this does not read, the binding is
+    taken as sqlglot's); where it has a PIVOT or UNPIVOT, which turns sqlglot's check off; or where a
     FROM or JOIN item is a table function (`range(c.n) t`, an UNNEST; VALUES aside), whose arguments may read the
     joining row and beside which sqlglot reads `c.id` as a field of its output.
 
