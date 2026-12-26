@@ -30,6 +30,15 @@ measured against that Superset.
   holding `{{`, `{%` or `{#` is never sent,
   since Superset would render it as a template. Superset applies its row rules to each statement before it runs it,
   and each table a row rule may apply to is read through a derived table (see [Row rules](#row-rules)).
+- **Only as Superset reads it.** Before a statement reaches `execute_sql`, mnemiq asks the extension's `tables_read`
+  which tables Superset's own access check reads in it, and how Superset would run it were a row rule to apply to each
+  of them, then has Superset dry-run it. It sends the statement only where Superset reads the tables mnemiq reads, at
+  each place mnemiq reads them, and would run it as mnemiq reads it, each table under its rule where one applies. A
+  statement Superset reads apart from mnemiq, whichever way they part, is not sent: the model is told which part to
+  write another way. This holds on PostgreSQL and on Oracle alike for every statement but mnemiq's own fixed reads of
+  PostgreSQL's catalogue (below): before they are sent, those ask only the extension's `table_rules`, with no
+  `tables_read` and no dry run, and they are checked on what Superset ran, each taken only where Superset ran it as
+  sent. Each other statement so costs a `tables_read` call and a dry run (see [Capacity](#capacity)).
 - **Caching.** mnemiq keeps no result cache in this mode. Superset's own result cache (`DATA_CACHE_CONFIG`) may stay
   on: it keys a result on the statement after row rules are applied, so a narrowed row rule never meets an old entry
   (measured, with a file cache), and `execute_sql` checks access before it looks, so a revoked grant is refused before
@@ -59,6 +68,12 @@ measured against that Superset.
   | `MCP_JWT_ISSUER` | the same as `MNEMIQ_OIDC_ISSUER` |
   | `MCP_JWT_AUDIENCE` | the same as `MNEMIQ_OIDC_AUDIENCE` |
 
+- **The mnemiq extension, 0.3.0 or later** ([`integrations/superset`](../integrations/superset/README.md)), for asking
+  as well as building: every statement mnemiq sends is first held to the extension's `table_rules` and `tables_read`,
+  but its own fixed reads of PostgreSQL's catalogue, which ask only `table_rules` before they are sent and are checked
+  on what Superset ran (see "Only as Superset reads it" above). Without it every question is answered 503, "This
+  Superset does not have the mnemiq extension installed."; with an older one, "This Superset's mnemiq extension is
+  older than this mnemiq; update the extension in Superset." Enrichment through Superset needs it too.
 - **On PostgreSQL, API keys on** (`FAB_API_KEY_ENABLED = True`), for the service user enrichment reads as. The MCP
   service accepts API keys while this is on, unless `MCP_API_KEY_ENABLED` says otherwise.
 - **The tools mnemiq calls left on.** `execute_sql`, `list_datasets` and, on PostgreSQL, `get_database_info` must not be
@@ -206,10 +221,11 @@ requests these scopes too. Open WebUI's own endpoint is not served in Superset m
 
 - **Builders need Superset's Alpha and sql_lab roles.** Alpha gives access to every database, and mnemiq needs access
   to the whole database it answers from. A builder without sql_lab, or without the scopes above, reads: "Superset
-  refused this user's queries. Building with mnemiq needs Superset's Alpha and sql_lab roles." On Oracle the first
-  thing asked is whether the builder's session is the snapshot's, so a builder Superset does not show the database at
-  all, one with Gamma alone say, reads "Superset refused this request and did not say why; its log records the
-  reason." instead (measured).
+  refused this user's queries. Building with mnemiq needs Superset's Alpha and sql_lab roles." A builder Superset does
+  not show the database at all, one with Gamma alone say, reads "Superset refused this request and did not say why;
+  its log records the reason." instead, since the first thing asked of Superset is the extension, which does not see
+  the database for them either: on Oracle whether the builder's session is the snapshot's, on PostgreSQL which tables
+  Superset reads in the first statement (measured).
 - **On PostgreSQL, a builder granted only datasets, not the database, cannot ask yet.** Superset does not give them
   PostgreSQL's catalogue, so mnemiq cannot read which functions the database defines, and cannot prove any statement
   free of a function call. It declines every question, running nothing, with: "This source could not say which
@@ -229,7 +245,9 @@ requests these scopes too. Open WebUI's own endpoint is not served in Superset m
   dataset, as in SQL Lab: it narrows what is read through that dataset, not a statement that reads the tables beneath
   it.
 - **So a chart on a virtual dataset is never checked against mnemiq's own SQL, with one exception:** a dataset the
-  build itself made, whose SQL is still the SQL the build made it with, and on which no row rule applies to the builder.
+  build itself made, whose SQL is still the SQL the build made it with, which Superset reads as mnemiq does (the
+  extension's `tables_read` and a dry run, as for every statement mnemiq sends but its reads of PostgreSQL's
+  catalogue), and on which no row rule applies to the builder.
   The extension's `row_rules` asks Superset whether one applies, as the builder, and answers only whether. When one
   does, or mnemiq cannot tell (an extension older than the tool, say), mnemiq's statement is not run and the chart is
   not checked. A saved metric on any other virtual dataset is checked through Superset's own query of that dataset.
@@ -246,18 +264,20 @@ requests these scopes too. Open WebUI's own endpoint is not served in Superset m
     tell whether one does, is read so, and any other table as it is. Before it sends a statement, mnemiq asks the
     extension's `table_rules`, as the person, about the tables the statement reads that no earlier statement of the
     request read, and answers the request's later statements from what it was told, on either engine: a rule added
-    during a request puts its table in a derived table from the next request on. On PostgreSQL an extension that
-    does not answer it (none installed, one older than 0.3.0, or a caller whose roles or scopes do not permit it,
-    which needs `superset:dataset:read`) leaves mnemiq unable to tell, and every table is read through the derived
-    table. A table read in a way mnemiq cannot put in a derived table (with `ONLY`, a sample, a
-    column list on its alias, or in parentheses), or a column named by its table's schema too, is not sent where a
-    rule may apply: the model is asked to write it plainly.
+    during a request puts its table in a derived table from the next request on. An extension that does not answer
+    it (none installed, one older than 0.3.0, or a caller whose roles or scopes do not permit it, which needs
+    `superset:dataset:read`) ends the request, on either engine, since Superset's own reading of the statement
+    (`tables_read`) needs the same. A table read in a way mnemiq cannot put in a derived table (with `ONLY`, a
+    sample, a column list on its alias, or in parentheses), or a column named by its table's schema too, is not sent
+    where a rule may apply: the model is asked to write it plainly.
   - **In each virtual dataset a build makes,** every table is read so, whoever reads the dataset later. A build onto a
     dashboard rewrites the SQL of the virtual datasets earlier builds made for it the same way, with the extension's
     `set_dataset_sql` (extension 0.4.0): only datasets the build store records as made by a build of that dashboard,
     carrying that build's marker, whose SQL is still what that build sent, and which the builder edits. One already
-    read so is left alone. On Oracle the new SQL is first run as the builder under a filter that keeps no row, and one
-    Oracle cannot resolve is not written. One Superset will not rewrite, all of them with extension 0.3.0, and those of
+    read so is left alone. Each dataset's SQL, a new one's and a rewrite's, first gets both checks, `tables_read` and a
+    dry run, on either engine: SQL Superset reads apart from mnemiq is not written, and a new dataset's step fails. On
+    Oracle the new SQL is also run as the builder under a filter that keeps no row, and one Oracle cannot resolve is
+    not written. One Superset will not rewrite, all of them with extension 0.3.0, and those of
     dashboards no build edits again stay as they were built; the server logs it, and the build carries on. A build
     step whose create finds its dataset already made by an earlier send of the same step (its answer lost) reads the
     dataset's SQL back: the same SQL unfenced, as a build sent it before, is rewritten the same way; SQL other than
@@ -266,9 +286,10 @@ requests these scopes too. Open WebUI's own endpoint is not served in Superset m
     that found a few rows through an index now reads the whole table. Measured on 1,000,000 rows, on PostgreSQL 16 and
     Oracle 23ai, a lookup of one row by its key went from under a millisecond to 20 to 170 milliseconds, a subquery
     correlated with each of 100 outer rows from about a millisecond to 2 to 8 seconds, and an aggregate over the whole
-    table cost 0.9 to 3.3 times as much. On PostgreSQL a request also costs a `table_rules` call for each statement
-    that reads a table no earlier statement of it read, each about as long as a cheap statement's own call to Superset;
-    on Oracle that call was made before, for every statement. A statement reading no such table costs nothing else.
+    table cost 0.9 to 3.3 times as much. A request also costs a `table_rules` call for each statement that reads a
+    table no earlier statement of it read, each about as long as a cheap statement's own call to Superset; a statement
+    reading no such table asks none. Every statement but a read of PostgreSQL's catalogue costs its `tables_read` and
+    its dry run as well, whether or not a rule applies (see "Only as Superset reads it" above).
 - **Where a row rule may apply, an error reaches the model as its class only.** When Superset answers a statement that
   read a table through such a derived table with an error, the model is given the error's class (Oracle's `ORA-`
   code; PostgreSQL's message has none, so nothing of it) and none of its text, as under an access policy of mnemiq's
@@ -303,9 +324,10 @@ Superset user of its own: the service user. On Oracle it needs none ([Enriching 
 
 1. **Create the service user** in Superset, with the roles above.
 2. **Create an API key for it**, with API keys on. A key made with scopes is held to them as a token is, so it needs
-   `superset:sqllab:write`, `superset:database:read` and `superset:dataset:read` (the extension's `table_rules`, which
-   every statement asks first; without it mnemiq cannot tell where a row rule applies, and reads every table through
-   a derived table); a key with none is held to the user's roles alone.
+   `superset:sqllab:write`, `superset:database:read` and `superset:dataset:read` (the extension's `table_rules` and
+   `tables_read`, which every statement asks first, but for mnemiq's own fixed reads of PostgreSQL's catalogue, which
+   ask only `table_rules`; without it enrichment sends no statement but its reads of the catalogue, and fails); a key
+   with none is held to the user's roles alone.
 3. **Write the key, alone, to a file only its owner can read,** and name the file in
    `MNEMIQ_SUPERSET_SERVICE_KEY_FILE`:
 
@@ -400,15 +422,13 @@ version matters, this says which.
 
 ### What Superset needs for Oracle
 
-- **The mnemiq extension, 0.3.0 or later,** for asking as well as building: before it sends a statement,
-  mnemiq asks it whether the person's session is the snapshot's (`session_binding`), what the schema's catalogue holds
-  for the functions the statement calls (`catalogue_read`), which tables Superset reads in the statement
-  (`tables_read`), and whether a row rule applies to the person on each of them (`table_rules`). Without it every
-  question is answered 503, "This Superset does not have the mnemiq extension
-  installed."; with an older one, "This Superset's mnemiq extension is older than this mnemiq; update the extension in
-  Superset." Extension 0.4.0 adds one tool, `set_dataset_sql`, with which a build onto a dashboard rewrites the
-  virtual datasets earlier builds made for it to read each table through a derived table (see
-  [Row rules](#row-rules)); with 0.3.0 those stay as they were built.
+- **The mnemiq extension, 0.3.0 or later,** as on PostgreSQL, and for more: before it sends a statement,
+  mnemiq also asks it whether the person's session is the snapshot's (`session_binding`) and what the schema's
+  catalogue holds for the functions the statement calls (`catalogue_read`), beside which tables Superset reads in the
+  statement (`tables_read`) and whether a row rule applies to the person on each of them (`table_rules`). Without it
+  every question is answered 503, as on PostgreSQL. Extension 0.4.0 adds one tool, `set_dataset_sql`, with which a
+  build onto a dashboard rewrites the virtual datasets earlier builds made for it to read each table through a derived
+  table (see [Row rules](#row-rules)); with 0.3.0 those stay as they were built.
 - **The `oracledb` driver in Superset's own interpreter,** Superset's `oracle` extra (python-oracledb 4.x for
   Superset 7.0.0rc2). Superset reaches an Oracle database through it.
 - **A database whose connection logs in as the schema's owner.** mnemiq answers from one schema,
@@ -850,7 +870,7 @@ the builder can do about it, or that nothing they can do is known to help. None 
 | On Oracle, the database `MNEMIQ_SUPERSET_DATABASE_ID` names is not an Oracle database in Superset | 503 | "Superset is not set up as mnemiq needs: the database MNEMIQ_SUPERSET_DATABASE_ID names is not an Oracle database in Superset, and this deployment answers from Oracle; an operator sets MNEMIQ_SUPERSET_DATABASE_ID to the id Superset gives its Oracle database." |
 | On Oracle, Superset's mnemiq extension answers about the person's session in a way mnemiq cannot read | 503 | "Superset's mnemiq extension gave an answer this mnemiq cannot read about the connection Superset runs your statements on, so nothing was answered; an operator checks that the extension and mnemiq are the same release." |
 | On Oracle, the catalogue cannot be read: the database is not an Oracle database in Superset, an entry is larger than one answer holds, or the answer cannot be read | 503 | "Superset is not set up as mnemiq needs: the database MNEMIQ_SUPERSET_DATABASE_ID names is not an Oracle database in Superset, so the functions its statements may call cannot be read", "an entry of the Oracle schema's catalogue is larger than one answer of Superset's mnemiq extension holds, so the functions its statements may call cannot be read", or "Superset's mnemiq extension gave an answer this mnemiq cannot read about the Oracle schema's catalogue: an operator checks that the extension and mnemiq are the same release" |
-| On Oracle, Superset has no mnemiq extension, or an older one | 503 | "This Superset does not have the mnemiq extension installed." or "This Superset's mnemiq extension is older than this mnemiq; update the extension in Superset." |
+| Superset has no mnemiq extension, or an older one | 503 | "This Superset does not have the mnemiq extension installed." or "This Superset's mnemiq extension is older than this mnemiq; update the extension in Superset." |
 | A request with no token | 401 | the door's own refusal, as on every `/v1` route, before Superset is asked anything |
 
 - **Once the answer has started, an outage is not a 503.** A tool error is the model's to repair, like a rejected
@@ -877,11 +897,19 @@ the builder can do about it, or that nothing they can do is known to help. None 
   for long. mnemiq takes one `MNEMIQ_SUPERSET_MCP_URL`, so the processes need a load balancer in front: with
   Superset's default stateless HTTP (`MCP_STATELESS_HTTP = True`) a plain one works, and with it off the balancer must
   route each session by `Mcp-Session-Id` to the process that created it.
-- **Each question makes several calls.** mnemiq opens an MCP session for each call. A question costs the dry run for
-  its grants, the catalogue reads for the function inventory, which are read afresh for every request, the statement's
-  proof and the statement itself, and more when the model repairs one, and `table_rules` for the tables the
-  request's statements read, once for each table (see [Row rules](#row-rules)). Measured, before mnemiq asked
-  `table_rules` on PostgreSQL: twelve calls for one question on the contract suite's small database. On Oracle fifteen
+- **Each question makes several calls.** mnemiq opens an MCP session for each call. A question costs its grant check,
+  dry runs naming every table of the snapshot in parts sized to fit one answer of `tables_read`, each
+  with its `tables_read`, and `table_rules` for those tables, fifty a call; the catalogue reads for the function
+  inventory, which are read afresh for every request; the statement's proof and the statement itself, and more when
+  the model repairs one; `table_rules` for the tables the request's statements read, once for each table (see
+  [Row rules](#row-rules)); and for each statement but a catalogue read its `tables_read` and its dry run. On
+  PostgreSQL, measured on the contract suite's small database: twenty-four calls for one question, five of them
+  `table_rules`, three `tables_read` and three dry runs (nineteen before mnemiq asked Superset's reading of each
+  statement there; the five more added 0.5 to 1.5 seconds a question, measured on one machine). The grant check grows
+  with the snapshot: measured on PostgreSQL for 703 tables with names of 20 characters, 36 calls, 8 parts of up to 103
+  tables (the first, sized before an answer shows the database's name, of 45), and about 9 to 10 seconds, on one machine
+  under load (16 calls, one dry run, and about 5 to 6 seconds before mnemiq asked Superset's reading of each statement
+  there). On Oracle fifteen
   (measured, while it was asked for each statement): one asking whether the person's session is the snapshot's
   (`session_binding`), three reading the schema's catalogue (`catalogue_read`), three asking which tables Superset
   reads in each statement (`tables_read`) and three whether a row rule applies to the person on them (`table_rules`),

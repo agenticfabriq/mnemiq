@@ -51,7 +51,7 @@ from mnemiq.superset.adapter import SupersetSqlAdapter
 from mnemiq.superset.client import SupersetUnavailable
 from mnemiq.superset.payload import ResultCut, SupersetQueryFailed
 from tests.pg_server import server_dsn
-from tests.superset_fake import RecordingClient, as_rc2_answers
+from tests.superset_fake import RecordingClient, as_rc2_answers, tables_read_as_mnemiq
 
 REPAIR = "Write the name quoted"
 WHY = ("PostgreSQL folds an unquoted name's characters past ASCII by the database's locale where its encoding takes one "
@@ -876,10 +876,13 @@ def _touches_the_twin(sql, result) -> bool:
 
 def _superset_on(dsn, name):
     """Superset mode on the database: `execute_sql` runs each statement there, a dry run accepted; no row rule
-    applies."""
+    applies, and Superset reads the tables mnemiq reads (`tables_read_as_mnemiq`)."""
     def answer(request):
-        if "tables" in request:
-            return {"tables": [{"table": table, "applies": False} for table in request["tables"]]}
+        if "sql" not in request:
+            return {"tables": [{"table": table, "applies": False} for table in request["tables"]]} \
+                if "tables" in request else {"refused": "request", "field": "tables"}
+        if "timeout" not in request:
+            return tables_read_as_mnemiq(request)
         if request.get("dry_run"):
             return {"success": True, "rows": None, "columns": None, "statements": []}
         with psycopg.connect(dsn, dbname=name, client_encoding="UTF8", autocommit=True) as con:

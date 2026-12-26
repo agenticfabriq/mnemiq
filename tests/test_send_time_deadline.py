@@ -189,21 +189,22 @@ def test_a_postgres_read_is_checked_after_its_timeout_is_set_and_before_its_stat
 
 def test_a_superset_answer_is_checked_before_each_ask(monkeypatch):
     """Superset's answer is asked again, smaller, when it refuses one too large to send: each ask is a statement sent,
-    checked before it is."""
-    from tests.test_superset_adapter import REGION_COUNTS, SQL, TOO_LARGE, _adapter, _sent
+    checked before it is. The dry run each ask is checked by before it is sent runs no statement (`statements_run`)."""
+    from tests.superset_fake import statements_run
+    from tests.test_superset_adapter import REGION_COUNTS, SQL, TOO_LARGE, _adapter
 
     checks = []
     adapter = _adapter([TOO_LARGE, REGION_COUNTS])
-    adapter.execute_answer(SQL, before_send=lambda: checks.append(len(_sent(adapter))))
+    adapter.execute_answer(SQL, before_send=lambda: checks.append(len(statements_run(adapter.client.calls))))
     assert checks == [0, 1]  # before the first ask, and before the second
     withheld = _adapter([TOO_LARGE, REGION_COUNTS])
     with pytest.raises(StatementWithheld):
         withheld.execute_answer(SQL, before_send=_withhold)
-    assert _sent(withheld) == []
+    assert statements_run(withheld.client.calls) == []
     read = _adapter(REGION_COUNTS)
     with pytest.raises(StatementWithheld):
         read.execute_arrow(SQL, before_send=_withhold)
-    assert _sent(read) == []
+    assert statements_run(read.client.calls) == []
 
 
 # --- the agent -----------------------------------------------------------------------------------------------------
@@ -521,14 +522,15 @@ def test_a_superset_answer_withheld_after_a_row_was_measured_is_that_row():
     """Two refusals, then one row measured, then an ask for more that the deadline withholds: the measured row is the
     answer, marked as a prefix, as when Superset refuses that last ask."""
     from mnemiq.execute.cut import sent_of
-    from tests.test_superset_adapter import SQL, _adapter, _sent, _sized
+    from tests.superset_fake import statements_run
+    from tests.test_superset_adapter import SQL, _adapter, _sized
 
     adapter = _adapter(_sized(30, 2000))
     asked = []
 
     def check():
         asked.append(1)
-        if len(_sent(adapter)) >= 3:  # the ask after the one that measured a row
+        if len(statements_run(adapter.client.calls)) >= 3:  # the ask after the one that measured a row
             raise StatementWithheld()
 
     table = adapter.execute_answer(SQL, before_send=check)
@@ -575,7 +577,7 @@ def test_the_superset_adapter_hands_the_check_to_a_client_that_takes_it():
     adapter = SupersetSqlAdapter(_Taking(no_rules(REGION_COUNTS)), database_id=7, schema="sales")
     check = lambda: None  # noqa: E731
     adapter.execute_arrow(SQL, before_send=check)
-    assert handed == [check]
+    assert handed == [None, check]  # its dry run is no send, and is handed no check; the statement is handed its own
 
 
 def test_a_withheld_writer_or_corrector_request_stops_the_plan():
@@ -1354,13 +1356,15 @@ def test_the_check_a_statements_preliminary_calls_carry_reads_without_recording(
     which follows the statement's own, and records nothing when called."""
     from mnemiq.superset import client as client_module
     from mnemiq.superset.adapter import SupersetSqlAdapter
+    from mnemiq.superset.extension import TOOL_PREFIX
 
-    state, seen, consumed = {"past": False}, [], []
+    state, seen, consumed, tools = {"past": False}, [], [], []
 
     class _Inspecting:
         credential = None
 
         def call(self, tool, request, **options):
+            tools.append(tool)
             held = client_module._PREPARING.get()
             seen.append(held.peek())
             held()  # in time: goes, recording nothing
@@ -1375,10 +1379,100 @@ def test_the_check_a_statements_preliminary_calls_carry_reads_without_recording(
 
     check.peek = lambda: state["past"]
     adapter = SupersetSqlAdapter(_Inspecting(), database_id=7, schema="shop", dialect="postgres")
-    with pytest.raises(StatementWithheld):  # its own check is read only once it is sent: withheld before, past it
+    with pytest.raises(StatementWithheld):  # past the budget after its table rules: withheld before its next call
         adapter._execute_sql("SELECT id FROM orders", 5, before_send=check)
     assert seen == [False, True] and client_module._PREPARING.get() is None
-    assert consumed == [1]  # the statement's own send alone read its check
+    assert tools == [TOOL_PREFIX + "table_rules"]  # no `tables_read`, no dry run, no statement
+    assert consumed == []  # withheld by its peek alone: the statement's own check, read once it is sent, was not
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "oracle"])
+@pytest.mark.parametrize(("past_after", "reached"), [
+    ("table_rules", ["table_rules"]),
+    ("tables_read", ["table_rules", "tables_read"]),
+    ("dry run", ["table_rules", "tables_read", "dry run"]),
+])
+def test_a_statement_past_its_budget_is_withheld_before_its_tables_read_and_its_dry_run(dialect, past_after, reached):
+    """A statement is checked before each call it is prepared by, on either engine: the budget running out after its
+    table rules withholds it before `tables_read`, after `tables_read` before its dry run, and after its dry run at its
+    own send, its check read once there; it is never sent."""
+    from mnemiq.superset.adapter import SupersetSqlAdapter
+    from mnemiq.superset.extension import TOOL_PREFIX
+    from tests.superset_fake import dry_run_as_sent, empty_catalogue, tables_read_as_mnemiq
+
+    state, tools, consumed = {"past": False}, [], []
+
+    class _Answering:
+        credential = None
+
+        def call(self, tool, request, **options):
+            if "kind" in request:
+                return empty_catalogue(request)
+            step = "dry run" if request.get("dry_run") else tool.removeprefix(TOOL_PREFIX)
+            tools.append(step)
+            if step == "execute_sql":
+                raise AssertionError("the statement was sent")
+            state["past"] = state["past"] or step == past_after
+            if step == "tables_read":
+                return tables_read_as_mnemiq(request)
+            return dry_run_as_sent(request) if step == "dry run" else _told(request["tables"])
+
+    def check():
+        consumed.append(1)
+        if state["past"]:
+            raise StatementWithheld()
+
+    check.peek = lambda: state["past"]
+    adapter = SupersetSqlAdapter(_Answering(), database_id=7, schema="shop", dialect=dialect)
+    with pytest.raises(StatementWithheld):
+        adapter._execute_sql("SELECT o.id FROM orders o", 5, before_send=check)
+    assert tools == reached
+    assert consumed == ([1] if past_after == "dry run" else [])
+
+
+@pytest.mark.parametrize("dialect", ["postgres", "oracle"])
+@pytest.mark.parametrize("past", [True, False])
+def test_a_statement_past_its_budget_once_tables_read_cannot_tell_is_withheld_before_its_offer_check(dialect, past):
+    """Where `tables_read` answers what mnemiq cannot read, the extension is asked next whether it offers `tables_read`
+    at all. A statement whose budget ran out at that answer is withheld before that call, on either engine, its own send
+    check never read; one still in time asks it, and, since mnemiq cannot tell which tables Superset reads in it, is
+    refused unsent. Neither is dry-run."""
+    from mnemiq.superset.adapter import SupersetSqlAdapter
+    from mnemiq.superset.extension import TOOL_PREFIX
+    from mnemiq.superset.payload import SupersetQueryFailed
+    from tests.superset_fake import empty_catalogue
+
+    state, tools, consumed = {"past": False}, [], []
+
+    class _Answering:
+        credential = None
+
+        def call(self, tool, request, **options):
+            if "kind" in request:
+                return empty_catalogue(request)
+            step = tool.removeprefix(TOOL_PREFIX)
+            if step == "tables_read" and not request:
+                tools.append("offer check")
+                return {"refused": "request", "field": "sql"}  # the extension's answer to its empty request
+            tools.append(step)
+            if step == "execute_sql":
+                raise AssertionError("the statement was dry-run or sent")
+            if step == "tables_read":
+                state["past"] = past
+                return {"too_large": True}  # a size cut: mnemiq cannot tell
+            return _told(request["tables"])
+
+    def check():
+        consumed.append(1)
+        if state["past"]:
+            raise StatementWithheld()
+
+    check.peek = lambda: state["past"]
+    adapter = SupersetSqlAdapter(_Answering(), database_id=7, schema="shop", dialect=dialect)
+    with pytest.raises(StatementWithheld if past else SupersetQueryFailed):
+        adapter._execute_sql("SELECT o.id FROM orders o", 5, before_send=check)
+    assert tools == ["table_rules", "tables_read", *([] if past else ["offer check"])]
+    assert consumed == []
 
 
 def test_an_oracle_preliminary_call_after_the_table_rules_is_held_at_its_post():
@@ -1433,10 +1527,10 @@ def test_a_failed_dry_runs_fresh_rules_withheld_for_time_say_so(caplog):
 
 def test_a_statements_preliminary_calls_through_the_transport_record_no_send():
     """With time remaining, the preliminary calls go and record nothing: the statement's own check is read once, as its
-    own POST is written, so the turn's first statement keeps its allowance."""
+    own POST is written, so the turn's first statement keeps its allowance. Its dry run is one of them."""
     from mnemiq.superset.adapter import SupersetSqlAdapter
     from mnemiq.superset.extension import TOOL_PREFIX
-    from tests.superset_fake import FakeSuperset
+    from tests.superset_fake import FakeSuperset, answering_dry_runs
     from tests.test_superset_client import _client
 
     read = []
@@ -1447,10 +1541,12 @@ def test_a_statements_preliminary_calls_through_the_transport_record_no_send():
     check.peek = lambda: False
     with FakeSuperset(as_rc2=False) as fake:
         fake.reply(TOOL_PREFIX + "table_rules", lambda request, authorization: _told(request["tables"]))
-        fake.reply("execute_sql", lambda request, authorization: {"rows": [], "columns": []})
+        fake.reply("execute_sql", answering_dry_runs(lambda request, authorization: {"rows": [], "columns": []}))
         adapter = SupersetSqlAdapter(_client(fake.url), database_id=7, schema="shop", dialect="postgres")
         adapter._execute_sql("SELECT id FROM orders", 5, before_send=check)
-        assert [call.tool for call in fake.calls] == [TOOL_PREFIX + "table_rules", "execute_sql"]
+        assert [call.tool for call in fake.calls] == [TOOL_PREFIX + "table_rules", TOOL_PREFIX + "tables_read",
+                                                      "execute_sql", "execute_sql"]  # the dry run, then the statement
+        assert [bool(call.request.get("dry_run")) for call in fake.calls[2:]] == [True, False]
     assert read == [1]
 
 

@@ -49,7 +49,7 @@ from tests.superset_build_world import (
     World,
     dataset_id_of,
 )
-from tests.superset_fake import FakeSuperset, tables_read_as_mnemiq
+from tests.superset_fake import FakeSuperset, ruled_as_rc2, tables_read_as_mnemiq
 from tests.superset_shared import BY_REGION, ONE_BAR, POLICIES, _chart
 
 
@@ -1156,13 +1156,74 @@ def test_a_dataset_step_that_finds_its_dataset_made_unfenced_by_its_marker_rewri
     assert [call.request["dataset_id"] for call in world.calls("set_dataset_sql")] == [planted]
 
 
-def test_a_datasets_sql_is_not_dry_run_on_postgres(fake, world, store):
-    """On PostgreSQL the create is the dataset step's only call to Superset, as it always was."""
+def test_on_postgres_a_datasets_sql_is_made_only_once_superset_would_run_it_as_sent(fake, world, store):
+    """On PostgreSQL too the SQL of a dataset the build makes is checked as every statement mnemiq sends is
+    (`executed`), as the build sends it, before the create, which carries the text checked: Superset's reading of it,
+    its dry run and the row rules of the tables it reads. Nothing is run keeping no row: that is Oracle's
+    (`confirm_resolves`)."""
     build = _start(store, ONE_VIRTUAL).build_id
     _run_to(store, build, _adapter(fake), "dataset_1")
     fake.calls.clear()
-    _next(store, build, _adapter(fake))
-    assert not {"execute_sql", "tables_read", "table_rules"} & set(_tools(fake)), _tools(fake)
+    made = _next(store, build, _adapter(fake))
+    assert _step(made, "dataset_1").status == "done", made
+    tools = _tools(fake)
+    assert tools[:tools.index("create_dataset") + 1] == ["tables_read", "execute_sql", "table_rules",
+                                                         "create_dataset"], tools
+    [dry_run] = world.calls("execute_sql")
+    [create] = world.calls("create_dataset")
+    assert dry_run.request["dry_run"] is True and dry_run.request["sql"] == create.request["sql"]
+    assert create.request["sql"] == made_dataset_sql(JOINED.sql)
+
+
+@pytest.mark.parametrize("apart", ["dry run", "tables_read"])
+def test_on_postgres_a_datasets_sql_superset_reads_apart_fails_its_step(fake, world, store, apart):
+    """On PostgreSQL a dataset's SQL Superset would run otherwise than mnemiq reads it, or reads other tables in, fails
+    the dataset's step with mnemiq's reason, and nothing is made."""
+    build = _start(store, ONE_VIRTUAL).build_id
+    _run_to(store, build, _adapter(fake), "dataset_1")
+    sent = made_dataset_sql(JOINED.sql)
+    if apart == "dry run":
+        world.hooks["execute_sql"] = _dry_run_answer(sent.replace("policy.region = claim.claim_region",
+                                                                  "policy.region <> claim.claim_region"))
+    else:
+        world.hooks["tables_read"] = Hook(instead=lambda request, _w: {**tables_read_as_mnemiq(request), "tables": []}
+                                          if request.get("sql") == sent else None)
+    stopped = _next(store, build, _adapter(fake))
+    assert stopped.status == "failed" and _step(stopped, "dataset_1").reason == "statement_refused", stopped
+    assert "the dataset 'mnemiq_" in stopped.message, stopped.message
+    assert world.calls("create_dataset") == []
+
+
+def test_on_postgres_a_row_rule_calling_a_built_in_by_a_quoted_name_fails_the_step_naming_nothing_of_it(
+        fake, world, store):
+    """The dry run of a dataset's SQL renders the builder's row rule on its tables, a rule that calls a built-in by a
+    quoted name: the step fails with mnemiq's reason, which names nothing of the rule, and nothing is made."""
+    build = _start(store, ONE_VIRTUAL).build_id
+    _run_to(store, build, _adapter(fake), "dataset_1")
+    sent = made_dataset_sql(JOINED.sql)
+    world.hooks["execute_sql"] = _dry_run_answer(
+        ruled_as_rc2(sent).replace("WHERE 1 = 1", "WHERE \"BTRIM\"(region_code) = 'west'"))
+    stopped = _next(store, build, _adapter(fake))
+    assert stopped.status == "failed" and _step(stopped, "dataset_1").reason == "statement_refused", stopped
+    assert "a quoted name that mnemiq reads as a built-in function, type or keyword" in stopped.message, stopped.message
+    assert not {"btrim", "region_code", "west"} & set(re.findall(r"\w+", stopped.message.lower())), stopped.message
+    assert world.calls("create_dataset") == []
+
+
+def test_on_postgres_a_rewrite_superset_would_run_otherwise_is_never_sent(fake, world, store, caplog):
+    """On PostgreSQL too a build onto a dashboard checks the fenced SQL it would put in an earlier build's virtual
+    dataset before the rewrite: SQL Superset would run otherwise than mnemiq reads it leaves the dataset as built,
+    logged, `set_dataset_sql` is never called, and the build goes on."""
+    dashboard, made, _ = _an_unfenced_earlier_dataset(fake, world, store)
+    fenced = made_dataset_sql(JOINED.sql)
+    world.hooks["execute_sql"] = Hook(instead=lambda request, _w: _dry_run_answer(
+        fenced.replace("policy.region = claim.claim_region", "policy.region <> claim.claim_region")).instead(
+        request, _w) if request.get("sql") == fenced else None)
+    later = _run(store, _start(store, ONE_BAR, dashboard_id=dashboard).build_id, _adapter(fake))[-1]
+    assert later.status == "done", later
+    assert world.calls("set_dataset_sql") == []
+    assert world.datasets[made]["sql"] == JOINED.sql
+    assert f"the dataset {made}, made by an earlier build, was left as built" in caplog.text
 
 
 def test_a_build_calls_no_mcp_create_claim_or_patch(fake, world, store):

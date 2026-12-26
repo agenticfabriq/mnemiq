@@ -638,10 +638,10 @@ def _rewrite(run: _Run, dataset_id: int, dashboard_id: int | None, *, sent: str,
              what: str) -> bool | object:
     """The virtual dataset's SQL replaced, from `sent` (what a build sent, unfenced) to `fenced` (`made_dataset_sql`),
     by the extension's `set_dataset_sql` for the step whose `marker` the dataset carries, only while Superset still
-    holds `sent`. On Oracle `fenced` is first held to Superset's own dry run (`SupersetSqlAdapter.confirm_sent`), and
-    then run as the builder under a filter that keeps no row (`confirm_resolves`): the dry run never sends it to the
-    database, and a column the dataset names that Oracle does not show through `SELECT *` (one kept INVISIBLE) would
-    otherwise be committed and fail every chart of it.
+    holds `sent`. `fenced` is first held to Superset's own reading of it and its dry run, on either engine
+    (`SupersetSqlAdapter.confirm_sent`), and on Oracle then run as the builder under a filter that keeps no row
+    (`confirm_resolves`): the dry run never sends it to the database, and a column the dataset names that Oracle does
+    not show through `SELECT *` (one kept INVISIBLE) would otherwise be committed and fail every chart of it.
 
     True when Superset holds `fenced` after it; False when the dataset was left as built, which is logged with the
     reason (mnemiq would not send `fenced`, Superset refused it, or the extension's answer: not the dataset's editor,
@@ -699,10 +699,10 @@ def _run_dataset(run: _Run) -> _Outcome:
     """The dataset the plan makes: over its table, or, for a virtual one, over its SQL, named for the build; its
     editors set by the same create. The SQL is sent with each table named as Superset names it, as Superset applies the
     row rules of a virtual dataset's tables to every query of it, and every table read through a derived table ending
-    in OFFSET 0 (ROWNUM > 0 on Oracle), whoever reads it (`fence.made_dataset_sql`), and on Oracle only once Superset's
-    own dry run of it says Superset would run it as mnemiq reads it (`SupersetSqlAdapter.confirm_sent`, `executed`),
-    and Oracle resolves it run as the builder keeping no row (`confirm_resolves`), which the dry run never asks of the
-    database. SQL either does not send, or Superset or Oracle refuses there, fails the step with mnemiq's reason
+    in OFFSET 0 (ROWNUM > 0 on Oracle), whoever reads it (`fence.made_dataset_sql`), and only once Superset's own
+    reading of it and its dry run say Superset would run it as mnemiq reads it (`SupersetSqlAdapter.confirm_sent`,
+    `executed`), on either engine, and on Oracle Oracle resolves it run as the builder keeping no row
+    (`confirm_resolves`), which the dry run never asks of the database. SQL either does not send, or Superset or Oracle refuses there, fails the step with mnemiq's reason
     (`statement_refused`), before the create; a dry run Superset does not answer or finish, or a check that did not
     reach Oracle (a connection closed or refused), leaves the step uncertain, as a create Superset does not answer
     does (`superset_silent`). A virtual dataset the create answers is read back

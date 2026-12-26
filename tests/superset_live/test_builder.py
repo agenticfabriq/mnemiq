@@ -42,7 +42,6 @@ import pytest
 
 from mnemiq.execute.runner import DEFAULT_TIMEOUT_S
 from mnemiq.server.superset_refusals import DENIED, SIGN_IN_AGAIN
-from mnemiq.superset.grants import NOT_A_BUILDER
 from mnemiq.superset.build_store import BUILD_TABLE, MEASURE_TABLE
 from mnemiq.superset.builder import start_build
 from mnemiq.superset.chart_form import _NOT_CHECKED_TYPES
@@ -1654,9 +1653,10 @@ def test_a_dashboard_is_built_on_by_its_editors_only(live, served, model, policy
     tools = {short(call.tool) for call in start.calls}
     # The build's read-only probes of the tools it calls: each an empty request, which the extension refuses.
     probes = (PROBE, TOOL_PREFIX + "table_rules")
-    # On Oracle the start's reads also ask whether the person's session is the snapshot's, read the functions the
-    # statements call, and Superset's own reading of each statement, through the extension's read tools.
-    reads = {"ext.session_binding", "ext.catalogue_read", "ext.tables_read"} if live.oracle else set()
+    # The start's reads ask Superset's own reading of each statement, through the extension's `tables_read`, on either
+    # engine; on Oracle they also ask whether the person's session is the snapshot's and read the functions the
+    # statements call.
+    reads = {"ext.tables_read", *(("ext.session_binding", "ext.catalogue_read") if live.oracle else ())}
     assert "ext.editors_of" in tools and tools <= {"execute_sql", *map(short, probes), "ext.editors_of", *reads}, tools
     for probe in probes:
         assert [(call.request, "refused" in (call.payload or {})) for call in start.calls
@@ -2449,9 +2449,10 @@ def test_two_builders_get_their_own_values_and_a_narrowed_rule_shows_on_the_next
     """B1. A measure on a dashboard analyst built and published: west and east open its measures and get different
     values, each the count of the policies their own row rule keeps (read from the source); after an admin narrows
     west's rule (`setup_superset.py narrow west`), west's next read is the narrowed count. gamma_only is refused and
-    told nothing else: the roles on PostgreSQL (403, NOT_A_BUILDER); on Oracle, where whether the person's session is
-    the snapshot's is asked first (`Runtime.bound`) and Superset does not show gamma_only the database, Superset's
-    refusal (403, DENIED), which names no role. No value is in the build store."""
+    told nothing else: Superset does not show gamma_only the database, and the first thing asked of Superset is the
+    extension (on Oracle whether the person's session is the snapshot's, `Runtime.bound`; on PostgreSQL which tables
+    Superset reads in the grants' first dry run), so Superset's refusal (403, DENIED), which names no role. No value
+    is in the build store."""
     _, plan = _policy_charts(policy_id)
     run = run_build(live, served, model, plan, "measures-per-caller", goal="policies counted")
     assert_ran_to_the_end(run)
@@ -2475,7 +2476,8 @@ def test_two_builders_get_their_own_values_and_a_narrowed_rule_shows_on_the_next
     refused = _measures(live, served, "gamma_only", dashboard_id)
     assert refused.status_code == 403, refused.text[:300]
     assert set(refused.json()) == {"detail", "end_session_url"}
-    assert refused.json()["detail"] == (DENIED if live.oracle else NOT_A_BUILDER), refused.json()["detail"]
+    # Superset shows gamma_only no database, so the extension's first answer is Superset's refusal, on either engine.
+    assert refused.json()["detail"] == DENIED, refused.json()["detail"]
     import psycopg
 
     with psycopg.connect(served.store_dsn, autocommit=True, connect_timeout=10) as con:

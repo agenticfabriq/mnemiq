@@ -2,8 +2,10 @@
 
 It offers the three tools mnemiq calls, each taking `request: dict` as Superset's do, and answers each call from a
 handler the test sets; the extension's `table_rules`, which the adapter asks for the tables a statement reads,
-answers no row rule where the test sets none. What a handler returns reaches the client the way Superset sends it: a dict as structured
-content beside its JSON text, an exception as an error result whose text is `Error: ` and then the exception's message.
+answers no row rule where the test sets none, and its `tables_read`, which the adapter asks of every statement it
+sends, the tables mnemiq reads (`tables_read_as_mnemiq`). What a handler returns reaches the client the way Superset
+sends it: a dict as structured content beside its JSON text, an exception as an error result whose text is `Error: `
+and then the exception's message.
 That is the shape Superset's outermost middleware, `ToolResultCompatibilityMiddleware` in
 `superset/mcp_service/middleware.py`, gives every error that reaches it, a refusal from `GlobalErrorHandlerMiddleware`
 included. `bare_errors=True` sends the message alone.
@@ -92,8 +94,13 @@ def as_rc2_answers(request: dict, payload):
     (`_convert_to_response` in `superset/mcp_service/sql_lab/tool/execute_sql.py`), where the handler left these out:
     its account of the one statement it ran (`statements[].executed_sql`), here the statement as sent, with its count of
     rows; the count of rows delivered (`row_count`); and, for a result with no row and no columns, the statement's own
-    columns, as a DataFrame of no row names them. An error, a dry run, an answer cut to size, an answer with no result
-    set, and an answer giving any of these keep what they give."""
+    columns, as a DataFrame of no row names them. A dry run the handler answers as a success with no account of the
+    statement (none, or an empty one) is answered as rc2 answers the dry run of a statement it would run as sent
+    (`dry_run_as_sent`): no rows, and that account, which rc2 gives for every dry run it accepts. An error, an answer cut
+    to size, an answer with no result set, and an answer giving any of these keep what they give."""
+    if (request.get("dry_run") and isinstance(payload, dict) and payload.get("success") is True
+            and not payload.get("statements") and isinstance(request.get("sql"), str)):
+        return dry_run_as_sent(request)
     if (not isinstance(payload, dict) or payload.get("success") is not True or request.get("dry_run")
             or payload.get("_response_truncated") or not isinstance(payload.get("rows"), list)
             or not isinstance(request.get("sql"), str)):
@@ -114,12 +121,15 @@ def as_rc2_answers(request: dict, payload):
 def dry_run_as_sent(request: dict) -> dict:
     """What Superset 7.0.0rc2's `execute_sql` answers a dry run (`dry_run: true`) of a statement it would run as it was
     sent: no rows, and the statement itself as its `executed_sql`, with the request's `limit`, when it carries one, in
-    place of the statement's own, as rc2's `set_limit_value` puts it (only an Oracle adapter dry-runs with one)."""
+    place of the statement's own, as rc2's `set_limit_value` puts it, in Superset mode's dialect."""
+    from mnemiq.superset.settings import superset_dialect
+
     executed = request["sql"]
     if request.get("limit") is not None:
-        tree = sqlglot.parse_one(executed, read="oracle")
+        dialect = superset_dialect()
+        tree = sqlglot.parse_one(executed, read=dialect)
         tree.set("limit", exp.Limit(expression=exp.Literal.number(request["limit"])))
-        executed = tree.sql(dialect="oracle")
+        executed = tree.sql(dialect=dialect)
     return {"success": True, "rows": None, "columns": None, "row_count": None, "affected_rows": None, "error": None,
             "error_type": None, "statements": [{"original_sql": request["sql"], "executed_sql": executed,
                                                 "row_count": 0, "data": None}]}
@@ -136,32 +146,44 @@ def no_table_rule(request: dict) -> dict:
 def no_rules(answer: dict | Exception | Callable[[dict], dict]) -> Callable[[dict], dict]:
     """`RecordingClient`'s `answer`, with the extension's `table_rules`, which the adapter asks for the tables a statement
     reads on either dialect (told from `execute_sql` by its request, which carries no statement), answered with no row rule
-    (`no_table_rule`)."""
+    (`no_table_rule`), and its `tables_read`, which the adapter asks of every statement it sends (told by its request,
+    which carries a statement and no time limit), as Superset reading the tables mnemiq reads (`tables_read_as_mnemiq`).
+    Each dry run reaches `answer`, as rc2 answers one (`as_rc2_answers`)."""
     def answering(request: dict):
         if "sql" not in request and ("tables" in request or request == {}):
             return no_table_rule(request)
+        if "sql" in request and "timeout" not in request:
+            return tables_read_as_mnemiq(request)
         return answer(request) if callable(answer) else answer
     return answering
 
 
 def without_rules(calls: list) -> list:
     """`calls`, a client's or the fake's recorded calls, without the extension's `table_rules` the adapter asks for the
-    tables a statement reads: the calls a test about something else reads."""
-    return [call for call in calls if call.tool != TOOL_PREFIX + "table_rules"]
+    tables a statement reads, and its `tables_read`, which it asks of every statement it sends: the calls a test about
+    something else reads."""
+    return [call for call in calls if call.tool not in (TOOL_PREFIX + "table_rules", TOOL_PREFIX + "tables_read")]
+
+
+def statements_run(calls: list) -> list:
+    """`calls`, a client's or the fake's recorded calls, that ran a statement: `execute_sql`, not a dry run."""
+    return [call for call in calls if call.tool == "execute_sql" and not call.request.get("dry_run")]
 
 
 def ruled_as_rc2(sql: str) -> str:
     """`sql` as Superset 7.0.0rc2's `apply_rls` renders it with a placeholder rule (`1 = 1`) on every table mnemiq reads
-    in it (`base_tables`, read as Oracle's), the rest as sent, as `dry_run_as_sent` answers a statement: each such table,
-    at each place, in a subquery aliased by its alias, else by its name quoted as written
+    in it (`base_tables`, read in Superset mode's dialect), the rest as sent, as `dry_run_as_sent` answers a statement:
+    each such table, at each place, in a subquery aliased by its alias, else by its name quoted as written
     (`RLSAsSubqueryTransformer`). What `tables_read` answers as `ruled` where Superset reads each of them wherever it
     stands. (rc2's own rendering of a whole statement is held to mnemiq's reading in `tests/test_superset_executed.py`,
     from rc2's own code.)"""
     from mnemiq.sql.scope import base_tables
+    from mnemiq.superset.settings import superset_dialect
 
-    tree = sqlglot.parse_one(sql, read="oracle")
+    dialect = superset_dialect()
+    tree = sqlglot.parse_one(sql, read=dialect)
     spans = []
-    for table in base_tables(tree, "oracle"):
+    for table in base_tables(tree, dialect):
         parts = [table.args[part] for part in ("catalog", "db", "this") if isinstance(table.args.get(part), exp.Identifier)]
         alias = table.args.get("alias")
         named = alias.this if isinstance(alias, exp.TableAlias) and isinstance(alias.this, exp.Identifier) else None
@@ -172,7 +194,7 @@ def ruled_as_rc2(sql: str) -> str:
             outer = sql[named.meta["start"]:end]
         else:
             inner = sql[start:end]
-            outer = exp.to_identifier(table.name, quoted=True).sql(dialect="oracle")
+            outer = exp.to_identifier(table.name, quoted=True).sql(dialect=dialect)
         spans.append((start, end, f"(SELECT * FROM {inner} WHERE 1 = 1) {outer}"))
     for start, end, text in sorted(spans, reverse=True):
         sql = sql[:start] + text + sql[end:]
@@ -181,17 +203,19 @@ def ruled_as_rc2(sql: str) -> str:
 
 def tables_read_as_mnemiq(request: dict) -> dict:
     """What the extension's `tables_read` answers where Superset's access check reads in a statement the tables mnemiq
-    reads in it (`executed.physical_reads`, read as Oracle's, the one dialect it is asked on), each in the request's
-    schema where the statement names none, with no catalog, and renders it with every one of them wrapped
-    (`ruled_as_rc2`); an answer over the tool's size bound (`TABLES_READ_ANSWER_BYTES`, measured as the tool measures
-    it) answered `{"too_large": true}`, as the tool answers one; and an empty request, its probe, refused."""
+    reads in it (`executed.physical_reads`, read in Superset mode's dialect), each in the request's schema where the
+    statement names none, with no catalog, and renders it with every one of them wrapped (`ruled_as_rc2`); an answer
+    over the tool's size bound (`TABLES_READ_ANSWER_BYTES`, measured as the tool measures it) answered
+    `{"too_large": true}`, as the tool answers one; and an empty request, its probe, refused."""
     from mnemiq.superset.executed import physical_reads
     from mnemiq.superset.extension import TABLES_READ_ANSWER_BYTES
+    from mnemiq.superset.settings import superset_dialect
 
     if "sql" not in request:
         return {"refused": "request", "field": "sql"}
+    read = physical_reads(request["sql"], dialect=superset_dialect())
     answer = {"tables": [{"catalog": catalog or None, "schema": schema or request["schema"], "table": name}
-                         for catalog, schema, name in physical_reads(request["sql"], dialect="oracle").values()],
+                         for catalog, schema, name in read.values()],
               "ruled": ruled_as_rc2(request["sql"])}
     return {"too_large": True} if len(json.dumps(answer).encode()) > TABLES_READ_ANSWER_BYTES else answer
 
@@ -208,21 +232,22 @@ def empty_catalogue(request: dict, *more) -> dict:
 def answering_dry_runs(handler: Callable) -> Callable:
     """`handler`, an `execute_sql` answer (a function of the request, and for `FakeSuperset` of its authorization too),
     with every dry run answered as Superset answers one of a statement it would run as sent (`dry_run_as_sent`): the
-    dry run an Oracle adapter makes before each statement it sends."""
+    dry run an adapter makes before each statement it sends."""
     def answer(request: dict, *more):
         return dry_run_as_sent(request) if request.get("dry_run") else handler(request, *more)
     return answer
 
 
-def as_superset_runs(answer: dict | Exception | Callable[[dict], dict]) -> Callable[[dict], dict]:
-    """`RecordingClient`'s `answer` for every statement run, with the calls an Oracle adapter makes before each
-    statement answered as Superset and the extension answer them: a dry run as sent (`dry_run_as_sent`), `tables_read`
-    with the tables mnemiq reads (`tables_read_as_mnemiq`; told from `execute_sql` by its request, which carries no
-    time limit), and `table_rules` with no row rule (`no_table_rule`); and the catalogue it reads before it decides
-    one, `catalogue_read` (told by its `kind`), empty (`empty_catalogue`). A PostgreSQL adapter makes none of them but
-    `table_rules` (`no_rules`)."""
+def as_superset_runs(answer: dict | Exception | Callable[[dict], dict], *,
+                     dry_runs: bool = False) -> Callable[[dict], dict]:
+    """`RecordingClient`'s `answer` for every statement run, with the calls an adapter makes before each statement
+    answered as Superset and the extension answer them: a dry run as sent (`dry_run_as_sent`), `tables_read` with the
+    tables mnemiq reads (`tables_read_as_mnemiq`; told from `execute_sql` by its request, which carries no time limit),
+    and `table_rules` with no row rule (`no_table_rule`); and the catalogue an Oracle adapter reads before it decides
+    one, `catalogue_read` (told by its `kind`), empty (`empty_catalogue`). With `dry_runs`, `answer` answers each dry
+    run too, as rc2 answers one (`as_rc2_answers`): a test of the dry run itself."""
     def answering(request: dict):
-        if request.get("dry_run"):
+        if request.get("dry_run") and not dry_runs:
             return dry_run_as_sent(request)
         if "kind" in request:
             return empty_catalogue(request)
@@ -311,6 +336,10 @@ class FakeSuperset:
             # The extension's `table_rules`, which the adapter asks for the tables a statement reads: no row rule,
             # unless a test replies otherwise.
             outcome = no_table_rule(request)
+        elif handler is None and tool == TOOL_PREFIX + "tables_read":
+            # The extension's `tables_read`, which the adapter asks of every statement it sends: the tables mnemiq
+            # reads, unless a test replies otherwise.
+            outcome = tables_read_as_mnemiq(request)
         elif handler is None:
             outcome = RuntimeError(f"the fake has no reply for {tool}")
         else:

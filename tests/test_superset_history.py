@@ -36,7 +36,7 @@ from mnemiq.superset.client import (
 )
 from mnemiq.superset.history import superset_history
 from tests.scripted_deployment import IDENTITY, SQL, retrieve_the_one_table
-from tests.superset_fake import FakeSuperset
+from tests.superset_fake import FakeSuperset, dry_run_as_sent
 from tests.sweep.stub_model import StubModel
 from tests.test_superset_runtime import superset_deployment
 
@@ -85,9 +85,12 @@ def _result(*rows, columns=(("region", "object"), ("total", "int64"))) -> dict:
 
 def _serve(fake: FakeSuperset, rerun) -> None:
     """`execute_sql` answering the decision's own statements as Superset does: an empty catalogue (every catalogue
-    statement sends `force_refresh`) and the proof's probe with no rows. Any other statement is the turn run again,
-    answered by `rerun`: a payload, an exception, or a function of the request returning either."""
+    statement sends `force_refresh`), the proof's probe with no rows, and the dry run each statement is checked by as
+    rc2 answers one of a statement it runs as sent. Any other statement is the turn run again, answered by `rerun`: a
+    payload, an exception, or a function of the request returning either."""
     def answer(request: dict, authorization: str | None):
+        if request.get("dry_run"):
+            return dry_run_as_sent(request)
         if request.get("force_refresh") or _PROBE.search(request["sql"]):
             return EMPTY
         return rerun(request) if callable(rerun) else rerun

@@ -64,7 +64,7 @@ from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.verdict import Approved, ApprovedWrite, Refusal, RefusalCode
 from mnemiq.superset.adapter import SupersetSqlAdapter
 from tests.pg_server import server_dsn
-from tests.superset_fake import RecordingClient, no_rules, no_table_rule
+from tests.superset_fake import RecordingClient, no_rules, no_table_rule, tables_read_as_mnemiq
 
 SECRET = "HIDDEN-SSN-123-45-6789"
 SALARY = 987654
@@ -1929,14 +1929,18 @@ def _superset_under_rules(world: World, told: dict[str, bool] | None, applied: d
     """Superset mode's adapter on `world`, its Superset running each statement as rc2 does with a row rule on each
     pg_catalog table `applied` names, and saying so in its answer (`statements[].executed_sql`) where `shown`. The
     extension's `table_rules` answers `told`, by table (any other table: no rule), or, for None, nothing mnemiq can
-    read, as an extension that does not offer it."""
+    read of a pg_catalog table (the catalogue's reads) and no rule of any other; its `tables_read` answers the tables
+    mnemiq reads (`tables_read_as_mnemiq`)."""
     def answer(request: dict) -> dict:
         if "sql" not in request:
-            if told is None and "tables" in request:
+            if told is None and "tables" in request and request.get("schema") == "pg_catalog":
                 return {}
             if "tables" in request:
-                return {"tables": [{"table": name, "applies": told.get(name, False)} for name in request["tables"]]}
+                return {"tables": [{"table": name, "applies": (told or {}).get(name, False)}
+                                   for name in request["tables"]]}
             return no_table_rule(request)
+        if "timeout" not in request:
+            return tables_read_as_mnemiq(request)
         executed = _as_superset_runs(request["sql"], applied)
         payload = world._execute_sql({**request, "sql": executed})
         payload = _without(payload, "statements")

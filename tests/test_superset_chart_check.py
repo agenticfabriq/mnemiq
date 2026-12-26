@@ -1733,8 +1733,9 @@ def test_before_call_runs_before_each_call_the_check_makes(fake):
     assert check.status is ChartStatus.CHECKED, check.reason
     assert seen == [0, 1, 2, 3], seen
     assert [call.tool for call in fake.calls[:3]] == ["get_chart_info", "get_dataset_info", "get_chart_data"]
-    # Then mnemiq's own statement: its catalogue reads, probe and run, each after the `table_rules` it asks.
-    assert len(fake.calls) > 3 and {call.tool for call in fake.calls[3:]} == {"execute_sql", TABLE_RULES}
+    # Then mnemiq's own statement: its catalogue reads, probe and run, each after the `table_rules` and `tables_read`
+    # it asks.
+    assert len(fake.calls) > 3 and {call.tool for call in fake.calls[3:]} == {"execute_sql", TABLE_RULES, TABLES_READ}
 
 
 def test_a_before_call_that_raises_stops_the_check_before_its_next_call(fake):
@@ -2907,15 +2908,56 @@ def test_an_oracle_made_datasets_check_superset_does_not_answer_is_not_checked(f
     assert _statements(fake) == []
 
 
-def test_a_postgres_made_dataset_is_not_dry_run(fake):
-    """On PostgreSQL the made dataset's SQL is not dry-run, as before: `table_rules` is asked only for the statements
-    mnemiq runs itself, never for the dataset's SQL."""
+def test_a_postgres_made_dataset_is_dry_run_before_mnemiqs_statement(fake):
+    """On PostgreSQL too the made dataset's SQL, as Superset holds it, is checked as every statement mnemiq sends is
+    (`executed`), before mnemiq's own statement over it, and never run: its `tables_read` and its dry run come first."""
     _made(fake)
     check = _check(fake, made={DATASET_ID: MADE_SQL})
     assert check.status is ChartStatus.CHECKED, check.reason
-    assert not [call for call in fake.calls if call.request.get("dry_run") or call.tool == TABLES_READ]
-    assert all(call.request["tables"] != ["policy"] or call.request["schema"] == SCHEMA
-               for call in fake.calls if call.tool == TABLE_RULES)
+    run = {call.request["sql"] for call in fake.calls if call.tool == "execute_sql" and not call.request.get("dry_run")}
+    checked = [call.request["sql"] for call in fake.calls if call.request.get("dry_run") or call.tool == TABLES_READ]
+    assert checked[:2] == [HELD_SQL, HELD_SQL] and HELD_SQL not in run, (checked, run)
+
+
+def test_a_postgres_made_dataset_superset_would_run_otherwise_is_not_checked(fake):
+    """On PostgreSQL a made dataset's SQL Superset would run otherwise than mnemiq reads it leaves the chart not
+    checked, saying why, and mnemiq's own statement is not run."""
+    _made(fake)
+    rows = (("east", 1200), ("west", 800))
+    otherwise = dry_run_as_sent({"sql": HELD_SQL.replace("SELECT * FROM policy", "SELECT * FROM policy WHERE 1 = 0")})
+
+    def execute(request, authorization):
+        if request.get("dry_run"):
+            return otherwise if request["sql"] == HELD_SQL else dry_run_as_sent(request)
+        return EMPTY if request.get("force_refresh") else _result(*rows)
+
+    fake.reply("execute_sql", execute)
+    check = _check(fake, made={DATASET_ID: MADE_SQL})
+    assert check.status is ChartStatus.NOT_CHECKED, check
+    assert "Superset would run a different statement" in check.reason, check.reason
+    assert _statements(fake) == []
+
+
+def test_a_postgres_made_datasets_row_rule_calling_a_built_in_by_a_quoted_name_is_named_nowhere(fake):
+    """On PostgreSQL the dry run of a made dataset's SQL renders a row rule on its table that calls a built-in by a
+    quoted name: the chart is not checked, and the reason names nothing of the rule; mnemiq's own statement is not
+    run."""
+    _made(fake)
+    rows = (("east", 1200), ("west", 800))
+    ruled = dry_run_as_sent({"sql": HELD_SQL.replace(
+        "SELECT * FROM policy", "SELECT * FROM (SELECT * FROM policy WHERE \"BTRIM\"(region_code) = 'north') AS \"policy\"")})
+
+    def execute(request, authorization):
+        if request.get("dry_run"):
+            return ruled if request["sql"] == HELD_SQL else dry_run_as_sent(request)
+        return EMPTY if request.get("force_refresh") else _result(*rows)
+
+    fake.reply("execute_sql", execute)
+    check = _check(fake, made={DATASET_ID: MADE_SQL})
+    assert check.status is ChartStatus.NOT_CHECKED, check
+    assert "a quoted name that mnemiq reads as a built-in function, type or keyword" in check.reason, check.reason
+    assert not {"btrim", "region_code", "north"} & set(re.findall(r"\w+", check.reason.lower())), check.reason
+    assert _statements(fake) == []
 
 
 def test_an_oracle_made_dataset_is_read_without_as_before_its_alias(fake, superset_oracle, superset_dialect_as,

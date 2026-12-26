@@ -487,8 +487,8 @@ def test_postgresql_asks_nothing_more(tmp_path, served):
     adapter = superset_executor(runtime.settings, DelegatedToken(OWNER_TOKEN))
     assert runtime.bound(adapter) is None and fake.calls == []
     assert [card["object_id"] for card in _schema(runtime, OWNER_TOKEN)] == ["wide"]
-    # The grants' one dry run, after the `table_rules` every statement asks.
-    assert _tools(fake) == [TOOL_PREFIX + "table_rules", "execute_sql"]
+    # The grants' one dry run, after the `table_rules` and `tables_read` every statement asks.
+    assert _tools(fake) == [TOOL_PREFIX + "table_rules", TOOL_PREFIX + "tables_read", "execute_sql"]
 
 
 # --- what the person is told ------------------------------------------------------------------------------------------

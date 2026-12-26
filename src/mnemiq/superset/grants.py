@@ -3,10 +3,11 @@
 mnemiq keeps no grants of its own in Superset mode. It asks Superset in the person's name, through the client the
 adapter carries, in two steps:
 
-1. A dry run of one statement naming every table the snapshot has. `execute_sql` checks a statement's access before it
-   prepares it, dry run or not (`security_manager.raise_for_access` with `force_dataset_match=True`, in
-   `superset/mcp_service/sql_lab/tool/execute_sql.py`). A dry run Superset accepts therefore means the person may read
-   every table it names, through access to the whole database or because each table is a dataset granted to them.
+1. A dry run of one statement naming every table the snapshot has, sent in parts each sized to the answer of the
+   extension's `tables_read`, which every statement is held to (`_probe_parts`). `execute_sql` checks a statement's
+   access before it prepares it, dry run or not (`security_manager.raise_for_access` with `force_dataset_match=True`,
+   in `superset/mcp_service/sql_lab/tool/execute_sql.py`). A dry run Superset accepts therefore means the person may
+   read every table it names, through access to the whole database or because each table is a dataset granted to them.
 2. When Superset refuses that, the physical datasets Superset lists for the person on the configured database and
    schema name candidate tables, and Superset confirms them the same way: a dry run naming the candidates, and, when
    that is refused, one naming each alone. Only a table Superset confirms is granted: the listing only narrows what is
@@ -33,6 +34,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 
 from sqlglot import exp
@@ -60,10 +62,14 @@ logger = logging.getLogger(__name__)
 
 LIST_DATASETS = "list_datasets"
 
-# The share of the bytes `tables_read` answers in that a part of a grant probe is sized to on Oracle (`_probe_parts`),
-# and the bytes of that answer beside its tables: its envelope, and the rendering's own words.
+# The share of the bytes `tables_read` answers in that a part of a grant probe is sized to (`_probe_parts`), and the
+# bytes of that answer beside its tables: its envelope, and the rendering's own words.
 _PROBE_SHARE = 0.75
 _ANSWER_OVERHEAD = 200
+# The most bytes a catalog takes in `tables_read`'s answer on PostgreSQL, where it is the database's own name, until an
+# answer has shown it (`_catalog_bytes`): at most 63 bytes (NAMEDATALEN 64, PostgreSQL's default), none written as JSON
+# in more than 6 (`\u00XX`).
+_POSTGRES_CATALOG_BYTES = 63 * 6
 
 # The datasets asked for on a page until a page is cut: the most `ListDatasetsRequest.page_size` allows
 # (`MAX_PAGE_SIZE` in `superset/mcp_service/constants.py`).
@@ -237,7 +243,7 @@ def _accepted(adapter: SupersetSqlAdapter, names: list[str]) -> bool:
 
 
 def _confirmed(adapter: SupersetSqlAdapter, candidates: list[str]) -> list[str]:
-    """The candidates Superset confirms the person may read, part by part (`_probe_parts`; one part on PostgreSQL):
+    """The candidates Superset confirms the person may read, part by part (`_probe_parts`):
     all of a part when it accepts a dry run naming them all, else each it accepts a dry run of alone. A single
     candidate refused is not asked about again. Superset's access check is per table, so the parts decide what one
     dry run naming them all would."""
@@ -253,37 +259,61 @@ def _confirmed(adapter: SupersetSqlAdapter, candidates: list[str]) -> list[str]:
     return confirmed
 
 
-def _probe_parts(adapter: SupersetSqlAdapter, names: list[str]) -> list[list[str]]:
-    """`names` in the parts each one dry run names: on Oracle, as many as keep the answer of the extension's
-    `tables_read` of that dry run, which each is held to, within the share `_PROBE_SHARE` of the bytes it answers in
+def _probe_parts(adapter: SupersetSqlAdapter, names: list[str]) -> Iterator[list[str]]:
+    """`names` in the parts each one dry run names: as many as keep the answer of the extension's `tables_read` of that
+    dry run, which each is held to, within the share `_PROBE_SHARE` of the bytes it answers in
     (`TABLES_READ_ANSWER_BYTES`), each table's bytes estimated from above (`_answer_bytes`), so no answer is cut for
-    size and none is refused for it; elsewhere all of them, in one. In order; none empty."""
-    if adapter.dialect != "oracle" or not names:
-        return [list(names)] if names else []
+    size and none is refused for it. Each part is sized when it is asked for, from what `tables_read` has answered in
+    the request so far (`_catalog_bytes`): on PostgreSQL the first part's answer shows the database's own name, which
+    sizes the rest. In order; none empty."""
     budget = TABLES_READ_ANSWER_BYTES * _PROBE_SHARE
-    parts: list[list[str]] = [[]]
-    size = _ANSWER_OVERHEAD
-    for name in names:
-        cost = _answer_bytes(name, adapter.schema)
-        if parts[-1] and size + cost > budget:
-            parts.append([])
-            size = _ANSWER_OVERHEAD
-        parts[-1].append(name)
-        size += cost
-    return parts
+    at = 0
+    while at < len(names):
+        catalog = _catalog_bytes(adapter)
+        part: list[str] = []
+        size = _ANSWER_OVERHEAD
+        for name in names[at:]:
+            cost = _answer_bytes(name, adapter.schema, adapter.dialect, catalog=catalog)
+            if part and size + cost > budget:
+                break
+            part.append(name)
+            size += cost
+        at += len(part)
+        yield part
 
 
-def _answer_bytes(stored: str, schema: str) -> int:
+def _catalog_bytes(adapter: SupersetSqlAdapter) -> int | None:
+    """The bytes a catalog takes in each entry of `tables_read`'s answer, as `_answer_bytes` counts it: on PostgreSQL,
+    where it is the database's own name, the longest catalog the request's answers have shown
+    (`SupersetSqlAdapter.catalogs_read`), each written as JSON, and before any has shown one, the longest name
+    PostgreSQL keeps (`_POSTGRES_CATALOG_BYTES`); on Oracle None, counted as long as the schema."""
+    if adapter.dialect == "oracle":
+        return None
+    shown = adapter.catalogs_read
+    return max(len(json.dumps(catalog)) for catalog in shown) if shown else _POSTGRES_CATALOG_BYTES + 2  # its quotes
+
+
+def _answer_bytes(stored: str, schema: str, dialect: str, *, catalog: int | None = None) -> int:
     """An estimate from above of the bytes the table stored as `stored` adds to `tables_read`'s answer for a probe
-    naming it, as the tool measures them (its JSON text, every character past ASCII escaped): its entry, the catalog
-    counted as long as the schema, and its place in the rendering with a rule on every table, the table and its alias
-    each quoted, the indentation one level deeper than rc2's (`tests/fixtures/superset_rc2_executed.json` holds rc2's
-    own sizes, which a test holds this above)."""
-    shown = superset_name(stored)
-    quoted, alias = (exp.to_identifier(name, quoted=True).sql(dialect="oracle") for name in (shown, stored))
-    entry = json.dumps({"catalog": schema, "schema": schema, "table": shown})
-    wrap = json.dumps(f"(\n    SELECT\n      *\n    FROM {quoted}\n    WHERE\n      1 = 1\n  ) {alias},\n  ")
-    return len(entry) + 2 + len(wrap) - 2
+    naming it in `dialect`, as the tool measures them (its JSON text, every character past ASCII escaped): its entry,
+    the catalog counted as `catalog` bytes of JSON where given, else on Oracle as long as the schema and on PostgreSQL
+    as the longest database name (`_POSTGRES_CATALOG_BYTES`), and its place in the rendering with a rule on every table,
+    the table and its alias each quoted, the indentation one level deeper than rc2's. On PostgreSQL that place is
+    counted inside the derived table the adapter reads a table through where a row rule may apply (`fence`), with the
+    `AS` rc2 puts before each alias, since which tables are read so is not known as a part is sized.
+    (`tests/fixtures/superset_rc2_executed.json` holds rc2's own sizes, which a test holds this above.)"""
+    shown = superset_name(stored, dialect=dialect)
+    quoted, alias = (exp.to_identifier(name, quoted=True).sql(dialect=dialect) for name in (shown, stored))
+    if catalog is None:
+        catalog = len(json.dumps(schema)) if dialect == "oracle" else _POSTGRES_CATALOG_BYTES + 2  # its quotes too
+    entry = len(json.dumps({"catalog": "", "schema": schema, "table": shown})) - 2 + catalog
+    if dialect == "oracle":
+        place = f"(\n    SELECT\n      *\n    FROM {quoted}\n    WHERE\n      1 = 1\n  ) {alias},\n  "
+    else:
+        named = max(quoted, alias, key=len)
+        place = (f"(\n    SELECT\n      *\n    FROM (\n      SELECT\n        *\n      FROM {quoted}\n      WHERE\n"
+                 f"        1 = 1\n    ) AS {named}\n    OFFSET 0\n  ) AS {named},\n  ")
+    return entry + 2 + len(json.dumps(place)) - 2
 
 
 def table_bindings(snapshot: Snapshot) -> dict[str, set[str]]:

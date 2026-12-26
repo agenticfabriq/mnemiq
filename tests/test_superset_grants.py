@@ -10,6 +10,7 @@ client reads them off the wire.
 
 from __future__ import annotations
 
+import json
 import logging
 
 import pytest
@@ -31,6 +32,7 @@ from mnemiq.superset.client import (
     SupersetToolError,
     SupersetUnavailable,
 )
+from mnemiq.superset.extension import TABLES_READ_ANSWER_BYTES
 from mnemiq.superset.grants import (
     DATASET_FIELDS,
     PAGE_SIZE,
@@ -45,8 +47,9 @@ from tests.superset_fake import (
     dry_run_as_sent,
     no_rules,
     no_table_rule,
-    without_rules,
+    ruled_as_rc2,
     tables_read_as_mnemiq,
+    without_rules,
 )
 
 DATABASE_ID = 7
@@ -695,11 +698,12 @@ def test_on_oracle_superset_not_answering_the_statement_check_denies_and_says_so
     assert grants.objects == frozenset()
 
 
-def _oracle_superset(readable, datasets=()):
-    """Superset and the extension on Oracle, as the statement check asks them (`executed`): a dry run answered as
+def _oracle_superset(readable, datasets=(), *, catalog: str | None = None):
+    """Superset and the extension, as the statement check asks them on either dialect (`executed`): a dry run answered as
     `_access(readable)` decides and otherwise as run as sent, `tables_read` as Superset reading the tables mnemiq
-    reads (its rendering with a rule on every table, and its size bound), and `table_rules` with no rule. Every
-    request is kept, in order, with the tool it was asked of told from its fields."""
+    reads (its rendering with a rule on every table, and its size bound), each in `catalog` where given, as on
+    PostgreSQL, and `table_rules` with no rule. Every request is kept, in order, with the tool it was asked of told
+    from its fields."""
     superset = _Superset(_access(readable), list(datasets))
     asked: list[tuple[str, dict]] = []
 
@@ -710,6 +714,10 @@ def _oracle_superset(readable, datasets=()):
             return refused if refused is not DRY_RUN_OK else dry_run_as_sent(request)
         if "sql" in request and "timeout" not in request:
             answer = tables_read_as_mnemiq(request)
+            if catalog is not None and "tables" in answer:
+                answer = {**answer, "tables": [{**table, "catalog": catalog} for table in answer["tables"]]}
+                if len(json.dumps(answer).encode()) > TABLES_READ_ANSWER_BYTES:
+                    answer = {"too_large": True}
             asked.append(("tables_read", answer))
             return answer
         if "tables" in request or request == {}:
@@ -721,41 +729,111 @@ def _oracle_superset(readable, datasets=()):
     return answering, asked
 
 
+@pytest.mark.parametrize("dialect", ["oracle", "postgres"])
 @pytest.mark.parametrize("wide", [8, 30])
-def test_on_oracle_a_schema_of_hundreds_of_tables_is_probed_in_parts_that_each_fit(superset_oracle, wide):
-    """On Oracle every dry run is held to Superset's own reading of its tables (`tables_read`), whose answer, with its
-    rendering of each table under a rule, is bounded in size. The probe of a snapshot of 700 tables is sent in parts,
-    each sized to fit that bound, so a person who may read the whole database is granted every table, as one probe
-    would grant them, in a bounded number of calls, and no answer is cut for size."""
+def test_a_schema_of_hundreds_of_tables_is_probed_in_parts_that_each_fit(superset_dialect_as, dialect, wide):
+    """Every dry run is held to Superset's own reading of its tables (`tables_read`), on either dialect, whose answer,
+    with its rendering of each table under a rule, is bounded in size. The probe of a snapshot of 700 tables is sent
+    in parts, each sized to fit that bound, so a person who may read the whole database is granted every table, as one
+    probe would grant them, in a bounded number of calls, and no answer is cut for size. (On PostgreSQL the first part
+    is smaller, sized before an answer has shown the database's name, and each table is counted inside the derived
+    table a row rule would put it in.)"""
+    superset_dialect_as(dialect)
     names = [(f"T{i:04d}" + "X" * wide)[:wide] for i in range(700)]
-    answering, asked = _oracle_superset({name.lower() for name in names})  # as Superset names them, and reads them
-    grants = resolve_grants(SupersetSqlAdapter(RecordingClient(answering), database_id=DATABASE_ID, schema=SCHEMA),
-                            _snapshot(*names))
+    shown = {name: name.lower() if dialect == "oracle" else name for name in names}  # as Superset names them
+    answering, asked = _oracle_superset(set(shown.values()))
+    grants = resolve_grants(SupersetSqlAdapter(RecordingClient(answering), database_id=DATABASE_ID, schema=SCHEMA,
+                                               dialect=dialect), _snapshot(*names))
     assert grants.available is True and grants.objects == frozenset(names)
     read = [answer for tool, answer in asked if tool == "tables_read"]
     assert read and all("tables" in answer for answer in read), [answer for answer in read if "tables" not in answer]
-    assert sorted(t["table"] for answer in read for t in answer["tables"]) == sorted(n.lower() for n in names)
+    assert sorted(t["table"] for answer in read for t in answer["tables"]) == sorted(shown.values())
     dry_runs = [request for tool, request in asked if tool == "dry run"]
-    assert len(dry_runs) == len(read) <= 8
+    most = 8 if dialect == "oracle" else 10
+    assert len(dry_runs) == len(read) <= most
     # Each part: its dry run, its `tables_read`, and `table_rules` fifty tables a call.
-    assert len(asked) <= 3 * len(read) + len(names) // 50 <= 40, len(asked)
+    assert len(asked) <= 3 * len(read) + len(names) // 50 <= 3 * most + 16, len(asked)
 
 
-def test_the_estimate_a_probe_is_sized_by_is_above_supersets_own_answer(superset_oracle):
-    """`tables_read`'s answer for probes of 1 to 300 tables of names 5 to 128 characters, as Superset 7.0.0rc2's own
-    code renders it (`tests/fixtures/superset_rc2_executed.py`, `sizes`): the estimate each part is sized by is above
-    every one, and so the share of the bound each part is held to keeps it under the bound."""
+@pytest.mark.parametrize("dialect", ["oracle", "postgres"])
+def test_the_estimate_a_probe_is_sized_by_is_above_supersets_own_answer(superset_dialect_as, dialect):
+    """`tables_read`'s answer for probes of 1 to 300 tables of names 5 to 128 characters (63 on PostgreSQL, the longest
+    name it keeps), as Superset 7.0.0rc2's own code renders it (`tests/fixtures/superset_rc2_executed.py`, `sizes`, and
+    on PostgreSQL its `postgres` sizes, each probe as sent and with every table read through a derived table, and each
+    with two catalogs): the estimate each part is sized by is above every one, before an answer has shown the catalog
+    and once it has, and so the share of the bound each part is held to keeps it under the bound."""
     import json
     from pathlib import Path
 
     from mnemiq.superset.grants import _ANSWER_OVERHEAD, _answer_bytes
 
-    measured = json.loads((Path(__file__).parent / "fixtures" / "superset_rc2_executed.json").read_text())["sizes"]
+    superset_dialect_as(dialect)
+    rc2 = json.loads((Path(__file__).parent / "fixtures" / "superset_rc2_executed.json").read_text())
+    measured, schema = (rc2["sizes"], "shop") if dialect == "oracle" else (rc2["postgres"]["sizes"], "public")
     assert measured
+    if dialect == "postgres":
+        assert {(size["fenced"], len(size["catalog"])) for size in measured} == {(False, 4), (False, 63), (True, 4),
+                                                                                 (True, 63)}
     for size in measured:
         names = [(f"T{i:04d}" + "X" * size["width"])[:size["width"]] for i in range(size["n"])]
-        estimate = _ANSWER_OVERHEAD + sum(_answer_bytes(name, "shop") for name in names)
-        assert size["bytes"] <= estimate, (size, estimate)
+        catalogs = [None]
+        if dialect == "postgres":
+            names = [name.lower() for name in names]  # as the probe of the fixture names them
+            catalogs.append(len(json.dumps(size["catalog"])))  # once an answer has shown it
+        for catalog in catalogs:
+            estimate = _ANSWER_OVERHEAD + sum(_answer_bytes(name, schema, dialect, catalog=catalog) for name in names)
+            assert size["bytes"] <= estimate, (size, catalog, estimate)
+
+
+def test_on_postgres_the_probe_is_sized_from_the_catalog_the_first_answer_shows(superset_dialect_as):
+    """On PostgreSQL `tables_read` qualifies each table by the database's own name, which mnemiq learns from the first
+    part's answer (`SupersetSqlAdapter.catalogs_read`): the first part is sized as if it were the longest name
+    PostgreSQL keeps, and each later part from the name shown, so 700 tables take a few parts rather than a dozen, and
+    no answer is cut for size."""
+    from mnemiq.superset.grants import _ANSWER_OVERHEAD, _answer_bytes
+
+    superset_dialect_as("postgres")
+    names = [f"t{i:04d}xxx" for i in range(700)]
+    answering, asked = _oracle_superset(set(names), catalog="source")
+    adapter = SupersetSqlAdapter(RecordingClient(answering), database_id=DATABASE_ID, schema=SCHEMA,
+                                 dialect="postgres")
+    grants = resolve_grants(adapter, _snapshot(*names))
+    assert grants.available is True and grants.objects == frozenset(names)
+    assert adapter.catalogs_read == {"source"}
+    read = [answer for tool, answer in asked if tool == "tables_read"]
+    assert all("tables" in answer for answer in read), [answer for answer in read if "tables" not in answer]
+    parts = [len(answer["tables"]) for answer in read]
+    budget = 40_000 * 0.75 - _ANSWER_OVERHEAD
+    first = int(budget // _answer_bytes(names[0], SCHEMA, "postgres"))
+    later = int(budget // _answer_bytes(names[0], SCHEMA, "postgres", catalog=len('"source"')))
+    assert parts[0] == first and all(part == later for part in parts[1:-1]) and later > 2 * first, parts
+    assert sum(parts) == 700 and len(parts) <= 7, parts
+
+
+def test_on_postgres_a_part_is_sized_from_the_longest_catalog_an_answer_shows(superset_dialect_as):
+    """Each catalog the request's answers show is kept, and a part is sized from the longest: a statement naming a
+    catalog of its own never makes the database's own name count for less."""
+    from mnemiq.superset.grants import _POSTGRES_CATALOG_BYTES, _catalog_bytes
+
+    superset_dialect_as("postgres")
+    tables = iter([[("live", SCHEMA, "a")], [("a_much_longer_catalog", SCHEMA, "b")], [(None, SCHEMA, "c")]])
+
+    def answering(request):
+        if "sql" in request and "timeout" not in request:
+            return {"tables": [{"catalog": catalog, "schema": schema, "table": table}
+                               for catalog, schema, table in next(tables)], "ruled": ruled_as_rc2(request["sql"])}
+        if request.get("dry_run"):
+            return dry_run_as_sent(request)
+        return no_table_rule(request)
+
+    adapter = SupersetSqlAdapter(RecordingClient(answering), database_id=DATABASE_ID, schema=SCHEMA, dialect="postgres")
+    assert adapter.catalogs_read == frozenset() and _catalog_bytes(adapter) == _POSTGRES_CATALOG_BYTES + 2
+    adapter.dry_run("SELECT 1 FROM a WHERE 1 = 0")
+    assert _catalog_bytes(adapter) == len('"live"')
+    adapter.dry_run("SELECT 1 FROM b WHERE 1 = 0")
+    adapter.dry_run("SELECT 1 FROM c WHERE 1 = 0")
+    assert adapter.catalogs_read == {"live", "a_much_longer_catalog", None}
+    assert _catalog_bytes(adapter) == len('"a_much_longer_catalog"')
 
 
 def test_on_oracle_a_part_superset_refuses_is_confirmed_table_by_table_in_that_part_alone(superset_oracle):
@@ -822,11 +900,20 @@ def test_grants_through_the_real_client():
         grants = resolve_grants(adapter, _snapshot(*(f"t{i}" for i in range(1, 121)), "secret"))
     assert grants.objects == {f"t{i}" for i in range(1, 121)}
     assert {call.authorization for call in fake.calls} == {"Bearer person-token"}
-    assert [(c.tool, c.request.get("page"), c.request.get("page_size")) for c in without_rules(fake.calls)] == [
-        ("execute_sql", None, None), ("list_datasets", 1, 100), ("list_datasets", 1, 50), ("list_datasets", 2, 50),
-        ("list_datasets", 2, 100), ("execute_sql", None, None)]
-    confirmation = without_rules(fake.calls)[-1].request
-    assert confirmation["dry_run"] is True and _names(confirmation["sql"]) == [f"t{i}" for i in range(1, 121)]
+    # The probe in parts, each sized to `tables_read`'s answer (`_probe_parts`): the last, holding `secret`, refused;
+    # then every page, and the confirmation in parts too, sized from the catalog the first part's answer showed.
+    calls = without_rules(fake.calls)
+    pages = [index for index, call in enumerate(calls) if call.tool == "list_datasets"]
+    probes, confirmations = (
+        [call.request for call in part] for part in (calls[:pages[0]], calls[pages[-1] + 1:]))
+    assert [(c.tool, c.request.get("page"), c.request.get("page_size")) for c in calls[pages[0]:pages[-1] + 1]] == [
+        ("list_datasets", 1, 100), ("list_datasets", 1, 50), ("list_datasets", 2, 50), ("list_datasets", 2, 100)]
+    assert len(probes) > 1 and all(request["dry_run"] is True for request in probes + confirmations)
+    probed = [_names(request["sql"]) for request in probes]
+    assert [name for part in probed for name in part] == [*(f"t{i}" for i in range(1, 121)), "secret"]
+    assert len(probed[0]) < len(probed[1])  # sized before, and after, an answer showed the catalog
+    assert [name for request in confirmations for name in _names(request["sql"])] == [f"t{i}" for i in range(1, 121)]
+    assert len(confirmations) <= len(probes)
 
 
 # --- the provider ------------------------------------------------------------------------------------------------
