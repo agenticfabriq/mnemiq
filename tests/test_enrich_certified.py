@@ -98,8 +98,11 @@ def test_fetch_parses_records_and_presents_the_bearer_token(monkeypatch):
         seen.append(req)
         if req.full_url.endswith("/api/auth/token"):
             return _Resp(_json.dumps({"access_token": "tok-1", "expires_in": 600}).encode())
-        return _Resp(_json.dumps({"records": [_record_json(),
-                                              {"envelope": {}, "payload": {}}]}).encode())
+        # The second record names its type and envelope id but its payload cannot be read: it is skipped. (One whose
+        # type and envelope id cannot be read fails its page instead: tests/test_certified_record_ids_agree.py.)
+        malformed = {"envelope": {"object_type": "column", "object_id": "orders.broken", "version": "v1",
+                                  "source_system": "pg"}, "payload": {}}
+        return _Resp(_json.dumps({"records": [_record_json(), malformed]}).encode())
 
     monkeypatch.setattr(verity_http, "urlopen", fake_urlopen)
     records = mod.fetch_certified_records(Settings(

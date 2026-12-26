@@ -581,7 +581,7 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
     # reads a column's values; and the snapshot records the database and schema it was read from.
     superset = settings.superset_mode
     from mnemiq.enrichment.certified import (
-        certified_concept_schemes, fetch_certified_records,
+        CertifiedSetRefused, certified_concept_schemes, fetch_certified_records,
         require_certified,
     )
     from mnemiq.enrichment.dictionary import load_dictionary
@@ -666,7 +666,11 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
               f"{', '.join(unapplied)}. Name their tables in the source's \"exact_tables\" to read their codes from "
               "the data.", file=sys.stderr)
     _onto = load_records(settings.ontology_records_path) if settings.ontology_records_path else None
-    _certified_set = fetch_certified_records(settings)
+    try:
+        _certified_set = fetch_certified_records(settings)
+    except CertifiedSetRefused as exc:  # before any model call, and nothing saved
+        print(f"enrich failed: {exc}", file=sys.stderr)
+        return 1
     require_certified(_certified_set, settings)
     _certified = _certified_set.records
     # Governed concept schemes join the local digest before binding + indexing; certified wins.

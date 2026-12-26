@@ -331,6 +331,25 @@ def test_enrich_harvests_no_values(tmp_path, model, fake, key_file, capsys):
     assert con.execute("SELECT count(*) FROM value_index").fetchone() == (0,)
 
 
+def test_enrich_refuses_a_certified_set_holding_a_record_that_names_two_columns(tmp_path, model, fake, key_file,
+                                                                                monkeypatch, capsys):
+    """Enrichment through Superset pulls and lays the certified set as a direct one does, and refuses the same set: in
+    a sentence naming the record, before any model call, saving nothing."""
+    from tests.test_certified_record_ids_agree import _page, _serve, _wire
+
+    _serve(monkeypatch, _page([_wire("claim.region", envelope_id="claim.amount", pii_level="pii")], "t1"))
+    settings = _settings(tmp_path, model, fake, verity_records_url="https://v/api/semantic/records/open",
+                         verity_watermark_path=str(tmp_path / "verity-watermark.json"))
+    assert _cmd_enrich(settings) == 1
+    assert "envelope 'claim.amount' and payload 'claim.region'" in capsys.readouterr().err
+    assert model.calls == 0
+    con = init_store(settings.store_path)
+    try:
+        assert current_version(con, SOURCE_ID) is None, "a snapshot was saved"
+    finally:
+        con.close()
+
+
 def test_the_harvest_checks_see_a_harvest(tmp_path, model, fake, key_file):
     """The positive control for `test_enrich_harvests_no_values`: the same source read with harvesting on, through the
     same adapter, does send `_top_k`'s statement and the lookup's DISTINCT, and its values do reach the snapshot."""

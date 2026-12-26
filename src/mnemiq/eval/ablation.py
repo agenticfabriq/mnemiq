@@ -68,11 +68,14 @@ class ArmOutcome:
 class Gate:
     """The instrument check, run BEFORE any number is reported.
 
-    `fetch_certified_records` is fail-soft by design: a 401, a moved URL or a shape change leaves
-    the run going, serving whatever was cached locally -- an empty set on a first run, and
-    LAST-KNOWN-GOOD on any later one. A grounded arm that grounded nothing scores exactly like
-    bare, and "the semantic layer does not help" would be indistinguishable from "the semantic
-    layer was not plugged in". Every check here is about the INSTRUMENT, never about the result.
+    `fetch_certified_records` is fail-soft on reading by design: a 401, a moved URL or a shape
+    change leaves the run going, serving whatever was cached locally -- an empty set on a first
+    run, and LAST-KNOWN-GOOD on any later one. (What it reads can still stop the run: a set holding
+    a record whose envelope and payload name different objects, or a version it cannot read of a
+    record it holds readable, raises `CertifiedSetRefused`.) A grounded arm that grounded nothing
+    scores exactly like bare, and "the semantic layer does not help" would be indistinguishable
+    from "the semantic layer was not plugged in". Every check here is about the INSTRUMENT, never
+    about the result.
 
     Note what the cache means for check 1: `certified_refs > 0` says records were APPLIED, not that
     they were fetched fresh. `run_ablation` clears each arm's store and its watermark sidecar for

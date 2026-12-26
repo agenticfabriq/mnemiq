@@ -143,6 +143,7 @@ def test_add_discovers_views_again_and_keeps_an_earlier_failure_visible(shop, mo
 # join pass, which reads joins again over the union, would drop a certified join no key or name can recover.
 from mnemiq.contract import CertifiedRecord  # noqa: E402
 from mnemiq.enrichment.certified import CertifiedSet  # noqa: E402
+from tests.test_certified_record_ids_agree import _page, _serve, _wire  # noqa: E402
 
 
 def _certified(object_type: str, object_id: str, payload: dict) -> CertifiedRecord:
@@ -181,6 +182,63 @@ def test_a_certification_made_after_a_kept_run_classifies_its_columns_and_keeps_
     assert "customers.region" not in _indexed_columns(settings(["orders"])), "and its values are no longer indexed"
     assert [d.id for d in snap.dimensions] == ["region_dim"], "laid once, not appended twice"
     assert [r.id for r in snap.relationships].count("orders.status->customers") == 1, "the certified join is kept"
+
+
+def _pulling(settings: Settings, tmp_path) -> Settings:
+    """`settings` pulling a certified set from Verity, with its record cache in `tmp_path`."""
+    return settings.model_copy(update={"verity_records_url": "https://v/api/semantic/records/open",
+                                       "verity_watermark_path": str(tmp_path / "verity-watermark.json")})
+
+
+# One column record naming one column of `customers` in its envelope and another in its payload.
+_NAMES_TWO_COLUMNS = _page([_wire("customers.customer_id", envelope_id="customers.region", pii_level="pii")], "t1")
+_NAMED = "envelope 'customers.region' and payload 'customers.customer_id'"
+
+
+def test_enrich_refuses_a_certified_set_holding_a_record_that_names_two_columns(shop, monkeypatch, tmp_path, capsys):
+    """Refused in a sentence naming the record, before any model call, and nothing is saved."""
+    _path, settings, runs = shop
+    _serve(monkeypatch, _NAMES_TWO_COLUMNS)
+    assert _cmd_enrich(_pulling(settings(["customers"]), tmp_path)) == 1
+    assert _NAMED in capsys.readouterr().err
+    assert runs == [], "refused before any model call"
+    con = init_store(settings(["customers"]).store_path)
+    try:
+        assert current_version(con, "shop") is None, "a snapshot was saved"
+    finally:
+        con.close()
+
+
+def test_add_refuses_it_too_and_keeps_the_earlier_snapshot(shop, monkeypatch, tmp_path, capsys):
+    _path, settings, runs = shop
+    assert _cmd_enrich(settings(["orders"])) == 0
+    earlier = _latest(settings(["orders"])).version
+    _serve(monkeypatch, _NAMES_TWO_COLUMNS)
+    assert _cmd_enrich(_pulling(settings(["customers"]), tmp_path), add=True) == 1
+    assert _NAMED in capsys.readouterr().err
+    assert runs == ["called"], "the second run made no model call"
+    assert _latest(settings(["customers"])).version == earlier
+
+
+def test_enrich_refuses_a_certified_set_serving_a_version_it_cannot_read_of_a_cached_record(shop, monkeypatch,
+                                                                                            tmp_path, capsys):
+    """The first run lays a certified record of a column and caches it; the next run's delta serves a version of it
+    that the engine cannot read (its payload names no column). Refused in a sentence naming the record, before any
+    model call, and the earlier snapshot is kept."""
+    _path, settings, runs = shop
+    readable = _wire("customers.region", pii_level="pii")
+    unreadable = json.loads(json.dumps(readable))
+    del unreadable["payload"]["name"]
+    _serve(monkeypatch, _page([readable], "t1"), _page([unreadable], "t2"))
+    pulling = _pulling(settings(["customers"]), tmp_path)
+    assert _cmd_enrich(pulling) == 0
+    earlier = _latest(pulling).version
+    capsys.readouterr()
+    assert _cmd_enrich(pulling) == 1
+    err = capsys.readouterr().err
+    assert "column record 'customers.region'" in err and "a version this engine cannot read" in err
+    assert runs == ["called"], "the second run made no model call"
+    assert _latest(pulling).version == earlier
 
 
 def test_add_refuses_before_any_model_call_when_the_ontology_changed(shop, capsys):
