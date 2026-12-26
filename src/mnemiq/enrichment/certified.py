@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import contextvars
+import errno
+import functools
 import http.client
 import json
 import logging
@@ -7,12 +10,16 @@ import os
 import re
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+from pydantic import ValidationError
 
 from mnemiq.config import CERTIFIED_RECORDS_PATH, shown_url_setting, verity_url_problem
 from mnemiq.contract import PII_LEVELS, CertifiedRecord, CodedValue, Column, Job, Snapshot
+from mnemiq.contract.records import PAYLOAD_ID_TYPES, PAYLOAD_TYPES, RecordIdsDiffer, ids_agree, shown_id
 from mnemiq.contract.semantic import CertifiedRef, Relationship
 from mnemiq import verity_http
 from mnemiq.enrichment.verity_auth import access_token
@@ -104,6 +111,66 @@ class CertifiedSet:
         )
 
 
+class CertifiedSetRefused(RuntimeError):
+    """A certified set holding a record whose envelope and payload name different objects
+    (`contract.records.RecordIdsDiffer`), refused whole.
+
+    Not dropped as an unreadable record is: which object such a record certifies cannot be told,
+    and every reading of it can leave a column less protected than the set certifies, or read an
+    object as certified that is not. Laid by its payload, a column record would stand in the place
+    of the payload column's own record; cached by its envelope, any such record would replace the
+    envelope object's, a personal dimension's included, whose level its columns are read under; its
+    reference would name what was not laid; dropped, it would leave the column it meant to the
+    model's level, type and description. Refusing the set lays none of it, so nothing is left below
+    what was certified, and the producer corrects the record. `records` holds each such record's
+    `(object_type, envelope_id, payload_id)`; the message names them and nothing the records state.
+
+    A set is refused, too, where it holds a version of a record that this engine cannot read and,
+    under the same type and envelope id, a readable version is held, in the local record cache or
+    earlier in the pull. Verity serves the version it certifies now, so the readable one is
+    superseded: laid in the other's place, it would stand on an attestation that no longer holds,
+    and could lower a column's level; dropped with it, it would leave the record's columns to the
+    model. As for ids that differ, it is refused whatever is served after it under the same type and
+    envelope id. `unreadable` holds each such version's `(object_type, envelope_id)`, named by those alone.
+
+    `cache`, where given, is the local record cache the records were read from, when no full pull
+    in the run completed to replace them: the message then says how that cache clears.
+    """
+
+    def __init__(self, records, *, cache: str | None = None, unreadable=()) -> None:
+        self.records = tuple(sorted(set(records)))
+        self.unreadable = tuple(sorted(set(unreadable)))
+        self.cache = cache
+        held_by = []
+        if self.records:
+            named = "; ".join(f"{object_type} record: envelope {envelope!r} and payload {payload!r}"
+                              for object_type, envelope, payload in self.records)
+            held_by.append(f"{len(self.records)} record(s) whose envelope and payload ids are not one string "
+                           f"({named}), so which object each certifies cannot be told")
+        if self.unreadable:
+            named = "; ".join(f"{object_type} record {object_id!r}" for object_type, object_id in self.unreadable)
+            held_by.append(f"{len(self.unreadable)} record(s) in a version this engine cannot read, under a type and "
+                           "envelope id it holds a readable version of, in the record cache or earlier in the pull "
+                           f"({named}), refused whatever is served after it under them, so a version served of each "
+                           "cannot be read and the readable version held may be superseded")
+        held = (
+            f" They are held in the local record cache ({cache!r}, the verity_watermark_path setting), and this run "
+            "completed no full pull that could replace it. A later run replaces such a record when its delta serves "
+            "the record corrected under the same type and envelope id, and nothing after it under them, and completes, "
+            "or when a full pull completes without serving such a record; the run asks for that full pull itself when "
+            "its delta serves no such record, so a delta that serves the correction and then fails leaves the record "
+            "to that full pull. A pull that serves such a record refuses the set as served. Deleting the file clears "
+            "the cache now. Correct a record where it is produced if it is still served there"
+        ) if cache else " Correct the record where it is produced"
+        if self.unreadable:
+            held += ", or run an engine that reads its version"
+        super().__init__(
+            f"the certified set is refused: it holds {', and '.join(held_by)}, and laying the set could leave a column "
+            "less protected than its certification, or read an object as certified that is not. Nothing certified "
+            f"was laid.{held}, or set no verity_records_url to enrich local-only on purpose."
+        )
+
+
 def require_certified(certified, settings) -> None:
     """Refuse when a deployment ASKED for a certified corpus and has none to stand on.
 
@@ -143,7 +210,57 @@ def fetch_certified_records(settings) -> CertifiedSet:
       `latest_certified_versions` drops a deprecated record rather than tombstoning it -- so merging
       forever would ground on meaning Verity has withdrawn. Verity's own comment
       (`routes.rs:6452`) calls the periodic full pull the safety net; this is mnemiq performing it.
+
+    Fail-soft on reading, not on what is read: a set holding a record whose envelope and payload
+    name different objects raises `CertifiedSetRefused`, and nothing of it is laid; nothing of it is
+    cached but such a record served under the type and envelope id of a readable record the cache
+    holds, which is recorded after that one, the watermark unchanged, so that a run that cannot reach
+    Verity reads the cache as one holding such a record (below), and is refused too. Every
+    record Verity serves is read for its ids as it is served, so a pull that serves one is refused
+    whether or not it completes, whatever its delta serves after it under the same identity; and an
+    answer with no list of records, or with a `next_cursor` that is neither a string nor null, is a
+    page that failed, never an empty last page. A delta replaces a cached record it serves under the
+    same type and envelope id, but cannot withdraw one. So the cache's own such records are read
+    before a delta is merged onto it, and where one is the cache's alone, after a delta that failed
+    or that completed without its last record under the same identity reading with agreeing ids,
+    one full pull is made, and its set is read as any full pull's: laid where it holds no such
+    record, refused where Verity still serves one, and refused naming the cache where it does not
+    complete. A records URL carrying `since` or `cursor`, which the pull sets itself, is refused
+    before the cache is read.
+
+    A record the engine cannot read is dropped and named, and the rest of the set laid, where no
+    readable version of it is held. Where one is, under the same type and envelope id, in the cache
+    or earlier in the pull, the set is refused as served, as for a record whose ids differ, whether
+    or not the pull completes and whatever it serves after it under the same identity: Verity serves
+    the version it certifies now, so the readable version held is superseded, and laid, it would
+    stand an attestation that no longer holds in the current one's place. A cache an earlier engine
+    wrote from a full pull can hold such a version after a readable one; it is read as the cache's
+    record whose ids differ is. Where the cache holds the readable version, the refused pull records
+    the other after it, the watermark as it was, so the cache is read so too: a run that cannot
+    reach Verity is refused rather than laying the readable version. Each type and envelope id lays
+    one record, the last served, or the last the cache holds. A record whose type and envelope id
+    cannot be read as two strings cannot be matched to any record it would replace or withdraw, so
+    the page holding it is a page that failed.
+
+    One pull of a record cache runs at a time. A pull writes what it computed from the cache as it
+    read it before asking Verity, so of two pulls interleaved, the one that wrote last undid what the
+    other wrote, a version a refusal recorded included, and a run that then could not reach Verity
+    laid the readable record. So a pull of a records URL holds an exclusive lock on a file beside the
+    cache (`_cache_lock`) from before the cache is read until the pull ends, the one full pull
+    included; a second pull of the same cache, in this process or another, waits for the first to
+    end, saying so, then reads the cache as the first left it. The wait has no deadline of its own,
+    and the lock is freed when the process holding it ends. Where the lock cannot be taken, nothing
+    is pulled: a warning, and no certified set, so a run that needs one stops; but a pull that cannot
+    take the lock because the cache's directory is missing or read-only goes on without it and writes
+    nothing.
     """
+    # Taken here, once: the one full pull (`_full_pull_for`) re-enters `_fetch_certified_records` under it, and a lock
+    # is the open file's, so taken again there on a new one it would wait on itself.
+    with _cache_lock(_watermark_path(settings) if getattr(settings, "verity_records_url", None) else None) as go_on:
+        return _fetch_certified_records(settings, force_full=False) if go_on else CertifiedSet([], available=False)
+
+
+def _fetch_certified_records(settings, *, force_full: bool) -> CertifiedSet:
     written = getattr(settings, "verity_records_url", None)
     if not written:
         # Unconfigured is a supported deployment, not an outage: a local run grounds on whatever
@@ -156,6 +273,16 @@ def fetch_certified_records(settings) -> CertifiedSet:
         # Refused at startup (`Settings.assert_verity_urls`) and by every Verity call (`verity_http`); refused here too,
         # before the sidecar is read or written, for a caller that skipped the startup check.
         logger.warning("verity_records_url %r %s; enriching local-only", shown_url_setting(url), problem)
+        return CertifiedSet([], available=False)
+    if preset := _pull_parameters_in(url):
+        # The pull sets `since` and `cursor` itself, and one in the URL would be sent on every page: a full pull, the
+        # one made to replace the cache included, would be answered as a delta and taken for the whole set. Refused
+        # rather than dropped from the URL, as a URL the pull cannot use as written is above: the setting says what it
+        # asks for, and the operator corrects it. Before the sidecar is read or written.
+        logger.warning("verity_records_url %r carries %s; the pull sets `since` and `cursor` itself, so a records URL "
+                       "must carry neither: there is no certified set, and a run that needs one, as mnemiq enrich "
+                       "does, stops", shown_url_setting(url),
+                       " and ".join(f"`{name}`" for name in preset))
         return CertifiedSet([], available=False)
 
     complaint = _url_complaint(url)
@@ -171,14 +298,15 @@ def fetch_certified_records(settings) -> CertifiedSet:
         logger.warning("verity_records_url %r %s", shown_url_setting(url), complaint)
 
     cache_path = _watermark_path(settings)
-    # Whatever an earlier engine wrote under a URL holding a credential goes from the sidecar first, whatever this URL is
-    # and whatever the pull then meets: a clean feed that fails and serves its cached records leaves none behind.
+    # Whatever an earlier engine wrote under a URL holding a credential goes from the sidecar
+    # first, for every URL the pull goes on to use, whatever it then meets: a clean feed that
+    # fails and serves its cached records leaves none behind.
     _forget_credentials(cache_path)
     if not _cacheable(written):
         cache_path = None   # pulled whole every run, nothing read or written for it
     cached, watermark, synced_at = _read_cache(cache_path, written)
 
-    full = _needs_full_sync(cached, watermark, synced_at, settings)
+    full = force_full or _needs_full_sync(cached, watermark, synced_at, settings)
     since = None if full else watermark
     page_size = getattr(settings, "verity_page_size", 500)
 
@@ -213,15 +341,53 @@ def fetch_certified_records(settings) -> CertifiedSet:
         payload = _get_records(settings, page_url)
         if payload is None:
             break  # a page failed -> keep what we have; do NOT advance the watermark
-        pulled.extend(payload.get("records", []))
+        if not isinstance(payload, dict) or not isinstance(payload.get("records"), list):
+            # Not a page of records: an error object, or `records` absent, null or not a list. Read as an empty last
+            # page it would end a full pull with nothing, replace the cache with nothing and lay nothing certified, so
+            # it is a page that failed. Named by its shape only, never its content.
+            logger.warning("verity answered %s with no list of records (%s); the pull is incomplete",
+                           shown_url_setting(sent), type(payload).__name__ if not isinstance(payload, dict)
+                           else f"records: {type(payload.get('records')).__name__}")
+            break
+        pulled.extend(payload["records"])
+        if unidentified := sum(_identity(item) is None for item in payload["records"]):
+            # A record whose type and envelope id cannot be read cannot be matched to the cached record it would replace,
+            # nor told from one a full pull withdraws: read as part of a page, a full pull answered with nothing else
+            # would replace the cache with nothing it could read. So it is a page that failed, and what it served is
+            # still read for its ids below. Verity serves every record with both as strings. Named by count only.
+            logger.warning("verity answered %s with %d record(s) whose type and envelope id cannot be read; the pull "
+                           "is incomplete", shown_url_setting(sent), unidentified)
+            break
         if payload.get("watermark"):
             latest_watermark = payload["watermark"]
         cursor = payload.get("next_cursor")
+        if cursor is not None and not isinstance(cursor, str):
+            # Verity continues with the next offset as a string and ends with null; absent or empty ends the pull too.
+            # Any other value, read as the end, would take a part of the set for all of it, so it is a page that failed,
+            # and what it served is still read for its ids below. Named by its type only.
+            logger.warning("verity answered %s with a next_cursor that is not a string (%s); the pull is incomplete",
+                           shown_url_setting(sent), type(cursor).__name__)
+            break
         if not cursor:
             fully_drained = True
             break
 
+    # Every record Verity served is read for its ids as it is, before a later record of its identity can merge it away
+    # and whether or not the pull completed: Verity serving such a record refuses the set.
+    served_differing = _differing(pulled)
+    # And the cache's own such records, found before a delta is merged onto it: the merge keeps one record per type and
+    # envelope id, and a cache an earlier engine wrote can hold two under one, so it could drop such a record unread.
+    cached_mismatched = [] if full else [item for item in cached if _differing([item])]
+    # And every record Verity served that cannot be read, for whether a readable version of it is held, under the same
+    # type and envelope id, in the cache or earlier in the pull. Verity serves the version it certifies now: laid in
+    # its place, the readable one would stand on an attestation that no longer holds, free to lower a column's level,
+    # and dropped with it, the record's columns would be left to the model. So such a version refuses the set as a
+    # record whose ids differ does, as served, whether or not the pull completed and whatever it served after it.
+    superseding = _unreadable_after_readable(pulled, cached)
     if not fully_drained:
+        if served_differing or superseding:
+            _record_refused(cache_path, written, cached, pulled, watermark=watermark, synced_at=synced_at)
+            raise CertifiedSetRefused([*served_differing, *_differing(cached_mismatched)], unreadable=superseding)
         # A partial pull cannot be merged: an incremental one has an unknown tail, and a full one
         # would silently truncate the set. Serve what we last knew and leave the sidecar alone.
         logger.warning(
@@ -229,10 +395,43 @@ def fetch_certified_records(settings) -> CertifiedSet:
         # Degraded freshness is not absence. A populated cache still grounds the engine, so it
         # stays available; an EMPTY one means we asked for a corpus and have none, which is the
         # state a configured deployment must not answer from silently.
-        records, skipped = _parse(cached)
+        try:
+            # Read as any set is: a version the cache holds that cannot be read after a readable one under the same
+            # type and envelope id, as a refused pull records it (`_record_refused`) and a cache an earlier engine
+            # wrote from a full pull can hold it, refuses it as a record whose ids differ does, naming the cache.
+            records, skipped = _parse(cached, cache=cache_path)
+        except CertifiedSetRefused as refused:
+            if full:
+                raise
+            # A failed delta shows nothing Verity serves now, so the cache's record is read as the cache's alone.
+            return _full_pull_for(refused, settings)
         return CertifiedSet(records, available=bool(cached), skipped=skipped)
 
-    records = pulled if full else _merge(cached, pulled)
+    if served_differing or superseding:
+        # Refused as served, before a delta's records are merged onto the cache, where a later record of its identity
+        # would take its place unread; named with it, each such record the cache holds. Nothing served is cached, but
+        # for a version that cannot be laid, one this engine cannot read or one whose ids differ, of a record the cache
+        # holds readable, recorded after it (`_record_refused`).
+        _record_refused(cache_path, written, cached, pulled, watermark=watermark, synced_at=synced_at)
+        raise CertifiedSetRefused([*served_differing, *_differing(cached_mismatched)], unreadable=superseding)
+    # The cache's alone: the delta completed and its last record under the type and envelope id of each, if any, does
+    # not read with agreeing ids, so it repairs nothing, and the one full pull is made before the sidecar is written.
+    unreplaced = _differing(_not_replaced(cached_mismatched, pulled))
+    # So too where the cache holds a version that cannot be read after a readable one under a type and envelope id,
+    # as a refused pull records it (`_record_refused`) and a cache an earlier engine wrote from a full pull can hold
+    # it, and the delta serves nothing under them: the merge would keep the later, which cannot be read, and the
+    # readable one is superseded. (A version that cannot be read, served under them, refused the set above, the cache
+    # holding a readable one.)
+    stale = set() if full else set(_unreadable_after_readable(cached))
+    outdated = _identities(_not_replaced([item for item in cached if _identity(item) in stale], pulled))
+    if unreplaced or outdated:
+        return _full_pull_for(CertifiedSetRefused(unreplaced, unreadable=outdated), settings)
+    # One record for each type and envelope id, the last served: a full pull is cached as served, less the earlier
+    # versions of any it served again, and a delta's merge keeps the last.
+    records = _latest(pulled) if full else _merge(cached, pulled)
+    # Read before the sidecar is written; every record whose ids differ was refused, or sent to the full pull, above. A
+    # set refused here (`CertifiedSetRefused`) leaves the sidecar, and its watermark, as they were.
+    parsed, skipped = _parse(records)
     if cache_path:
         _write_cache(
             cache_path, written, records,
@@ -242,8 +441,67 @@ def fetch_certified_records(settings) -> CertifiedSet:
             # while looking fixed.
             synced_at=_now_iso() if full else synced_at,
         )
-    parsed, skipped = _parse(records)
     return CertifiedSet(parsed, available=True, skipped=skipped)
+
+
+def _full_pull_for(refused: CertifiedSetRefused, settings) -> CertifiedSet:
+    """The one full pull made for records of the cache alone (`refused`): those whose ids differ, after a delta that
+    failed or that completed without its last record under the type and envelope id of each reading with agreeing ids (a
+    record that cannot be read repairs nothing), and versions that cannot be read held after a readable one under a
+    type and envelope id, after a delta that failed or that served nothing under them. A delta replaces a cached record
+    it serves under the same type and envelope id, but cannot withdraw one, so a record the producer withdrew stays
+    until a full pull replaces the cache: one is made now, rather than refusing each run until the re-sync window ends.
+    It is read as any full pull is, and makes no other: refused if it serves such a record, refused naming the cache if
+    it does not complete."""
+    if refused.records:
+        logger.warning("the record cache holds %d record(s) whose envelope and payload name different objects (%s); "
+                       "pulling the certified set in full to replace it", len(refused.records),
+                       "; ".join(f"{t} {e!r}/{p!r}" for t, e, p in refused.records))
+    if refused.unreadable:
+        logger.warning("the record cache holds %d record(s) in a version this engine cannot read after a readable one "
+                       "(%s); pulling the certified set in full to replace it", len(refused.unreadable),
+                       "; ".join(f"{t} {i!r}" for t, i in refused.unreadable))
+    return _fetch_certified_records(settings, force_full=True)
+
+
+def _record_refused(path: str | None, url: str, cached: list, pulled: list, *,
+                    watermark: str | None, synced_at: str | None) -> None:
+    """Where a pull is refused: each version it served that cannot be laid, one this engine cannot read or one whose ids
+    differ, under the type and envelope id of a record the cache holds readable. The last such version served under the
+    identity is recorded in the cache after the records it holds, taking the place of any version the cache held under
+    the identity that cannot be laid, its readable records there kept, and the watermark and the time of the last full
+    pull as they were: so the cache holds the latest version refused, of either kind. Nothing else is written, and
+    nothing under an identity the cache holds nothing readable under, or under which it holds that version so already.
+
+    The cache then holds a record every path refuses, as a cache an earlier engine wrote can: a run that cannot reach
+    Verity is refused naming it, rather than laying the readable version, and the next pull, asking from the same
+    watermark, is served the version again or what replaced it. A write that fails is said, naming each version not
+    recorded."""
+    if not path:
+        return
+    served = {key: item for item in pulled if (key := _identity(item)) is not None and not _readable(item)}
+    held = {key for item in cached if (key := _identity(item)) in served and _readable(item)}
+    # Under each, the cache's readable records and then the version served last, in the place of any it held there that
+    # cannot be laid; an identity under which the cache holds them so already, compared as JSON (where 1 is not true),
+    # is not written again. The cache's records under them are gathered in one reading of it, in order.
+    under: dict[tuple[str, str], list] = {key: [] for key in held}
+    for record in cached:
+        if (key := _identity(record)) in under:
+            under[key].append(record)
+    versions = {key: item for key, item in served.items()
+                if key in held and _json(under[key]) != _json([*filter(_readable, under[key]), item])}
+    records = [*(item for item in cached if _identity(item) not in versions or _readable(item)), *versions.values()]
+    if versions and not _write_cache(path, url, records, watermark=watermark, synced_at=synced_at):
+        logger.warning("the record cache could not record %s, a version this engine cannot read, or whose ids "
+                       "differ, of a record it holds readable: it is not recorded, and the cache holds under it what "
+                       "it held before",
+                       ", ".join(_name(*key) for key in sorted(versions)))
+
+
+def _json(value) -> str:
+    """`value` as JSON, its keys in order: two values read from JSON are one where these are, and only there. Python's
+    own comparison takes 1, 1.0 and true for one."""
+    return json.dumps(value, sort_keys=True)
 
 
 def apply_certified_set(snapshot: Snapshot, certified: CertifiedSet
@@ -354,25 +612,215 @@ def _merge(cached: list[dict], delta: list[dict]) -> list[dict]:
     return [by_identity[key] for key in sorted(by_identity)]
 
 
-def _parse(items: list[dict]) -> tuple[list[CertifiedRecord], tuple[str, ...]]:
-    """The records that validated, and the identities of the ones that did not.
+def _identity(item) -> tuple[str, str] | None:
+    """A record's type and envelope id, read as two strings, or None where they cannot be: the record is not an object,
+    its envelope is not one, or its type or envelope id is absent or not a string. Never hashes a container."""
+    envelope = item.get("envelope") if isinstance(item, dict) else None
+    named = (envelope.get("object_type"), envelope.get("object_id")) if isinstance(envelope, dict) else None
+    return named if named and all(isinstance(part, str) for part in named) else None
+
+
+def _readable(item) -> bool:
+    """Whether `item` reads as a certified record, its ids agreeing where its type's payload carries an id."""
+    try:
+        CertifiedRecord.model_validate(item)
+    except Exception:  # unreadable, as `_parse` reads it
+        return False
+    return True
+
+
+def _identities(items: list) -> set[tuple[str, str]]:
+    """The type and envelope id of each of `items` that has both as strings (`_identity`)."""
+    return {key for item in items if (key := _identity(item)) is not None}
+
+
+def _name(object_type: str, object_id: str) -> str:
+    """How a run names a record by its type and envelope id (`CertifiedSet.skipped`). A record that can be read has one
+    of the contract's types, none of which holds a colon, so its name is its own."""
+    return f"{object_type}:{object_id}"
+
+
+def _last_by_identity(items: list) -> dict[tuple[str, str], int]:
+    """The index of the last of `items` under each type and envelope id, the one `_merge` keeps."""
+    return {key: index for index, item in enumerate(items) if (key := _identity(item)) is not None}
+
+
+def _latest(items: list) -> list:
+    """`items` holding one record under each type and envelope id, the last, in its place, as `_merge` keeps one; a
+    record whose type and envelope id cannot be read stays as it is."""
+    last = _last_by_identity(items)
+    return [item for index, item in enumerate(items) if last.get(_identity(item), index) == index]
+
+
+def _after_readable(readings, held=frozenset()) -> set[tuple[str, str]]:
+    """Of `readings`, each a type and envelope id (None where they cannot be read) and whether its record can be read,
+    in the order the records were served or cached: each type and envelope id under which a record that cannot be read
+    follows a readable one, or under which `held` names a readable one held elsewhere."""
+    readable, after = set(held), set()
+    for key, reads in readings:
+        if key is None:
+            continue
+        if reads:
+            readable.add(key)
+        elif key in readable:
+            after.add(key)
+    return after
+
+
+def _unreadable_after_readable(items: list, cached: list = ()) -> list[tuple[str, str]]:
+    """The type and envelope id of each record of `items` this engine cannot read where it holds a readable version:
+    before it in `items`, under the same type and envelope id, or in `cached`. A record whose ids differ is not one (it
+    refuses the set as such), nor one whose type and envelope id cannot be read (it fails its page). `cached` is read
+    only under the types and envelope ids of such records."""
+    readings = []
+    for item in items:
+        if (key := _identity(item)) is not None:
+            reads = _readable(item)
+            if reads or not _differing([item]):
+                readings.append((key, reads))
+    unread = {key for key, reads in readings if not reads}
+    held = {key for item in cached if (key := _identity(item)) in unread and _readable(item)}
+    return sorted(_after_readable(readings, held))
+
+
+def _not_replaced(cached: list, delta: list) -> list:
+    """The records of `cached` that `delta` does not replace with a record that can be read: under the same type and
+    envelope id, the delta's last record, the one `_merge` keeps, must read, its ids agreeing. One that cannot be read
+    repairs nothing. Compared as strings: a type or id that is not one never names a record a delta replaces."""
+    if not cached:
+        return []
+    last = _last_by_identity(delta)
+    return [item for item in cached
+            if not ((key := _identity(item)) in last and _readable(delta[last[key]]))]
+
+
+def _parse(items: list[dict], *, cache: str | None = None) -> tuple[list[CertifiedRecord], tuple[str, ...]]:
+    """The records laid, and the identities of the ones that could not be read.
+
+    One record is laid for each type and envelope id: the last of `items` under them, as `_merge` keeps one, so a set
+    holding two versions of an object lays the later, as an empty delta and an outage then lay it. A record whose type
+    and envelope id cannot be read is read on its own.
 
     The identity is read off the ENVELOPE, which is a plain dict here and survives a payload that
     does not validate -- so the caller learns WHICH column silently kept its guess, rather than
     only that something was dropped. A record whose envelope is unusable too has no name to give
     and says so, because a count with no identity is still better than a log line nobody reads.
+
+    Two exceptions sink the batch (`CertifiedSetRefused`, naming `cache` where the items are that
+    cache's), once every record has been read, naming each: a record whose envelope and payload
+    name different objects, and a record that cannot be read after a readable one under the same
+    type and envelope id, as a refused pull records one in the cache (`_record_refused`) and a cache
+    an earlier engine wrote from a full pull can hold one. A refused pull records a record whose ids
+    differ, too.
     """
     out: list[CertifiedRecord] = []
     skipped: list[str] = []
-    for item in items:
+    differing: list[tuple[str, str, str]] = []
+    readings: list[tuple[tuple[str, str] | None, bool]] = []
+    last = _last_by_identity(items)
+    for index, item in enumerate(items):
+        key = _identity(item)
+        laid = last.get(key, index) == index
         try:
-            out.append(CertifiedRecord.model_validate(item))
+            record = CertifiedRecord.model_validate(item)
+        except ValidationError as exc:
+            ids = [(error.object_type, error.envelope_id, error.payload_id) for error in _errors_raised(exc)
+                   if isinstance(error, RecordIdsDiffer)]
+            if ids:
+                differing.extend(ids)
+                continue
+            readings.append((key, False))
+            if laid:
+                _skip(item, exc, skipped)
         except Exception as exc:  # one malformed record must not sink the batch
-            object_type, object_id = _record_identity(item) if isinstance(item, dict) else ("", "")
-            identity = f"{object_type}:{object_id}" if object_type or object_id else _UNIDENTIFIED
-            logger.warning("skipping unreadable certified record %s: %s", identity, exc)
-            skipped.append(identity)
+            readings.append((key, False))
+            if laid:
+                _skip(item, exc, skipped)
+        else:
+            readings.append((key, True))
+            if laid:
+                out.append(record)
+    unreadable = _after_readable(readings)
+    if differing or unreadable:
+        raise CertifiedSetRefused(differing, cache=cache, unreadable=unreadable)
     return out, tuple(sorted(skipped))
+
+
+def _differing(items: list) -> list[tuple[str, str, str]]:
+    """Each record among `items` whose envelope and payload name different objects, as `_parse` names it; nothing
+    else is reported, and nothing logged, since `_parse` reads the set that is kept. A record that cannot be read at all
+    is not one: `_parse` drops it and names it as unreadable, and it must not stop the pull here first."""
+    differing = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        try:
+            CertifiedRecord.model_validate(item)
+        except ValidationError as exc:
+            differing.extend((error.object_type, error.envelope_id, error.payload_id) for error in _errors_raised(exc)
+                             if isinstance(error, RecordIdsDiffer))
+        except Exception:  # unreadable, as `_parse` reads it
+            continue
+    return differing
+
+
+def _refuse_records_whose_ids_differ(records) -> None:
+    """The records handed to the overlay or read for concept schemes, held to the contract's rule again
+    (`ids_agree`): a record built without validation, or changed after it, can carry ids that differ. The list is
+    refused whole, as the pull refuses a set, before anything is laid or read from it."""
+    differing = [(r.envelope.object_type, shown_id(r.envelope.object_id), shown_id(getattr(r.payload, "id", None)))
+                 for r in records if r.envelope.object_type in PAYLOAD_ID_TYPES
+                 and not ids_agree(r.envelope.object_id, getattr(r.payload, "id", None))]
+    if differing:
+        raise CertifiedSetRefused(differing)
+
+
+def _errors_raised(exc: ValidationError) -> list:
+    """The exceptions a model's validators raised, as `ValidationError` carries each: the `error` of its context."""
+    return [(detail.get("ctx") or {}).get("error") for detail in exc.errors()]
+
+
+def _skip(item, exc: Exception, skipped: list[str]) -> None:
+    """`item` dropped and named, by its type and envelope id, a type or id that is not a string as a refusal shows one
+    (`shown_id`), never a container's contents. The log names, too, the place and kind of each error (`_unread`), and
+    never the exception's text, which quotes the values the record gives, a column's codes among them: a version the
+    record cache holds is read, and logged, again on every run that cannot reach Verity."""
+    object_type, object_id = _record_identity(item) if isinstance(item, dict) else ("", "")
+    identity = _name(shown_id(object_type), shown_id(object_id)) if object_type or object_id else _UNIDENTIFIED
+    logger.warning("skipping unreadable certified record %s: %s", identity, _unread(exc))
+    skipped.append(identity)
+
+
+def _unread(exc: Exception) -> str:
+    """What `exc` found unreadable in a record: the place and kind of each error pydantic reports (`pii_level:
+    string_type`), or for any other exception its type alone. A place is named by the contract's field names and list
+    positions; any other part of it, a key the record chose among them, as `<key>`."""
+    if not isinstance(exc, ValidationError):
+        return type(exc).__name__
+    return "; ".join(f"{_place(error['loc'])}: {error['type']}" for error in exc.errors(include_input=False))
+
+
+def _place(loc: tuple) -> str:
+    """A pydantic error's location as `_unread` names it; the record's own, where it is empty."""
+    named = _contract_names()
+    return ".".join(str(part) if isinstance(part, int) or part in named else "<key>" for part in loc) or "(the record)"
+
+
+@functools.cache
+def _contract_names() -> frozenset[str]:
+    """The names the contract gives the parts of a record, as a pydantic error's location spells them: every property
+    in the record's JSON schema, and the payload types' names, by which an error under the payload is located."""
+    names: set[str] = {payload_type.__name__ for payload_type in PAYLOAD_TYPES.values()}
+    pending: list = [CertifiedRecord.model_json_schema()]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, dict):
+            if isinstance(node.get("properties"), dict):
+                names.update(node["properties"])
+            pending.extend(node.values())
+        elif isinstance(node, list):
+            pending.extend(node)
+    return frozenset(names)
 
 
 def _needs_full_sync(cached, watermark, synced_at, settings) -> bool:
@@ -385,6 +833,15 @@ def _needs_full_sync(cached, watermark, synced_at, settings) -> bool:
         return True
     age = _now_epoch() - _epoch_of(synced_at)
     return age >= window
+
+
+def _pull_parameters_in(url: str) -> list[str]:
+    """The query parameters the pull sets itself, `since` and `cursor`, that `url` already carries, read as Verity reads
+    a query: split on `&`, escapes decoded, a name without a value counted."""
+    from urllib.parse import parse_qsl, urlsplit
+
+    named = {name for name, _ in parse_qsl(urlsplit(url).query, keep_blank_values=True)}
+    return [name for name in ("since", "cursor") if name in named]
 
 
 def _page_url(url: str, since: str | None, cursor: str | None, limit: int | None = None) -> str:
@@ -424,7 +881,97 @@ def _cacheable(url: str) -> bool:
     return shown_url_setting(url) == url
 
 
+@contextmanager
+def _cache_lock(path: str | None) -> Iterator[bool]:
+    """The record cache at `path` held for one pull: an exclusive lock on `<path>.lock`, a file beside it that is never
+    replaced, as the cache is, nor deleted; answers whether the pull may go on. No path, no lock.
+
+    A pull that finds the lock held waits for it, saying so in a warning, with no deadline of its own: as long as the
+    pull holding it takes, which asks for each page under a socket timeout and for as many pages as the set has. The
+    lock is the open file's (POSIX `flock`, as the sweep's locks are), so it is freed when its holder closes the file or
+    its process ends. The file is opened for writing, or, where this account cannot write it (another account made it,
+    or its file system is mounted read-only), for reading, on which a local file system takes the lock as well; a
+    network one, such as NFS, may not. Where it cannot be taken, the pull goes on without it only where it cannot write
+    beside the cache (`_unlocked`), and then writes nothing (`_store`): a lock file already there, in a read-only
+    directory, is taken where it can be. An interruption while the pull waits closes the file, freeing the lock."""
+    if not path:
+        yield True
+        return
+    lock = None
+    try:
+        import fcntl  # POSIX
+
+        try:
+            # Opened for writing, as an NFS client's flock, a lock over the whole file, wants it for an exclusive lock.
+            lock = os.open(f"{path}.lock", os.O_RDWR | os.O_CREAT, 0o666)
+        except OSError as exc:
+            if not isinstance(exc, PermissionError) and exc.errno != errno.EROFS:
+                raise
+            # A lock file this account cannot write: another account's in a store both write, or one on a file system
+            # mounted read-only. A local file system takes an exclusive lock on a file open for reading alone, so the
+            # lock is taken all the same.
+            lock = os.open(f"{path}.lock", os.O_RDONLY)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            logger.warning("another pull of the record cache %r is under way; waiting for it to end", path)
+            fcntl.flock(lock, fcntl.LOCK_EX)
+    except (ImportError, OSError) as exc:
+        problem = exc
+    except BaseException:
+        # Interrupted while it waits, or as the lock is granted (KeyboardInterrupt, SystemExit): the descriptor is
+        # closed, and the lock with it, before the interruption goes on to the caller.
+        if lock is not None:
+            os.close(lock)
+        raise
+    else:
+        problem = None
+    # Answered outside the handler, so that nothing the pull raises reads as raised while handling the lock's failure.
+    try:
+        if problem is None:
+            yield True
+        elif _unlocked(path, problem):
+            unlocked = _UNLOCKED.set(True)
+            try:
+                yield True
+            finally:
+                _UNLOCKED.reset(unlocked)
+        else:
+            yield False
+    finally:
+        if lock is not None:
+            os.close(lock)   # frees the lock
+
+
+# Set while a pull goes on without the record cache's lock (`_unlocked`), in its thread alone: `_store` then writes
+# nothing.
+_UNLOCKED: contextvars.ContextVar[bool] = contextvars.ContextVar("record cache pull without its lock", default=False)
+
+
+def _unlocked(path: str, exc: Exception) -> bool:
+    """Whether a pull of the record cache at `path`, whose lock could not be taken (`exc`), goes on without it: only
+    where it cannot write beside the cache, its directory missing or read-only, as an engine before the lock went on.
+    The cache is written by replacing it with a file made beside it (`_store`), and such a pull writes nothing, even
+    where the directory becomes writable while it runs, so it writes nothing over another pull's. Otherwise a pull made
+    without the lock could, so it is not made, and the warning says why."""
+    if not os.access(os.path.dirname(path) or ".", os.W_OK):
+        logger.info("the record cache %r cannot be written where it is, so its pull goes on without its lock, writing "
+                    "nothing", path)
+        return True
+    # Named by its kind, and the system's word for it, never by the exception's text.
+    logger.warning("the record cache %r could not be locked for the pull (%s%s), so nothing is pulled, as a pull made "
+                   "without it could write over another pull's: there is no certified set, and a run that needs one, "
+                   "as mnemiq enrich does, stops", path, type(exc).__name__,
+                   f": {exc.strerror}" if getattr(exc, "strerror", None) else "")
+    return False
+
+
 def _store(path: str, data: dict) -> None:
+    if _UNLOCKED.get():
+        # A pull without the record cache's lock writes nothing, though the directory may have become writable since it
+        # began: it could write over a pull that holds the lock. Refused as an unwritable file is, by its callers.
+        raise PermissionError("not written: its directory could not be written when the pull began, so the pull holds "
+                              "no lock on it")
     tmp = f"{path}.tmp"
     with open(tmp, "w") as handle:
         json.dump(data, handle)
@@ -449,7 +996,7 @@ def _forget_credentials(path: str | None) -> None:
 
 
 def _read_cache(path: str | None, url: str) -> tuple[list[dict], str | None, str | None]:
-    """The cached records, watermark and last-full-sync time for this URL.
+    """The cached records, watermark and last-full-sync time for this URL. Any other key of its entry is not read.
 
     A **legacy** sidecar -- `{"<url>": "<watermark>"}`, written before M18 -- is deliberately read
     as *watermark present, nothing to merge into*: the watermark is dropped and only the emptiness
@@ -475,12 +1022,17 @@ def _read_cache(path: str | None, url: str) -> tuple[list[dict], str | None, str
 
 
 def _write_cache(path: str, url: str, records: list[dict], *,
-                 watermark: str | None, synced_at: str | None) -> None:
-    """The records and the watermark describing them, in one write.
+                 watermark: str | None, synced_at: str | None) -> bool:
+    """The records and the watermark describing them, in one write; answers whether it was written.
 
     One file rather than two because a watermark that advanced while its records did not is exactly
     the split-brain M18 is about: the next run would ask for a delta against a set that was never
     saved.
+
+    `synced_at`, the time of the last full pull, is written as given, absent included: only a full
+    pull that completed gives the time now. A write that stamped an absent one, as a refused pull's
+    recording would, would have the next run ask a delta though no full pull had completed, and a
+    record Verity withdrew would stay laid for a re-sync window.
     """
     try:
         data: dict = {}
@@ -497,12 +1049,14 @@ def _write_cache(path: str, url: str, records: list[dict], *,
         # when it was opened (`_forget_credentials`).
         data["sources"][url] = {
             "watermark": watermark,
-            "synced_at": synced_at or _now_iso(),
+            "synced_at": synced_at,
             "records": records,
         }
         _store(path, data)
-    except Exception as exc:  # unwritable -> next sync is a full pull, never fatal
-        logger.warning("verity record cache unwritable; next sync is a full pull: %s", exc)
+    except Exception as exc:  # unwritable -> the file is left as it was, never fatal
+        logger.warning("verity record cache unwritable; it is left as it was: %s", exc)
+        return False
+    return True
 
 
 def _now_iso() -> str:
@@ -583,7 +1137,10 @@ def _refusal_detail(exc: "urllib.error.HTTPError") -> str:
 def certified_concept_schemes(records: list[CertifiedRecord]) -> list[ConceptScheme]:
     """The certified `concept_scheme` records as ConceptScheme objects. The records pull already
     resolved each payload to its typed form, so this is a typed filter; non-scheme records are
-    ignored (definitions flow via apply_certified). Never raises -- fail-soft like the rest of the pull."""
+    ignored (definitions flow via apply_certified). A list holding a record whose envelope and payload name different
+    objects raises `CertifiedSetRefused` (`_refuse_records_whose_ids_differ`), as the pull does for such a set; it
+    raises nothing else."""
+    _refuse_records_whose_ids_differ(records)
     return [
         record.payload
         for record in records
@@ -687,6 +1244,13 @@ def _relationship_key_complaint(relationship: Relationship, columns_by_table: di
     return None
 
 
+def _laid_id(record: CertifiedRecord) -> str:
+    """The id a record's reference names (`certified_refs`, which tell a certified metric or dimension from an imported
+    one). For a type whose payload carries an id, the payload's, the id the record is laid under (the contract has the
+    envelope's agree); for any other type, the envelope's."""
+    return record.payload.id if record.envelope.object_type in PAYLOAD_ID_TYPES else record.envelope.object_id
+
+
 def apply_certified(snapshot: Snapshot, records: list[CertifiedRecord]) -> Snapshot:
     """Overlay certified MEANING onto locally-profiled STRUCTURE.
 
@@ -703,7 +1267,11 @@ def apply_certified(snapshot: Snapshot, records: list[CertifiedRecord]) -> Snaps
     it simply cannot move a column OUT of `SENSITIVE_PII`, because that is the set
     `semantic.values._qualifies` gates value harvesting on. The rule is set membership against that
     same set rather than an ordering over the level strings, so the check and the gate cannot drift.
+
+    A list holding a record whose envelope and payload name different objects is refused whole
+    (`CertifiedSetRefused`) before anything is laid, however the record was built.
     """
+    _refuse_records_whose_ids_differ(records)
     # A relationship is read as a join: each key a column of its side's table. One whose key is not
     # -- spelled with its table, or naming a column the table does not hold -- would be misread
     # everywhere a join is read, so it is refused whole, and no reference records it as applied.
@@ -725,8 +1293,9 @@ def apply_certified(snapshot: Snapshot, records: list[CertifiedRecord]) -> Snaps
     for rec in records:
         by_type.setdefault(rec.envelope.object_type, []).append(rec.payload)
         if rec.envelope.object_type == "column":
-            # Last writer wins, matching the payload dict below.
-            attested[rec.envelope.object_id] = _is_attested(rec)
+            # Keyed as the record is laid, and kept from the model (`apply_certified_set`): by its payload's id, the
+            # last record for a column winning, so the attestation read for a column is the laid record's own.
+            attested[rec.payload.id] = _is_attested(rec)
 
     refused_downgrades: list[str] = []
     unrecognised_levels: list[str] = []
@@ -886,13 +1455,14 @@ def apply_certified(snapshot: Snapshot, records: list[CertifiedRecord]) -> Snaps
     # M24: keep WHICH certified version supplied each piece of meaning. The envelope was in hand
     # the whole time and was dropped here, so mnemiq carried certified content it could not
     # attribute -- and an emitted trace could never name what the answer relied on, leaving
-    # Verity's D131 reader with no producer. Keyed on (object_type, object_id) because `object_id`
-    # alone does not identify a record: `loss_ratio` is legitimately both a metric and a glossary
-    # definition, which is the mistake D124 was.
+    # Verity's D131 reader with no producer. Keyed on (object_type, id) because the id alone does
+    # not identify a record: `loss_ratio` is legitimately both a metric and a glossary definition,
+    # which is the mistake D124 was. For a type whose payload carries an id, the id is the one the
+    # record is laid under (`_laid_id`), so a reference names what was laid.
     refs = {
-        (rec.envelope.object_type, rec.envelope.object_id): CertifiedRef(
+        (rec.envelope.object_type, _laid_id(rec)): CertifiedRef(
             object_type=rec.envelope.object_type,
-            object_id=rec.envelope.object_id,
+            object_id=_laid_id(rec),
             version_hash=rec.envelope.version,
         )
         for rec in records
