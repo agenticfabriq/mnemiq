@@ -522,7 +522,7 @@ def _scope_sources(scope, visible: dict[str, set[str]], facts: KeyFacts):
             continue  # `AS p(a, b)` or `WITH p(a, b)`: its outputs are not the names its SELECT gives them
         if isinstance(source, Scope) and (grain := _derived_grain(source, visible, facts)) is not None:
             definition = _cte_of(source) or node.parent
-            every, read = _read_beside(scope.expression, alias.lower(), definition)
+            every, read = _read_beside(scope.expression, alias.lower(), definition, {a.lower() for a, _ in selected})
             grain = replace(grain, read_beside=read, reads_every_output=every,
                             natural=any(str(j.args.get("method") or "").upper() == "NATURAL"
                                         for j in scope.expression.args.get("joins") or []))
@@ -533,13 +533,14 @@ def _scope_sources(scope, visible: dict[str, set[str]], facts: KeyFacts):
     return sources, seen, derived
 
 
-def _read_beside(select: exp.Expression, alias: str, definition) -> tuple[bool, frozenset[str]]:
+def _read_beside(select: exp.Expression, alias: str, definition, tables: set[str]) -> tuple[bool, frozenset[str]]:
     """What `select` reads of the derived table `alias` outside its `definition` (M539), as (whether it reads every
     output; the names it reads). Every output is read by the whole row, a `COLUMNS(...)`, or a star inside any
     expression (`ROW(d.*)`), anywhere, and by a projected star (`d.*`, `*`) where the SELECT groups. A column is read
     by the first part of its qualifier: `d.k` and `d.s.f` (a struct field) read k and s; a bare `k` reads k, and
-    `s.f` reads s unless s names a table (matched by name, so another table's too: the safe side). Reads count in any
-    clause, aggregate or nested subquery, and each name a USING lists is read. A read of a column other than the join's key may pin it and leave a
+    `s.f` reads s unless s is one of `tables`, the sources the scope itself selects. Names match by name alone, so a
+    column of another table, or a qualifier only a nested subquery defines, is read too: the safe side, which can only
+    leave a repeat unproved. Reads count in any clause, aggregate or nested subquery, and each name a USING lists. A read of a column other than the join's key may pin it and leave a
     key one row; a read of the key itself narrows nothing the join does not, as for a base table (an anti-join on it is
     read as no base table's is either)."""
     every = False
@@ -549,9 +550,7 @@ def _read_beside(select: exp.Expression, alias: str, definition) -> tuple[bool, 
         every = True
     if any(not (definition is not None and _within(c, definition)) for c in select.find_all(exp.Columns)):
         every = True  # `COLUMNS('^v$')`, `COLUMNS(d.*)`: outputs chosen by pattern
-    tables = {t.alias_or_name.lower() for t in select.find_all(exp.Table)}
-    tables |= {q.alias.lower() for q in select.find_all(exp.Subquery) if q.alias}
-    tables.discard(alias)
+    tables = tables - {alias}
     for col in select.find_all(exp.Column):
         if definition is not None and _within(col, definition):
             continue
@@ -667,7 +666,7 @@ class _DerivedGrain:
     # What the scope that joins it reads of it outside its definition (`_read_beside`), where the walk sets it; None
     # read alone. Rule 3 fires only where that is no column but the key, and no NATURAL join may read one.
     read_beside: frozenset[str] | None = None
-    reads_every_output: bool = False  # a star or the whole row, grouped on
+    reads_every_output: bool = False  # the whole row, a COLUMNS(...), a star inside an expression, or one grouped on
     natural: bool = False
 
     def unique_on(self, key: tuple[str, ...]) -> bool | None:

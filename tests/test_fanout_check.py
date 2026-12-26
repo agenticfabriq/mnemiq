@@ -1936,3 +1936,13 @@ def test_a_table_aliased_like_a_derived_column_is_not_read_as_that_column():
     # `v.amt` is the claims table's column: d's own v is never read, so the repeat stays proved
     refusal = _on(CF_PROFILE, f"SELECT SUM(v.amt) FROM c v JOIN {W_DISTINCT} d ON v.k = d.k")
     assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT SUM(c.amt) FROM c JOIN (SELECT DISTINCT s.k, s.s FROM f s) x ON c.k = x.k WHERE s.f <> 2",
+    "SELECT SUM(c.amt) FROM c JOIN (SELECT DISTINCT k, s FROM f) x ON c.k = x.k "
+    "WHERE s.f <> 2 AND EXISTS (SELECT 1 FROM f s WHERE s.k = c.k)",
+])
+def test_a_table_alias_the_scope_cannot_see_does_not_hide_a_struct_field_read(sql):
+    # `s` names a table only inside the definition or a nested subquery: here, `s.f` is a field of x's column s
+    assert _on(STRUCT_PROFILE, sql) is None
