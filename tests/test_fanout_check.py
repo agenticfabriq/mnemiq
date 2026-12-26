@@ -1788,4 +1788,151 @@ def test_the_derived_tables_own_definition_is_not_read_as_a_use_of_it():
     root = traverse_scope(sqlglot.parse_one(WIDER, read="duckdb"))[-1]
     _, _, derived = _scope_sources(root, VISIBLE, KEYS)
     (grain,) = derived.values()
-    assert grain.read_beside == frozenset({"policy_id"})  # the key the join reads, and nothing of its definition
+    # the key the join reads, as one side of its equality, and nothing of its definition
+    assert grain.read_beside == frozenset({"policy_id"}) and not grain.reads_every_output
+
+
+# The branch review's counterexamples, end to end.
+OIP_PROFILE = {"orders": {"oid": (2, 2, 0), "amt": (2, 2, 0)}, "invoices": {"iid": (2, 2, 0), "oid": (2, 2, 0)},
+               "payments": {"pid": (3, 3, 0), "iid": (3, 2, 0), "oid": (3, 2, 0)}}
+CF_PROFILE = {"c": {"k": (2, 2, 0), "amt": (2, 2, 0), "loc": (2, 2, 0)},
+              "f": {"k": (3, 2, 0), "v": (3, 3, 0), "loc": (3, 2, 0)}}
+CF_REPEATING = {"c": {"k": (3, 2, 0), "loc": (3, 2, 0), "amt": (3, 3, 0)},
+                "f": {"k": (3, 2, 0), "loc": (3, 2, 0), "v": (3, 3, 0)}}
+
+
+def _on(profile: dict, sql: str):
+    return _check(sql, keys=_facts_of(profile), visible={t: set(c) for t, c in profile.items()})
+
+
+def test_a_derived_table_joined_to_two_tables_hides_no_proven_fan_out():
+    # Orders 100 and 200, the first with two payments: the sum is 400 against 300, and main refuses it.
+    refusal = _on(OIP_PROFILE, "SELECT SUM(o.amt) FROM orders o JOIN invoices i ON i.oid = o.oid "
+                               "JOIN payments p ON p.iid = i.iid "
+                               "JOIN (SELECT DISTINCT oid, pid FROM payments) d ON d.oid = o.oid AND d.pid = p.pid")
+    assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
+
+
+def test_a_derived_table_joined_to_two_tables_leaves_the_count_chasm_refused():
+    refusal = _on(CF_REPEATING, "SELECT COUNT(*) FROM c JOIN f ON c.k = f.k JOIN (SELECT DISTINCT k, loc FROM f) d "
+                                "ON d.k = c.k AND d.loc = c.loc AND d.k = f.k AND d.loc = f.loc")
+    assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
+
+
+def test_two_unnamed_subqueries_do_not_crash_the_guard():
+    assert _on(OIP_PROFILE, "SELECT COUNT(*) FROM (SELECT 1) CROSS JOIN (SELECT 2)") is None
+
+
+@pytest.mark.parametrize("anti", ["WHERE d.k IS NULL", "WHERE NOT EXISTS (SELECT 1 FROM f x WHERE x.k = d.k)",
+                                  "WHERE d.k IS NOT DISTINCT FROM NULL", "WHERE COALESCE(d.k, -1) = -1"])
+def test_an_anti_join_on_the_derived_key_is_refused_as_on_a_base_table(anti):
+    # It keeps only the claims d does not match, once each, but the guard reads no anti-join, against a base table
+    # either (main refuses the same join to f itself): a derived table is read as a table is.
+    refusal = _on(CF_PROFILE, f"SELECT SUM(c.amt) FROM c LEFT JOIN (SELECT DISTINCT k, v FROM f) d ON c.k = d.k {anti}")
+    assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT d.*, SUM(c.amt) FROM c JOIN (SELECT DISTINCT k, v FROM f) d ON c.k = d.k GROUP BY ALL",
+    "SELECT d, SUM(c.amt) FROM c JOIN (SELECT DISTINCT k, v FROM f) d ON c.k = d.k GROUP BY d",
+])
+def test_a_star_or_whole_row_read_of_the_derived_table_leaves_the_repeat_unproved(sql):
+    assert _on(CF_PROFILE, sql) is None
+
+
+@pytest.mark.parametrize("sql", [
+    "WITH d AS (SELECT DISTINCT k, v FROM f) SELECT SUM(c.amt) FROM c JOIN d AS x TABLESAMPLE reservoir (1 ROWS) "
+    "ON c.k = x.k",
+    "SELECT SUM(c.amt) FROM c JOIN (SELECT DISTINCT k, v FROM f) AS x TABLESAMPLE reservoir (1 ROWS) ON c.k = x.k",
+])
+def test_a_sample_on_the_derived_reference_leaves_it_unread(sql):
+    assert _on(CF_PROFILE, sql) is None
+
+
+def test_a_repeated_key_the_join_may_not_meet_is_still_refused_as_for_a_base_table():
+    # Whole-table facts, as the guard reads every table: some k repeats in the derived table, so the join is refused
+    # even where the rows it meets hold that key once. The design's stated risk, shared with base tables.
+    refusal = _on(CF_PROFILE, "SELECT SUM(c.amt) FROM c JOIN (SELECT DISTINCT k, v FROM f) d ON c.k = d.k")
+    assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
+
+
+W_DISTINCT = "(SELECT DISTINCT k, v FROM f)"
+
+
+@pytest.mark.parametrize("sql", [
+    f"SELECT d.k, SUM(c.amt) FROM c JOIN {W_DISTINCT} d ON c.k = d.k GROUP BY d.k",
+    f"SELECT k, SUM(c.amt) FROM c JOIN {W_DISTINCT} d USING (k) GROUP BY k",
+    f"SELECT SUM(c.amt) FROM c JOIN {W_DISTINCT} d ON c.k = d.k WHERE d.k IS NOT NULL",
+    f"SELECT SUM(c.amt) FROM c JOIN {W_DISTINCT} d ON c.k = d.k ORDER BY MAX(d.k)",
+    f"SELECT SUM(c.amt), COUNT(d.k) FROM c JOIN {W_DISTINCT} d ON c.k = d.k",
+    f"SELECT SUM(c.amt), COUNT(CASE WHEN d.k IS NULL THEN 1 END) FROM c LEFT JOIN {W_DISTINCT} d ON c.k = d.k",
+    f"SELECT d.k IS NULL AS m, SUM(c.amt) FROM c LEFT JOIN {W_DISTINCT} d ON c.k = d.k GROUP BY 1",
+    f"SELECT SUM(c.amt) FROM c JOIN {W_DISTINCT} d ON c.k = d.k WHERE NOT (d.k IS NULL)",
+    f"SELECT SUM(c.amt) FROM c JOIN {W_DISTINCT} d ON c.k = d.k WHERE EXISTS (SELECT 1 FROM f x WHERE x.k = d.k)",
+])
+def test_reading_the_join_key_itself_leaves_the_repeat_proved(sql):
+    # Selecting, grouping, ordering or counting by the key cannot pin d's other columns: each c row still repeats
+    refusal = _on(CF_PROFILE, sql)
+    assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
+
+
+@pytest.mark.parametrize("sql", [
+    f"SELECT *, SUM(c.amt) FROM c JOIN {W_DISTINCT} d ON c.k = d.k GROUP BY ALL",
+    f"SELECT SUM(c.amt) FROM c JOIN (({W_DISTINCT[1:-1]})) AS x TABLESAMPLE reservoir (1 ROWS) ON c.k = x.k",
+])
+def test_a_grouping_by_every_column_or_a_sampled_reference_is_not_refused(sql):
+    assert _on(CF_PROFILE, sql) is None
+
+
+def test_a_projected_star_with_no_grouping_narrows_nothing():
+    # A window sum over every joined row: d.* is read, not grouped on, so each c row is still repeated per v
+    refusal = _on(CF_PROFILE, f"SELECT d.*, SUM(c.amt) OVER () FROM c JOIN {W_DISTINCT} d ON c.k = d.k")
+    assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
+
+
+def test_a_derived_table_aliased_like_one_of_its_columns_is_read_by_that_column():
+    # DuckDB resolves the bare `day` to the column: the pin narrows it, so the repeat is unproved.
+    assert _sales("SELECT SUM(s.target) FROM stores s JOIN (SELECT store_id, day, SUM(amt) AS a FROM sales "
+                  "GROUP BY store_id, day) day ON s.store_id = day.store_id WHERE day = '2024-01-01'") is None
+
+
+def test_a_whole_row_read_anywhere_reads_every_column():
+    # `d = ROW(1, 5)` pins every column of d, the WHERE as much as a grouping
+    assert _on(CF_PROFILE, f"SELECT SUM(c.amt) FROM c JOIN {W_DISTINCT} d ON c.k = d.k WHERE d = ROW(1, 5)") is None
+
+
+@pytest.mark.parametrize("sql", [
+    "WITH d AS ((SELECT DISTINCT k, v FROM f)) SELECT SUM(c.amt) FROM c LEFT JOIN d ON c.k = d.k AND d.v = 5",
+    # d.k is f.v here, unique: the CTE's column list renames by position through the extra parentheses
+    "WITH d(v, k) AS ((SELECT DISTINCT f.k, f.v FROM f)) SELECT SUM(c.amt) FROM c JOIN d ON c.k = d.k",
+])
+def test_a_cte_body_in_double_parentheses_is_read_as_its_cte(sql):
+    assert _on(CF_PROFILE, sql) is None
+
+
+STRUCT_PROFILE = {"c": {"k": (2, 2, 0), "amt": (2, 2, 0)}, "f": {"k": (3, 2, 0), "s": (3, 3, 0)}}
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT SUM(c.amt) FROM c JOIN (SELECT DISTINCT k, s FROM f) x ON c.k = x.k WHERE x.s.f <> 2",
+    "SELECT SUM(c.amt) FROM c JOIN (SELECT DISTINCT k, s FROM f) x ON c.k = x.k WHERE s.f <> 2",
+    "SELECT x.s.*, SUM(c.amt) FROM c JOIN (SELECT DISTINCT k, s FROM f) x ON c.k = x.k GROUP BY ALL",
+])
+def test_a_struct_field_of_a_derived_column_is_a_read_of_that_column(sql):
+    assert _on(STRUCT_PROFILE, sql) is None
+
+
+@pytest.mark.parametrize("sql", [
+    f"SELECT SUM(c.amt) FROM c JOIN {W_DISTINCT} d ON c.k = d.k WHERE COLUMNS('^v$') = 5",
+    f"SELECT SUM(c.amt) FROM c JOIN {W_DISTINCT} d ON c.k = d.k WHERE COLUMNS(d.*) IN (1, 2, 5, 7)",
+    f"SELECT SUM(c.amt) FROM c JOIN {W_DISTINCT} d ON c.k = d.k WHERE ROW(d.*) = ROW(1, 5)",
+    f"SELECT COLUMNS('^(v)$'), SUM(c.amt) FROM c JOIN {W_DISTINCT} d ON c.k = d.k GROUP BY ALL",
+])
+def test_a_columns_expression_or_a_star_inside_an_expression_reads_every_output(sql):
+    assert _on(CF_PROFILE, sql) is None
+
+
+def test_a_table_aliased_like_a_derived_column_is_not_read_as_that_column():
+    # `v.amt` is the claims table's column: d's own v is never read, so the repeat stays proved
+    refusal = _on(CF_PROFILE, f"SELECT SUM(v.amt) FROM c v JOIN {W_DISTINCT} d ON v.k = d.k")
+    assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
