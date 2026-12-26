@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 import numbers
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from types import MappingProxyType
 
@@ -499,6 +499,158 @@ def _sources(scope, visible: dict[str, set[str]]) -> dict[str, str]:
         if isinstance(source, exp.Table) and (table := _visible_table(source, visible)) is not None:
             sources[alias.lower()] = table
     return sources
+
+
+@dataclass(frozen=True)
+class _DerivedGrain:
+    """The grain of a derived table that aggregates or de-duplicates, read from its own SELECT (M539): which of its
+    output columns hold each value once. `unique_on` answers as `_unique` does for a base table, True, False or None
+    (unknown, which never fires), by these rules in order:
+
+    1. unique on a key that covers every grouping expression, where every output is a grouping expression or an
+       aggregate (one output row per group), or on one that covers every output of a `SELECT DISTINCT`;
+    2. unique where it reads one plain base table, with no join, that holds the key once, and no output or subtotal
+       adds a row: grouping only merges rows, so a key held once stays once (`GROUP BY customer_id, customer_name`);
+    3. repeats on a one-column key j where it groups one plain base table with no filter, limit, DISTINCT or subtotal,
+       j has no null, and some other grouping column has more distinct values than j: every value of that column is
+       in some group, so there are more groups than j values, and some j value has two (the pigeonhole principle);
+    4. unknown otherwise.
+
+    It is read by allow-list: a clause or a table form these rules do not name (a sample, a pivot, a lateral, a time
+    travel) makes the base-table rules unknown, or the SELECT no grain at all. The counts are the profile's whole-table
+    counts (`KeyFacts.counts`), as every fact this guard reads is.
+    """
+
+    columns: frozenset[str]  # its output names, lowercased
+    groupings: tuple[tuple[frozenset[str], ...], ...]  # each a set of expressions, by the output names carrying them
+    base: str | None  # the one plain base table it reads with no join, where a base-table rule may apply
+    of_base: dict[str, str]  # output name -> the base table's column it projects unchanged, in the snapshot's spelling
+    keeps_base_rows: bool  # rule 2 applies: no output or subtotal adds a row to what grouping leaves
+    grouped_base: tuple[str, ...] | None  # rule 3 applies: each grouping expression's base column
+    facts: KeyFacts = field(compare=False, repr=False)
+
+    def unique_on(self, key: tuple[str, ...]) -> bool | None:
+        wanted = {k.lower() for k in key}
+        if not wanted or not wanted <= self.columns:
+            return None
+        if any(all(names & wanted for names in grouping) for grouping in self.groupings):
+            return True
+        if self.keeps_base_rows and wanted <= set(self.of_base) and _unique(
+                self.facts, self.base, tuple(self.of_base[k] for k in sorted(wanted))) is True:
+            return True
+        if len(wanted) == 1 and self.grouped_base is not None:
+            j = self.of_base.get(next(iter(wanted)))
+            counts = getattr(self.facts, "counts", {})
+            held = counts.get((self.base, j)) if j in self.grouped_base else None
+            if held is not None and held[1] == 0 and any(
+                    x != j and (other := counts.get((self.base, x))) is not None and other[0] > held[0]
+                    for x in self.grouped_base):
+                return False
+        return None
+
+
+# The SELECT clauses a derived grain is read through; any other one set (a sample, a lateral, a pivot, a hint) is a
+# form the rules do not name, and the SELECT is not read as a grain. And the parts of a plain table reference.
+_GRAIN_SELECT_ARGS = frozenset({"expressions", "from_", "joins", "group", "distinct", "where", "having", "qualify",
+                                "limit", "offset", "order", "with_"})
+_PLAIN_TABLE_ARGS = frozenset({"this", "db", "catalog", "alias"})
+_ROW_KEEPING = ("where", "having", "qualify", "limit", "offset")
+
+
+def _derived_grain(scope, visible: dict[str, set[str]], facts: KeyFacts) -> _DerivedGrain | None:
+    """The grain of the SELECT `scope` reads, as a derived table, or None where it neither groups nor is
+    `SELECT DISTINCT`, carries a clause the rules do not name, or has an output that cannot be named (a star): not
+    read as an aggregating derived table, and left as the walk leaves it today. The base table is the one the scope
+    resolves its FROM to, so a CTE named like a table is never that table."""
+    select = scope.expression
+    if not isinstance(select, exp.Select):
+        return None
+    distinct = select.args.get("distinct")
+    group = select.args.get("group")
+    if group is None and distinct is None:
+        return None
+    if any(value not in (None, [], False) and arg not in _GRAIN_SELECT_ARGS for arg, value in select.args.items()):
+        return None
+    outputs = select.expressions
+    if any(isinstance(u := e.unalias(), exp.Star) or (isinstance(u, exp.Column) and isinstance(u.this, exp.Star))
+           for e in outputs):
+        return None  # a bare or qualified star: outputs this cannot name (`COUNT(*)` is not one)
+    frm = select.args.get("from_")
+    node = frm.this if frm is not None else None
+    alias = node.args.get("alias") if isinstance(node, exp.Table) else None
+    plain_table = (isinstance(node, exp.Table) and isinstance(scope.sources.get(node.alias_or_name), exp.Table)
+                   and {arg for arg, value in node.args.items() if value} <= _PLAIN_TABLE_ARGS
+                   and not (alias is not None and alias.args.get("columns")))  # `t AS a(u, x, k)` renames columns
+    base = _visible_table(node, visible) if plain_table and not select.args.get("joins") else None
+    base_alias = node.alias_or_name.lower() if base is not None else None
+
+    def base_column(e: exp.Expression) -> str | None:
+        if base is None or not isinstance(e, exp.Column) or (e.table and e.table.lower() != base_alias):
+            return None
+        return _spelling(e.name, visible.get(base, ()))
+
+    def canon(e: exp.Expression) -> str:
+        column = base_column(e)
+        if column is not None:
+            return f"base:{column.lower()}"
+        # Identifiers fold, literals do not: `k = 'A'` and `k = 'a'` are two groups.
+        return e.copy().transform(lambda n: exp.to_identifier(n.name.lower())
+                                  if isinstance(n, exp.Identifier) and not n.quoted else n).sql(dialect="duckdb")
+
+    named = [(e.alias_or_name.lower(), e.unalias()) for e in outputs]
+    if len({name for name, _ in named}) < len(named):
+        return None  # two outputs of one name: a key naming it is ambiguous
+    of_base = {name: column for name, e in named if (column := base_column(e)) is not None}
+    by_canon: dict[str, set[str]] = {}
+    for name, e in named:
+        by_canon.setdefault(canon(e), set()).add(name)
+
+    subtotals = group is not None and (bool(_subtotal_forms(group))
+                                       or any(isinstance(e, _SUBTOTAL_FORMS) for e in group.expressions))
+    exprs: list[exp.Expression] | None = None
+    if group is not None and not subtotals:
+        # A position or ALL is read only where it names a plain column: an expression it takes in (an `unnest`, say)
+        # may not be a grouping the engine applies at all, and may add rows.
+        exprs = []
+        for e in group.expressions:
+            if isinstance(e, exp.Literal) and e.is_int and 1 <= int(e.this) <= len(outputs):
+                e = outputs[int(e.this) - 1].unalias()
+                if not isinstance(e, exp.Column):
+                    exprs = None
+                    break
+            exprs.append(e)
+        if exprs is not None and group.args.get("all"):
+            taken = [e for _, e in named if not e.find(exp.AggFunc)]
+            exprs = exprs + taken if all(isinstance(e, exp.Column) for e in taken) else None
+    grouped_canons = {canon(e) for e in exprs} if exprs is not None else set()
+    # Grouped, every output a grouping expression or an aggregate: nothing after the grouping adds a row.
+    group_outputs_ok = exprs is not None and all(canon(e) in grouped_canons or isinstance(e, exp.AggFunc)
+                                                 for _, e in named)
+
+    groupings: list[tuple[frozenset[str], ...]] = []
+    if group_outputs_ok and exprs:
+        groupings.append(tuple(frozenset(by_canon.get(canon(e), ())) for e in exprs))
+    plain_distinct = distinct is not None and distinct.args.get("on") is None
+    if plain_distinct:
+        groupings.append(tuple(frozenset({name}) for name, _ in named))  # DISTINCT dedups the output itself
+
+    # Every output a plain base column or an aggregate: nothing it projects adds a row (grouped outputs that check out
+    # also imply no subtotal form).
+    plain_outputs = all(name in of_base or isinstance(e, exp.AggFunc) for name, e in named)
+    keeps_base_rows = base is not None and plain_outputs and (group_outputs_ok if group is not None else True)
+    # Rule 3 counts groups, so the output rows must be exactly the groups: grouped with nothing after it that removes
+    # a row (a DISTINCT over a GROUP BY may), or a plain DISTINCT over plain columns, which groups by its outputs.
+    grouped_base = None
+    if base is not None and not any(select.args.get(a) is not None for a in _ROW_KEEPING):
+        if group is not None and group_outputs_ok and exprs and distinct is None:
+            columns = [base_column(e) for e in exprs]
+        elif group is None and plain_distinct:
+            columns = [base_column(e) for _, e in named]
+        else:
+            columns = [None]
+        grouped_base = tuple(columns) if columns and None not in columns else None
+    return _DerivedGrain(columns=frozenset(name for name, _ in named), groupings=tuple(groupings), base=base,
+                         of_base=of_base, keeps_base_rows=keeps_base_rows, grouped_base=grouped_base, facts=facts)
 
 
 def _reads_every_source(nodes: list[exp.Expression], sources: dict[str, str],

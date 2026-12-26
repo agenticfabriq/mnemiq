@@ -1267,3 +1267,208 @@ def test_estimated_columns_carry_no_counts():
 
 def test_a_plain_dict_of_facts_has_no_counts():
     assert getattr({}, "counts", {}) == {} and KeyFacts().counts == {}
+
+
+# --- a derived table's own grain (M539) -----------------------------------------------------------------------------
+
+
+def _sel(sql: str) -> exp.Select:
+    return sqlglot.parse_one(sql, read="duckdb")
+
+
+def _facts_of(profile: dict) -> KeyFacts:
+    return key_facts(_snapshot(profile))
+
+
+def _derived(sql: str, visible=VISIBLE, facts=KEYS, read: str = "duckdb"):
+    # Read as the walk reads it: the SELECT's own scope, whose sources say which names are tables.
+    from sqlglot.optimizer.scope import build_scope
+
+    from mnemiq.sql.fanout_check import _derived_grain
+
+    return _derived_grain(build_scope(sqlglot.parse_one(sql, read=read)), visible, facts)
+
+
+WIDER_INNER = ("SELECT policy_id, earned_premium_cents FROM fact_premium "
+               "GROUP BY policy_id, earned_premium_cents")
+
+
+def test_a_derived_table_is_unique_on_its_whole_grouping_key():
+    g = _derived("SELECT policy_id, SUM(earned_premium_cents) AS e FROM fact_premium GROUP BY policy_id")
+    assert g.unique_on(("policy_id",)) is True
+    assert _derived(WIDER_INNER).unique_on(("policy_id", "earned_premium_cents")) is True
+
+
+def test_a_derived_table_over_a_table_unique_on_the_key_is_unique():
+    g = _derived("SELECT policy_id, region FROM dim_policy GROUP BY policy_id, region")
+    assert g.unique_on(("policy_id",)) is True  # grouping only merges rows: a key held once stays once
+
+
+def test_more_values_than_keys_prove_the_key_repeats():
+    # 90,000 premium amounts over 50,000 policies, no key null: some policy has two amounts, so two rows
+    assert _derived(WIDER_INNER).unique_on(("policy_id",)) is False
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT policy_id, earned_premium_cents FROM fact_premium WHERE earned_premium_cents > 0 "
+    "GROUP BY policy_id, earned_premium_cents",
+    "SELECT policy_id, earned_premium_cents FROM fact_premium GROUP BY ROLLUP (policy_id, earned_premium_cents)",
+    "SELECT p.policy_id, p.earned_premium_cents FROM fact_premium p JOIN dim_policy d ON p.policy_id = d.policy_id "
+    "GROUP BY p.policy_id, p.earned_premium_cents",
+    "SELECT policy_id, earned_premium_cents FROM fact_premium GROUP BY policy_id, earned_premium_cents LIMIT 10",
+    "SELECT policy_id, earned_premium_cents FROM fact_premium GROUP BY policy_id, earned_premium_cents "
+    "HAVING COUNT(*) > 1",
+    "SELECT policy_id, x FROM not_a_known_table GROUP BY policy_id, x",
+    "SELECT policy_id, e FROM (SELECT policy_id, earned_premium_cents AS e FROM fact_premium) s GROUP BY policy_id, e",
+])
+def test_unprovable_part_key_grains_are_unknown(sql):
+    assert _derived(sql).unique_on(("policy_id",)) is None
+
+
+def test_a_join_key_with_nulls_proves_no_repeat():
+    facts = _facts_of({"t": {"k": (1000, 100, 5), "x": (1000, 900, 0)}})
+    assert facts.counts[("t", "k")] == (100, 5)
+    g = _derived("SELECT k, x FROM t GROUP BY k, x", visible={"t": {"k", "x"}}, facts=facts)
+    assert g.unique_on(("k",)) is None  # every non-null x may sit with the NULL k: no pigeonhole
+
+
+def test_as_many_values_as_keys_prove_no_repeat():
+    # 100 x values over 100 k values: each k may carry exactly one x, so the groups need not outnumber the keys
+    facts = _facts_of({"t": {"k": (1000, 100, 0), "x": (1000, 100, 0)}})
+    g = _derived("SELECT k, x FROM t GROUP BY k, x", visible={"t": {"k", "x"}}, facts=facts)
+    assert g.unique_on(("k",)) is None
+
+
+def test_estimate_only_counts_prove_no_repeat():
+    from mnemiq.contract import ColumnEstimate
+
+    snap = Snapshot(version="v1", source_id="acme", created_at="t", columns=[
+        Column(id=f"t.{c}", object_id="t", name=c,
+               estimate=ColumnEstimate(rows=1000, distinct=d, nulls=0, analyzed="2026-11-01"))
+        for c, d in (("k", 10), ("x", 900))
+    ])
+    g = _derived("SELECT k, x FROM t GROUP BY k, x", visible={"t": {"k", "x"}}, facts=key_facts(snap))
+    assert g.unique_on(("k",)) is None
+
+
+def test_select_distinct_reads_as_group_by():
+    g = _derived("SELECT DISTINCT policy_id, earned_premium_cents FROM fact_premium")
+    assert g.unique_on(("policy_id",)) is False
+    assert g.unique_on(("policy_id", "earned_premium_cents")) is True
+    assert _derived("SELECT DISTINCT policy_id FROM fact_premium").unique_on(("policy_id",)) is True
+
+
+def test_distinct_on_proves_no_repeat():
+    # one row per policy_id, whatever the amounts: the pigeonhole over the amounts must not read it as repeating
+    g = _derived("SELECT DISTINCT ON (policy_id) policy_id, earned_premium_cents FROM fact_premium")
+    assert g.unique_on(("policy_id",)) is None
+
+
+def test_an_aliased_grouping_column_reads_through_its_alias():
+    g = _derived("SELECT policy_id AS pid, earned_premium_cents AS amt FROM fact_premium "
+               "GROUP BY policy_id, earned_premium_cents")
+    assert g.unique_on(("pid",)) is False and g.unique_on(("pid", "amt")) is True
+    assert g.unique_on(("policy_id",)) is None  # not a name the derived table has
+
+
+@pytest.mark.parametrize("group", ["1, 2", "ALL"])
+def test_positional_and_all_grouping_read_as_named(group):
+    g = _derived(f"SELECT policy_id, earned_premium_cents FROM fact_premium GROUP BY {group}")
+    assert g.unique_on(("policy_id",)) is False
+    assert g.unique_on(("policy_id", "earned_premium_cents")) is True
+
+
+def test_a_grouped_expression_is_unique_on_its_own_name():
+    g = _derived("SELECT lower(region) AS r, COUNT(*) AS n FROM dim_policy GROUP BY lower(region)")
+    assert g.unique_on(("r",)) is True
+
+
+def test_spelling_as_stored():
+    # An Oracle-style source stores names upper case; the SQL writes them lower.
+    facts = _facts_of({"PREMIUM": {"POLICY_ID": (100, 40, 0), "AMOUNT": (100, 90, 0)}})
+    g = _derived("SELECT policy_id, amount FROM premium GROUP BY policy_id, amount",
+               visible={"PREMIUM": {"POLICY_ID", "AMOUNT"}}, facts=facts)
+    assert g.unique_on(("policy_id",)) is False
+
+
+def test_plain_dict_facts_never_prove_a_repeat():
+    assert _derived(WIDER_INNER, facts=dict(KEYS)).unique_on(("policy_id",)) is None
+    g = _derived("SELECT policy_id, region FROM dim_policy GROUP BY policy_id, region", facts=dict(KEYS))
+    assert g.unique_on(("policy_id",)) is True  # the unique flag a plain dict holds still counts
+
+
+def test_a_select_that_neither_groups_nor_dedups_is_not_a_derived_grain():
+    assert _derived("SELECT policy_id FROM fact_premium") is None
+    assert _derived("SELECT SUM(earned_premium_cents) FROM fact_premium") is None
+
+
+T_PROFILE = {"t": {"k": (1000, 100, 0), "x": (1000, 900, 0), "u": (1000, 1000, 0)}}
+T_VISIBLE = {"t": {"k", "x", "u"}}
+
+
+def _t(sql: str, read: str = "duckdb"):
+    return _derived(sql, visible=T_VISIBLE, facts=_facts_of(T_PROFILE), read=read)
+
+
+def test_distinct_over_a_group_by_is_unique_on_its_outputs_and_proves_no_repeat():
+    assert _t("SELECT DISTINCT k FROM t GROUP BY k, x").unique_on(("k",)) is True
+    assert _t("SELECT DISTINCT ON (k) k, x FROM t GROUP BY k, x").unique_on(("k",)) is None
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT k, x FROM t TABLESAMPLE reservoir(5 ROWS) GROUP BY k, x",
+    "SELECT DISTINCT k, x FROM t USING SAMPLE 10",
+])
+def test_a_sample_proves_no_repeat(sql):
+    g = _t(sql)
+    assert g is None or g.unique_on(("k",)) is None
+
+
+def test_a_projection_that_multiplies_rows_proves_no_uniqueness():
+    assert _t("SELECT k, unnest([1, 2]) AS z FROM t GROUP BY k").unique_on(("k",)) is None
+    g = _t("SELECT DISTINCT u, unnest([1, 2]) AS z FROM t")
+    assert g.unique_on(("u",)) is None and g.unique_on(("u", "z")) is True
+
+
+def test_a_lateral_view_is_not_read_as_a_grain():
+    g = _t("SELECT u, z FROM t LATERAL VIEW explode(array(1, 2)) e AS z GROUP BY u, z", read="spark")
+    assert g is None or g.unique_on(("u",)) is None
+
+
+def test_rollup_keeps_no_base_key_unique():
+    # ROLLUP adds a subtotal row per policy: policy_id repeats though dim_policy holds it once
+    g = _derived("SELECT policy_id, region FROM dim_policy GROUP BY ROLLUP (policy_id, region)")
+    assert g.unique_on(("policy_id",)) is None
+
+
+def test_a_cte_named_like_a_table_is_not_that_table():
+    g = _derived("WITH fact_premium AS (SELECT policy_id, MIN(earned_premium_cents) AS earned_premium_cents "
+                 "FROM premium_raw GROUP BY policy_id) "
+                 "SELECT policy_id, earned_premium_cents FROM fact_premium GROUP BY policy_id, earned_premium_cents")
+    assert g.unique_on(("policy_id",)) is None  # the CTE is one row per policy, whatever fact_premium's profile says
+
+
+def test_grouping_expressions_differing_only_in_a_literals_case_stay_apart():
+    g = _derived("SELECT region = 'A' AS p, COUNT(*) AS n FROM dim_policy GROUP BY region = 'A', region = 'a'")
+    assert g.unique_on(("p",)) is not True
+
+
+def test_a_qualified_star_is_not_read_as_a_grain():
+    assert _derived("SELECT DISTINCT dim_policy.* FROM dim_policy") is None
+
+
+def test_a_table_alias_that_renames_columns_is_not_a_plain_table():
+    # t AS a(u, x, k): the k this SELECT reads is t's third column, u; its counts are not k's
+    assert _t("SELECT k, x FROM t AS a(u, x, k) GROUP BY k, x").unique_on(("k",)) is None
+    assert _t("SELECT u, x FROM t AS a(u, x, k) GROUP BY u, x").unique_on(("u",)) is None
+
+
+@pytest.mark.parametrize("group", ["ALL", "1, 2"])
+def test_a_grouping_that_would_take_in_a_row_multiplying_output_proves_nothing(group):
+    assert _t(f"SELECT u, unnest([1, 2]) AS z FROM t GROUP BY {group}").unique_on(("u",)) is None
+    # [1, 1] gives each u the row (u, 1) twice: not unique even on both outputs
+    assert _t(f"SELECT u, unnest([1, 1]) AS z FROM t GROUP BY {group}").unique_on(("u", "z")) is None
+
+
+def test_two_outputs_of_one_name_are_not_read_as_a_grain():
+    assert _t("SELECT k, x AS k FROM t GROUP BY k, x") is None
