@@ -25,11 +25,14 @@ class KeyFacts(dict):
     either.
 
     `partitions` maps (object_id, column, partition label) to the columns unique among that
-    partition's rows (`Column.unique_within`). A plain dict works wherever a KeyFacts does: it
-    simply has no partitions.
+    partition's rows (`Column.unique_within`). `counts` maps (object_id, column) to its exact
+    (distinct, null) counts, for a column the profile counted exactly: what a derived table's grain
+    is proved from (`_derived_grain`). A plain dict works wherever a KeyFacts does: it simply has
+    no partitions and no counts.
     """
 
     partitions: MappingProxyType = MappingProxyType({})  # read-only default; key_facts sets its own
+    counts: MappingProxyType = MappingProxyType({})  # likewise
 
 
 PARTITIONS_JOB = "profile:partitions"  # recorded by enrich_structural once partitions are profiled
@@ -137,6 +140,7 @@ def key_facts(snapshot: Snapshot) -> KeyFacts:
     """
     facts = KeyFacts()
     partitions: dict[tuple[str, str, str], frozenset[str]] = {}
+    counts: dict[tuple[str, str], tuple[int, int]] = {}
     for column in snapshot.columns:
         for label, unique in (column.unique_within or {}).items():
             partitions[(column.object_id, column.name, label)] = frozenset(unique)
@@ -144,11 +148,13 @@ def key_facts(snapshot: Snapshot) -> KeyFacts:
             facts[(column.object_id, column.name)] = (
                 column.distinct_count == column.row_count - column.null_count
             )
+            counts[(column.object_id, column.name)] = (column.distinct_count, column.null_count)
         elif column.declared_unique:
             facts[(column.object_id, column.name)] = True
         elif _repeats_by_estimate(column):
             facts[(column.object_id, column.name)] = False
     facts.partitions = partitions
+    facts.counts = MappingProxyType(counts)
     return facts
 
 

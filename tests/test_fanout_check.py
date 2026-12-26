@@ -1243,3 +1243,27 @@ def test_a_join_to_a_declared_key_is_answered():
            "JOIN dim_policy ON fact_claim.policy_id = dim_policy.policy_id GROUP BY dim_policy.region")
     visible = {"fact_claim": {"policy_id", "paid_amount_cents"}, "dim_policy": {"policy_id", "region"}}
     assert _check(sql, keys=key_facts(snap), visible=visible) is None
+
+
+# --- exact counts beside the flags: what a derived table's grain is read from ---------------------------------------
+
+
+def test_key_facts_carry_exact_counts_beside_the_flags():
+    counts = key_facts(_snapshot()).counts
+    assert counts[("fact_premium", "policy_id")] == (50000, 0)
+    assert counts[("fact_premium", "earned_premium_cents")] == (90000, 0)
+
+
+def test_estimated_columns_carry_no_counts():
+    from mnemiq.contract import ColumnEstimate
+
+    snap = Snapshot(version="v1", source_id="acme", created_at="t", columns=[
+        Column(id="t.k", object_id="t", name="k",
+               estimate=ColumnEstimate(rows=1000, distinct=10, nulls=0, analyzed="2026-11-01")),
+    ])
+    facts = key_facts(snap)
+    assert ("t", "k") not in facts.counts and facts[("t", "k")] is False  # the estimate still says it repeats
+
+
+def test_a_plain_dict_of_facts_has_no_counts():
+    assert getattr({}, "counts", {}) == {} and KeyFacts().counts == {}
