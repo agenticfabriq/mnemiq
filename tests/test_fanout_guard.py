@@ -86,6 +86,17 @@ def test_decide_approves_the_rewrite_the_refusal_asks_for():
     assert isinstance(decide(PER_FACT_SQL, VISIBLE, keys=KEYS), Approved)
 
 
+def test_decide_asks_the_target_engine_whether_a_subquery_reads_the_joining_row():
+    # Written for Postgres and run on DuckDB, which runs it once per claim (an implicit lateral): no grain to read
+    lateral = ("SELECT SUM(p.total) FROM fact_claim c JOIN (SELECT policy_id, SUM(earned_premium_cents) AS total "
+               "FROM fact_premium WHERE earned_premium_cents > c.paid_amount_cents GROUP BY policy_id) p "
+               "ON p.policy_id = c.policy_id")
+    assert isinstance(decide(lateral, VISIBLE, dialect="postgres", target="duckdb", keys=KEYS), Approved)
+    # Postgres runs no such subquery: the outer name inside it names nothing there
+    refused = decide(lateral, VISIBLE, dialect="duckdb", target="postgres", keys=KEYS)
+    assert isinstance(refused, Refusal) and refused.code == RefusalCode.UNKNOWN_COLUMN
+
+
 class _Index:
     """A value index holding `dim_policy.region`. Every deployment passes one, so the check has to
     be exercised with an index present, not only with `values=None`."""

@@ -308,6 +308,7 @@ def check_fanout(
     visible: dict[str, set[str]],
     facts: KeyFacts,
     dialect: str | None = None,
+    target: str | None = None,
 ) -> Refusal | None:
     """Refuse an aggregate whose rows a join has multiplied (register M109).
 
@@ -333,7 +334,8 @@ def check_fanout(
     sample, a lateral, a star) is opaque, as before. One that only passes a join's rows through is,
     where sqlglot can merge it, merged into its parent and checked flat (`_merged`).
     """
-    laterals = _laterals(ast, visible, dialect) if ast.find(exp.Subquery) else frozenset()
+    # The engine that runs it (`target`, else the dialect it is written in) decides what a subquery may read.
+    laterals = _laterals(ast, visible, target or dialect) if ast.find(exp.Subquery) else frozenset()
     found = _check_scopes(ast, visible, facts, lambda body: laterals is None or id(body) in laterals)
     if found is None and (ast.find(exp.Subquery) or ast.find(exp.CTE)):
         # The merged SQL is a copy, whose nodes no `id` names: each lateral's SELECT carries a mark into it instead.
@@ -568,6 +570,10 @@ def _scope_sources(scope, visible: dict[str, set[str]], facts: KeyFacts,
     except Exception as exc:  # noqa: BLE001 -- sqlglot cannot resolve them (two unnamed subqueries, say)
         logger.debug("fan-out check reads no derived table here, its sources did not resolve: %s", exc)
         return sources, seen, derived  # the base tables alone, as before
+    if any(isinstance(src, exp.Table) and _folds_onto_a_cte(src) for _, (_, src) in selected):
+        # A table an engine folding names reads as a CTE of that name: its counts are not the rows the walk meets,
+        # so no derived table is read beside it.
+        return sources, seen, derived
     for alias, (node, source) in selected:
         if not _plain_reference(node, source):
             continue  # a sample, pivot or limit on the reference or its body's parentheses: its rows are not its grain's
@@ -668,6 +674,8 @@ def _reads_outer(body: exp.Expression, visible: dict[str, set[str]], outside: se
         if parts and parts[0] in outside and parts[0] not in inside:
             return True
     statement = _standalone(body)
+    if statement is None:
+        return True
     schema: dict = {}
     for table in statement.find_all(exp.Table):
         if (object_id := _visible_table(table, visible)) is not None:
@@ -709,39 +717,47 @@ def _in_plain_aggregate(col: exp.Column, select: exp.Select) -> bool:
     return isinstance(agg, exp.AggFunc) and not isinstance(agg.find_ancestor(exp.Window, exp.Select), exp.Window)
 
 
-def _standalone(body: exp.Expression) -> exp.Expression:
+def _standalone(body: exp.Expression) -> exp.Expression | None:
     """A copy of a derived subquery's SELECT as a statement of its own: with each CTE in its reach that it reads,
     directly or through another (matched by a name an engine folding identifiers matches). In reach: every CTE of a
     WITH around it, but of the WITH holding it in one of its CTEs only those before that one; a nearer WITH's shadows a
-    farther one's, and is placed after the CTEs of its own WITH that it may read."""
-    scoped: list[tuple[str, exp.CTE, bool]] = []
+    farther one's, and is placed after the CTEs of its own WITH that it may read. None where a CTE it reads reads a
+    name a nearer WITH around it redefines: flattened into one WITH, that read would bind the nearer one. (Its own
+    WITH's CTEs come last, after every one they could shadow, so each binds as written.)"""
+    scoped: list[tuple[str, exp.CTE, bool, int]] = []
+    deepest: dict[str, int] = {}
     withs = []
     node = body.parent
     while node is not None:
         if (with_ := node.args.get("with_")) is not None:
             withs.append(with_)
         node = node.parent
-    for with_ in reversed(withs):  # farthest first, so a nearer name replaces a farther one
+    for depth, with_ in enumerate(reversed(withs)):  # farthest first, so a nearer name replaces a farther one
         ctes = list(with_.expressions)
         holder = next((i for i, cte in enumerate(ctes) if _within(body, cte)), len(ctes))
         for cte in ctes[:holder]:
             name = cte.alias.lower()
             scoped = [entry for entry in scoped if entry[0] != name]
-            scoped.append((name, cte, bool(with_.args.get("recursive"))))
-    by_name = {name: cte for name, cte, _ in scoped}
+            scoped.append((name, cte, bool(with_.args.get("recursive")), depth))
+            deepest[name] = depth
+    by_name = {name: (cte, depth) for name, cte, _, depth in scoped}
     wanted: set[str] = set()
     pending = [t.name.lower() for t in body.find_all(exp.Table)]
     while pending:
         name = pending.pop()
         if name in by_name and name not in wanted:
             wanted.add(name)
-            pending += [t.name.lower() for t in by_name[name].find_all(exp.Table)]
+            cte, depth = by_name[name]
+            reads = [t.name.lower() for t in cte.find_all(exp.Table)]
+            if any(deepest.get(read, -1) > depth for read in reads):
+                return None  # `x AS (SELECT * FROM f)` beside a nearer WITH's f: cannot tell
+            pending += reads
     statement = body.copy()
     if wanted:
         # Before its own WITH's, which sqlglot reads in place of a same-named one ahead of them
         own = statement.args.get("with_")
-        ctes = [cte.copy() for name, cte, _ in scoped if name in wanted]
-        recursive = any(r for name, _, r in scoped if name in wanted) or bool(
+        ctes = [cte.copy() for name, cte, _, _ in scoped if name in wanted]
+        recursive = any(r for name, _, r, _ in scoped if name in wanted) or bool(
             own is not None and own.args.get("recursive"))  # `WITH RECURSIVE s`: s reads itself
         statement.set("with_", exp.With(expressions=ctes + (list(own.expressions) if own is not None else []),
                                         recursive=recursive))
@@ -765,8 +781,10 @@ def _plain_reference(node: exp.Expression, source) -> bool:
         return False
     wrapper = (source.expression if isinstance(source, Scope) else node).parent
     while isinstance(wrapper, exp.Subquery):
-        if not {arg for arg, value in wrapper.args.items() if value} <= {"this", "alias", "order"}:
-            return False
+        args = {arg for arg, value in wrapper.args.items() if value}
+        if not args <= {"this", "alias", "order"} or ("order" in args and not all(
+                isinstance(key.this, (exp.Column, exp.Literal)) for key in wrapper.args["order"].expressions)):
+            return False  # `ORDER BY UNNEST([])` can remove rows; a column or a position cannot
         wrapper = wrapper.parent
     return True
 

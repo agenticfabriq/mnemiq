@@ -2336,3 +2336,28 @@ def test_a_quoted_name_is_matched_as_duckdb_matches_it_when_no_dialect_is_given(
 def test_an_alias_read_outside_an_aggregate_is_the_derived_tables_own(derived):
     refusal = _on(LATERAL_PROFILE, f"SELECT SUM(d.total) FROM c JOIN {derived} d ON d.k = c.k")
     assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
+
+
+@pytest.mark.parametrize("sql", [
+    # c is the CTE C to an engine folding names: one row per k, so nothing repeats d
+    "WITH C AS (SELECT DISTINCT k FROM c) SELECT SUM(d.total) FROM c JOIN (SELECT k, SUM(v) AS total FROM f GROUP BY k) d "
+    "ON d.k = c.k",
+    # x was defined over the outer f(k, v): its id is none, so `id` is c's, though a nearer WITH redefines f
+    "WITH f AS (SELECT k, v FROM f), x AS (SELECT * FROM f) SELECT SUM(y.t) FROM (WITH f AS (SELECT 1 AS dummy) "
+    "SELECT SUM(d.total) AS t FROM c JOIN (SELECT k, SUM(v) AS total FROM x WHERE v = id * 10 GROUP BY k) d "
+    "ON d.k = c.k) y",
+    # an ORDER BY over a set-returning expression on the CTE body's parentheses can remove rows
+    "WITH d AS ((SELECT DISTINCT k, v FROM f) ORDER BY UNNEST([])) SELECT SUM(c.id) FROM c LEFT JOIN d ON c.k = d.k",
+])
+def test_a_derived_table_whose_reading_the_query_does_not_fix_is_left_unread(sql):
+    assert _on(LATERAL_PROFILE, sql) is None
+
+
+def test_the_engine_that_runs_the_query_decides_whether_a_subquery_can_read_the_joining_row():
+    sql = "SELECT SUM(d.total) FROM c JOIN (SELECT f.k, SUM(f.v) AS total FROM f WHERE f.id = c.id GROUP BY f.k) d ON d.k = c.k"
+    visible, facts = {t: set(c) for t, c in LATERAL_PROFILE.items()}, _facts_of(LATERAL_PROFILE)
+    ast = sqlglot.parse_one(sql, read="postgres")
+    # written for Postgres, run on DuckDB: DuckDB runs it as an implicit lateral
+    assert check_fanout(ast, visible, facts, dialect="postgres", target="duckdb") is None
+    refusal = check_fanout(ast, visible, facts, dialect="duckdb", target="postgres")
+    assert refusal is not None and refusal.code is RefusalCode.FAN_OUT  # Postgres runs no such subquery
