@@ -1946,3 +1946,42 @@ def test_a_table_aliased_like_a_derived_column_is_not_read_as_that_column():
 def test_a_table_alias_the_scope_cannot_see_does_not_hide_a_struct_field_read(sql):
     # `s` names a table only inside the definition or a nested subquery: here, `s.f` is a field of x's column s
     assert _on(STRUCT_PROFILE, sql) is None
+
+
+def test_a_limit_on_a_parenthesized_cte_body_leaves_it_unread():
+    # `LIMIT 1` sits on the wrapper, outside the SELECT the grain reads: d holds one row, so nothing repeats.
+    assert _on(CF_PROFILE, "WITH d AS ((SELECT DISTINCT k, v FROM f) LIMIT 1) "
+                           "SELECT SUM(c.amt) FROM c JOIN d ON c.k = d.k") is None
+    refusal = _on(CF_PROFILE, "WITH d AS ((SELECT DISTINCT k, v FROM f)) SELECT SUM(c.amt) FROM c JOIN d ON c.k = d.k")
+    assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
+
+
+CTE_FOLD_PROFILE = {"c": {"k": (2, 2, 0), "amt": (2, 2, 0)}, "f": {"k": (3, 2, 0), "v": (3, 3, 0)},
+                "raw": {"k": (3, 2, 0), "v": (3, 3, 0)}}
+
+
+def test_a_base_table_named_like_a_cte_in_another_case_gives_the_derived_table_no_base():
+    # The engine folds `f` onto the CTE `F`: the physical f's counts are not the rows this reads.
+    assert _on(CTE_FOLD_PROFILE, "WITH F AS (SELECT raw.k, MIN(raw.v) AS v FROM raw GROUP BY raw.k) "
+                             "SELECT SUM(c.amt) FROM c JOIN (SELECT DISTINCT k, v FROM f) d ON c.k = d.k") is None
+    refusal = _on(CTE_FOLD_PROFILE, "SELECT SUM(c.amt) FROM c JOIN (SELECT DISTINCT k, v FROM f) d ON c.k = d.k")
+    assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
+
+
+@pytest.mark.parametrize("sql", [
+    "WITH f AS (SELECT DISTINCT k, v FROM f) SELECT SUM(c.amt) FROM c JOIN f ON c.k = f.k",
+    "WITH f AS (SELECT DISTINCT k, v FROM f) SELECT SUM(c.amt) FROM c JOIN f d ON c.k = d.k",
+    "WITH F AS (SELECT DISTINCT k, v FROM f) SELECT SUM(c.amt) FROM c JOIN F ON c.k = F.k",
+    "WITH d AS ((SELECT DISTINCT k, v FROM f) ORDER BY k) SELECT SUM(c.amt) FROM c JOIN d ON c.k = d.k",
+])
+def test_a_cte_named_after_its_own_table_or_ordered_outside_its_select_keeps_its_base(sql):
+    # Inside a CTE's own body its name is the physical table; an ORDER BY on the parentheses removes no row
+    refusal = _on(CF_PROFILE, sql)
+    assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
+
+
+def test_a_cte_the_derived_table_cannot_see_leaves_it_its_base_table():
+    # The nested `f` is out of the derived table's reach: its `f` is the physical table, read by its counts
+    refusal = _on(CF_PROFILE, f"SELECT SUM(c.amt) FROM c JOIN {W_DISTINCT} d ON c.k = d.k "
+                              "WHERE EXISTS (WITH f AS (SELECT 1 AS k) SELECT 1 FROM f)")
+    assert refusal is not None and refusal.code is RefusalCode.FAN_OUT

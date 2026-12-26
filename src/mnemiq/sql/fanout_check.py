@@ -514,8 +514,8 @@ def _scope_sources(scope, visible: dict[str, set[str]], facts: KeyFacts):
         logger.debug("fan-out check reads no derived table here, its sources did not resolve: %s", exc)
         return sources, seen, derived  # the base tables alone, as before
     for alias, (node, source) in selected:
-        if not _plain_reference(node):
-            continue  # a sample or pivot on the reference itself: its rows are not its grain's
+        if not _plain_reference(node, source):
+            continue  # a sample, pivot or limit on the reference or its body's parentheses: its rows are not its grain's
         if alias.lower() in sources:
             continue  # folds onto a table's alias (`"P"` beside `p`): the table keeps its place
         if _renames_columns(node, source):
@@ -587,14 +587,16 @@ def _within(node: exp.Expression, ancestor: exp.Expression) -> bool:
     return False
 
 
-def _plain_reference(node: exp.Expression) -> bool:
-    """Whether a derived table's reference is plain: a CTE named with no sample or pivot on it, or a subquery whose
-    wrapper carries nothing but its alias."""
-    if isinstance(node, exp.Table):
-        return {arg for arg, value in node.args.items() if value} <= _PLAIN_TABLE_ARGS
-    wrapper = node.parent
-    while isinstance(wrapper, exp.Subquery):  # every pair of parentheses around it: `((SELECT ...)) AS x TABLESAMPLE`
-        if not {arg for arg, value in wrapper.args.items() if value} <= {"this", "alias"}:
+def _plain_reference(node: exp.Expression, source) -> bool:
+    """Whether a derived table's reference is plain: a CTE named with no sample or pivot on it, or a subquery, where
+    every pair of parentheses around its SELECT carries nothing but an alias or an ORDER BY, which removes no row (not
+    `((SELECT ...)) AS x TABLESAMPLE`, nor a CTE's `((SELECT ...) LIMIT 1)`, whose limit is outside the SELECT the
+    grain reads)."""
+    if isinstance(node, exp.Table) and not {arg for arg, value in node.args.items() if value} <= _PLAIN_TABLE_ARGS:
+        return False
+    wrapper = (source.expression if isinstance(source, Scope) else node).parent
+    while isinstance(wrapper, exp.Subquery):
+        if not {arg for arg, value in wrapper.args.items() if value} <= {"this", "alias", "order"}:
             return False
         wrapper = wrapper.parent
     return True
@@ -725,7 +727,8 @@ def _derived_grain(scope, visible: dict[str, set[str]], facts: KeyFacts) -> _Der
     alias = node.args.get("alias") if isinstance(node, exp.Table) else None
     plain_table = (isinstance(node, exp.Table) and isinstance(scope.sources.get(node.alias_or_name), exp.Table)
                    and {arg for arg, value in node.args.items() if value} <= _PLAIN_TABLE_ARGS
-                   and not (alias is not None and alias.args.get("columns")))  # `t AS a(u, x, k)` renames columns
+                   and not (alias is not None and alias.args.get("columns"))  # `t AS a(u, x, k)` renames columns
+                   and not _folds_onto_a_cte(node))
     base = _visible_table(node, visible) if plain_table and not select.args.get("joins") else None
     base_alias = node.alias_or_name.lower() if base is not None else None
 
@@ -811,6 +814,16 @@ def _reads_every_source(nodes: list[exp.Expression], sources: dict[str, str],
             return False  # two sources under one alias: `_sources` folds them as this does, to one
         expected[alias] = _visible_table(node, visible) if isinstance(node, exp.Table) else None
     return expected == sources  # `sources` holds no None: a source it lacks is unread
+
+
+def _folds_onto_a_cte(table: exp.Table) -> bool:
+    """Whether a table sqlglot reads as a base table may be a CTE of its statement to the engine: a name matching a
+    CTE's but for case (`FROM f` beside `WITH F AS ...`), which an engine folding identifiers reads as the CTE. A name
+    matching exactly sqlglot has resolved already. Any other match counts, qualified or not, visible to the table or
+    not, in the CTE's own body or not: the safe side, which leaves the derived table no base here, while the pass over
+    sqlglot's qualified SQL (`_merged`), whose names are folded, reads each table as sqlglot resolves it."""
+    return any(cte.alias != table.name and cte.alias.lower() == table.name.lower()
+               for cte in table.root().find_all(exp.CTE))
 
 
 def _visible_table(table: exp.Table, visible: dict[str, set[str]]) -> str | None:
