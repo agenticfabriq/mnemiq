@@ -19,8 +19,11 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
+import types
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -303,6 +306,54 @@ def test_a_calls_setup_and_statement_are_one_transaction_committed_at_its_end_an
             raise RuntimeError("fault")
     assert con.execute("SELECT x FROM t").fetchall() == [(1,)], "rolled back on the fault"
 
+
+
+@pytest.mark.parametrize("fails", ["its statement", "its commit"])
+def test_a_calls_transaction_is_rolled_back_by_a_statement_of_its_own_before_its_cursor_closes(fails):
+    """So a rollback that fails, the source having ended the connection the transaction held, fails as a statement does,
+    and the call's own error leaves: left to the closing of the cursor, it ends the process."""
+    from mnemiq.duckdb_extensions import statement_cursor
+
+    sent = []
+
+    class _Cursor:
+        def execute(self, sql):
+            sent.append(sql)
+            if sql == "ROLLBACK" or (sql == "COMMIT" and fails == "its commit"):
+                raise duckdb.Error(f'Failed to execute query "{sql}": ')
+
+        def close(self):
+            sent.append("closed")
+
+    con = types.SimpleNamespace(cursor=_Cursor)
+    with pytest.raises(duckdb.Error if fails == "its commit" else RuntimeError):
+        with statement_cursor(con, ("USE src",), transaction=True):
+            if fails == "its statement":
+                raise RuntimeError("fault")
+    assert sent == ["BEGIN", "USE src", *(["COMMIT"] if fails == "its commit" else []), "ROLLBACK", "closed"]
+    sent.clear()
+    with pytest.raises(RuntimeError), statement_cursor(con, transaction=False):
+        raise RuntimeError("fault")
+    assert sent == ["closed"]
+
+
+def test_a_calls_cursor_is_closed_though_its_rollback_is_interrupted():
+    from mnemiq.duckdb_extensions import statement_cursor
+
+    sent = []
+
+    class _Cursor:
+        def execute(self, sql):
+            sent.append(sql)
+            if sql == "ROLLBACK":
+                raise KeyboardInterrupt
+
+        def close(self):
+            sent.append("closed")
+
+    with pytest.raises(KeyboardInterrupt), statement_cursor(types.SimpleNamespace(cursor=_Cursor), transaction=True):
+        raise RuntimeError("fault")
+    assert sent == ["BEGIN", "ROLLBACK", "closed"]
 
 
 class _Statements:
@@ -1743,6 +1794,106 @@ def test_a_federated_write_whose_scan_is_refused_a_connection_is_not_applied_and
         assert runtime.write(summing, who).approved, "applied once there is room"
         assert federation.execute("SELECT count(*), sum(n) FROM lite.main.agg") == [(97, BIG_ROWS)]
         federation._con.close()
+
+
+# A process of its own: what is tested is whether it lives. It reads what to do from its input, so no connection string
+# stands among a process's arguments, and says how many connections it had the source end, so a test that ended none
+# does not pass.
+_CALL_WHOSE_CONNECTION_ENDS = """
+import json, sys, threading, time
+import duckdb, psycopg
+from mnemiq.adapters.duckdb import admitted_cursor
+from mnemiq.adapters.federated import FederatedAdapter
+from mnemiq.adapters.resolve import adapter_for
+from mnemiq.config import Settings, SourceSpec
+
+told = json.load(sys.stdin)
+specs = [SourceSpec(id=c, kind="postgres", target=told["dsn"], catalog=c, schema="public") for c in ("src", "other")]
+if told["federated"]:
+    adapter = FederatedAdapter(specs, read_only=told["read_only"])
+else:
+    settings = Settings(llm_base_url=None, llm_api_key=None, llm_model=None, acme_data_dir=None)
+    adapter = adapter_for(specs[0], settings, read_only=told["read_only"], statement_timeout_s=30)
+FROM = "src.public.claim s, other.public.claim o WHERE s.id = o.id" if told["federated"] else "src.public.claim s"
+READ = f"SELECT count(s.label) FROM {FROM}"
+rows = adapter.execute(READ)
+ended = []
+
+def end(running=None):
+    mine = "SELECT pid FROM pg_stat_activity WHERE application_name = %s"
+    with psycopg.connect(told["server"], autocommit=True) as admin:
+        while running and not admin.execute(mine + " AND state = 'active' AND query LIKE %s",
+                                            [told["name"], running]).fetchall():
+            time.sleep(0.02)
+        # Each by its pid, since a WHERE that ended them could end others first, and waited for until it is gone.
+        for (pid,) in admin.execute(mine, [told["name"]]).fetchall():
+            ended.extend([pid] if admin.execute("SELECT pg_terminate_backend(%s, 10000)", [pid]).fetchone()[0] else [])
+
+class AsItIsChecked:
+    def peek(self):
+        if not ended:
+            end()
+        return False
+    def __call__(self):
+        pass
+
+when = told["when"]
+try:
+    if when == "as it is checked":
+        adapter.execute_arrow(READ, before_send=AsItIsChecked())
+    elif when == "once checked":
+        adapter.execute_arrow(READ, before_send=end)
+    elif when == "as it runs":
+        ending = threading.Thread(target=end, args=("%pg_sleep(30)%",))
+        ending.start()
+        try:
+            slow = "SELECT n FROM postgres_query('{}', 'SELECT 1 AS n FROM pg_catalog.pg_sleep(30)')"
+            both = ("src", "other") if told["federated"] else ("src",)
+            adapter.execute_arrow(" UNION ALL ".join(slow.format(catalog) for catalog in both))
+        finally:
+            ending.join()
+    else:
+        with admitted_cursor(adapter._con, getattr(adapter, "_connection_state", ()), adapter._admission) as cursor:
+            cursor.execute(READ if told["read_only"] else
+                           f"INSERT INTO src.public.tally SELECT {told['row']}, count(s.label) FROM {FROM}").fetchall()
+            end()
+    print("the call was answered")
+except duckdb.Error as exc:
+    print("the call failed")
+print("ended", len(ended))
+for _ in range(4):  # a pooled connection the source ended may be the next call's too
+    try:
+        print("a later call answers", adapter.execute(READ) == rows)
+        break
+    except duckdb.Error:
+        pass
+"""
+
+
+@pytest.mark.parametrize("when", ["as it is checked", "once checked", "as it runs", "at its commit"])
+@pytest.mark.parametrize("read_only", [True, False], ids=["read-only", "writable"])
+@pytest.mark.parametrize("federated", [False, True], ids=["single", "federated"])
+def test_a_call_whose_connection_the_source_ends_fails_and_the_process_lives(postgres_server, postgres_claims,
+                                                                             federated, read_only, when):
+    """The source ends every connection it has with the adapter -- a federation's on two attachments -- while a call is
+    checked, once it is, while its statement runs, or as its transaction is to be committed: the call fails, its caller
+    told so, a write is not on the source, and the process goes on to answer the next. A federated call holds no
+    connection yet as its check begins, so the ones ended were idle, and it is answered on others."""
+    import psycopg
+
+    (dsn, name), row = _named(postgres_claims), uuid.uuid4().int % 2_000_000_000
+    told = {"dsn": dsn, "server": postgres_server, "name": name, "federated": federated, "read_only": read_only,
+            "when": when, "row": row}
+    child = subprocess.run([sys.executable, "-c", _CALL_WHOSE_CONNECTION_ENDS], input=json.dumps(told), text=True,
+                           capture_output=True, timeout=120)
+    ended, said = child.returncode, child.stdout.splitlines()
+    assert ended == 0, f"the process ended with {ended}, having said {said}"
+    held = not (federated and when == "as it is checked")
+    assert len(said) == 3, said
+    assert said[0] == ("the call failed" if held else "the call was answered")
+    assert said[1] == f"ended {2 if federated else 1}" and said[2] == "a later call answers True", said
+    with psycopg.connect(postgres_claims, autocommit=True) as con:
+        assert con.execute("SELECT n FROM tally WHERE id = %s", [row]).fetchall() == []
 
 
 def test_the_ci_job_with_a_postgresql_server_runs_this_module():

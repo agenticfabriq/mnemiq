@@ -1491,8 +1491,8 @@ def _bounded(con, setup: Sequence[str], sql: str, timeout_s: float | None, fetch
                 timer.start()
             try:
                 # `before_send` after the wait to be let in, the setup and the check, the last thing before the
-                # statement is sent: raising there sends nothing, and closing the cursor rolls back a transaction the
-                # call began.
+                # statement is sent: raising there sends nothing, and a transaction the call began is rolled back
+                # before its cursor closes (`statement_cursor`).
                 return fetch(_send(cursor, sql, checked, before_send,
                                    None if timeout_s is None else started + timeout_s,
                                    _catalogue_lock(con) if checked else None,
