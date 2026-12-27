@@ -324,11 +324,12 @@ build_indexes(Killed(init_store({path!r})), _holding("v2", "giraffe", 2, "how ma
         assert Path(path + ".wal").stat().st_size > 0  # the commit is in the log alone, so opening the store replays it
 
     con = init_store(path)
-    whole = {f"{prefix}{i}" for i in range(tables)}
+    whole = sorted(f"{prefix}{i}" for i in range(tables))  # lists, so a card recovered twice is seen
     assert indexed_version(con, "acme") == version
-    assert {r[0] for r in con.execute("SELECT object_id FROM semantic_object").fetchall()} == whole
-    assert {r[0] for r in con.execute("SELECT name FROM fts_main_semantic_object.docs").fetchall()} == whole
-    assert _nearest(con, 32, limit=50) == whole == set(_searched(con, f"{prefix}_id"))
+    assert sorted(r[0] for r in con.execute("SELECT object_id FROM semantic_object").fetchall()) == whole
+    assert sorted(r[0] for r in con.execute("SELECT name FROM fts_main_semantic_object.docs").fetchall()) == whole
+    assert sorted(_searched(con, f"{prefix}_id")) == whole
+    assert _nearest(con, 32, limit=50) == set(whole)
     assert con.execute("SELECT question FROM example").fetchall() == [(question,)]
 
 
