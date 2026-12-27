@@ -281,7 +281,9 @@ _AROUND = re.compile(rf"{_BEGIN}|COMMIT|ROLLBACK|SELECT pg_is_in_recovery\(\), p
                      r"\(select count\(\*\) from pg_stat_wal_receiver\)"
                      r"|SET TRANSACTION SNAPSHOT '[0-9A-F]{8}-[0-9A-F]{8}-\d+'")
 # The scanner's read of the catalogue as DuckDB 1.5.4 sends it to PostgreSQL 16, whitespace collapsed: this batch after
-# its BEGIN, a writable attachment's BEGIN without READ ONLY.
+# its BEGIN, a writable attachment's BEGIN without READ ONLY; or alone, in a transaction a call already began on that
+# connection (the check of a statement's columns reads the source's catalogue before DuckDB's record of a catalog it
+# has not read yet).
 _CATALOGUE_BATCH = (
     "SELECT oid, nspname FROM pg_namespace ORDER BY oid; SELECT pg_namespace.oid AS namespace_id, relname, "
     "relpages, attname, pg_type.typname type_name, atttypmod type_modifier, pg_attribute.attndims ndim, "
@@ -310,7 +312,7 @@ _CATALOGUE_BATCH = (
     "ORDER BY pg_namespace.oid;"
 )
 _CATALOGUE = {f"BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ{mode}; {_CATALOGUE_BATCH}"
-              for mode in ("", " READ ONLY")}
+              for mode in ("", " READ ONLY")} | {_CATALOGUE_BATCH}  # the last in a transaction the call already began
 _BEGIN_WRITABLE = "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ"  # a writable attachment's transaction
 # The table of new values an UPDATE stages, named by DuckDB afresh each time (a UUID); nothing else of a write varies.
 _UPDATE_DATA = r'"update_data_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"'
@@ -326,6 +328,75 @@ _CHANGES = {
     "DELETE": re.compile(r'DELETE FROM "public"\.(?P<table>\w+) WHERE ctid IN '
                          r"""\('\(\d+,\d+\)'(?:, '\(\d+,\d+\)')*\)"""),
 }
+
+
+# The check each statement on an attached PostgreSQL source passes before it is sent reads the source's catalogue through
+# `postgres_query`, which DuckDB sends as a COPY of the query: the facts of the columns the statement's scans project
+# (`pg_projection.column_facts_statement`) and, where a later cast from one of their types runs a function, which of
+# those functions it does not trust (`untrusted_functions_statement`). With a time limit, each read is sent right after
+# a statement bounding the source's later statements at what is left of the call's time (`time_limit_statement`; once
+# more where the first came back slowly), and the source's own limit is given back right after it
+# (`TIME_LIMIT_RESTORED`), each sent through `postgres_execute` as written, after the BEGIN of the call's transaction
+# where it is the first statement sent on it.
+# Each is recognised by rebuilding it from what it asks, so no other statement passes for one.
+_CHECK_COPY = re.compile(r'COPY \(SELECT (?P<columns>"\w+"(?:, "\w+")*) FROM \((?P<inner>WITH RECURSIVE .*)\) AS '
+                         r'__unnamed_subquery \) TO STDOUT \(FORMAT "binary"\);')
+_ASKED = re.compile(r"asked\(name\) AS \(VALUES (\(CAST\('(?:[^']|'')*' AS pg_catalog\.name\)\)"
+                    r"(?:, \(CAST\('(?:[^']|'')*' AS pg_catalog\.name\)\))*)\)")
+_NAME = re.compile(r"CAST\('((?:[^']|'')*)' AS pg_catalog\.name\)")
+_FACTS = ('"schema_name", "table_name", "column_name", "uncast", "native_type", "of_an_array", "type_name", '
+          '"element_name", "owners_trusted", "cast_target", "cast_function"')
+_FUNCTION = re.compile(r"nt\.oid OPERATOR\(pg_catalog\.=\) CAST\((\d+) AS pg_catalog\.oid\)")
+_LEFT = re.compile(r"SET LOCAL statement_timeout = (\d+)")
+_IN_A_NEW_TRANSACTION = re.compile(rf"(?:{_BEGIN}; )?(?P<statement>.*)", re.DOTALL)
+
+
+def _checks_own(statement: str) -> bool:
+    """Whether `statement` is one of the catalogue reads the check of a statement's projected columns sends, or one of
+    the statements bounding them, the first after the BEGIN of the call's transaction."""
+    from mnemiq.adapters import pg_projection
+
+    found = _CHECK_COPY.fullmatch(statement)
+    if not found:
+        alone = _IN_A_NEW_TRANSACTION.fullmatch(statement)["statement"]
+        left = _LEFT.fullmatch(alone)
+        return alone == pg_projection.TIME_LIMIT_RESTORED or (
+            left is not None and alone == pg_projection.time_limit_statement(int(left[1]), None))
+    inner = found["inner"]
+    if found["columns"] == _FACTS:
+        arrays = _ASKED.findall(inner)
+        asked = [name.replace("''", "'") for name in _NAME.findall(arrays[0])] if len(arrays) == 1 else []
+        return bool(asked) and inner == pg_projection.column_facts_statement(asked)
+    functions = [int(oid) for oid in _FUNCTION.findall(inner)]
+    return (found["columns"] == '"function_oid"' and bool(functions)
+            and inner == pg_projection.untrusted_functions_statement(functions))
+
+
+def test_the_record_check_takes_the_checks_own_catalogue_reads_and_nothing_like_them():
+    from mnemiq.adapters import pg_projection
+
+    def sent(inner: str, columns: str) -> str:
+        return f"COPY (SELECT {columns} FROM ({inner}) AS __unnamed_subquery ) TO STDOUT (FORMAT \"binary\");"
+
+    facts = _FACTS
+    statement = pg_projection.column_facts_statement(["tv", "it's"])
+    assert _checks_own(sent(statement, facts))
+    assert _checks_own(sent(pg_projection.untrusted_functions_statement([16400, 16401]), '"function_oid"'))
+    for changed in (statement.replace("pg_catalog.pg_cast", "public.pg_cast"), statement + " WHERE vc = 'a'",
+                    statement.replace("WITH RECURSIVE", "WITH RECURSIVE x AS (SELECT 1),")):
+        assert not _checks_own(sent(changed, facts)), changed
+    assert not _checks_own(sent(statement, '"schema_name"'))
+    bound, restored = pg_projection.time_limit_statement(1500, None), pg_projection.TIME_LIMIT_RESTORED
+    for own in (bound, restored, f"{_BEGIN_WRITABLE}; {bound}", f"{_BEGIN_WRITABLE} READ ONLY; {restored}"):
+        assert _checks_own(own), own
+    for changed in (bound.replace("LOCAL ", ""), bound.replace("statement_timeout", "lock_timeout"), f"{bound}0s",
+                    f"{bound}; SELECT 1", restored.replace("LOCAL ", ""), f"{restored}; SELECT 1", "SELECT 1",
+                    f"{_BEGIN_WRITABLE}; SELECT 1"):
+        assert not _checks_own(changed), changed
+    with pytest.raises(AssertionError):
+        _no_filter_sent([_TV_ALL + ') TO STDOUT (FORMAT "binary");',
+                         sent(statement.replace("NOT att.attisdropped", "NOT att.attisdropped AND rels.tab = 'tv'"),
+                              facts)], {"tv"})
 
 
 def _scan(statement: str) -> tuple[str, str, bool] | None:
@@ -364,13 +435,15 @@ def _change(statement: str) -> tuple[str, str | None, str | None] | None:
 
 
 def _no_filter_sent(sent: list[str], tables: set[str], *, unfiltered: bool = False,
-                    write: tuple[str, str] | None = None) -> None:
+                    write: tuple[str, str] | None = None, catalogs: int = 1) -> None:
     """`sent`, what the scanner sent while a read ran -- or a write, `write` naming its change (UPDATE or DELETE) and
     the table it changes --, as DuckDB's record holds it: it scans `tables`, each scan carrying no predicate but the
     scanner's own ctid bound (a LIMIT only where the read is `unfiltered`); it makes the change `write` asks for, as
-    the scanner makes it, and no other, a read none; a write's record is one writable transaction, opened by its first
-    statement and ended by its last, a COMMIT, and by nothing between; and every other statement is one the scanner
-    makes around its scans."""
+    the scanner makes it, and no other, a read none; a write's record is one writable transaction on each of the
+    `catalogs` catalogs the call reads, the first opened by its first statement and each before the write's scan, all
+    ended by its last statements, COMMITs, and by nothing between; and every other statement is one the scanner makes
+    around its scans, or one of the catalogue reads of the check a statement passes before it is sent
+    (`_checks_own`)."""
     scanned, changes = set(), []
     for statement in sent:
         scan, change = _scan(statement), _change(statement)
@@ -381,7 +454,7 @@ def _no_filter_sent(sent: list[str], tables: set[str], *, unfiltered: bool = Fal
         elif change:
             changes.append(change)
         else:
-            assert _AROUND.fullmatch(statement) or _catalogue_read(statement), statement
+            assert _AROUND.fullmatch(statement) or _catalogue_read(statement) or _checks_own(statement), statement
     assert scanned == tables, (scanned, tables, sent)
     operation, target = write or (None, None)
     values = changes[0][2] if changes else None  # an UPDATE's table of new values: one, named alike throughout
@@ -389,9 +462,18 @@ def _no_filter_sent(sent: list[str], tables: set[str], *, unfiltered: bool = Fal
              "UPDATE": [("new values", None, values), ("filled", None, values), ("UPDATE", target, values)]}
     assert changes == asked[operation], (write, changes)
     if write:  # the scan and the change in one transaction: no COMMIT, ROLLBACK or BEGIN but its own
-        bounds = [i for i, statement in enumerate(sent) if statement.startswith(("BEGIN", "COMMIT", "ROLLBACK"))]
-        assert bounds == [0, len(sent) - 1] and sent[-1] == "COMMIT", sent
-        assert sent[0] in (_BEGIN_WRITABLE, f"{_BEGIN_WRITABLE}; {_CATALOGUE_BATCH}"), sent
+        # One transaction for each catalog the call reads -- the written one's, and in a federation each other whose
+        # DuckDB record holds a table of the written one's name too, where the check of the write's columns reads it
+        # --, each begun before the write's scan and committed after every other statement, so nothing ends the
+        # write's own between its scan and its change.
+        begins = [i for i, statement in enumerate(sent) if statement.startswith("BEGIN")]
+        ends = [i for i, statement in enumerate(sent) if statement.startswith(("COMMIT", "ROLLBACK"))]
+        first_scan = min(i for i, statement in enumerate(sent) if _scan(statement) and _scan(statement)[0] == target)
+        assert begins and begins[0] == 0 and max(begins) < first_scan and len(begins) == catalogs, sent
+        assert ends == list(range(len(sent) - len(begins), len(sent))), sent
+        assert all(sent[i] == "COMMIT" for i in ends), sent
+        assert all(sent[i] in (_BEGIN_WRITABLE, f"{_BEGIN_WRITABLE}; {_CATALOGUE_BATCH}")
+                   or sent[i].startswith(f"{_BEGIN_WRITABLE}; ") and _checks_own(sent[i]) for i in begins), sent
 
 
 _TV_ALL = 'COPY (SELECT "vc", "id" FROM "public"."tv" WHERE ctid BETWEEN \'(0,0)\'::tid AND \'(4294967295,0)\'::tid'
@@ -579,18 +661,20 @@ def worlds():
 
 def _attached(shape: str, *readers: str, **kw):
     """The adapter `shape` names over `readers` (a federation attaches each as a catalog of its own, `fa`, `fb`, the one
-    reader twice where one is given), and the prefix its statements name a table with."""
+    reader twice where one is given), and the prefix its statements name a table with. Each source is bounded at 30 s
+    unless `kw` says otherwise."""
     read_only = shape.endswith("read-only")
+    kw.setdefault("statement_timeout_s", 30)
     if shape.startswith("single"):
         adapter, prefix = DuckDBAdapter(
             attach_target=readers[0], attach_type="POSTGRES", extension="postgres", catalog="src",
-            table_schema="public", fk_via_postgres=True, read_only=read_only, statement_timeout_s=30, **kw), ""
+            table_schema="public", fk_via_postgres=True, read_only=read_only, **kw), ""
     else:
         targets = readers if len(readers) == 2 else readers * 2
         adapter, prefix = FederatedAdapter(
             [SourceSpec(id=c, kind="postgres", target=t, catalog=c, schema="public")
              for c, t in zip(("fa", "fb"), targets, strict=True)],
-            read_only=read_only, statement_timeout_s=30, **kw), "fa.public."
+            read_only=read_only, **kw), "fa.public."
     _record(adapter._con)
     return adapter, prefix
 
@@ -688,15 +772,16 @@ def _reads_answer_sending_no_filter(adapter, prefix: str) -> None:
     assert not _pushes(adapter)
 
 
-def _writes_send_no_filter(adapter, prefix: str) -> None:
+def _writes_send_no_filter(adapter, prefix: str, catalogs: int | None = None) -> None:
     """The filtered UPDATE and DELETE the writable cases run: what the scanner sends for each scans tv with no
-    predicate and makes that change of tv and no other, naming the rows it changes by ctid alone; the rows left are the
-    ones they should leave."""
+    predicate and makes that change of tv and no other, naming the rows it changes by ctid alone, in a transaction on
+    each of the `catalogs` catalogs holding a tv -- by default the one source's, or both of a federation attaching one
+    database twice; the rows left are the ones they should leave."""
     write = (lambda sql: adapter.execute_write(sql, ["fa"])) if prefix else adapter.execute
     for operation, statement in (("UPDATE", f"UPDATE {prefix}tv SET id = id + 10 WHERE vc = 'b'"),
                                  ("DELETE", f"DELETE FROM {prefix}tv WHERE vc < 'ab'")):
         _no_filter_sent(_statements(_sent(adapter._con, lambda s=statement: write(s))), {"tv"},
-                        write=(operation, "tv"))
+                        write=(operation, "tv"), catalogs=catalogs or (2 if prefix else 1))
     assert sorted(adapter.execute(f"SELECT id, vc FROM {prefix}tv")) == [(3, "ab"), (12, "b")]
 
 
@@ -787,6 +872,20 @@ def test_a_writable_attachment_runs_none_of_the_roles_operators_reading_or_writi
         _answers_sending_no_filter(adapter, sql.format(p=prefix), rows, set(received))
     _writes_send_no_filter(adapter, prefix)
     assert _ran(world) == 0
+
+
+def test_a_federated_write_is_one_transaction_where_no_other_catalog_holds_a_table_of_its_name(worlds):
+    """A writable federation whose other catalog holds no table of the name a write scans: each write's record is one
+    writable transaction, the written catalog's, the check of its columns sending the other catalog nothing."""
+    world = worlds(RECORDING)
+    other = World(server_dsn(), "CREATE TABLE public.t_b (id int);")
+    try:
+        adapter, prefix = _attached("federated writable", world.as_reader, other.as_reader)
+        _reads_answer_sending_no_filter(adapter, prefix)
+        _writes_send_no_filter(adapter, prefix, catalogs=1)
+        assert _ran(world) == 0
+    finally:
+        other.drop()
 
 
 def test_a_recording_operator_records_each_filtered_write_and_fails_where_it_cannot(worlds):

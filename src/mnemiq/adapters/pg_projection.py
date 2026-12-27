@@ -1,0 +1,403 @@
+"""Which PostgreSQL columns a statement sent through DuckDB's PostgreSQL scanner may read, by the type of each column
+the scanner projects.
+
+The scanner reads each column a scan takes in a COPY of the table, `COPY (SELECT "id", "c" FROM ...)`, and a column of a
+type it has no reading of its own it reads as text, through a cast PostgreSQL resolves on the server: `"c"::VARCHAR`, or
+`"c"::VARCHAR[]` for an array of such a type (DuckDB 1.5.4). PostgreSQL looks a cast up from the column's type with
+every domain stripped (`find_coercion_pathway`), from an array's element the same way, and runs the function a cast
+there names; the owner of a type can make a cast from it. Measured on PostgreSQL 16, the column types DuckDB 1.5.4 reads
+through such a cast and an ordinary role can own are a domain over its enum, composite, range or array, its range and
+multirange, and an array of its domain or range. The types an ordinary role can make that DuckDB reads as they are -- an
+enum, a composite and an array of either, each named as `plainly_named` asks and holding a label or an attribute -- it
+reads with no cast, as it does `integer`, `text` and the other built-in types it knows; an ordinary role cannot make a
+base type, nor give its types input or output functions of its own.
+
+So a column passes only where nothing PostgreSQL could resolve for it runs code this engine does not trust: where
+DuckDB reads it with no cast -- its live type an enum, a composite or an array of either, or a built-in type DuckDB
+reads as it is (`NATIVE_BUILTINS`) or an array of one whose arrays it reads so too (`NATIVE_ARRAY_ELEMENTS`), the type
+named as `plainly_named` asks and, an enum or a composite, holding a label or an attribute not dropped
+(`_HOLDS_A_LABEL`, `_HOLDS_AN_ATTRIBUTE`), and DuckDB's record of the column (read once, at attach, and kept) that
+type's reading, so that by that record the scanner sends the column as it is (or, a column whose record DuckDB kept from
+a type it cast, through no cast, the column of the type cast to, or PostgreSQL's own from a text type to varchar) --
+whoever owns its type; or where every type a cast from it is looked up on (`_REACHED`), and every type the scanner casts
+to (`CAST_TARGETS`), belongs to a trusted role (`trusted_role`) -- the owner of either type of a cast can make it -- and
+the conversion PostgreSQL resolves for the cast to each type the scanner casts to, varchar and varchar[] both, whatever
+DuckDB's record of the column or its live type (`_CONV`, `functions_run`), runs no function a later object made that
+this engine does not trust (`mnemiq.adapters.pg_functions`): the cast's, or, where PostgreSQL converts the column by its
+text, the output function of a type it is made of (`_CONVERTED`). It is decided by who owns those types, read per
+statement from the live catalogue, rather than by which casts exist when it is read, since a cast needs no more than its
+types' owner to make. An enum, composite or listed built-in column, plainly named, whose record says otherwise is read
+only once DuckDB has read the source's catalogue again (`DuckDBAdapter`'s check), whoever owns it; one not plainly
+named, or holding no label or attribute, is decided as a column read through a cast; everything else is refused.
+
+The statements here convert no value to another type through a cast PostgreSQL did not make with the cluster: they run
+before anything is decided, and a cast a role makes between two types PostgreSQL holds none for would run in them (an
+oid is read as a number). The statements bounding the check's reads by the call's time (`time_limit_statement`,
+`TIME_LIMIT_RESTORED`) are `SET` commands of a number computed here, or of the setting's default, and read nothing.
+
+Every function, operator and type the statements here name is named with `pg_catalog` (`mnemiq.adapters.pg_keys`).
+Nothing here touches DuckDB: `mnemiq.adapters.duckdb` reads the plan and sends the statements.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+
+from mnemiq.adapters.pg_functions import made_later, untrusted_among
+from mnemiq.adapters.pg_keys import EQ, GT, NE, oid_constant, quoted
+
+# The fixed oid of `array_subscript_handler`, the subscript handler of every array type PostgreSQL makes for a type (14
+# on); a type holding an element of its own otherwise, `point` or `name`, has another.
+ARRAY_SUBSCRIPT_HANDLER = 6179
+# The types DuckDB's scanner casts a column to on the server (DuckDB 1.5.4): `varchar` and `varchar[]`, the only casts
+# its COPY of a table writes of a column, `"c"::VARCHAR` and `"c"::VARCHAR[]` (its one other, `'...'::BYTEA`, it writes
+# of a literal, in a filter it sends the source only with filter pushdown on, which `mnemiq.adapters.duckdb` turns off).
+# Fixed oids, PostgreSQL's own. A cast from a type of a column's chain to any other type is no cast the scanner's COPY
+# resolves.
+CAST_TARGETS = {"varchar": 1043, "varchar[]": 1015}
+_CAST_TARGET_OIDS = frozenset(CAST_TARGETS.values())
+
+# The built-in types DuckDB 1.5.4 reads with no cast, by oid (PostgreSQL's own, fixed), and how it records a column of
+# each (`duckdb_columns().data_type`; one ending in "(" a prefix): measured on PostgreSQL 16, its COPY sends such a
+# column as it is, `"c"`. Most other built-in types -- `name`, `inet`, `cidr`, `macaddr`, `money`, `bit`, `varbit`,
+# `xml`, the range types, `tsvector`, the `reg` types among them -- it reads through a cast, to the type it records the
+# column as: VARCHAR, or VARCHAR[] for an array; a built-in type not listed is checked as one read through a cast. A
+# type is listed only where nothing a role can make changes what PostgreSQL runs for what DuckDB sends. Where DuckDB
+# records a listed type as it records a column it reads through a cast, a record it kept from a type it cast, the
+# column's type since made the listed one, has it send that cast still: so the listed type is the type cast to
+# (`varchar`, and `varchar[]` among the arrays), or PostgreSQL holds a cast of its own from it to that type, made by
+# initdb, which DROP CAST refuses and CREATE CAST cannot make a second of (`text`, `bpchar` and `"char"` to varchar).
+# `json` and `jsonb`, and the arrays of `text` and of `bpchar`, DuckDB reads with no cast too and records exactly as a
+# column it reads through a cast, and PostgreSQL holds no cast of its own from them to varchar or varchar[]: they are
+# left out, and a column of one is decided as a column read through a cast. A test pins the lists to DuckDB and to that
+# rule on a server (`test_duckdb_reads_with_no_cast_exactly_the_built_in_types_the_check_reads_as_they_are`).
+NATIVE_BUILTINS: dict[int, tuple[str, ...]] = {
+    16: ("BOOLEAN",), 21: ("SMALLINT",), 23: ("INTEGER",), 20: ("BIGINT",), 700: ("FLOAT",), 701: ("DOUBLE",),
+    1700: ("DOUBLE", "DECIMAL("), 25: ("VARCHAR",), 1043: ("VARCHAR",), 1042: ("VARCHAR",), 18: ("VARCHAR",),
+    17: ("BLOB",), 1082: ("DATE",), 1083: ("TIME",), 1266: ("TIME WITH TIME ZONE",), 1114: ("TIMESTAMP",),
+    1184: ("TIMESTAMP WITH TIME ZONE",), 1186: ("INTERVAL",), 2950: ("UUID",), 26: ("UINTEGER",),
+    600: ("STRUCT(x DOUBLE, y DOUBLE)",),
+}
+# Those whose arrays DuckDB 1.5.4 reads with no cast too, by the same rule (measured as above): each recorded as its
+# element is, with a `[]` for each level.
+NATIVE_ARRAY_ELEMENTS = frozenset({16, 21, 23, 20, 700, 701, 1700, 1043, 17, 1082, 1083, 1114, 1184, 1186, 2950})
+_NATIVE = "builtin:"  # how `column_facts_statement` marks a built-in column DuckDB may read with no cast
+
+# The roles this engine trusts as the owner of a type: each superuser that no role other than a superuser is a member
+# of, directly or through other roles, whatever the membership's options -- a member that holds a superuser's
+# privileges, or can take them on, can make a cast from that superuser's type (measured on PostgreSQL 16, once a
+# superuser granted the owning role to an ordinary role, its CREATE CAST from the type succeeded). `pg_roles` and
+# `pg_auth_members` are readable by every role.
+TRUSTED_ROLES = (
+    "trusted_superusers(oid) AS (SELECT r.oid FROM pg_catalog.pg_roles AS r WHERE r.rolsuper), "
+    "superuser_members(owner, member) AS ("
+    "SELECT s.oid, m.member FROM trusted_superusers AS s "
+    f"JOIN pg_catalog.pg_auth_members AS m ON m.roleid {EQ} s.oid "
+    "UNION SELECT h.owner, m.member FROM superuser_members AS h "
+    f"JOIN pg_catalog.pg_auth_members AS m ON m.roleid {EQ} h.member), "
+    "trusted_roles(oid) AS MATERIALIZED (SELECT s.oid FROM trusted_superusers AS s WHERE NOT EXISTS ("
+    f"SELECT 1 FROM superuser_members AS h JOIN pg_catalog.pg_roles AS x ON x.oid {EQ} h.member "
+    f"WHERE h.owner {EQ} s.oid AND NOT x.rolsuper))")
+
+
+def trusted_role(role: str) -> str:
+    """Whether the role `role` (an expression giving a role's oid) is one `TRUSTED_ROLES` lists, as SQL."""
+    return f"EXISTS (SELECT 1 FROM trusted_roles AS tr WHERE tr.oid {EQ} {role})"
+
+
+# The relation kinds DuckDB's scanner lists, and so may scan: a table, view, materialized view, foreign table or
+# partitioned table.
+_SCANNED_KINDS = "(" + " OR ".join(f"c.relkind {EQ} '{kind}'" for kind in "rvmfp") + ")"
+# What a cast from a column's type is looked up on, as a recursive common table expression over `cols` (rel, num, typ):
+# `reached`, each type met from the column's own by stripping a domain to its base, an array (or any type holding an
+# element) to its element, a range to its subtype, and a multirange to its range. A domain is passed through, never
+# read itself: PostgreSQL ignores a cast from one. The types left are read for their owner and the casts from them.
+def _reached(name: str, fields: bool) -> str:
+    """The recursive common table expression `name`(rel, num, typ) over `cols`; with `fields`, each composite's field
+    types too."""
+    composite = (f" UNION ALL SELECT a.atttypid FROM pg_catalog.pg_attribute AS a WHERE ty.typtype {EQ} 'c' "
+                 f"AND a.attrelid {EQ} ty.typrelid AND a.attnum {GT} 0 AND NOT a.attisdropped") if fields else ""
+    return (
+        f"{name}(rel, num, typ) AS (SELECT cols.rel, cols.num, cols.typ FROM cols "
+        f"UNION SELECT r.rel, r.num, nxt.typ FROM {name} AS r "
+        f"JOIN pg_catalog.pg_type AS ty ON ty.oid {EQ} r.typ CROSS JOIN LATERAL ("
+        f"SELECT ty.typbasetype WHERE ty.typtype {EQ} 'd' "
+        f"UNION ALL SELECT ty.typelem WHERE ty.typelem {NE} {oid_constant(0)} "
+        f"UNION ALL SELECT rg.rngsubtype FROM pg_catalog.pg_range AS rg WHERE rg.rngtypid {EQ} ty.oid "
+        f"UNION ALL SELECT rg.rngtypid FROM pg_catalog.pg_range AS rg WHERE rg.rngmultitypid {EQ} ty.oid"
+        f"{composite}) AS nxt(typ))")
+
+
+_REACHED = _reached("reached", fields=False)
+# What a conversion PostgreSQL makes to text in place of a cast runs, where there is no cast (`CoerceViaIO`): the output
+# function of the column's type, which runs each type it is made of's in turn -- an array's element's, a range's
+# subtype's, a composite's fields' -- as `converted`, over `cols` as `reached` is and through a composite's fields. The
+# input function of the type converted to is `varchar`'s, PostgreSQL's own, which ALTER TYPE cannot change.
+_CONVERTED = _reached("converted", fields=True)
+
+
+def _oid_listed(column: str, oids) -> str:
+    return "(" + " OR ".join(f"{column} {EQ} {oid_constant(oid)}" for oid in sorted(oids)) + ")"
+
+
+def _true_array(ty: str) -> str:
+    """Whether the type `ty` (an alias of `pg_type`) is an array PostgreSQL converts element by element, as SQL: one
+    with an element whose subscript handler is `array_subscript_handler` (`IsTrueArrayType`)."""
+    return (f"{ty}.typelem {NE} {oid_constant(0)} "
+            f"AND CAST({ty}.typsubscript AS pg_catalog.oid) {EQ} {oid_constant(ARRAY_SUBSCRIPT_HANDLER)}")
+
+
+# What PostgreSQL resolves for the cast DuckDB sends a column (`find_coercion_pathway`), for each type the scanner
+# casts to, as a recursive common table expression over `cols` (rel, num, typ): `conv`(rel, num, top, tgt, src), from
+# the column's type and the type cast to (`top`), each domain of `src` stripped to its base, and, where no cast leads
+# from an array to an array, their elements, which PostgreSQL then converts one by one. The rows left at the end of
+# each walk, `src` no domain and no such array pair, are the conversions PostgreSQL makes: by the cast from `src` to
+# `tgt` where there is one, else by `src`'s text (`CoerceViaIO`); none where `src` is `tgt`. PostgreSQL converts by
+# text to varchar from any type, but to varchar[] only from a type of its string category, refusing the cast otherwise
+# and running nothing; such a row is taken as a conversion by text all the same, which can refuse a read it need not.
+_CONV = (
+    "conv(rel, num, top, tgt, src) AS (SELECT cols.rel, cols.num, tg.oid, tg.oid, cols.typ FROM cols CROSS JOIN ("
+    "VALUES " + ", ".join(f"({oid_constant(oid)})" for oid in CAST_TARGETS.values()) + ") AS tg(oid) "
+    "UNION SELECT c.rel, c.num, c.top, nxt.tgt, nxt.src FROM conv AS c "
+    f"JOIN pg_catalog.pg_type AS st ON st.oid {EQ} c.src CROSS JOIN LATERAL ("
+    f"SELECT c.tgt, st.typbasetype WHERE st.typtype {EQ} 'd' "
+    f"UNION ALL SELECT tt.typelem, st.typelem FROM pg_catalog.pg_type AS tt WHERE tt.oid {EQ} c.tgt "
+    f"AND st.typtype {NE} 'd' AND c.src {NE} c.tgt AND {_true_array('st')} AND {_true_array('tt')} "
+    "AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_cast AS k "
+    f"WHERE k.castsource {EQ} c.src AND k.casttarget {EQ} c.tgt)) AS nxt(tgt, src)), "
+    "made(rel, num, top, cast_oid, method, fn) AS (SELECT c.rel, c.num, c.top, k.oid, k.castmethod, k.castfunc "
+    f"FROM conv AS c JOIN pg_catalog.pg_type AS st ON st.oid {EQ} c.src "
+    f"JOIN pg_catalog.pg_type AS tt ON tt.oid {EQ} c.tgt "
+    f"LEFT JOIN pg_catalog.pg_cast AS k ON k.castsource {EQ} c.src AND k.casttarget {EQ} c.tgt "
+    f"WHERE st.typtype {NE} 'd' AND c.src {NE} c.tgt "
+    f"AND NOT (k.oid IS NULL AND {_true_array('st')} AND {_true_array('tt')}))")
+
+
+def _of_the_element(column: str) -> str:
+    """The `pg_type` column `column` of the element type where the column's type is an array (`el`), else of its type
+    (`t`), as SQL: the type the column's labels or attributes are those of."""
+    return f"CASE WHEN el.oid IS NULL THEN t.{column} ELSE el.{column} END"
+
+
+# Whether that type holds a label, an enum's (`pg_enum`), or an attribute not dropped, a composite's, as SQL. An enum or
+# a composite holding none is not taken as a type DuckDB reads with no cast (`column_facts_statement`): a column of one
+# is decided as a column read through a cast.
+_HOLDS_A_LABEL = (f"EXISTS (SELECT 1 FROM pg_catalog.pg_enum AS en WHERE en.enumtypid {EQ} {_of_the_element('oid')})")
+_HOLDS_AN_ATTRIBUTE = (f"EXISTS (SELECT 1 FROM pg_catalog.pg_attribute AS fa "
+                       f"WHERE fa.attrelid {EQ} {_of_the_element('typrelid')} AND fa.attnum {GT} 0 "
+                       "AND NOT fa.attisdropped)")
+
+
+def column_facts_statement(tables: Sequence[str]) -> str:
+    """The statement reading, for every column of each relation DuckDB's scanner may read, in any schema, whose name
+    is one of `tables` -- or, where one of them holds a line break, any name holding one, as DuckDB's plan cannot give
+    such a name whole (`mnemiq.adapters.duckdb._lines`) -- its schema, its table and its name, then what `ColumnFacts`
+    holds: one row for each function made later that the conversion PostgreSQL resolves for its cast to each type the
+    scanner casts to runs (`_CONV`), with that type, or one row with none. A relation of a name asked is found
+    through PostgreSQL's index of relation names, each name a constant of type name; the scan of every relation for a
+    line break is sent only where it is needed, since the planner's guess at what it finds made the whole statement
+    costly enough to be compiled (JIT), 300 ms and more on a catalogue of 2,000 tables. Names are given as `quoted`
+    writes them, so one holding a backslash raises `ValueError`."""
+    if not tables:
+        raise ValueError("no table to read")
+    names = ", ".join(f"(CAST({quoted(table)} AS pg_catalog.name))" for table in tables)
+    relation = ("SELECT c.oid, CAST(ns.nspname AS pg_catalog.text), CAST(c.relname AS pg_catalog.text) FROM {} "
+                f"JOIN pg_catalog.pg_namespace AS ns ON ns.oid {EQ} c.relnamespace WHERE {_SCANNED_KINDS}").format
+    key = "{0}.rel {1} {2}.rel AND {0}.num {1} {2}.num".format
+    return (
+        f"WITH RECURSIVE {TRUSTED_ROLES}, "
+        f"asked(name) AS (VALUES {names}), "
+        "rels(oid, sch, tab) AS ("
+        + relation(f"asked JOIN pg_catalog.pg_class AS c ON c.relname {EQ} asked.name")
+        + ("" if not any("\n" in table for table in tables) else " UNION " + relation("pg_catalog.pg_class AS c")
+           + f" AND pg_catalog.strpos(CAST(c.relname AS pg_catalog.text), pg_catalog.chr(10)) {GT} 0")
+        + "), "
+        "cols(rel, num, typ, sch, tab, col) AS (SELECT att.attrelid, att.attnum, att.atttypid, rels.sch, rels.tab, "
+        "CAST(att.attname AS pg_catalog.text) FROM rels "
+        f"JOIN pg_catalog.pg_attribute AS att ON att.attrelid {EQ} rels.oid "
+        f"WHERE att.attnum {GT} 0 AND NOT att.attisdropped), "
+        f"{_REACHED}, {_CONVERTED}, "
+        "chain(rel, num, typ, owner) AS (SELECT r.rel, r.num, ty.oid, ty.typowner FROM reached AS r "
+        f"JOIN pg_catalog.pg_type AS ty ON ty.oid {EQ} r.typ WHERE ty.typtype {NE} 'd'), "
+        # Whether every type the scanner casts to belongs to a trusted role: its owner may make a cast to it too.
+        "targets(trusted) AS (SELECT NOT EXISTS (SELECT 1 FROM pg_catalog.pg_type AS tt "
+        f"WHERE {_oid_listed('tt.oid', CAST_TARGETS.values())} AND NOT {trusted_role('tt.typowner')})), "
+        f"{_CONV}, "
+        # The functions each conversion runs that a later object made: a cast's, and where PostgreSQL converts the
+        # column by its text, the output function of each type it is made of, by the type cast to.
+        "casts(rel, num, top, fn) AS (SELECT m.rel, m.num, m.top, m.fn FROM made AS m "
+        f"WHERE m.method {EQ} 'f' AND {made_later('m.cast_oid')} "
+        "UNION SELECT m.rel, m.num, m.top, CAST(ty.typoutput AS pg_catalog.oid) FROM made AS m "
+        f"JOIN converted AS cv ON cv.rel {EQ} m.rel AND cv.num {EQ} m.num "
+        f"JOIN pg_catalog.pg_type AS ty ON ty.oid {EQ} cv.typ "
+        f"WHERE (m.cast_oid IS NULL OR m.method {EQ} 'i') AND {made_later('CAST(ty.typoutput AS pg_catalog.oid)')}) "
+        "SELECT cols.sch AS schema_name, cols.tab AS table_name, cols.col AS column_name, "
+        f"CASE WHEN (t.typtype {EQ} 'e' OR el.typtype {EQ} 'e') AND {_HOLDS_A_LABEL} "
+        "THEN CAST('enum' AS pg_catalog.text) "
+        f"WHEN (t.typtype {EQ} 'c' OR el.typtype {EQ} 'c') AND {_HOLDS_AN_ATTRIBUTE} "
+        "THEN CAST('composite' AS pg_catalog.text) END AS uncast, "
+        # A built-in type's oid read as the number it is: converted to text here, it would run a cast whoever can act
+        # as the owner of its type and of text may make, PostgreSQL holding none of its own from an oid or a bigint.
+        f"CASE WHEN {_oid_listed('t.oid', NATIVE_BUILTINS)} THEN CAST(t.oid AS bigint) "
+        f"WHEN {_oid_listed('el.oid', NATIVE_ARRAY_ELEMENTS)} THEN CAST(el.oid AS bigint) END AS native_type, "
+        "el.oid IS NOT NULL AS of_an_array, "
+        # The names `plainly_named` reads: the type's, and an array's element's.
+        "CAST(t.typname AS pg_catalog.text) AS type_name, CAST(el.typname AS pg_catalog.text) AS element_name, "
+        "(SELECT tg.trusted FROM targets AS tg) AND NOT EXISTS (SELECT 1 FROM chain AS ch "
+        f"WHERE {key('ch', EQ, 'cols')} AND NOT {trusted_role('ch.owner')}) AS owners_trusted, "
+        "CAST(k.top AS bigint) AS cast_target, CAST(k.fn AS bigint) AS cast_function "
+        f"FROM cols JOIN pg_catalog.pg_type AS t ON t.oid {EQ} cols.typ "
+        f"LEFT JOIN pg_catalog.pg_type AS el ON t.typtype {EQ} 'b' AND el.oid {EQ} t.typelem "
+        f"AND CAST(t.typsubscript AS pg_catalog.oid) {EQ} {oid_constant(ARRAY_SUBSCRIPT_HANDLER)} "
+        f"LEFT JOIN casts AS k ON {key('k', EQ, 'cols')}")
+
+
+def untrusted_functions_statement(functions: Iterable[int]) -> str:
+    """The statement listing which of `functions`, each run by a cast from a column's chain, this engine does not
+    trust: `unnamed_user_code`'s walk, its superuser test `trusted_role`."""
+    return untrusted_among(sorted(set(functions)), trusted_role, before=TRUSTED_ROLES)
+
+
+@dataclass(frozen=True)
+class ColumnFacts:
+    """What the live catalogue says of one column a scan projects (`column_facts_statement`).
+
+    `found`: the column is in the source's table; `uncast`: its type is one DuckDB may read with no cast, `enum` or
+    `composite`, or a built-in type of `NATIVE_BUILTINS` (`builtin:` and its oid), or an array of an enum, a composite
+    or a built-in type of `NATIVE_ARRAY_ELEMENTS` (`of_an_array`), named as `plainly_named` asks, and an enum holding
+    a label or a composite holding an attribute not dropped, else None;
+    `owners_trusted`: every type of its chain, and every type the scanner casts to (`CAST_TARGETS`), belongs to a
+    trusted role; `cast_functions`: each function made later that the conversion PostgreSQL resolves for a cast of the
+    column to one of the types the scanner casts to runs, with that type, as (the type's oid, the function's oid) -- a
+    cast's, or, where PostgreSQL converts the column by its text in place of a cast, the output function of a type it
+    is made of, listed for the conversion to varchar[] too where PostgreSQL would refuse that cast and run nothing
+    (`_CONV`)."""
+
+    found: bool
+    uncast: str | None = None
+    of_an_array: bool = False
+    owners_trusted: bool = False
+    cast_functions: frozenset[tuple[int, int]] = frozenset()
+
+
+def plainly_named(type_name: str, element_name: str | None) -> bool:
+    """Whether a column whose type DuckDB may read with no cast is taken as one (`ColumnFacts.uncast`), by the names of
+    its types (`pg_type.typname`): a type that is no array, `element_name` None, where its name begins with no `_`; an
+    array where its name is exactly `_` and its element type's name, which begins with no `_`. Any other such column
+    is decided as one read through a cast is: by the owners of its types and the conversions to both types the scanner
+    casts to (`refusal_reason`)."""
+    if element_name is None:
+        return not type_name.startswith("_")
+    return type_name == "_" + element_name and not element_name.startswith("_")
+
+
+def facts_from_rows(rows: Iterable[tuple]) -> dict[tuple[str, str, str], ColumnFacts]:
+    """Each column `column_facts_statement`'s `rows` answer for, by (schema, table, column), a built-in type's mark made
+    here of the oid the source gives as a number (`_NATIVE`), and no mark at all where the type is not named as
+    `plainly_named` asks. A column they do not answer for is not in the source: `ColumnFacts(found=False)`."""
+    seen: dict[tuple[str, str, str], tuple] = {}
+    functions: dict[tuple[str, str, str], set[tuple[int, int]]] = {}
+    for (schema, table, column, uncast, native, of_an_array, type_name, element_name, owners_trusted, target,
+         function) in rows:
+        key = (schema, table, column)
+        mark = f"{_NATIVE}{int(native)}" if native is not None and uncast is None else uncast
+        if mark is not None and not plainly_named(type_name, element_name):
+            mark = None
+        seen[key] = (mark, bool(of_an_array), bool(owners_trusted))
+        if function is not None:
+            functions.setdefault(key, set()).add((int(target), int(function)))
+    return {key: ColumnFacts(True, *facts, cast_functions=frozenset(functions.get(key, ())))
+            for key, facts in seen.items()}
+
+
+# Why a column is not read (`refusal_reason`).
+READ = None
+STALE = "stale"  # DuckDB's record of the column is not the source's
+UNTRUSTED_OWNER = "untrusted owner"
+UNTRUSTED_CAST = "untrusted cast"
+
+
+def reads_uncast(duckdb_type: str, uncast: str, of_an_array: bool) -> bool:
+    """Whether DuckDB's record of a column, its type as DuckDB writes it (`duckdb_columns().data_type`), is the reading
+    DuckDB gives a column of the live type `uncast` (`enum`, `composite` or a built-in type of `NATIVE_BUILTINS`, or,
+    where `of_an_array`, an array of one the facts mark so) without a cast: an ENUM, a STRUCT, the built-in type's own
+    reading, or a list of one, of as many levels as an array has."""
+    levels = 0
+    while duckdb_type.endswith("[]"):
+        duckdb_type, levels = duckdb_type[:-2], levels + 1
+    if uncast.startswith(_NATIVE):
+        readings = NATIVE_BUILTINS[int(uncast[len(_NATIVE):])]
+        reads = any(duckdb_type.startswith(r) if r.endswith("(") else duckdb_type == r for r in readings)
+    else:
+        reads = duckdb_type.startswith({"enum": "ENUM(", "composite": "STRUCT("}[uncast])
+    return reads and (levels > 0) == of_an_array
+
+
+def functions_run(facts: ColumnFacts) -> frozenset[int]:
+    """The functions of `facts.cast_functions` the conversion of the column to either type the scanner casts to runs
+    (`CAST_TARGETS`): both are counted for every column these decide (`refusal_reason`), whatever DuckDB's record of it
+    or its live type, so a decision rests on neither of them giving the one DuckDB sends."""
+    return frozenset(function for target, function in facts.cast_functions if target in _CAST_TARGET_OIDS)
+
+
+def _read_again_if_not_uncast(facts: ColumnFacts) -> bool:
+    """Whether a column whose record is not its uncast reading is DuckDB's record not being the source's: an enum, a
+    composite or a built-in type of `NATIVE_BUILTINS` (or an array of one), each of which DuckDB records as that reading
+    when it reads the catalogue (a test pins the built-in types' readings to DuckDB on a server,
+    `test_duckdb_reads_with_no_cast_exactly_the_built_in_types_the_check_reads_as_they_are`)."""
+    return facts.uncast is not None
+
+
+def refusal_reason(facts: ColumnFacts, duckdb_type: str, untrusted_functions: frozenset[int]) -> str | None:
+    """None where the column may be read through DuckDB; else why not: `STALE` where DuckDB's record of it is not the
+    source's for what is read -- the column gone, or an enum, a composite or a built-in type DuckDB reads with no cast
+    recorded as another reading, whoever owns it --, and `UNTRUSTED_OWNER` or `UNTRUSTED_CAST` where DuckDB may read it
+    through a cast PostgreSQL could resolve to code this engine does not trust. A column DuckDB reads with no cast, its
+    record agreeing, is read whoever owns its types: PostgreSQL resolves no cast for it; or, where DuckDB kept its
+    record from a type it cast and sends that cast still, none either, the column of the type cast to, or a cast of its
+    own, made by initdb, from the column's text type to varchar (`NATIVE_BUILTINS`). Any other column is decided by the
+    conversions to both types the scanner casts to (`functions_run`). `untrusted_functions` are those of the functions
+    they run this engine does not trust."""
+    if not facts.found:
+        return STALE
+    if facts.uncast is not None and reads_uncast(duckdb_type, facts.uncast, facts.of_an_array):
+        return READ  # sent as it is, or through no cast or PostgreSQL's own: nothing of a role's
+    if _read_again_if_not_uncast(facts):
+        return STALE
+    if facts.owners_trusted and not functions_run(facts) & untrusted_functions:
+        return READ  # whatever DuckDB sends, PostgreSQL resolves nothing of a role's
+    return UNTRUSTED_OWNER if not facts.owners_trusted else UNTRUSTED_CAST
+
+
+def needs_function_read(facts: ColumnFacts, duckdb_type: str) -> bool:
+    """Whether `refusal_reason` for this column turns on which of the functions its conversion runs are trusted."""
+    if not facts.found or not facts.owners_trusted or not functions_run(facts):
+        return False
+    if facts.uncast is not None and reads_uncast(duckdb_type, facts.uncast, facts.of_an_array):
+        return False
+    return not _read_again_if_not_uncast(facts)
+
+
+# The largest statement timeout PostgreSQL takes, in milliseconds (an integer setting): about 24.8 days.
+LONGEST_STATEMENT_TIMEOUT = 2_147_483_647
+
+
+def time_limit_statement(milliseconds: int, own_ms: int | None) -> str:
+    """The statement that has the source end each later statement of the transaction once it has run `milliseconds`,
+    or at `own_ms`, the statement timeout the source was attached under, where that is sooner (0 or None: none known;
+    `mnemiq.adapters.duckdb` keeps it): `SET LOCAL`, local to the transaction, of a number computed here, so the
+    statement reads nothing on the source. A bound past the longest PostgreSQL takes is that longest
+    (`LONGEST_STATEMENT_TIMEOUT`), which it would otherwise refuse. The check sends it before each of its reads of the
+    source's catalogue, and the source ends each statement DuckDB sends for that read once it has run that long."""
+    if milliseconds < 1:
+        raise ValueError("a bound of no time")
+    bound = min(int(milliseconds), LONGEST_STATEMENT_TIMEOUT)
+    if own_ms:
+        bound = min(bound, int(own_ms))
+    return f"SET LOCAL statement_timeout = {bound}"
+
+
+# The statement that gives the transaction's later statements the source's own limit for the connection back: the value
+# the connection began with (`DEFAULT`), local to the transaction, which it reads nothing on the source to find.
+TIME_LIMIT_RESTORED = "SET LOCAL statement_timeout TO DEFAULT"

@@ -51,7 +51,11 @@ class Held:
     def __init__(self, directory: Path, run: Callable[[str], object], around: str = "{held}") -> None:
         self._pipe = directory / f"held-{uuid.uuid4().hex[:8]}"
         os.mkfifo(self._pipe)
-        held = f"SELECT v FROM read_csv('{self._pipe}', columns = {{'v': 'INTEGER'}}, header = false)"
+        # Its columns given and nothing detected, so DuckDB opens the pipe only to run the read, never to plan it: a
+        # statement on an attached PostgreSQL source is planned before it is sent
+        # (`mnemiq.adapters.duckdb.check_projections`), and a read that sniffed its file would read the pipe then.
+        held = (f"SELECT v FROM read_csv('{self._pipe}', columns = {{'v': 'INTEGER'}}, header = false, "
+                "auto_detect = false)")
         self._run, self._sql, self._fd = run, around.format(held=held), None
         self.call: Call | None = None
 

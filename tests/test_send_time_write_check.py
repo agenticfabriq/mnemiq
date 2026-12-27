@@ -85,12 +85,13 @@ def test_a_federated_write_hands_the_check_to_the_call(monkeypatch):
 
     handed = {}
     monkeypatch.setattr(federated, "execute_rows_bounded",
-                        lambda con, sql, timeout_s, setup=(), admission=None, before_send=None:
-                        handed.update(before_send=before_send) or [])
+                        lambda con, sql, timeout_s, setup=(), admission=None, before_send=None, checked=False:
+                        handed.update(before_send=before_send, checked=checked) or [])
     adapter = FederatedAdapter.__new__(FederatedAdapter)
-    adapter._con, adapter.registry, adapter._admission = object(), {}, None
+    adapter._con, adapter.registry, adapter._admission, adapter._checked = object(), {}, None, True
     adapter.execute_write("UPDATE claims.public.claim SET status = 'open'", [], before_send=_refuse)
-    assert handed["before_send"] is _refuse
+    # And the check of the write's projected columns, which a federation with a PostgreSQL source runs.
+    assert handed["before_send"] is _refuse and handed["checked"] is True
 
 
 def test_an_oracle_write_is_checked_after_its_connection_and_before_its_statement(monkeypatch):

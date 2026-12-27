@@ -143,9 +143,10 @@ class _RecordingCon:
         pass
 
 
-def _attaches(monkeypatch, module, build, limit="0"):
+def _attaches(monkeypatch, module, build, limit="0", kept=None):
     """The ATTACH and DETACH statements an adapter issues, so the bound is checked where it is
-    applied without a live Postgres."""
+    applied without a live Postgres; and, into `kept`, the statement timeout each catalog was
+    attached under, as the check caps its bounds by it (`_source_limits`)."""
     con = _RecordingCon(limit)
     # the search path a connection would have, read as `search_path_pinned` reads it, without a server
     import mnemiq.adapters.duckdb as attaching  # where every Postgres ATTACH reads its search path
@@ -155,6 +156,8 @@ def _attaches(monkeypatch, module, build, limit="0"):
     monkeypatch.setattr(module, "load_extension", lambda *a, **kw: None)
     monkeypatch.setattr(module, "lock_configuration", lambda *a, **kw: None)
     build()
+    if kept is not None:
+        kept.update(attaching._source_limits(con))
     return [s for s in con.sql if s.startswith(("ATTACH", "DETACH"))]
 
 
@@ -183,6 +186,63 @@ def test_a_source_whose_limit_cannot_be_read_is_bounded_anyway(monkeypatch):
     statements = _attaches(monkeypatch, module, lambda: DuckDBAdapter.postgres(
         "host=h dbname=d", statement_timeout_s=30), limit=None)
     assert "statement_timeout=30000" in statements[-1], statements
+
+
+@pytest.mark.parametrize(("limit", "timeout_s", "kept"), [
+    ("0", 30, 30000), ("60000", 30, 30000), ("2000", 30, 2000), (None, 30, 30000), ("0", None, None)],
+    ids=["no limit of its own", "its own looser", "its own tighter", "its own unreadable", "no bound asked for"])
+def test_each_catalog_keeps_the_limit_it_was_attached_under_for_the_check(monkeypatch, limit, timeout_s, kept):
+    """The statement timeout the check caps its bound on each read of the catalogue by, known from the attach and
+    read on the source no more: ours where the source is re-attached with it, the source's own where it is kept,
+    none known where no bound is asked for."""
+    import mnemiq.adapters.duckdb as module
+
+    limits = {}
+    _attaches(monkeypatch, module, lambda: DuckDBAdapter.postgres("host=h dbname=d", statement_timeout_s=timeout_s),
+              limit=limit, kept=limits)
+    assert limits == {"src": kept}
+
+
+@pytest.mark.parametrize(("own", "read"), [("60000", "60000"), ("0", "0"), ("2000", None)],
+                         ids=["looser", "none", "tighter, the source's limit unreadable"])
+def test_a_source_whose_own_option_wins_over_ours_keeps_ours_for_the_check(monkeypatch, own, read):
+    """An operator's own `-c statement_timeout` in the DSN's options wins over ours on the re-attached connection
+    (`bounded_dsn` puts ours first): the check still caps its bounds by ours, reading nothing on the source to tell
+    them apart -- the tighter of the two where the source's limit was read, looser or none; and ours where it could
+    not be read, whatever the operator's sets."""
+    import mnemiq.adapters.duckdb as module
+
+    limits = {}
+    statements = _attaches(monkeypatch, module, lambda: DuckDBAdapter.postgres(
+        f"host=h dbname=d options='-c statement_timeout={own}'", statement_timeout_s=30), limit=read, kept=limits)
+    assert f"-c statement_timeout=30000 -c statement_timeout={own}" in statements[-1], statements
+    assert limits == {"src": 30000}
+
+
+@pytest.mark.parametrize(("limit", "kept"), [("45000", 45000), ("0", 0), (None, None)],
+                         ids=["its own looser", "no limit of its own", "its own unreadable"])
+def test_a_catalog_the_bound_cannot_be_added_to_keeps_the_limit_read_from_it(monkeypatch, limit, kept):
+    """A DSN `bounded_dsn` leaves as it is (a connection service it cannot read the options of, say): the source keeps
+    its own limit, and the check caps its bounds by that, as read when it was attached; by none where it could not be
+    read."""
+    import mnemiq.adapters.duckdb as module
+
+    monkeypatch.setattr(module, "bounded_dsn", lambda dsn, statement_timeout_s: dsn)
+    limits = {}
+    statements = _attaches(monkeypatch, module, lambda: DuckDBAdapter.postgres(
+        "host=h dbname=d", statement_timeout_s=30), limit=limit, kept=limits)
+    assert len(statements) == 1 and limits == {"src": kept}, statements
+
+
+def test_a_federation_keeps_each_postgres_catalogs_limit(monkeypatch):
+    import mnemiq.adapters.federated as module
+    from mnemiq.config import SourceSpec
+
+    specs = [SourceSpec(id=c, kind="postgres", target="host=h dbname=d", catalog=c, schema="public")
+             for c in ("pa", "pb")]
+    limits = {}
+    _attaches(monkeypatch, module, lambda: module.FederatedAdapter(specs, statement_timeout_s=30), kept=limits)
+    assert limits == {"pa": 30000, "pb": 30000}
 
 
 def test_pgoptions_survive_the_bound(monkeypatch):
