@@ -6,6 +6,8 @@ retrieval, the prompt fit and the agent -- or the arm measures a mix of two scop
 """
 from types import SimpleNamespace
 
+import pytest
+
 import mnemiq.eval.engine as engine
 from mnemiq.agent.loop import AgentAnswer
 from mnemiq.authz.grants import GrantSet
@@ -17,9 +19,8 @@ def _engine(monkeypatch, tmp_path, grants):
     seen: dict[str, list] = {"retrieve": [], "fit": [], "answer": []}
     monkeypatch.setattr(engine, "LLMEmbedder", lambda settings: None)
     # The engine reads its default table list from the index it built.
-    monkeypatch.setattr(engine, "build_index", lambda con, *a, **k: con.execute(
+    monkeypatch.setattr(engine, "build_indexes", lambda con, *a, **k: con.execute(
         "CREATE TABLE IF NOT EXISTS semantic_object (object_id TEXT)"))
-    monkeypatch.setattr(engine, "build_example_index", lambda *a, **k: None)
     monkeypatch.setattr(engine, "build_value_index", lambda *a, **k: 0)
 
     def retrieve(con, question, identity, authz, embedder, **kw):
@@ -67,3 +68,39 @@ def test_without_grants_a_question_keeps_the_engines_and_a_narrowing_does_not_st
     ask("q", grants=GrantSet(frozenset({"b"})))
     ask("q")
     assert seen["retrieve"] == seen["fit"] == seen["answer"] == [{"a", "b"}, {"b"}, {"a", "b"}]
+
+
+def test_an_eval_store_whose_rebuild_fails_on_its_examples_keeps_its_last_index(monkeypatch, tmp_path):
+    from mnemiq.contract import Column, Example
+    from mnemiq.llm.embeddings import FakeEmbedder
+    from mnemiq.semantic.store import indexed_version
+    from mnemiq.store.bootstrap import init_store
+
+    class ExamplesFail(FakeEmbedder):
+        def embed(self, texts):
+            if any("?" in t for t in texts):  # the cards are embedded, the examples are not
+                raise RuntimeError("embedding endpoint timed out")
+            return super().embed(texts)
+
+    class Indexed(Exception):
+        """Stops the engine once both indexes are built: the rest needs a model."""
+
+    def stop(*args, **kwargs):
+        raise Indexed
+
+    def snapshot(version, question):
+        return Snapshot(version=version, source_id="s", created_at="t",
+                        columns=[Column(id="claim.id", object_id="claim", name="id")],
+                        examples=[Example(question=question, sql="SELECT 1", tables=["claim"], object_id="claim")])
+
+    path = str(tmp_path / "eval.duckdb")
+    settings = Settings(llm_base_url=None, llm_api_key=None, llm_model=None, pg_dsn="x", acme_data_dir=None, store_path=path)
+    monkeypatch.setattr(engine, "build_value_index", stop)
+    for version, question, embedder, stopped in (("v1", "how many?", FakeEmbedder, Indexed),
+                                                 ("v2", "which claims?", ExamplesFail, RuntimeError)):
+        monkeypatch.setattr(engine, "LLMEmbedder", lambda settings, made=embedder: made())
+        with pytest.raises(stopped):
+            engine.build_engine(snapshot(version, question), adapter=None, settings=settings, store_path=path)
+    con = init_store(path)
+    assert indexed_version(con, "s") == "v1"
+    assert con.execute("SELECT question FROM example").fetchall() == [("how many?",)]

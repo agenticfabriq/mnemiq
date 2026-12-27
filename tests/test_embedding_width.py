@@ -24,7 +24,7 @@ def test_declared_width_ignores_a_same_named_table_in_an_attached_catalog(tmp_pa
     one in THIS test deterministically, not by luck (see the comment on it). A different bug from
     the "destructive statement runs before the check" one
     this module's own `refuse_if_mismatched` already closed elsewhere (build_index,
-    build_example_index, definition_index, federated_build) -- this one is IN the check itself,
+    build_example_index, definition_index) -- this one is IN the check itself,
     and slipped past every one of those fixes because none of their tests attached a second
     catalog. DESCRIBE resolves the bare name through the same catalog/schema search path a real
     query against the table would use, so an attached catalog's same-named table cannot decide

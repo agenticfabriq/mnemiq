@@ -20,8 +20,8 @@ def declared_width(con: duckdb.DuckDBPyConnection, table: str) -> int | None:
     `fetchone()` picked arbitrarily between this database's own table and an unrelated one
     attached alongside it. A different bug from the "destructive statement runs before the
     check" one this module's own `refuse_if_mismatched` already closed at every call site that
-    has one (build_index, build_example_index, definition_index, and federated_build's own
-    pre-DELETE checks) -- this one is IN the check itself, and slipped past every one of them
+    has one (the card and example builds in semantic/store.py, and definition_index) -- this
+    one is IN the check itself, and slipped past every one of them
     because none of their tests attached a second catalog. `DESCRIBE`
     resolves the bare name through the same catalog/schema search path a real query against the
     table would use, so it cannot make that mistake, and it hands back the column type directly:
@@ -46,13 +46,12 @@ def refuse_if_mismatched(con: duckdb.DuckDBPyConnection, table: str, dim: int) -
 
     Two call shapes rely on this, for two different DuckDB exceptions it heads off:
 
-    - Before a destructive rebuild (build_index, build_example_index, definition_index,
-      federated_build): CREATE TABLE IF NOT EXISTS no-ops against an existing table, so pointing
-      an already-built store at a differently-sized embedder (an air-gapped deployment switching
-      to a local model, say BGE-M3 at 1024 after a 1536-wide hosted build) leaves the OLD column
-      type in place. The next INSERT then fails with DuckDB's own ConversionException -- but only
-      after the per-source DELETE ahead of it has already run and autocommitted, emptying the
-      index with no guidance.
+    - Before a rebuild (the card and example builds, federated or not, and definition_index):
+      CREATE TABLE IF NOT EXISTS no-ops against an existing table, so pointing an already-built
+      store at a differently-sized embedder (an air-gapped deployment switching to a local model,
+      say BGE-M3 at 1024 after a 1536-wide hosted build) leaves the OLD column type in place. The
+      next INSERT then fails with DuckDB's own ConversionException, which names no remedy -- and
+      only after every text has been embedded.
     - Before a read query (retrieve): `array_cosine_similarity(embedding, ?::FLOAT[n])` against
       a column of a different width fails with DuckDB's own BinderException, which names neither
       cause nor remedy -- an operator who runs `ask` without ever rebuilding would see only that

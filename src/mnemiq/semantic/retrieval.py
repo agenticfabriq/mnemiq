@@ -276,7 +276,7 @@ def _retrieve_examples(con, embedding, allowed: set[str], k: int = 5, *,
         # catches an unavailable array function or similar, same as DefinitionIndex.nearest's
         # identical broad catch. Logged, unlike the missing-table case above: this is not the
         # ordinary "not built yet" state, and the build path would refuse the identical mismatch
-        # loudly (build_example_index, federated_build). Still returns [] rather than raising --
+        # loudly (semantic/store.py, `_example_rows`). Still returns [] rather than raising --
         # examples are a supplementary few-shot enhancement, never load-bearing for an answer, so
         # losing them is the correct degrade even though it is worth a line in the log.
         logger.warning("example retrieval failed; few-shot examples skipped: %s", exc)
@@ -478,8 +478,8 @@ def retrieve(
     ).fetchall()
 
     (embedding,) = embedder.embed([question])
-    # The read-side twin of the check every destructive rebuild runs before its own statement
-    # (build_index, build_example_index, definition_index, federated_build): an unguarded
+    # The read-side twin of the check every rebuild runs before it writes anything
+    # (semantic/store.py's builds, federated or not, and definition_index): an unguarded
     # array_cosine_similarity below raises DuckDB's own
     # duckdb.BinderException ("Array arguments must be of the same size") for the identical
     # width mismatch, with none of the write path's named remedy -- an operator who never rebuilt
