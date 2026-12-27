@@ -358,6 +358,27 @@ build_indexes(Killed(init_store({path!r})), _holding("v2", "giraffe", 2, "how ma
     assert con.execute("SELECT question FROM example").fetchall() == [(question,)]
 
 
+def test_a_store_killed_after_one_process_built_checkpointed_and_built_again_opens(tmp_path):
+    # Dropping the full-text index whole is what DuckDB cannot replay from its log, once the process that drops it has
+    # checkpointed it: the store then refuses to open at all.
+    live, path = str(tmp_path / "live.duckdb"), str(tmp_path / "s.duckdb")
+    con = init_store(live)
+    for version, prefix, tables in (("v1", "walrus", 5), ("v2", "giraffe", 3), ("v3", "heron", 2)):
+        build_index(con, _holding(version, prefix, tables, "?"), FakeEmbedder(dim=32))
+        if version != "v3":
+            con.execute("CHECKPOINT")
+    assert Path(live + ".wal").stat().st_size > 0
+    for suffix in ("", ".wal"):  # what a process killed here leaves
+        shutil.copyfile(live + suffix, path + suffix)
+
+    con = init_store(path)
+    assert indexed_version(con, "acme") == "v3"
+    assert _cards(con) == ["heron0", "heron1"] == sorted(_searched(con, "heron"))
+    assert _searched(con, "giraffe") == _searched(con, "walrus") == []
+    assert build_index(con, _holding("v4", "otter", 1, "?"), FakeEmbedder(dim=32)) == 1
+    assert _searched(con, "otter") == ["otter0"] and _searched(con, "heron") == []
+
+
 @pytest.mark.parametrize("at", ["BEGIN", "create_fts_index", "COMMIT"])
 def test_a_rebuild_interrupted_between_statements_keeps_the_live_cards(tmp_path, at):
     # Ctrl-C as the transaction has begun, once the new rows are in, or before they are committed. No statement failed,

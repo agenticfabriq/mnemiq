@@ -112,7 +112,12 @@ def _replace_cards(con: duckdb.DuckDBPyConnection, source_id: str, dim: int, row
             "VALUES (?, ?, ?, ?, ?)", rows)
 
     # FTS indexes a point-in-time copy of the table: build it *after* the rows land, and
-    # overwrite the previous one.
+    # overwrite the previous one. Its tables go first, one by one: `overwrite` drops their schema whole, which DuckDB
+    # 1.5.4 cannot replay from its log once this process has checkpointed them, and a store killed before the next
+    # checkpoint then refuses to open.
+    for (table,) in con.execute(
+            "SELECT table_name FROM duckdb_tables() WHERE schema_name = 'fts_main_semantic_object'").fetchall():
+        con.execute(f'DROP TABLE fts_main_semantic_object."{table}"')
     con.execute("PRAGMA create_fts_index('semantic_object', 'object_id', 'card', overwrite=1)")
 
 
