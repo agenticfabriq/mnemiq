@@ -63,7 +63,8 @@ def test_federated_rebuild_refuses_a_width_mismatch_before_deleting_the_old_rows
 
 
 def test_federated_rebuild_refuses_an_example_width_mismatch_too(tmp_path):
-    """The semantic_object and example checks are independent -- each guards its own DELETE.
+    """The semantic_object and example checks are independent -- each guards its own table, and
+    both run before any card is embedded, since a build that is refused should cost no calls.
     Built so ONLY `example` mismatches (`semantic_object` is already at the width this federated
     rebuild uses), isolating this from the test above: review caught that a version of this fix
     covering just `semantic_object` left `example` unrefused, and the prior test could not have
@@ -86,9 +87,17 @@ def test_federated_rebuild_refuses_an_example_width_mismatch_too(tmp_path):
                   examples=[Example(question="q2", sql="SELECT 1", tables=["person"],
                                      object_id="person")])),
     ]
+    embedded = []
+
+    class Counting(FakeEmbedder):
+        def embed(self, texts):
+            embedded.extend(texts)
+            return super().embed(texts)
+
     with pytest.raises(RuntimeError) as exc_info:
-        build_federated_snapshot(con, pairs, FakeEmbedder(dim=1024))
+        build_federated_snapshot(con, pairs, Counting(dim=1024))
     message = str(exc_info.value)
+    assert embedded == []
     assert "example" in message  # names the mismatched table, not semantic_object
     assert "1536" in message and "1024" in message
 

@@ -291,3 +291,31 @@ def test_both_indexes_are_replaced_together_or_not_at_all(tmp_path):
         build_indexes(con, _with_examples("v2", "claims by status?"), ExamplesFail())
     assert indexed_version(con, "acme") == "v1"
     assert con.execute("SELECT question FROM example").fetchall() == [("how many claims?",)]
+
+
+def test_a_build_that_fails_writing_its_examples_keeps_the_last_cards_too(tmp_path):
+    from mnemiq.semantic.store import build_indexes
+
+    class ShortQuestions(FakeEmbedder):
+        def embed(self, texts):  # the cards are written whole, and the examples' insert is refused
+            return [v[:-1] if "?" in t else v for t, v in zip(texts, super().embed(texts), strict=True)]
+
+    con = init_store(str(tmp_path / "s.duckdb"))
+    build_indexes(con, _with_examples("v1", "how many claims?"), FakeEmbedder())
+    with pytest.raises(duckdb.Error):
+        build_indexes(con, _with_examples("v2", "claims by status?"), ShortQuestions())
+    assert indexed_version(con, "acme") == "v1" and _searched(con, "status") == ["claim"]
+    assert con.execute("SELECT question FROM example").fetchall() == [("how many claims?",)]
+
+
+def test_a_commit_that_fails_raises_its_own_cause(tmp_path):
+    # DuckDB ends the transaction itself when a commit fails, so rolling back would raise in place of the cause.
+    from mnemiq.semantic.store import _one_transaction
+
+    con = init_store(str(tmp_path / "s.duckdb"))
+    con.execute("CREATE TABLE t (k INTEGER PRIMARY KEY)")
+    with pytest.raises(duckdb.Error, match="constraint"):
+        with _one_transaction(con):
+            con.execute("INSERT INTO t VALUES (1)")
+            con.cursor().execute("INSERT INTO t VALUES (1)")  # another connection takes the key first
+    assert con.execute("SELECT count(*) FROM t").fetchone() == (1,)

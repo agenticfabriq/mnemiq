@@ -44,10 +44,10 @@ def _one_transaction(con: duckdb.DuckDBPyConnection) -> Iterator[None]:
     con.execute("BEGIN TRANSACTION")
     try:
         yield
-        con.execute("COMMIT")
     except BaseException:
         con.execute("ROLLBACK")
         raise
+    con.execute("COMMIT")  # outside the try: DuckDB ends the transaction itself when a commit fails
 
 
 def _clear(con: duckdb.DuckDBPyConnection, table: str, source_id: str, *, sole: bool = False) -> None:
@@ -175,6 +175,8 @@ def build_indexes(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, embedder: 
     on the examples leaves no new cards beside the last build's. With `sole`, every other source's rows go in the same
     transaction: a federated index stands in for its members' own, whose bare object ids would collide in the full-text
     index."""
+    if snapshot.examples:
+        refuse_if_mismatched(con, "example", embedder.dim)  # before every card is embedded, not after
     card_dim, cards = _card_rows(con, snapshot, embedder)
     example_dim, examples = _example_rows(con, snapshot, embedder)
     with _one_transaction(con):
