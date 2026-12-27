@@ -1090,7 +1090,6 @@ def test_an_insert_over_a_wide_table_is_decided_in_time_linear_in_its_width(engi
     a bounded number of times (the identifier reading counted), and those writing every column decided well under a
     second. Then one column left out of the grant, or held by the source alone, refuses the INSERT writing every
     column, as before."""
-    import gc
     import time
 
     import mnemiq.sql.identifiers as identifiers
@@ -1119,13 +1118,9 @@ def test_an_insert_over_a_wide_table_is_decided_in_time_linear_in_its_width(engi
 
     for sql, source, timed in statements:
         reads[0] = 0
-        gc.disable()  # a collection walks every object the whole run holds, for as long as the limit: not this decision's time
-        try:
-            start = time.perf_counter()
-            verdict = decided(sql, grant, source)
-            took = time.perf_counter() - start
-        finally:
-            gc.enable()
+        start = time.perf_counter()
+        verdict = decided(sql, grant, source)
+        took = time.perf_counter() - start
         assert isinstance(verdict, ApprovedWrite), (sql[:60], verdict)
         assert reads[0] < 16 * WIDTH, (sql[:60], reads[0])
         if timed:
