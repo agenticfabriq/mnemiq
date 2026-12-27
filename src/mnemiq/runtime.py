@@ -79,10 +79,11 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# The refusal a write gets when it had no connection to the source before it was sent -- none came free within the
-# time it may wait, or the one its setup opened was refused -- so nothing of it ran.
-WRITE_NOT_SENT = ("the source did not answer: no connection to it came free in time or could be opened, so the write "
-                  "was not sent; it may be sent again")
+# The refusal a write gets when it was not sent -- no connection to the source came free within the time it may
+# wait, or the one its setup opened was refused, or other calls on the source held it back until that time ran out --
+# so nothing of it ran.
+WRITE_NOT_SENT = ("the source did not answer: no connection to it came free in time or could be opened, or other "
+                  "calls on it held the write back, so the write was not sent; it may be sent again")
 # The refusal a write gets when the source stopped answering while it ran -- a connection its statement needed was
 # refused -- so its transaction was rolled back; but it had been sent, so what it set off outside the transaction may
 # have happened, and no retry is promised.
@@ -1065,8 +1066,9 @@ class Runtime:
                                narrowed=getattr(verdict, "narrowed", None))
         except NoConnectionInTime:
             # No connection to the source came free within the time a write may wait, or the one its setup opened was
-            # refused: nothing of it ran, so it is not the source's refusal, and the same write may be sent again.
-            logger.warning("a write had no connection to the source; nothing was sent")
+            # refused, or other calls on the source held it back that long: nothing of it ran, so it is not the
+            # source's refusal, and the same write may be sent again.
+            logger.warning("a write was not sent: no connection to the source in time, or other calls held it back")
             return WriteResult(approved=False, refusal=WRITE_NOT_SENT, target=verdict.target,
                                plan_sql=verdict.plan_sql, target_sql=verdict.target_sql, asked_sql=verdict.asked_sql,
                                narrowed=getattr(verdict, "narrowed", None))

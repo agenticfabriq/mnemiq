@@ -56,6 +56,9 @@ class FederatedAdapter:
     dialect = "duckdb"
     # Who may run at once (`Admission`): `pg_pool_max` calls where a Postgres source is attached; any number otherwise.
     _admission = UNBOUNDED
+    # Whether each statement's projected columns are checked before it is sent (`check_projections`): where a Postgres
+    # source is attached.
+    _checked = False
 
     def __init__(
         self, specs: list[SourceSpec], read_only: bool = True, *, local_only: bool = False,
@@ -63,8 +66,10 @@ class FederatedAdapter:
     ) -> None:
         self.registry: dict[str, str] = {s.catalog: s.schema for s in specs}
         self.catalogs = frozenset(self.registry)
-        # The catalogs attached through DuckDB's PostgreSQL scanner (`target_facts`).
+        # The catalogs attached through DuckDB's PostgreSQL scanner (`target_facts`); with any, each statement's
+        # projected columns are checked before it is sent (`check_projections`).
         self._postgres = frozenset(s.catalog for s in specs if s.kind == "postgres")
+        self._checked = bool(self._postgres)
         # Validate the WHOLE manifest before connecting to any of it. Checked inside the attach
         # loop, an unfederatable source in position three would be reported only after two live
         # connections had already been made -- a half-built adapter that then raises. A bare
@@ -170,7 +175,7 @@ class FederatedAdapter:
                 if registered.get(cat.casefold()) == sch.casefold()]
 
     def execute(self, sql: str, timeout_s: float | None = None) -> list[tuple]:
-        return execute_rows_bounded(self._con, sql, timeout_s, admission=self._admission)
+        return execute_rows_bounded(self._con, sql, timeout_s, admission=self._admission, checked=self._checked)
 
     def target_facts(self, tables: Iterable[str]) -> dict[str, TargetFacts]:
         """What each of `tables`, keyed `catalog.table` as this federation's snapshot keys them, is for a write through
@@ -211,11 +216,12 @@ class FederatedAdapter:
             raise LookupError(f"the write names catalogs this federation does not attach: {', '.join(unknown)}")
         setup = tuple(f"USE {_identifier(catalog)}.{_identifier(self.registry[catalog])}" for catalog in taken)
         return execute_rows_bounded(self._con, sql, timeout_s, (*setup, "RESET search_path") if setup else (),
-                                    admission=self._admission, before_send=before_send)
+                                    admission=self._admission, before_send=before_send, checked=self._checked)
 
     def execute_arrow(self, sql: str, timeout_s: float | None = None, *,
                       before_send: Callable[[], None] | None = None) -> pa.Table:
-        return execute_bounded(self._con, sql, timeout_s, admission=self._admission, before_send=before_send)
+        return execute_bounded(self._con, sql, timeout_s, admission=self._admission, before_send=before_send,
+                               checked=self._checked)
 
     def source_unavailable(self, exc: BaseException) -> bool:
         """The proof seam's question, answered as DuckDB's: one connection runs every source."""

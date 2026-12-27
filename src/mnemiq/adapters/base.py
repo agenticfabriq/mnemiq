@@ -32,9 +32,15 @@ class QueryCancelled(RuntimeError):
 
 
 class NoConnectionInTime(ConnectionError):
-    """An adapter's own word that no connection to the source came free within the time the call may wait for one: the
-    source was not asked, so nothing ran and nothing was written. A `ConnectionError`, which the proof seam and the
-    runner read as the source not answering, never as a fault of the statement."""
+    """An adapter's own word that the call's statement was not sent within the time the call may wait: no connection to
+    the source came free in it, or, through DuckDB, other calls on the source held the statement back
+    (`mnemiq.adapters.duckdb._CatalogueLock`), after its check may have read the source's catalogue. The statement was
+    not sent, so nothing of it ran and nothing was written. One exception: a call with a time limit of its own, cut off
+    at that limit after waiting at least half of it (`mnemiq.adapters.duckdb._bounded`), may have had its statement sent
+    and stopped, its transaction rolled back, so nothing it wrote in the transaction is applied, though what it set off
+    outside the transaction may have happened; a write given no time limit, as the runtime sends every write, is never
+    answered so. A `ConnectionError`, which the proof seam and the runner read as the source not answering, never as a
+    fault of the statement."""
 
 
 class SourceNotReached(NoConnectionInTime):

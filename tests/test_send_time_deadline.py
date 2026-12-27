@@ -117,7 +117,7 @@ def test_a_federated_read_hands_the_check_to_the_call(monkeypatch):
 
     handed = {}
     monkeypatch.setattr(federated, "execute_bounded",
-                        lambda con, sql, timeout_s, setup=(), admission=None, before_send=None:
+                        lambda con, sql, timeout_s, setup=(), admission=None, before_send=None, checked=False:
                         handed.update(before_send=before_send) or pa.table({"n": [1]}))
     adapter = FederatedAdapter.__new__(FederatedAdapter)
     adapter._con, adapter.registry, adapter._admission = object(), {}, None

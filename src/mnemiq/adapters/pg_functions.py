@@ -34,7 +34,7 @@ Nothing here imports `mnemiq.superset`, so the direct path reads it without it.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
 from mnemiq.adapters.pg_keys import (
     EQ, GT, NE, SCHEMA_PLACEHOLDER, CatalogueStatement, oid_constant, pg_catalog_operator, quoted)
@@ -333,6 +333,19 @@ def _not_trusted_query(superuser: Callable[[str], str]) -> str:
         f"AND d.ref_oid {EQ} u.oid), "
         "not_trusted(cls, oid) AS MATERIALIZED ("
         "SELECT f.cls, f.oid FROM fails_alone AS f UNION ALL SELECT u.cls, u.oid FROM untrusted AS u)")
+
+
+def untrusted_among(functions: Sequence[int], superuser: Callable[[str], str], before: str = "") -> str:
+    """The statement listing which of `functions` (oids of `pg_proc`) this engine does not trust, as
+    `unnamed_user_code`'s walk reads them (`_not_trusted_query`), each as a bigint: with `superuser` the superuser test,
+    and `before` common table expressions that test reads, written ahead of the walk's own (empty for none)."""
+    oids = list(dict.fromkeys(functions))
+    if not oids:
+        raise ValueError("no function to read")
+    listed = " OR ".join(f"nt.oid {EQ} {oid_constant(oid)}" for oid in oids)
+    return (f"WITH RECURSIVE {before + ', ' if before else ''}{_not_trusted_query(superuser)} "
+            f"SELECT CAST(nt.oid AS bigint) AS function_oid FROM not_trusted AS nt "
+            f"WHERE nt.cls {EQ} {oid_constant(_PG_PROC)} AND ({listed})")
 
 
 def _not_trusted(catalogue: str, oid: str) -> str:
