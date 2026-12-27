@@ -1,6 +1,6 @@
 """**M107.** Under MNEMIQ_LOCAL_ONLY a DuckDB extension is loaded only if it is already installed.
 
-`INSTALL vss; INSTALL fts` in the store bootstrap -- and an adapter's `INSTALL postgres` -- fetched
+`INSTALL fts` in the store bootstrap -- and an adapter's `INSTALL postgres` -- fetched
 from extensions.duckdb.org on a fresh machine, after `assert_local_only` had printed that the
 deployment was verified local; DuckDB also auto-installs a known extension on demand. A fresh
 `extension_directory` stands in for that machine here: nothing is installed in it, so anything
@@ -43,9 +43,9 @@ def fresh_extensions(tmp_path, monkeypatch):
 def test_an_extension_that_is_not_installed_is_refused_not_downloaded(fresh_extensions):
     con = duckdb.connect()
     with pytest.raises(ExtensionNotInstalled) as refused:
-        load_extension(con, "vss", local_only=True)
+        load_extension(con, "fts", local_only=True)
     message = str(refused.value)
-    assert "'vss' is not installed" in message and "Pre-seed it" in message
+    assert "'fts' is not installed" in message and "Pre-seed it" in message
     # The directory DuckDB actually reads: versioned and per-platform, not the extension root.
     platform = con.execute("PRAGMA platform").fetchone()[0]
     assert f"into {fresh_extensions}/v{duckdb.__version__}/{platform}/ on this one" in message
@@ -89,7 +89,7 @@ def test_an_installed_extension_asked_for_by_alias_loads_without_a_download():
 def test_the_store_opened_local_only_refuses_instead_of_downloading(fresh_extensions, tmp_path):
     from mnemiq.store.bootstrap import init_store
 
-    with pytest.raises(ExtensionNotInstalled, match="'vss'"):
+    with pytest.raises(ExtensionNotInstalled, match="'fts'"):
         init_store(str(tmp_path / "s.duckdb"), local_only=True)
     assert _files(fresh_extensions) == []
 
@@ -244,7 +244,7 @@ def _default_install_path(name: str) -> Path | None:
     return Path(row[0]) if row and row[0] and row[0] != "(BUILT-IN)" else None
 
 
-_SEEDS = ("vss", "fts", "sqlite_scanner")
+_SEEDS = ("fts", "sqlite_scanner")
 
 
 @pytest.fixture
@@ -255,7 +255,7 @@ def pre_seeded(fresh_extensions):
 
     paths = {name: _default_install_path(name) for name in _SEEDS}
     if not all(paths.values()):
-        pytest.skip("needs vss, fts and sqlite_scanner installed in this machine's extension directory")
+        pytest.skip("needs fts and sqlite_scanner installed in this machine's extension directory")
     for path in paths.values():
         target = fresh_extensions / path.parent.parent.name / path.parent.name
         target.mkdir(parents=True, exist_ok=True)
@@ -345,9 +345,10 @@ def test_local_only_refuses_at_startup_naming_every_extension_it_would_need(fres
     with pytest.raises(ExtensionsNotReady) as refused:
         _local_only(tmp_path, "postgres").assert_local_only()
     message = str(refused.value)
-    for missing in ("vss: not installed", "fts: not installed", "postgres_scanner: not installed"):
+    for missing in ("fts: not installed", "postgres_scanner: not installed"):
         assert missing in message, message
     assert "sqlite_scanner" not in message, "a deployment with no SQLite source needs no scanner"
+    assert "vss" not in message, "the store keeps no vector index"
     platform = duckdb.connect().execute("PRAGMA platform").fetchone()[0]
     assert f"mnemiq extensions fetch --platform {platform} --out <dir>" in message
     assert "verified" not in capsys.readouterr().err, "refused before the verified line"
@@ -360,8 +361,8 @@ def test_a_file_that_is_not_an_extension_is_refused_at_startup(fresh_extensions,
     platform = duckdb.connect().execute("PRAGMA platform").fetchone()[0]
     seeded = fresh_extensions / f"v{duckdb.__version__}" / platform
     seeded.mkdir(parents=True)
-    (seeded / "vss.duckdb_extension").write_bytes(b"not an extension")  # reads as installed
-    with pytest.raises(ExtensionsNotReady, match="vss: installed but does not load"):
+    (seeded / "fts.duckdb_extension").write_bytes(b"not an extension")  # reads as installed
+    with pytest.raises(ExtensionsNotReady, match="fts: installed but does not load"):
         _local_only(tmp_path).assert_local_only()
 
 
@@ -369,7 +370,7 @@ def test_a_pre_seeded_deployment_starts_and_says_what_it_loaded(pre_seeded, tmp_
     _local_only(tmp_path, "sqlite").assert_local_only()
     line = capsys.readouterr().err
     assert "MNEMIQ_LOCAL_ONLY verified" in line
-    assert "DuckDB extensions loaded, none downloaded: fts, sqlite_scanner, vss" in line
+    assert "DuckDB extensions loaded, none downloaded: fts, sqlite_scanner" in line
     assert _files(pre_seeded) == sorted(_files(pre_seeded)), "nothing beyond what was pre-seeded"
 
 
@@ -384,7 +385,7 @@ def test_a_pre_seeded_deployment_starts_and_says_what_it_loaded(pre_seeded, tmp_
 def test_a_manifest_that_cannot_be_read_still_has_the_store_extensions_checked(
         fresh_extensions, tmp_path, manifest):
     """Its own error still comes from `source_specs`, where the command meets it; the boot check
-    reads no kinds from it, and still checks the store's two -- it does not escape as a traceback."""
+    reads no kinds from it, and still checks the store's one -- it does not escape as a traceback."""
     from mnemiq.config import Settings
     from mnemiq.duckdb_extensions import ExtensionsNotReady
 
@@ -397,7 +398,7 @@ def test_a_manifest_that_cannot_be_read_still_has_the_store_extensions_checked(
         settings.source_specs()
     with pytest.raises(ExtensionsNotReady) as refused:
         settings.assert_local_only()
-    assert "vss: not installed" in str(refused.value) and "fts: not installed" in str(refused.value)
+    assert "fts: not installed" in str(refused.value)
 
 def _gzip_server(bodies: dict[str, bytes], asked: list[str]):
     """An `urlopen` that serves `bodies` by file name, gzipped, and records every URL asked. The
@@ -421,7 +422,7 @@ def test_fetch_writes_the_layout_duckdb_reads_from_where_duckdb_installs(tmp_pat
 
     here = duckdb.connect().execute("PRAGMA platform").fetchone()[0]
     other = next(p for p in ("windows_amd64", "linux_arm64") if p != here)  # nothing to load here
-    files = ["vss", "fts", "postgres_scanner", "sqlite_scanner"]
+    files = ["fts", "postgres_scanner", "sqlite_scanner"]
     bodies = {f"{f}.duckdb_extension": f"bytes of {f}".encode() for f in files}
     asked: list[str] = []
     written = fetch_extensions(tmp_path, platform=other, urlopen=_gzip_server(bodies, asked))
@@ -436,10 +437,10 @@ def test_fetch_for_this_platform_loads_what_it_wrote(tmp_path):
     from mnemiq.duckdb_extensions import fetch_extensions
 
     asked: list[str] = []
-    bodies = {"fts.duckdb_extension": b"x" * 600, "vss.duckdb_extension": b"y" * 600}
+    bodies = {"fts.duckdb_extension": b"x" * 600, "sqlite_scanner.duckdb_extension": b"y" * 600}
     with pytest.raises(RuntimeError, match="does not load, so removed") as refused:
-        fetch_extensions(tmp_path, ["fts", "vss"], urlopen=_gzip_server(bodies, asked))
-    assert "fts.duckdb_extension" in str(refused.value) and "vss.duckdb_extension" in str(refused.value)
+        fetch_extensions(tmp_path, ["fts", "sqlite"], urlopen=_gzip_server(bodies, asked))
+    assert "fts.duckdb_extension" in str(refused.value) and "sqlite_scanner.duckdb_extension" in str(refused.value)
     assert len(asked) == 2
     assert _files(tmp_path) == [], "none left to be copied across"
 

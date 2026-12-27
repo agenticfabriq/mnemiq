@@ -224,41 +224,21 @@ def _state(con) -> tuple:
     return settings, other
 
 
-def test_a_store_opens_with_its_own_connection_state_and_its_cursors_carry_it(tmp_path):
-    """The connection `init_store` opens holds the store's own state before anything is built, and a store cursor of
-    it holds the same."""
+def test_a_store_opens_with_the_connection_state_its_cursors_carry(tmp_path):
+    """The connection `init_store` opens and a store cursor of it read alike in every setting and every other piece of
+    connection state before anything is built."""
     from mnemiq.store.bootstrap import init_store, store_cursor
 
     store = init_store(str(tmp_path / "fresh.duckdb"))
-    assert store.execute("SELECT current_setting('hnsw_enable_experimental_persistence')").fetchone() == (True,)
     with store_cursor(store) as cursor:
         assert _state(cursor) == _state(store)
 
 
 def test_a_store_cursor_carries_the_stores_own_connection_state(served):
-    """Every setting and every other piece of connection state reads the same on a store cursor as on the store's
-    connection, the HNSW persistence setting -- the one a bare cursor lacks -- included."""
-    from mnemiq.store.bootstrap import store_cursor
-
-    _adapter, _snapshot, store, _embedder = served
-    connection = _state(store)
-    assert connection[0]["hnsw_enable_experimental_persistence"] == "true"
-    bare = store.cursor()
-    assert _state(bare)[0]["hnsw_enable_experimental_persistence"] == "false", "a bare cursor lacks it"
-    bare.close()
-    with store_cursor(store) as cursor:
-        assert _state(cursor) == connection
-
-
-def test_the_card_index_can_be_built_again_on_a_store_cursor(served):
-    """On a store cursor the HNSW index is dropped and built again, as on the store's connection; a cursor without the
-    connection's state could drop it and not build it again."""
+    """And once a store is built and serving: DuckDB keeps a setting of LOCAL scope per connection, so one the store came
+    to set on its own connection would be missing from the cursor every request reads through."""
     from mnemiq.store.bootstrap import store_cursor
 
     _adapter, _snapshot, store, _embedder = served
     with store_cursor(store) as cursor:
-        cursor.execute("DROP INDEX IF EXISTS semantic_object_hnsw")
-        cursor.execute("CREATE INDEX semantic_object_hnsw ON semantic_object USING HNSW (embedding) "
-                       "WITH (metric = 'cosine')")
-    assert store.execute("SELECT count(*) FROM duckdb_indexes() WHERE index_name = 'semantic_object_hnsw'").fetchall() \
-        == [(1,)]
+        assert _state(cursor) == _state(store)

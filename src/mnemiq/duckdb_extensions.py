@@ -3,7 +3,7 @@
 `INSTALL x` fetches `x` from extensions.duckdb.org when it is not already in the extension
 directory, and DuckDB also installs a known extension on demand by itself
 (`autoinstall_known_extensions`, on by default). So under MNEMIQ_LOCAL_ONLY the store's
-`INSTALL vss; INSTALL fts` -- and an adapter's `INSTALL postgres` -- reached the internet on a
+`INSTALL fts` -- and an adapter's `INSTALL postgres` -- reached the internet on a
 fresh machine, after `assert_local_only` had printed that the deployment was verified local.
 
 Under local-only an extension is LOADED only if it is already installed (or built in), and
@@ -11,7 +11,7 @@ refused otherwise, naming what to pre-seed; DuckDB's own auto-install is switche
 connection. Everywhere else it is `INSTALL` then `LOAD`, as before.
 
 How a local-only machine gets its extensions is the owner's call, 2026-10-12: the operator
-pre-seeds them, not mnemiq bundling them -- the four come to about 89 MB per platform and DuckDB
+pre-seeds them, not mnemiq bundling them -- the three come to about 63 MB per platform and DuckDB
 version (measured, osx_arm64, DuckDB 1.5.4). `fetch_extensions` (`mnemiq extensions fetch`) is
 the one command that does it on a connected machine, and `check_extensions` is the boot check
 that loads each one this deployment needs before anything runs.
@@ -29,8 +29,8 @@ from pathlib import Path
 
 import duckdb
 
-# What every deployment loads: the store's vector and full-text indexes.
-STORE_EXTENSIONS = ("vss", "fts")
+# What every deployment loads: the store's full-text index.
+STORE_EXTENSIONS = ("fts",)
 # The scanner each source kind attaches through, by the name an adapter asks for -- DuckDB files
 # `postgres` as `postgres_scanner`. `adapters.resolve` and `adapters.federated` read it from here.
 SOURCE_EXTENSIONS = {"postgres": "postgres", "sqlite": "sqlite"}
@@ -166,7 +166,7 @@ def check_extensions(names: Iterable[str]) -> list[str]:
 
     Loaded, not only looked up: a file of the right name that is not an extension, or is for
     another platform or DuckDB version, reads as installed and fails only at LOAD -- measured, a
-    stray file reads `installed` and LOAD refuses it. Loading all four took 142 ms."""
+    stray file reads `installed` and LOAD refuses it. Loading all three took 45 ms."""
     names = list(dict.fromkeys(names))
     con = connect_duckdb(local_only=True)
     try:
@@ -267,7 +267,7 @@ def lock_configuration(con: duckdb.DuckDBPyConnection, *, local_only: bool) -> N
     so the deciders' refusal of those stays the guard for them.
     The setting is the database's, not the connection's: it holds on every cursor of `con` too, which
     is where an adapter runs each statement (`statement_cursor`; measured).
-    Last, because `load_extension` runs a `SET` of its own. Not the store's connection: its build
-    sets `hnsw_enable_experimental_persistence`, and it runs no model-written SQL."""
+    Last, because `load_extension` runs a `SET` of its own. Not the store's connection, which runs
+    no model-written SQL."""
     if local_only:
         con.execute("SET lock_configuration = true")

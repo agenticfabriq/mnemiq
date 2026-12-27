@@ -763,10 +763,10 @@ class Settings(BaseSettings):
                   "which `urlparse` can read as a hostname -- a fail-closed check on them would "
                   "refuse every legitimate keyword DSN. Verify those separately."
             )
-        # **M107.** Every DuckDB extension this deployment loads -- the store's two and each
+        # **M107.** Every DuckDB extension this deployment loads -- the store's one and each
         # source's scanner -- is loaded once here, so a machine missing one refuses before the
         # verified line rather than after it, mid-build. A manifest that cannot be read is left
-        # to fail where it always has, with its own message; the store's two are checked anyway.
+        # to fail where it always has, with its own message; the store's one is checked anyway.
         from mnemiq.duckdb_extensions import SOURCE_EXTENSIONS, STORE_EXTENSIONS, check_extensions
 
         try:
