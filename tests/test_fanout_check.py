@@ -2399,3 +2399,23 @@ def test_a_set_returning_sort_key_on_postgres_leaves_the_derived_table_unread():
            "ORDER BY generate_series(1, 0)) d ON c.k = d.k")
     visible, facts = {t: set(c) for t, c in LATERAL_PROFILE.items()}, _facts_of(LATERAL_PROFILE)
     assert check_fanout(sqlglot.parse_one(sql, read="postgres"), visible, facts, dialect="postgres") is None
+
+
+NARROWED_PROFILE = {"c": {"k": (3, 3, 0), "amt": (3, 3, 0)}, "raw": {"k": (150, 3, 0), "g": (150, 50, 0), "v": (150, 150, 0)}}
+PER_K_AND_G = "(SELECT k, g, MIN(v) AS m FROM raw GROUP BY k, g) d"
+
+
+def test_an_asof_join_using_the_key_meets_one_row_of_a_derived_table_that_repeats_it():
+    # An ASOF join gives each c row one match, though d holds each k fifty times
+    assert _on(NARROWED_PROFILE, f"SELECT SUM(c.amt) FROM c ASOF JOIN {PER_K_AND_G} USING (k)") is None
+
+
+def test_a_using_on_a_values_list_reads_the_derived_tables_other_column():
+    # `USING (g)` holds d to the one g the VALUES lists, so to one row per k: a read of g no column in the query shows
+    assert _on(NARROWED_PROFILE, f"SELECT SUM(c.amt) FROM c JOIN {PER_K_AND_G} ON c.k = d.k "
+                                 "JOIN (VALUES (1)) x(g) USING (g)") is None
+
+
+def test_the_same_derived_table_joined_plainly_repeats_each_row_it_meets():
+    refusal = _on(NARROWED_PROFILE, f"SELECT SUM(c.amt) FROM c JOIN {PER_K_AND_G} ON c.k = d.k")
+    assert refusal is not None and refusal.code is RefusalCode.FAN_OUT
