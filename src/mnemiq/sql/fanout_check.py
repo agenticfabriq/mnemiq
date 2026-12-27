@@ -3,17 +3,18 @@ from __future__ import annotations
 import logging
 import numbers
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from types import MappingProxyType
 
 from sqlglot import exp
 from sqlglot.optimizer.merge_subqueries import merge_subqueries
 from sqlglot.optimizer.qualify import qualify
-from sqlglot.optimizer.scope import build_scope, traverse_scope
+from sqlglot.optimizer.scope import Scope, build_scope, traverse_scope
 
 from mnemiq.contract import Column, Snapshot
 from mnemiq.sql.identifiers import resolve_identifier
+from mnemiq.sql.marks import is_marked, mark, unmark
 from mnemiq.sql.qualify import names_one_object, object_key
 from mnemiq.sql.verdict import Refusal, RefusalCode
 
@@ -25,11 +26,14 @@ class KeyFacts(dict):
     either.
 
     `partitions` maps (object_id, column, partition label) to the columns unique among that
-    partition's rows (`Column.unique_within`). A plain dict works wherever a KeyFacts does: it
-    simply has no partitions.
+    partition's rows (`Column.unique_within`). `counts` maps (object_id, column) to its exact
+    (distinct, null) counts, for a column the profile counted exactly: what a derived table's grain
+    is proved from (`_derived_grain`). A plain dict works wherever a KeyFacts does: it simply has
+    no partitions and no counts.
     """
 
     partitions: MappingProxyType = MappingProxyType({})  # read-only default; key_facts sets its own
+    counts: MappingProxyType = MappingProxyType({})  # likewise
 
 
 PARTITIONS_JOB = "profile:partitions"  # recorded by enrich_structural once partitions are profiled
@@ -137,6 +141,7 @@ def key_facts(snapshot: Snapshot) -> KeyFacts:
     """
     facts = KeyFacts()
     partitions: dict[tuple[str, str, str], frozenset[str]] = {}
+    counts: dict[tuple[str, str], tuple[int, int]] = {}
     for column in snapshot.columns:
         for label, unique in (column.unique_within or {}).items():
             partitions[(column.object_id, column.name, label)] = frozenset(unique)
@@ -144,11 +149,13 @@ def key_facts(snapshot: Snapshot) -> KeyFacts:
             facts[(column.object_id, column.name)] = (
                 column.distinct_count == column.row_count - column.null_count
             )
+            counts[(column.object_id, column.name)] = (column.distinct_count, column.null_count)
         elif column.declared_unique:
             facts[(column.object_id, column.name)] = True
         elif _repeats_by_estimate(column):
             facts[(column.object_id, column.name)] = False
     facts.partitions = partitions
+    facts.counts = MappingProxyType(counts)
     return facts
 
 
@@ -302,12 +309,13 @@ def check_fanout(
     visible: dict[str, set[str]],
     facts: KeyFacts,
     dialect: str | None = None,
+    target: str | None = None,
 ) -> Refusal | None:
     """Refuse an aggregate whose rows a join has multiplied (register M109).
 
     `FROM fact_claim JOIN fact_premium ON policy_id` with a SUM on each side repeats every claim
     once per premium row on its policy; the query runs, and the total is silently inflated. Per
-    SELECT scope, over BASE tables only:
+    SELECT scope, over its base tables and the aggregating derived tables it reads by a key:
 
     1. collect equi-joins (JOIN ... ON, USING, WHERE a.x = b.y);
     2. ask `facts` whether each side's key is unique;
@@ -319,16 +327,29 @@ def check_fanout(
        the finer table, which may be what was asked.
 
     Never fires on MIN, MAX, or any DISTINCT aggregate (immune to repetition), or on a join whose
-    key uniqueness is unknown. A CTE or subquery that aggregates, de-duplicates, windows or limits
-    is opaque and treated as unique: an aggregated CTE is usually one row per key, and guessing
-    otherwise would refuse the very rewrite this asks for. One that only passes a join's rows
-    through is, where sqlglot can merge it, merged into its parent and checked flat (`_merged`).
+    key uniqueness is unknown. A CTE or subquery that aggregates or de-duplicates, keyed to exactly
+    one other table and that one a base table (a leaf of the join), is a source of the walk with its own grain (`_derived_grain`, M539):
+    unique on its whole grouping key, so the pre-aggregated rewrite this asks for passes; repeating
+    on part of it where the profile proves so; unknown otherwise (a limit or a window, say, leaves
+    it unknown, not unread, so its own columns still count). One the grain reader does not read (a
+    sample, a lateral, a star) is opaque, as before. One that only passes a join's rows through is,
+    where sqlglot can merge it, merged into its parent and checked flat (`_merged`).
     """
-    found = _check_scopes(ast, visible, facts)
+    # The engine that runs it (`target`, else the dialect it is written in) decides what a subquery may read.
+    laterals = _laterals(ast, visible, target or dialect) if ast.find(exp.Subquery) else frozenset()
+    found = _check_scopes(ast, visible, facts, lambda body: laterals is None or id(body) in laterals)
     if found is None and (ast.find(exp.Subquery) or ast.find(exp.CTE)):
-        merged = _merged(ast, visible, dialect)
+        # The merged SQL is a copy, whose nodes no `id` names: each lateral's SELECT carries a mark into it instead.
+        bodies = [body for body in ast.find_all(exp.Select) if laterals and id(body) in laterals]
+        for body in bodies:
+            mark(body, _LATERAL, True)
+        try:
+            merged = _merged(ast, visible, dialect)
+        finally:
+            for body in bodies:  # the caller's tree keeps none of them
+                unmark(body, _LATERAL)
         if merged is not None:
-            found = _check_scopes(merged, visible, facts)
+            found = _check_scopes(merged, visible, facts, lambda body: laterals is None or is_marked(body, _LATERAL))
     return found
 
 
@@ -465,8 +486,8 @@ def _merged(ast: exp.Expression, visible: dict[str, set[str]],
     return None
 
 
-def _check_scopes(ast: exp.Expression, visible: dict[str, set[str]],
-                  facts: KeyFacts) -> Refusal | None:
+def _check_scopes(ast: exp.Expression, visible: dict[str, set[str]], facts: KeyFacts,
+                  lateral: Callable[[exp.Expression], bool] = lambda body: False) -> Refusal | None:
     try:
         scopes = traverse_scope(ast)
     except Exception as exc:  # noqa: BLE001 -- an unresolvable scope is not evidence of fan-out
@@ -476,13 +497,319 @@ def _check_scopes(ast: exp.Expression, visible: dict[str, set[str]],
         select = scope.expression
         if not isinstance(select, exp.Select):
             continue
-        sources = _sources(scope, visible)
+        sources, seen, derived = _scope_sources(scope, visible, facts, lateral)
         if len(sources) < 2:
             continue
-        found = _check_scope(select, sources, visible, facts)
+        found = _check_scope(select, sources, seen, facts, derived)
         if found is not None:
             return found
     return None
+
+
+# The prefix of a derived table's object id in a walk: no snapshot object id starts with NUL, so none can collide.
+_DERIVED = "\x00derived:"
+
+
+# Engines that run a subquery in FROM once per row of the items before it without LATERAL (an implicit lateral); the
+# others reject a reference to them, so no derived subquery a query runs there reads the joining row. None: unknown,
+# read as one that does.
+_IMPLICIT_LATERAL_DIALECTS = frozenset({None, "duckdb"})
+
+
+# The mark `check_fanout` keeps on a lateral subquery's SELECT (`marks.mark`) for the pass over the merged SQL, whose copy
+# carries it.
+_LATERAL = "mnemiq_fanout_lateral"
+
+
+def _laterals(ast: exp.Expression, visible: dict[str, set[str]], dialect: str | None) -> frozenset[int] | None:
+    """The SELECTs (by `id`) of the derived subqueries in `ast` that may read the row of the scope joining them
+    (`_reads_outer`), read on the query as written: the merging `_merged` does can move a bare name beside a table that
+    has it and so rebind it (`WITH x AS (... WHERE f.id = cid)` merged into a SELECT beside g, whose cid the engine
+    never reads there). Empty on an engine with no implicit lateral; None where the query's scopes do not resolve or
+    the check itself raises, and no derived subquery is read then."""
+    if (str(dialect).lower() if dialect else None) not in _IMPLICIT_LATERAL_DIALECTS:
+        return frozenset()
+    found: set[int] = set()
+    try:
+        for scope in traverse_scope(ast):
+            for _, (_, source) in scope.selected_sources.items():
+                if not (isinstance(source, Scope) and _cte_of(source) is None):
+                    continue
+                body = source.expression
+                outside = {t.alias_or_name.lower() for t in ast.find_all(exp.Table) if not _within(t, body)}
+                if _reads_outer(body, visible, outside, dialect):
+                    found.add(id(body))
+    except Exception as exc:  # noqa: BLE001 -- unresolvable: read no derived subquery, the safe side
+        logger.debug("fan-out check reads no derived subquery: %s", exc)
+        return None
+    return frozenset(found)
+
+
+def _scope_sources(scope, visible: dict[str, set[str]], facts: KeyFacts,
+                   lateral: Callable[[exp.Expression], bool] = lambda body: False):
+    """A scope's sources for the walk: its base tables (`_sources`), and each derived table its FROM and joins read
+    that aggregates or de-duplicates (`_derived_grain`), under an object id no table has, with its output columns as
+    its visible ones (M539). Returns (sources, visible, derived), `derived` mapping each such id to its grain. `_walk`
+    then reads one only as a leaf: keyed to exactly one other table, a base table."""
+    sources = _sources(scope, visible)
+    seen = dict(visible)
+    derived: dict[str, _DerivedGrain] = {}
+    # `selected_sources`, not `sources`: a scope also sees every CTE of its statement, read or not, and a correlated
+    # subquery's correlation would read as a join to one it never selects.
+    try:
+        selected = list(scope.selected_sources.items())
+    except Exception as exc:  # noqa: BLE001 -- sqlglot cannot resolve them (two unnamed subqueries, say)
+        logger.debug("fan-out check reads no derived table here, its sources did not resolve: %s", exc)
+        return sources, seen, derived  # the base tables alone, as before
+    if any(isinstance(src, exp.Table) and _folds_onto_a_cte(src) for _, (_, src) in selected):
+        # A table an engine folding names reads as a CTE of that name: its counts are not the rows the walk meets,
+        # so no derived table is read beside it.
+        return sources, seen, derived
+    for alias, (node, source) in selected:
+        if not _plain_reference(node, source):
+            continue  # a sample, pivot or limit on the reference or its body's parentheses: its rows are not its grain's
+        if alias.lower() in sources:
+            continue  # folds onto a table's alias (`"P"` beside `p`): the table keeps its place
+        if _renames_columns(node, source):
+            continue  # `AS p(a, b)` or `WITH p(a, b)`: its outputs are not the names its SELECT gives them
+        if isinstance(source, Scope) and _cte_of(source) is None and lateral(source.expression):
+            continue  # an implicit lateral, evaluated once per joining row (`_laterals`): no grain of its own
+        if isinstance(source, Scope) and (grain := _derived_grain(source, visible, facts)) is not None:
+            definition = _cte_of(source) or node.parent
+            every, read = _read_beside(scope.expression, alias.lower(), definition, {a.lower() for a, _ in selected})
+            grain = replace(grain, read_beside=read, reads_every_output=every,
+                            natural=any(str(j.args.get("method") or "").upper() == "NATURAL"
+                                        for j in scope.expression.args.get("joins") or []))
+            sid = _DERIVED + alias.lower()
+            sources[alias.lower()] = sid
+            seen[sid] = set(grain.columns)
+            derived[sid] = grain
+    return sources, seen, derived
+
+
+def _read_beside(select: exp.Expression, alias: str, definition, tables: set[str]) -> tuple[bool, frozenset[str]]:
+    """What `select` reads of the derived table `alias` outside its `definition` (M539), as (whether it reads every
+    output; the names it reads). Every output is read by the whole row, a `COLUMNS(...)`, or a star inside any
+    expression (`ROW(d.*)`), anywhere, and by a projected star (`d.*`, `*`) where the SELECT groups. A column is read
+    by the first part of its qualifier: `d.k` and `d.s.f` (a struct field) read k and s; a bare `k` reads k, and
+    `s.f` reads s unless s is one of `tables`, the sources the scope itself selects. Names match by name alone, so a
+    column of another table, or a qualifier only a nested subquery defines, is read too: the safe side, which can only
+    leave a repeat unproved. Reads count in any clause, aggregate or nested subquery, and each name a USING lists. A read of a column other than the join's key may pin it and leave a
+    key one row; a read of the key itself narrows nothing the join does not, as for a base table (an anti-join on it is
+    read as no base table's is either)."""
+    every = False
+    other: set[str] = set()
+    grouped = select.args.get("group") is not None
+    if grouped and any(isinstance(e, exp.Star) for e in select.expressions):
+        every = True
+    if any(not (definition is not None and _within(c, definition)) for c in select.find_all(exp.Columns)):
+        every = True  # `COLUMNS('^v$')`, `COLUMNS(d.*)`: outputs chosen by pattern
+    tables = tables - {alias}
+    for col in select.find_all(exp.Column):
+        if definition is not None and _within(col, definition):
+            continue
+        parts = [q.name.lower() for q in (col.args.get(k) for k in ("catalog", "db", "table")) if q is not None and q.name]
+        if parts and parts[0] != alias:
+            if parts[0] not in tables:
+                other.add(parts[0])  # `s.f`: a field of a column s, perhaps d's
+            continue
+        if isinstance(col.this, exp.Star):
+            if parts[1:]:
+                other.add(parts[1])  # `d.s.*`: every field of d's column s
+            elif grouped or col.parent is not select:
+                every = True  # `d.*` grouped on, or inside an expression (`ROW(d.*)`): every output
+            continue
+        if parts[1:]:
+            other.add(parts[1])  # `d.s.f`: a field of d's column s
+            continue
+        qualifier = parts[0] if parts else ""
+        if not qualifier and col.name.lower() == alias:
+            # The whole row `d`, which pins every column wherever it is compared, or a column of d named like d,
+            # which the engine reads first: read as both.
+            every = True
+        other.add(col.name.lower())
+    for join in select.args.get("joins") or []:
+        other.update(ident.name.lower() for ident in join.args.get("using") or [])
+    return every, frozenset(other)
+
+
+def _reads_outer(body: exp.Expression, visible: dict[str, set[str]], outside: set[str], dialect: str | None) -> bool:
+    """Whether a derived subquery's SELECT `body` may read the row of the scope joining it: an implicit lateral,
+    evaluated once per joining row, which no grain of its own describes. Asked of sqlglot's own resolver, not read
+    here: `body` is qualified as a statement of its own (`_standalone`), with the CTEs it reads and the columns
+    `visible` gives each table it names, so a column that resolves only to the joining row does not resolve at all.
+    Outer, then, where that fails, or leaves a bare name that is no output of its own SELECT (sqlglot does not check
+    one in HAVING or QUALIFY: `HAVING cid > 1`); where a qualifier names an item `outside` the body and none inside it
+    (`s.k`, the joining row's s, though the body's table has a column s); where an aggregate in its SELECT list (no
+    window) reads one of its own outputs' aliases (a name sqlglot, qualifying without expanding aliases, does not
+    resolve to its own sources): DuckDB reads a joining-row column of that name there, and with none does not bind the
+    query (`f.id AS n, SUM(f.v * n)`; outside an aggregate, and in the clauses this does not read, the binding is
+    taken as sqlglot's); where it has a PIVOT or UNPIVOT, which turns sqlglot's check off; or where a
+    FROM or JOIN item is a table function (`range(c.n) t`, an UNNEST; VALUES aside), whose arguments may read the
+    joining row and beside which sqlglot reads `c.id` as a field of its output.
+
+    Where sqlglot's resolver does not resolve a column within it for any reason (a table `visible` does not give, a
+    catalog whose tables sqlglot cannot nest alike, a name sqlglot normalizes otherwise than the engine), it reads the
+    subquery as outer and leaves it unread, as the guard read every derived table before it had a grain: a refusal its
+    grain would give is lost. Where sqlglot resolves a name the engine binds otherwise, it may read a lateral as its
+    own; the checks above narrow that to the shapes they name (aliases, pivots, table functions). Asked only on an
+    engine that runs an implicit lateral (`_laterals`)."""
+    if body.find(exp.Pivot) is not None or any(
+            not isinstance(u, exp.Values) and isinstance(u.parent, (exp.From, exp.Join)) for u in body.find_all(exp.UDTF)
+    ) or any(isinstance(t.this, exp.Func) for t in body.find_all(exp.Table)):
+        return True  # a VALUES row that reads the joining row does not resolve below
+    inside = {t.alias_or_name.lower() for t in body.find_all(exp.Table)}
+    inside |= {q.alias.lower() for q in body.find_all(exp.Subquery) if q.alias}
+    for col in body.find_all(exp.Column):
+        parts = [q.name.lower() for q in (col.args.get(k) for k in ("catalog", "db", "table")) if q is not None and q.name]
+        if parts and parts[0] in outside and parts[0] not in inside:
+            return True
+    statement = _standalone(body)
+    if statement is None:
+        return True
+    schema: dict = {}
+    for table in statement.find_all(exp.Table):
+        if (object_id := _visible_table(table, visible)) is not None:
+            alias = table.args.get("alias")
+            if alias is not None and 0 < len(alias.columns) < len(visible[object_id]):
+                return True  # `f AS ff(id)` renames by position, which `visible` does not keep: cannot tell
+            node = schema
+            for part in (table.catalog, table.db):
+                if part:
+                    node = node.setdefault(part, {})
+            node[table.name] = {c: "TEXT" for c in sorted(visible[object_id])}
+    unexpanded = statement.copy()
+    dialect = dialect or "duckdb"  # asked as the engine that runs an implicit lateral binds names (`_laterals`)
+    try:
+        qualified = qualify(statement, schema=schema or None, dialect=dialect, quote_identifiers=False,
+                            validate_qualify_columns=True)
+        # Alias references left as written: every name its own sources supply (through a CTE, a star or a column list)
+        # comes back qualified, so a name still bare in a SELECT list or GROUP BY is one of its outputs' aliases.
+        unexpanded = qualify(unexpanded, schema=schema or None, dialect=dialect, quote_identifiers=False,
+                             expand_alias_refs=False, validate_qualify_columns=False)
+    except Exception:  # noqa: BLE001 -- a column that resolves to nothing within it, or a schema sqlglot rejects
+        return True
+    for select in unexpanded.find_all(exp.Select):
+        if any(not col.table and not isinstance(col.this, exp.Star)
+               and col.find_ancestor(exp.Select) is select and _in_plain_aggregate(col, select)
+               for e in select.expressions for col in e.find_all(exp.Column)):
+            return True  # `f.id AS n, SUM(f.v * n)`: DuckDB reads the joining row's n there, sqlglot the alias
+    for col in qualified.find_all(exp.Column):
+        if not col.table and not isinstance(col.this, exp.Star):
+            select = col.find_ancestor(exp.Select)
+            if select is None or col.name.lower() not in {n.lower() for n in select.named_selects}:
+                return True
+    return False
+
+
+def _orders_plainly(order: exp.Order | None) -> bool:
+    """Whether an ORDER BY (or none) only reorders rows: no key holds a set-returning expression (`ORDER BY UNNEST([])`
+    can remove them, as Postgres's `generate_series` can) or a function sqlglot does not know, which could be one."""
+    return order is None or not any(key.find(exp.UDTF, exp.ExplodingGenerateSeries, exp.Anonymous)
+                                    for key in order.expressions)
+
+
+def _in_plain_aggregate(col: exp.Column, select: exp.Select) -> bool:
+    """Whether `col` is read inside an aggregate of `select` that no window wraps."""
+    agg = col.find_ancestor(exp.AggFunc, exp.Select)
+    return isinstance(agg, exp.AggFunc) and not isinstance(agg.find_ancestor(exp.Window, exp.Select), exp.Window)
+
+
+def _standalone(body: exp.Expression) -> exp.Expression | None:
+    """A copy of a derived subquery's SELECT as a statement of its own: with each CTE in its reach that it reads,
+    directly or through another (matched by a name an engine folding identifiers matches). In reach: every CTE of a
+    WITH around it, but of the WITH holding it in one of its CTEs only those before that one; a nearer WITH's shadows a
+    farther one's, and is placed after the CTEs of its own WITH that it may read; its own WITH's CTEs come last. None
+    where a CTE it reads reads a name a WITH nearer than that CTE's redefines: flattened into one WITH, that read
+    would bind the nearer one."""
+    scoped: list[tuple[str, exp.CTE, bool, int]] = []
+    deepest: dict[str, int] = {}
+    withs = []
+    node = body.parent
+    while node is not None:
+        if (with_ := node.args.get("with_")) is not None:
+            withs.append(with_)
+        node = node.parent
+    for depth, with_ in enumerate(reversed(withs)):  # farthest first, so a nearer name replaces a farther one
+        ctes = list(with_.expressions)
+        holder = next((i for i, cte in enumerate(ctes) if _within(body, cte)), len(ctes))
+        for cte in ctes[:holder]:
+            name = cte.alias.lower()
+            scoped = [entry for entry in scoped if entry[0] != name]
+            scoped.append((name, cte, bool(with_.args.get("recursive")), depth))
+            deepest[name] = depth
+    by_name = {name: (cte, depth) for name, cte, _, depth in scoped}
+    wanted: set[str] = set()
+    pending = [t.name.lower() for t in body.find_all(exp.Table)]
+    while pending:
+        name = pending.pop()
+        if name in by_name and name not in wanted:
+            wanted.add(name)
+            cte, depth = by_name[name]
+            reads = [t.name.lower() for t in cte.find_all(exp.Table)]
+            if any(deepest.get(read, -1) > depth for read in reads):
+                return None  # `x AS (SELECT * FROM f)` beside a nearer WITH's f: cannot tell
+            pending += reads
+    statement = body.copy()
+    if wanted:
+        # Before its own WITH's, which sqlglot reads in place of a same-named one ahead of them
+        own = statement.args.get("with_")
+        ctes = [cte.copy() for name, cte, _, _ in scoped if name in wanted]
+        recursive = any(r for name, _, r, _ in scoped if name in wanted) or bool(
+            own is not None and own.args.get("recursive"))  # `WITH RECURSIVE s`: s reads itself
+        statement.set("with_", exp.With(expressions=ctes + (list(own.expressions) if own is not None else []),
+                                        recursive=recursive))
+    return statement
+
+
+def _within(node: exp.Expression, ancestor: exp.Expression) -> bool:
+    while node is not None:
+        if node is ancestor:
+            return True
+        node = node.parent
+    return False
+
+
+def _plain_reference(node: exp.Expression, source) -> bool:
+    """Whether a derived table's reference is plain: a CTE named with no sample or pivot on it, or a subquery, where
+    every pair of parentheses around its SELECT carries nothing but an alias or an ORDER BY that only reorders rows
+    (`_orders_plainly`) (not `((SELECT ...)) AS x TABLESAMPLE`, nor a CTE's `((SELECT ...) LIMIT 1)`, whose limit is
+    outside the SELECT the grain reads)."""
+    if isinstance(node, exp.Table) and not {arg for arg, value in node.args.items() if value} <= _PLAIN_TABLE_ARGS:
+        return False
+    wrapper = (source.expression if isinstance(source, Scope) else node).parent
+    while isinstance(wrapper, exp.Subquery):
+        args = {arg for arg, value in wrapper.args.items() if value}
+        if not args <= {"this", "alias", "order"} or not _orders_plainly(wrapper.args.get("order")):
+            return False  # `ORDER BY UNNEST([])` can remove rows
+        wrapper = wrapper.parent
+    return True
+
+
+def _renames_columns(node: exp.Expression, source) -> bool:
+    """Whether a derived table's reference or its CTE carries a column list, renaming its outputs by position."""
+    lists = [node.args.get("alias")]
+    wrapper = node.parent
+    while isinstance(wrapper, exp.Subquery):  # a subquery's source is its SELECT; the alias is on a wrapper
+        lists.append(wrapper.args.get("alias"))
+        wrapper = wrapper.parent
+    if (cte := _cte_of(source)) is not None:
+        lists.append(cte.args.get("alias"))
+    return any(alias is not None and alias.args.get("columns") for alias in lists)
+
+
+def _cte_of(source) -> exp.CTE | None:
+    """The CTE a derived table's scope defines, through any parentheses around its body (`WITH d AS ((SELECT ...))`)."""
+    node = source.expression.parent if isinstance(source, Scope) else None
+    while isinstance(node, exp.Subquery):
+        node = node.parent
+    return node if isinstance(node, exp.CTE) else None
+
+
+def _key_unique(facts: KeyFacts, derived, table: str, key: tuple[str, ...]) -> bool | None:
+    """`_unique` for a base table; a derived table's own grain for one the walk reads as a source."""
+    grain = derived.get(table) if derived else None
+    return grain.unique_on(key) if grain is not None else _unique(facts, table, key)
 
 
 def _sources(scope, visible: dict[str, set[str]]) -> dict[str, str]:
@@ -493,6 +820,171 @@ def _sources(scope, visible: dict[str, set[str]]) -> dict[str, str]:
         if isinstance(source, exp.Table) and (table := _visible_table(source, visible)) is not None:
             sources[alias.lower()] = table
     return sources
+
+
+@dataclass(frozen=True)
+class _DerivedGrain:
+    """The grain of a derived table that aggregates or de-duplicates, read from its own SELECT (M539): which of its
+    output columns hold each value once. `unique_on` answers as `_unique` does for a base table, True, False or None
+    (unknown, which never fires), by these rules in order:
+
+    1. unique on a key that covers every grouping expression, where every output is a grouping expression or an
+       aggregate (one output row per group), or on one that covers every output of a `SELECT DISTINCT`;
+    2. unique where it reads one plain base table, with no join, that holds the key once, and no output or subtotal
+       adds a row: grouping only merges rows, so a key held once stays once (`GROUP BY customer_id, customer_name`);
+    3. repeats on a one-column key j where it groups one plain base table with no filter, limit, DISTINCT or subtotal,
+       j has no null, and some other grouping column has more distinct values than j: every value of that column is
+       in some group, so there are more groups than j values, and some j value has two (the pigeonhole principle);
+    4. unknown otherwise.
+
+    It is read by allow-list: a clause or a table form these rules do not name (a sample, a pivot, a lateral, a time
+    travel) makes the base-table rules unknown, or the SELECT no grain at all. The counts are the profile's whole-table
+    counts (`KeyFacts.counts`), as every fact this guard reads is.
+    """
+
+    columns: frozenset[str]  # its output names, lowercased
+    groupings: tuple[tuple[frozenset[str], ...], ...]  # each a set of expressions, by the output names carrying them
+    base: str | None  # the one plain base table it reads with no join, where a base-table rule may apply
+    of_base: dict[str, str]  # output name -> the base table's column it projects unchanged, in the snapshot's spelling
+    keeps_base_rows: bool  # rule 2 applies: no output or subtotal adds a row to what grouping leaves
+    grouped_base: tuple[str, ...] | None  # rule 3 applies: each grouping expression's base column
+    facts: KeyFacts = field(compare=False, repr=False)
+    # What the scope that joins it reads of it outside its definition (`_read_beside`), where the walk sets it; None
+    # read alone. Rule 3 fires only where that is no column but the key, and no NATURAL join may read one.
+    read_beside: frozenset[str] | None = None
+    reads_every_output: bool = False  # the whole row, a COLUMNS(...), a star inside an expression, or one grouped on
+    natural: bool = False
+
+    def unique_on(self, key: tuple[str, ...]) -> bool | None:
+        wanted = {k.lower() for k in key}
+        if not wanted or not wanted <= self.columns:
+            return None
+        if any(all(names & wanted for names in grouping) for grouping in self.groupings):
+            return True
+        if self.keeps_base_rows and wanted <= set(self.of_base) and _unique(
+                self.facts, self.base, tuple(self.of_base[k] for k in sorted(wanted))) is True:
+            return True
+        # Rule 3 counts groups over the whole table, so it holds only where nothing the scope does can narrow the
+        # table's other columns: any read of one (a filter, a join on it, a grouping, a correlated subquery) may pin
+        # it and leave a key one row. Proved only in that plainest shape; unknown otherwise.
+        plain = (not self.natural and not self.reads_every_output
+                 and not ((self.read_beside or frozenset()) - wanted) & self.columns)
+        if len(wanted) == 1 and self.grouped_base is not None and plain:
+            j = self.of_base.get(next(iter(wanted)))
+            counts = getattr(self.facts, "counts", {})
+            held = counts.get((self.base, j)) if j in self.grouped_base else None
+            if held is not None and held[1] == 0 and any(
+                    x != j and (other := counts.get((self.base, x))) is not None and other[0] > held[0]
+                    for x in self.grouped_base):
+                return False
+        return None
+
+
+# The SELECT clauses a derived grain is read through; any other one set (a sample, a lateral, a pivot, a hint) is a
+# form the rules do not name, and the SELECT is not read as a grain. And the parts of a plain table reference.
+_GRAIN_SELECT_ARGS = frozenset({"expressions", "from_", "joins", "group", "distinct", "where", "having", "qualify",
+                                "limit", "offset", "order", "with_"})
+_PLAIN_TABLE_ARGS = frozenset({"this", "db", "catalog", "alias"})
+_ROW_KEEPING = ("where", "having", "qualify", "limit", "offset")
+
+
+def _derived_grain(scope, visible: dict[str, set[str]], facts: KeyFacts) -> _DerivedGrain | None:
+    """The grain of the SELECT `scope` reads, as a derived table, or None where it neither groups nor is
+    `SELECT DISTINCT`, carries a clause the rules do not name, or has an output that cannot be named (a star): not
+    read as an aggregating derived table, and left as the walk leaves it today. The base table is the one the scope
+    resolves its FROM to, so a CTE named like a table is never that table."""
+    select = scope.expression
+    if not isinstance(select, exp.Select):
+        return None
+    distinct = select.args.get("distinct")
+    group = select.args.get("group")
+    if group is None and distinct is None:
+        return None
+    if any(value not in (None, [], False) and arg not in _GRAIN_SELECT_ARGS for arg, value in select.args.items()):
+        return None
+    if not _orders_plainly(select.args.get("order")):
+        return None  # `ORDER BY UNNEST([])` can remove rows
+    outputs = select.expressions
+    if any(isinstance(u := e.unalias(), exp.Star) or (isinstance(u, exp.Column) and isinstance(u.this, exp.Star))
+           for e in outputs):
+        return None  # a bare or qualified star: outputs this cannot name (`COUNT(*)` is not one)
+    frm = select.args.get("from_")
+    node = frm.this if frm is not None else None
+    alias = node.args.get("alias") if isinstance(node, exp.Table) else None
+    plain_table = (isinstance(node, exp.Table) and isinstance(scope.sources.get(node.alias_or_name), exp.Table)
+                   and {arg for arg, value in node.args.items() if value} <= _PLAIN_TABLE_ARGS
+                   and not (alias is not None and alias.args.get("columns"))  # `t AS a(u, x, k)` renames columns
+                   and not _folds_onto_a_cte(node))
+    base = _visible_table(node, visible) if plain_table and not select.args.get("joins") else None
+    base_alias = node.alias_or_name.lower() if base is not None else None
+
+    def base_column(e: exp.Expression) -> str | None:
+        if base is None or not isinstance(e, exp.Column) or (e.table and e.table.lower() != base_alias):
+            return None
+        return _spelling(e.name, visible.get(base, ()))
+
+    def canon(e: exp.Expression) -> str:
+        column = base_column(e)
+        if column is not None:
+            return f"base:{column.lower()}"
+        # Identifiers fold, literals do not: `k = 'A'` and `k = 'a'` are two groups.
+        return e.copy().transform(lambda n: exp.to_identifier(n.name.lower())
+                                  if isinstance(n, exp.Identifier) and not n.quoted else n).sql(dialect="duckdb")
+
+    named = [(e.alias_or_name.lower(), e.unalias()) for e in outputs]
+    if len({name for name, _ in named}) < len(named):
+        return None  # two outputs of one name: a key naming it is ambiguous
+    of_base = {name: column for name, e in named if (column := base_column(e)) is not None}
+    by_canon: dict[str, set[str]] = {}
+    for name, e in named:
+        by_canon.setdefault(canon(e), set()).add(name)
+
+    subtotals = group is not None and (bool(_subtotal_forms(group))
+                                       or any(isinstance(e, _SUBTOTAL_FORMS) for e in group.expressions))
+    exprs: list[exp.Expression] | None = None
+    if group is not None and not subtotals:
+        # A position or ALL is read only where it names a plain column: an expression it takes in (an `unnest`, say)
+        # may not be a grouping the engine applies at all, and may add rows.
+        exprs = []
+        for e in group.expressions:
+            if isinstance(e, exp.Literal) and e.is_int and 1 <= int(e.this) <= len(outputs):
+                e = outputs[int(e.this) - 1].unalias()
+                if not isinstance(e, exp.Column):
+                    exprs = None
+                    break
+            exprs.append(e)
+        if exprs is not None and group.args.get("all"):
+            taken = [e for _, e in named if not e.find(exp.AggFunc)]
+            exprs = exprs + taken if all(isinstance(e, exp.Column) for e in taken) else None
+    grouped_canons = {canon(e) for e in exprs} if exprs is not None else set()
+    # Grouped, every output a grouping expression or an aggregate: nothing after the grouping adds a row.
+    group_outputs_ok = exprs is not None and all(canon(e) in grouped_canons or isinstance(e, exp.AggFunc)
+                                                 for _, e in named)
+
+    groupings: list[tuple[frozenset[str], ...]] = []
+    if group_outputs_ok and exprs:
+        groupings.append(tuple(frozenset(by_canon.get(canon(e), ())) for e in exprs))
+    plain_distinct = distinct is not None and distinct.args.get("on") is None
+    if plain_distinct:
+        groupings.append(tuple(frozenset({name}) for name, _ in named))  # DISTINCT dedups the output itself
+
+    # Every output a plain base column or an aggregate: nothing it projects adds a row (grouped outputs that check out
+    # also imply no subtotal form).
+    plain_outputs = all(name in of_base or isinstance(e, exp.AggFunc) for name, e in named)
+    keeps_base_rows = base is not None and plain_outputs and (group_outputs_ok if group is not None else True)
+    # Rule 3 counts groups, so the output rows must be exactly the groups: grouped with nothing after it that removes
+    # a row (a DISTINCT over a GROUP BY may), or a plain DISTINCT over plain columns, which groups by its outputs.
+    grouped_base = None
+    if base is not None and not any(select.args.get(a) is not None for a in _ROW_KEEPING):
+        if group is not None and group_outputs_ok and exprs and distinct is None:
+            columns = [base_column(e) for e in exprs]
+        elif group is None and plain_distinct:
+            columns = [base_column(e) for _, e in named]
+        else:
+            columns = [None]
+        grouped_base = tuple(columns) if columns and None not in columns else None
+    return _DerivedGrain(columns=frozenset(name for name, _ in named), groupings=tuple(groupings), base=base,
+                         of_base=of_base, keeps_base_rows=keeps_base_rows, grouped_base=grouped_base, facts=facts)
 
 
 def _reads_every_source(nodes: list[exp.Expression], sources: dict[str, str],
@@ -508,6 +1000,16 @@ def _reads_every_source(nodes: list[exp.Expression], sources: dict[str, str],
             return False  # two sources under one alias: `_sources` folds them as this does, to one
         expected[alias] = _visible_table(node, visible) if isinstance(node, exp.Table) else None
     return expected == sources  # `sources` holds no None: a source it lacks is unread
+
+
+def _folds_onto_a_cte(table: exp.Table) -> bool:
+    """Whether a table sqlglot reads as a base table may be a CTE of its statement to the engine: a name matching a
+    CTE's but for case (`FROM f` beside `WITH F AS ...`), which an engine folding identifiers reads as the CTE. A name
+    matching exactly sqlglot has resolved already. Any other match counts, qualified or not, visible to the table or
+    not, in the CTE's own body or not, quoted or not, on any engine: the safe side, which leaves the derived table no
+    base."""
+    return any(cte.alias != table.name and cte.alias.lower() == table.name.lower()
+               for cte in table.root().find_all(exp.CTE))
 
 
 def _visible_table(table: exp.Table, visible: dict[str, set[str]]) -> str | None:
@@ -526,7 +1028,7 @@ class _Walk:
     it finds repeated, with the alias it is repeated by and that table's key; `keyed` the aliases
     keyed to every other table; `unsure` each alias a walk outward from it finds entering another
     table by a key not known to be unique there, with that table and key, and whether the key has
-    a uniqueness profile at all (its `_unique`, None or False).
+    a uniqueness profile at all (its `_key_unique`, None or False).
     """
 
     sources: dict[str, str]
@@ -537,16 +1039,21 @@ class _Walk:
 
 
 def _walk(select: exp.Select, sources: dict[str, str], visible, facts: KeyFacts, *,
-          conjunct_keys: bool = False) -> _Walk:
+          conjunct_keys: bool = False, derived=None) -> _Walk:
     """The join of `select`, walked. With `conjunct_keys`, a key pair is read only from an equality
-    that is a top-level conjunct of an ON or WHERE."""
+    that is a top-level conjunct of an ON or WHERE. `derived` maps a derived table's object id in
+    `sources` to its grain (`_scope_sources`), which answers its uniqueness."""
     sources = dict(sources)  # a SEMI/ANTI right side is dropped from it below
 
     def owner(col: exp.Column) -> str | None:
         if col.table:
             alias = col.table.lower()
             return alias if alias in sources else None
-        hits = [a for a, t in sources.items() if _spelling(col.name, visible.get(t, ())) is not None]
+        # A bare name is read against the base tables only, as before derived tables were sources (M539): an ON
+        # binds before a later derived table joins, so that table's outputs cannot make the name ambiguous. A
+        # derived table's column is read where the query qualifies it.
+        hits = [a for a, t in sources.items() if not (derived and t in derived)
+                and _spelling(col.name, visible.get(t, ())) is not None]
         return hits[0] if len(hits) == 1 else None
 
     # alias pair (sorted) -> [(left column, right column)], in the snapshot's spelling
@@ -589,10 +1096,18 @@ def _walk(select: exp.Select, sources: dict[str, str], visible, facts: KeyFacts,
     # equals both `a.k` and `b.k` -- so a later `JOIN c USING (k)` is an edge to each of them.
     # Binding to "the one other table with that column" instead refuses nothing on a three-way
     # USING chain, where every table has it.
+    def source_alias(node: exp.Expression) -> str | None:
+        # A join side's alias: a table's, or a derived table's the walk reads as a source (M539). A subquery whose
+        # alias folds onto a table's (`"P"` beside `p`) is neither: its join is no join of that table.
+        alias = node.alias_or_name.lower()
+        if isinstance(node, exp.Table):
+            return alias
+        return alias if sources.get(alias, "").startswith(_DERIVED) else None
+
     frm = select.args.get("from_")
-    earlier = [frm.this.alias_or_name.lower()] if frm and isinstance(frm.this, exp.Table) else []
+    earlier = [first] if frm and (first := source_alias(frm.this)) is not None else []
     for join in select.args.get("joins") or []:
-        right = join.this.alias_or_name.lower() if isinstance(join.this, exp.Table) else None
+        right = source_alias(join.this)
         if str(join.args.get("kind") or "").upper() in {"SEMI", "ANTI"}:
             # Each left row is kept or dropped once, and no right row reaches the result: no edge,
             # and no table of this join. Left in `sources`, it could never be repeated, and the
@@ -640,6 +1155,21 @@ def _walk(select: exp.Select, sources: dict[str, str], visible, facts: KeyFacts,
                     continue
                 if lo and ro:
                     add(lo, left.name, ro, right_col.name, asof)
+
+    # A derived table is read only as a leaf (M539): keyed to exactly one other table, a base table. Joined to two or
+    # more it opens a second path through the join, and which path a walk takes first would decide the verdict; joined
+    # by no key, by an expression, or only to another derived table, it is no table the rules can weigh. Any such is
+    # read no further than before it was a source: its columns have no owner, and it is no table of the join a rule
+    # waits on (every table repeated, or keyed to all).
+    if derived:
+        neighbours: dict[str, set[str]] = {a: set() for a in sources}
+        for a, b in pairs:
+            neighbours[a].add(b)
+            neighbours[b].add(a)
+        for alias in [a for a, t in sources.items() if t in derived and not (
+                len(neighbours[a]) == 1 and sources[next(iter(neighbours[a]))] not in derived)]:
+            sources.pop(alias)
+        pairs = {k: v for k, v in pairs.items() if k[0] in sources and k[1] in sources}
 
     # alias -> the columns an as-of filter in this scope narrows it by. Uniqueness is read
     # table-wide, so a versioned table joined as of the fact's date (`o.day BETWEEN d.valid_from
@@ -689,7 +1219,7 @@ def _walk(select: exp.Select, sources: dict[str, str], visible, facts: KeyFacts,
                 narrowed.setdefault(alias, set()).update(n.lower() for n in names)
 
     def repeats(alias: str, key: tuple[str, ...]) -> bool:
-        if _unique(facts, sources[alias], key) is not False:
+        if _key_unique(facts, derived, sources[alias], key) is not False:
             return False
         if {k.lower() for k in key} <= pinned.get(alias, set()):
             return False  # the filter leaves one row per key value, per the profile
@@ -713,7 +1243,7 @@ def _walk(select: exp.Select, sources: dict[str, str], visible, facts: KeyFacts,
     unsure_into: dict[str, dict[str, tuple[str, ...]]] = {a: {} for a in sources}
 
     def known_unique(alias: str, key: tuple[str, ...]) -> bool:
-        return (_unique(facts, sources[alias], key) is True
+        return (_key_unique(facts, derived, sources[alias], key) is True
                 or {k.lower() for k in key} <= pinned.get(alias, set()))
 
     for (a, b), cols in pairs.items():
@@ -753,7 +1283,7 @@ def _walk(select: exp.Select, sources: dict[str, str], visible, facts: KeyFacts,
     for a in sources:
         if (met := multiplier(a, unsure_into)) is not None:
             w, key = met
-            unsure[a] = (w, key, _unique(facts, sources[w], key))
+            unsure[a] = (w, key, _key_unique(facts, derived, sources[w], key))
 
     def keyed_to_all(t: str) -> bool:
         return len({t} | {w for _, w in reached(t)}) == len(sources)
@@ -761,18 +1291,21 @@ def _walk(select: exp.Select, sources: dict[str, str], visible, facts: KeyFacts,
     return _Walk(sources, owner, dup, frozenset(a for a in sources if keyed_to_all(a)), unsure)
 
 
-def _check_scope(select: exp.Select, sources: dict[str, str], visible, facts: KeyFacts):
-    walk = _walk(select, sources, visible, facts)
+def _check_scope(select: exp.Select, sources: dict[str, str], visible, facts: KeyFacts, derived=None):
+    walk = _walk(select, sources, visible, facts, derived=derived)
     if not walk.dup:
         return None
-    sources, owner, dup = walk.sources, walk.owner, walk.dup
+    owner, dup = walk.owner, walk.dup
+    # A derived table is named in the refusal by the alias the query gives it.
+    sources = {a: a if t.startswith(_DERIVED) else t for a, t in walk.sources.items()}
 
     # A table carries a term at its own grain only if it appears at most once per join row:
     # repeated by no walk AND keyed to every other table. Absence from `dup` alone proves nothing
     # for a table no key reaches -- CROSS JOIN, a comma, a range or an expression join -- and read
-    # as proof, such a table excused an inflated term. An owner `owner()` cannot resolve -- a CTE's
-    # or derived table's column, an ambiguous bare name, any qualifier that is not a base table of
-    # this scope -- counts as single: the pinned opaque limit.
+    # as proof, such a table excused an inflated term. An owner `owner()` cannot resolve -- a column
+    # of a CTE or derived table the walk does not read as a source (`_scope_sources`, or left unread
+    # by `_walk` as no leaf keyed to one base table), a bare name of a derived table's output, an
+    # ambiguous bare name, any other qualifier -- counts as single: the pinned opaque limit.
     single = {a for a in sources if a not in dup and a in walk.keyed}
 
     def of_this_row(col: exp.Column) -> bool:
