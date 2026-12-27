@@ -106,8 +106,8 @@ def _replace_cards(con: duckdb.DuckDBPyConnection, source_id: str, dim: int, row
     from 400 cards to 2, it found neither. And DuckDB does not promise to recover a vector index whose table had
     uncommitted changes when the process was killed."""
     if declared_width(con, "semantic_object") is not None:
-        con.execute("CREATE TABLE semantic_object_next AS SELECT * FROM semantic_object WHERE NOT ? AND source_id <> ?",
-                    [sole, source_id])
+        con.execute("CREATE TABLE semantic_object_next AS SELECT * FROM semantic_object "
+                    "WHERE NOT ? AND source_id IS DISTINCT FROM ?", [sole, source_id])
         con.execute("DROP TABLE semantic_object")
         con.execute("ALTER TABLE semantic_object_next RENAME TO semantic_object")
     elif rows:

@@ -273,25 +273,35 @@ def test_a_rebuild_keeps_another_sources_cards_and_an_empty_one_leaves_none_in_t
         Column(id="ledger.id", object_id="ledger", name="id")])
     build_index(con, other, FakeEmbedder(dim=32))
     assert _nearest(con, 32) == {"t0", "t1", "t2", "ledger"} == set(_searched(con, "unknown"))
+    con.execute("UPDATE semantic_object SET source_id = NULL WHERE source_id = 'other'")  # no source is another one too
 
     build_index(con, Snapshot(version="v2", source_id="acme", created_at="t"), _NoTouchEmbedder())
     assert _nearest(con, 32) == {"ledger"}
     assert con.execute("SELECT name FROM fts_main_semantic_object.docs").fetchall() == [("ledger",)]
 
 
-@pytest.mark.parametrize("when, version, found", [("before", "v1", 20), ("after", "v2", 2)])
-def test_a_build_killed_at_its_commit_leaves_one_whole_index_on_disk(tmp_path, when, version, found):
+def _holding(version, prefix, tables, question):
+    return Snapshot(version=version, source_id="acme", created_at="t", columns=[
+        Column(id=f"{prefix}{i}.id", object_id=f"{prefix}{i}", name=f"{prefix}_id") for i in range(tables)],
+        examples=[Example(question=question, sql="SELECT 1", tables=[f"{prefix}0"], object_id=f"{prefix}0")])
+
+
+@pytest.mark.parametrize("when, version, prefix, tables, question", [
+    ("before", "v1", "walrus", 20, "how many walruses?"), ("after", "v2", "giraffe", 2, "how many giraffes?")])
+def test_a_build_killed_at_its_commit_leaves_one_whole_index_on_disk(tmp_path, when, version, prefix, tables, question):
     # Killed, not interrupted: no handler runs, and the next process opens whatever reached the disk.
+    from mnemiq.semantic.store import build_indexes
+
     path = str(tmp_path / "s.duckdb")
     con = init_store(path)
-    build_index(con, _sized("v1", 20), FakeEmbedder(dim=32))
+    build_indexes(con, _holding("v1", "walrus", 20, "how many walruses?"), FakeEmbedder(dim=32))
     con.close()
     script = f"""
 import os, signal
 from mnemiq.llm.embeddings import FakeEmbedder
-from mnemiq.semantic.store import build_index
+from mnemiq.semantic.store import build_indexes
 from mnemiq.store.bootstrap import init_store
-from tests.test_semantic_store import _sized
+from tests.test_semantic_store import _holding
 
 class Killed:
     def __init__(self, con):
@@ -305,14 +315,21 @@ class Killed:
     def __getattr__(self, name):
         return getattr(self._con, name)
 
-build_index(Killed(init_store({path!r})), _sized("v2", 2), FakeEmbedder(dim=32))
+build_indexes(Killed(init_store({path!r})), _holding("v2", "giraffe", 2, "how many giraffes?"), FakeEmbedder(dim=32))
 """
     killed = subprocess.run([sys.executable, "-c", script], cwd=Path(__file__).resolve().parent.parent, capture_output=True,
                             text=True, env={**os.environ, "PYTHONPATH": os.pathsep.join(["src", "."])})
     assert killed.returncode == -signal.SIGKILL, killed.stderr
+    if when == "after":
+        assert Path(path + ".wal").stat().st_size > 0  # the commit is in the log alone, so opening the store replays it
+
     con = init_store(path)
+    whole = {f"{prefix}{i}" for i in range(tables)}
     assert indexed_version(con, "acme") == version
-    assert len(_nearest(con, 32, limit=50)) == len(_searched(con, "unknown")) == found
+    assert {r[0] for r in con.execute("SELECT object_id FROM semantic_object").fetchall()} == whole
+    assert {r[0] for r in con.execute("SELECT name FROM fts_main_semantic_object.docs").fetchall()} == whole
+    assert _nearest(con, 32, limit=50) == whole == set(_searched(con, f"{prefix}_id"))
+    assert con.execute("SELECT question FROM example").fetchall() == [(question,)]
 
 
 @pytest.mark.parametrize("at", ["BEGIN", "create_fts_index", "COMMIT"])
