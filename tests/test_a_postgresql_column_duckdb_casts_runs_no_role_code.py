@@ -1,5 +1,5 @@
-"""A PostgreSQL column DuckDB reads through a cast PostgreSQL resolves on the server is read only where that cast can run
-no code of an ordinary role's.
+"""A PostgreSQL column DuckDB reads through a cast PostgreSQL resolves on the server is refused where that cast can run
+code of an ordinary role's.
 
 DuckDB's PostgreSQL scanner reads a column of a type it has no reading of its own through a cast PostgreSQL resolves on
 the server, `"c"::VARCHAR`, or `"c"::VARCHAR[]` for an array of one, and PostgreSQL looks that cast up from the column's

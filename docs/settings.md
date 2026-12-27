@@ -457,12 +457,12 @@ a 2,600,000-row table (19,118 pages) copied all 2,600,000 rows in 0.26 s, where 
 in 0.03 s. A DuckDB that refuses the setting, or does not show it off once set, has the source declined when mnemiq
 starts, before any connection to it is made.
 
-**DuckDB reads some Postgres column types through a cast, and mnemiq reads those only where no other role could supply
-that cast.** DuckDB's PostgreSQL scanner reads a column of a type it has no reading of its own as text, through a cast
-PostgreSQL resolves on the server (`"c"::VARCHAR`, or `::VARCHAR[]` for an array), and PostgreSQL looks that cast up
-from the column's type with its domains stripped, and from an array's element likewise. The owner of a type can create a
-cast from it, which then runs for every row read, with the rights of the role mnemiq connects as. So before each
-statement it sends through DuckDB to an attached Postgres source, alone or in a federation, read-only or writable,
+**DuckDB reads some Postgres column types through a cast, and mnemiq checks before each statement that no other role
+could supply that cast.** DuckDB's PostgreSQL scanner reads a column of a type it has no reading of its own as text,
+through a cast PostgreSQL resolves on the server (`"c"::VARCHAR`, or `::VARCHAR[]` for an array), and PostgreSQL looks
+that cast up from the column's type with its domains stripped, and from an array's element likewise. The owner of a type
+can create a cast from it, which then runs for every row read, with the rights of the role mnemiq connects as. So before
+each statement it sends through DuckDB to an attached Postgres source, alone or in a federation, read-only or writable,
 mnemiq reads the columns each of the statement's scans reads, from any clause, from DuckDB's own plan, and each one's
 type from the source's catalogue as it is then. A column DuckDB reads as it is, with no cast -- one of an enum or
 composite type, or an array of one, and one of most built-in types (`integer`, `text`, `numeric`, `timestamp`, `uuid`,

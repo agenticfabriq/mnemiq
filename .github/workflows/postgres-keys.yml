@@ -51,7 +51,7 @@ jobs:
   # runs, resolve none, alone and in a federation, read-only and writable, and the tests that a table or column name
   # read from a PostgreSQL source's catalogue reaches it as that one name in every statement enrichment and value
   # harvesting build, through DuckDB and directly, and the tests that a column DuckDB reads through a cast PostgreSQL
-  # resolves is read only where no ordinary role could supply that cast, through every attach shape.
+  # resolves is refused where an ordinary role could supply that cast, through every attach shape.
   # `unit` still collects all twenty-four files; its selection is unchanged.
   #
   # From the network it needs what `unit` needs (the actions, Python packages through uv) and two

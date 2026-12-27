@@ -12,7 +12,7 @@ enum, a composite and an array of either, each named as `plainly_named` asks and
 reads with no cast, as it does `integer`, `text` and the other built-in types it knows; an ordinary role cannot make a
 base type, nor give its types input or output functions of its own.
 
-So a column is read only where nothing PostgreSQL could resolve for it runs code this engine does not trust: where
+So a column passes only where nothing PostgreSQL could resolve for it runs code this engine does not trust: where
 DuckDB reads it with no cast -- its live type an enum, a composite or an array of either, or a built-in type DuckDB
 reads as it is (`NATIVE_BUILTINS`) or an array of one whose arrays it reads so too (`NATIVE_ARRAY_ELEMENTS`), the type
 named as `plainly_named` asks and, an enum or a composite, holding a label or an attribute not dropped
