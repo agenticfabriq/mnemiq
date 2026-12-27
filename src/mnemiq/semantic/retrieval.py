@@ -478,7 +478,7 @@ def retrieve(
     ).fetchall()
 
     (embedding,) = embedder.embed([question])
-    # The read-side twin of the check every rebuild runs before it embeds or writes anything
+    # The read-side twin of the check every rebuild runs before it writes anything
     # (semantic/store.py's builds, federated or not, and definition_index): an unguarded
     # array_cosine_similarity below raises DuckDB's own
     # duckdb.BinderException ("Array arguments must be of the same size") for the identical
