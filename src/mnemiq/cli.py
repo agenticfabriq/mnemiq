@@ -932,7 +932,7 @@ def _cmd_build(settings: Settings) -> int:
     # part way through a build, where an edit could change the sources between the indexes and publication.
     settings = settings.pin_sources()
     from mnemiq.llm.embeddings import LLMEmbedder
-    from mnemiq.semantic.store import build_example_index, build_index
+    from mnemiq.semantic.store import build_indexes
     from mnemiq.store.bootstrap import init_store
     from mnemiq.store.snapshot_store import current_version, load_snapshot
 
@@ -961,8 +961,7 @@ def _cmd_build(settings: Settings) -> int:
         print(f"no snapshot for {sid!r} -- run `mnemiq enrich` first", file=sys.stderr)
         return 1
     snap = load_snapshot(con, version)
-    n = build_index(con, snap, embedder)
-    n_ex = build_example_index(con, snap, embedder)
+    n, n_ex = build_indexes(con, snap, embedder)
     print(f"indexed {n} cards, {n_ex} examples -> {settings.store_path}")
     if settings.control_dsn:
         from mnemiq.store.control import publish_version

@@ -1,3 +1,4 @@
+import duckdb
 import pytest
 
 from mnemiq.contract import Column, Example, Snapshot, SourceBinding
@@ -101,10 +102,9 @@ def test_the_example_index_is_also_built_at_the_embedder_s_width(tmp_path):
 
 
 def test_a_width_mismatch_against_an_existing_store_is_refused_not_wiped(tmp_path):
-    # Reviewer-measured crash: CREATE TABLE IF NOT EXISTS no-ops against a store already built at
-    # a different width, so the per-source DELETE runs and autocommits before DuckDB's own
-    # ConversionException kills the INSERT on the width mismatch -- an emptied index, no
-    # guidance. The fix must catch this before that DELETE, not after.
+    # CREATE TABLE IF NOT EXISTS no-ops against a store already built at a different width, so
+    # without the check DuckDB's own ConversionException kills the INSERT on the width mismatch,
+    # naming no remedy. Refused before anything is embedded or written.
     path = str(tmp_path / "s.duckdb")
     con = init_store(path)
     build_index(con, _snapshot(), FakeEmbedder())  # 1536-wide, the hosted default
@@ -191,3 +191,103 @@ def test_the_full_text_index_is_queryable(tmp_path):
         ") WHERE score IS NOT NULL"
     ).fetchall()
     assert hit == [("claim",)]
+
+
+class _EndpointDown(FakeEmbedder):
+    """Knows its width, then fails: the endpoint answers the probe and drops out mid-build."""
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        raise RuntimeError("embedding endpoint timed out")
+
+
+class _LastVectorShort(FakeEmbedder):
+    """Every vector but the last is well formed, so the build fails while it is writing its rows."""
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        vectors = super().embed(texts)
+        return [*vectors[:-1], vectors[-1][:-1]]
+
+
+def _with_examples(version="v1", *questions):
+    return _snapshot(version).model_copy(update={"examples": [
+        Example(question=q, sql="SELECT count(*) FROM claim", tables=["claim"], object_id="claim") for q in questions]})
+
+
+def _searched(con, word):
+    return [r[0] for r in con.execute(
+        "SELECT object_id FROM (SELECT object_id, fts_main_semantic_object.match_bm25(object_id, ?) AS score "
+        "FROM semantic_object) WHERE score IS NOT NULL", [word]).fetchall()]
+
+
+@pytest.mark.parametrize("embedder", [_EndpointDown(), _LastVectorShort()], ids=["embedding", "writing"])
+def test_a_rebuild_that_fails_keeps_the_live_cards_and_their_search(tmp_path, embedder):
+    path = str(tmp_path / "s.duckdb")
+    con = init_store(path)
+    build_index(con, _snapshot("v1"), FakeEmbedder())
+    before = con.execute("SELECT * FROM semantic_object ORDER BY object_id").fetchall()
+
+    with pytest.raises((RuntimeError, duckdb.Error)):
+        build_index(con, _snapshot("v2"), embedder)
+    con.close()
+
+    con = init_store(path)  # as the next process finds it
+    assert con.execute("SELECT * FROM semantic_object ORDER BY object_id").fetchall() == before
+    assert indexed_version(con, "acme") == "v1" and _searched(con, "status") == ["claim"]
+    assert con.execute("SELECT count(*) FROM duckdb_indexes() WHERE index_name = 'semantic_object_hnsw'").fetchone()[0] == 1
+
+
+def test_a_rebuild_interrupted_between_statements_keeps_the_live_cards(tmp_path):
+    # Ctrl-C once the new rows are in, before they are indexed. No statement failed, so DuckDB cancels nothing itself.
+    class Interrupted:
+        def __init__(self, con):
+            self._con = con
+
+        def execute(self, sql, *args):
+            if "create_fts_index" in sql:
+                raise KeyboardInterrupt
+            return self._con.execute(sql, *args)
+
+        def __getattr__(self, name):
+            return getattr(self._con, name)
+
+    con = init_store(str(tmp_path / "s.duckdb"))
+    build_index(con, _snapshot("v1"), FakeEmbedder())
+    with pytest.raises(KeyboardInterrupt):
+        build_index(Interrupted(con), _snapshot("v2"), FakeEmbedder())
+    assert indexed_version(con, "acme") == "v1" and _searched(con, "status") == ["claim"]
+    assert build_index(con, _snapshot("v2"), FakeEmbedder()) == 2  # no transaction left open behind it
+
+
+@pytest.mark.parametrize("embedder", [_EndpointDown(), _LastVectorShort()], ids=["embedding", "writing"])
+def test_an_example_rebuild_that_fails_keeps_the_live_examples(tmp_path, embedder):
+    con = init_store(str(tmp_path / "s.duckdb"))
+    build_example_index(con, _with_examples("v1", "how many claims?"), FakeEmbedder())
+    with pytest.raises((RuntimeError, duckdb.Error)):
+        build_example_index(con, _with_examples("v2", "claims by status?", "open claims?"), embedder)
+    assert con.execute("SELECT question FROM example").fetchall() == [("how many claims?",)]
+
+
+def test_a_first_build_that_fails_leaves_no_table_for_the_next_to_trip_on(tmp_path):
+    # A table left empty would still hold its width, and refuse an embedder of any other.
+    con = init_store(str(tmp_path / "s.duckdb"))
+    for embedder in (_EndpointDown(), _LastVectorShort()):
+        with pytest.raises((RuntimeError, duckdb.Error)):
+            build_index(con, _snapshot(), embedder)
+    assert build_index(con, _snapshot(), FakeEmbedder(dim=64)) == 2
+
+
+def test_both_indexes_are_replaced_together_or_not_at_all(tmp_path):
+    from mnemiq.semantic.store import build_indexes
+
+    class ExamplesFail(FakeEmbedder):
+        def embed(self, texts):
+            if any("?" in t for t in texts):  # a question: the cards are embedded, the examples are not
+                raise RuntimeError("embedding endpoint timed out")
+            return super().embed(texts)
+
+    con = init_store(str(tmp_path / "s.duckdb"))
+    assert build_indexes(con, _with_examples("v1", "how many claims?"), FakeEmbedder()) == (2, 1)
+    with pytest.raises(RuntimeError):
+        build_indexes(con, _with_examples("v2", "claims by status?"), ExamplesFail())
+    assert indexed_version(con, "acme") == "v1"
+    assert con.execute("SELECT question FROM example").fetchall() == [("how many claims?",)]
