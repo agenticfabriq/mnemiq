@@ -39,8 +39,8 @@ CREATE TABLE IF NOT EXISTS example (
 
 @contextmanager
 def _one_transaction(con: duckdb.DuckDBPyConnection) -> Iterator[None]:
-    """The statements inside commit together, or leave the store as it was: DuckDB rolls the full-text and vector indexes
-    back with the rows. Interrupted at any point, it leaves no transaction open on `con`.
+    """The statements inside commit together, or leave the store as it was: DuckDB rolls the full-text index back
+    with the rows. Interrupted at any point, it leaves no transaction open on `con`.
     `con` must have none open already: DuckDB refuses the nested one and abandons the caller's."""
     try:
         con.execute("BEGIN TRANSACTION")
@@ -98,18 +98,10 @@ def _example_rows(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, embedder: 
 
 
 def _replace_cards(con: duckdb.DuckDBPyConnection, source_id: str, dim: int, rows: list[list], *, sole: bool = False) -> None:
-    """`source_id`'s cards replaced by `rows`, and both search indexes rebuilt over what the table then holds; run inside
-    `_one_transaction`. Other sources' cards are kept, unless it is to be the `sole` one.
-
-    The cards go into a table of their own that takes the old one's place, never into the old one. A vector index built
-    in the transaction that deleted rows from its table covers those rows too, and spends its answers on them: rebuilt
-    from 400 cards to 2, it found neither. And DuckDB does not promise to recover a vector index whose table had
-    uncommitted changes when the process was killed."""
+    """`source_id`'s cards replaced by `rows`, and the full-text index rebuilt over what the table then holds; run inside
+    `_one_transaction`. Other sources' cards are kept, unless it is to be the `sole` one."""
     if declared_width(con, "semantic_object") is not None:
-        con.execute("CREATE TABLE semantic_object_next AS SELECT * FROM semantic_object "
-                    "WHERE NOT ? AND source_id IS DISTINCT FROM ?", [sole, source_id])
-        con.execute("DROP TABLE semantic_object")
-        con.execute("ALTER TABLE semantic_object_next RENAME TO semantic_object")
+        con.execute("DELETE FROM semantic_object WHERE ? OR source_id = ?", [sole, source_id])
     elif rows:
         con.execute(_ddl(dim))
     else:
@@ -122,14 +114,6 @@ def _replace_cards(con: duckdb.DuckDBPyConnection, source_id: str, dim: int, row
     # FTS indexes a point-in-time copy of the table: build it *after* the rows land, and
     # overwrite the previous one.
     con.execute("PRAGMA create_fts_index('semantic_object', 'object_id', 'card', overwrite=1)")
-
-    # HNSW on a persistent database is gated behind an experimental flag; without it the
-    # CREATE INDEX below raises.
-    con.execute("SET hnsw_enable_experimental_persistence = true")
-    con.execute(
-        "CREATE INDEX semantic_object_hnsw ON semantic_object "
-        "USING HNSW (embedding) WITH (metric = 'cosine')"
-    )
 
 
 def _replace_examples(con: duckdb.DuckDBPyConnection, source_id: str, dim: int, rows: list[list], *, sole: bool = False) -> None:
@@ -150,8 +134,8 @@ def build_index(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, embedder: Em
     card is indistinguishable from a fresh one.
 
     A build that fails leaves the store as it was. Everything is embedded before anything is
-    written, since the embedding endpoint is the likeliest thing to fail, and the rows and both
-    search indexes are then replaced in one transaction: the last index keeps answering until the
+    written, since the embedding endpoint is the likeliest thing to fail, and the rows and the
+    full-text index are then replaced in one transaction: the last index keeps answering until the
     new one commits.
     """
     dim, rows = _card_rows(con, snapshot, embedder)

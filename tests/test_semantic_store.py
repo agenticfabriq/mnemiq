@@ -1,4 +1,5 @@
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -8,6 +9,7 @@ import duckdb
 import pytest
 
 from mnemiq.contract import Column, Example, Snapshot, SourceBinding
+from mnemiq.duckdb_extensions import load_extension
 from mnemiq.llm.embeddings import EMBED_DIM, FakeEmbedder
 from mnemiq.semantic.store import build_example_index, build_index, indexed_version
 from mnemiq.store.bootstrap import init_store
@@ -239,7 +241,6 @@ def test_a_rebuild_that_fails_keeps_the_live_cards_and_their_search(tmp_path, em
     con = init_store(path)  # as the next process finds it
     assert con.execute("SELECT * FROM semantic_object ORDER BY object_id").fetchall() == before
     assert indexed_version(con, "acme") == "v1" and _searched(con, "status") == ["claim"]
-    assert con.execute("SELECT count(*) FROM duckdb_indexes() WHERE index_name = 'semantic_object_hnsw'").fetchone()[0] == 1
 
 
 def _sized(version, tables):
@@ -247,23 +248,48 @@ def _sized(version, tables):
         Column(id=f"t{i}.id", object_id=f"t{i}", name="id") for i in range(tables)])
 
 
-def _nearest(con, dim, limit=10):
-    """The cards the vector index finds, by a query its plan shows it answers."""
-    query = (f"SELECT object_id FROM semantic_object ORDER BY array_cosine_distance(embedding, "
-             f"{FakeEmbedder(dim=dim).embed(['a card'])[0]}::FLOAT[{dim}]) LIMIT {limit}")
-    assert "HNSW_INDEX_SCAN" in con.execute("EXPLAIN " + query).fetchall()[0][1]
-    return {r[0] for r in con.execute(query).fetchall()}
+def _cards(con):
+    return sorted(r[0] for r in con.execute("SELECT object_id FROM semantic_object").fetchall())
 
 
-def test_the_vector_index_finds_every_card_of_a_smaller_rebuild(tmp_path):
-    # Built over rows its own transaction deleted, the index spends its answers on them and finds none of the live ones.
-    path = str(tmp_path / "s.duckdb")
-    con = init_store(path)
-    build_index(con, _sized("v1", 400), FakeEmbedder(dim=32))
-    build_index(con, _sized("v2", 2), FakeEmbedder(dim=32))
-    assert _nearest(con, 32) == {"t0", "t1"}
+@pytest.mark.parametrize("left", ["closed", "killed"])
+def test_a_store_an_older_mnemiq_gave_a_vector_index_opens_without_it_and_keeps_its_cards(tmp_path, left):
+    # Mnemiq once kept a vector index nothing searched. While a table holds an index whose extension is not loaded, DuckDB
+    # ends the whole database at its next checkpoint, so the index goes as the store opens, before anything is written.
+    old, path = str(tmp_path / "old.duckdb"), str(tmp_path / "s.duckdb")
+    index = "CREATE INDEX semantic_object_hnsw ON semantic_object USING HNSW (embedding) WITH (metric = 'cosine')"
+    con = init_store(old)
+    build_index(con, _sized("v1", 40), FakeEmbedder(dim=32))
+    load_extension(con, "vss", local_only=False)
+    con.execute("DROP INDEX IF EXISTS semantic_object_hnsw")
+    con.execute("SET hnsw_enable_experimental_persistence = true")
+    con.execute(index)
     con.close()
-    assert _nearest(init_store(path), 32) == {"t0", "t1"}
+    held = 40
+    if left == "killed":  # its next build, down to one card, committed to the log and not yet to the file
+        con = duckdb.connect(old)
+        for extension in ("vss", "fts"):
+            load_extension(con, extension, local_only=False)
+        con.execute("SET hnsw_enable_experimental_persistence = true")
+        for statement in ("BEGIN TRANSACTION", "CREATE TABLE semantic_object_next AS SELECT * FROM semantic_object WHERE object_id = 't7'",
+                          "DROP TABLE semantic_object", "ALTER TABLE semantic_object_next RENAME TO semantic_object",
+                          "PRAGMA create_fts_index('semantic_object', 'object_id', 'card', overwrite=1)", index, "COMMIT"):
+            con.execute(statement)
+        held = 1
+        assert Path(old + ".wal").stat().st_size > 0
+        shutil.copyfile(old + ".wal", path + ".wal")
+    shutil.copyfile(old, path)
+
+    con = init_store(path)
+    con.execute("INSERT INTO enrichment_version (version, source_id) VALUES ('v1', 'acme')")
+    con.execute("CHECKPOINT")
+    con.close()
+    con = init_store(path)
+    assert len(_cards(con)) == held == len(_searched(con, "unknown")) and "t7" in _cards(con)
+    assert con.execute("SELECT index_name FROM duckdb_indexes() WHERE index_name LIKE '%hnsw%'").fetchall() == []
+    assert not con.execute("SELECT loaded FROM duckdb_extensions() WHERE extension_name = 'vss'").fetchone()[0]
+    assert build_index(con, _sized("v2", 2), FakeEmbedder(dim=32)) == 2
+    assert _cards(con) == ["t0", "t1"] == sorted(_searched(con, "unknown"))
 
 
 def test_a_rebuild_keeps_another_sources_cards_and_an_empty_one_leaves_none_in_the_search_indexes(tmp_path):
@@ -272,11 +298,11 @@ def test_a_rebuild_keeps_another_sources_cards_and_an_empty_one_leaves_none_in_t
     other = Snapshot(version="o1", source_id="other", created_at="t", columns=[
         Column(id="ledger.id", object_id="ledger", name="id")])
     build_index(con, other, FakeEmbedder(dim=32))
-    assert _nearest(con, 32) == {"t0", "t1", "t2", "ledger"} == set(_searched(con, "unknown"))
+    assert _cards(con) == ["ledger", "t0", "t1", "t2"] == sorted(_searched(con, "unknown"))
     con.execute("UPDATE semantic_object SET source_id = NULL WHERE source_id = 'other'")  # no source is another one too
 
     build_index(con, Snapshot(version="v2", source_id="acme", created_at="t"), _NoTouchEmbedder())
-    assert _nearest(con, 32) == {"ledger"}
+    assert _cards(con) == ["ledger"]
     assert con.execute("SELECT name FROM fts_main_semantic_object.docs").fetchall() == [("ledger",)]
 
 
@@ -329,7 +355,6 @@ build_indexes(Killed(init_store({path!r})), _holding("v2", "giraffe", 2, "how ma
     assert sorted(r[0] for r in con.execute("SELECT object_id FROM semantic_object").fetchall()) == whole
     assert sorted(r[0] for r in con.execute("SELECT name FROM fts_main_semantic_object.docs").fetchall()) == whole
     assert sorted(_searched(con, f"{prefix}_id")) == whole
-    assert _nearest(con, 32, limit=50) == set(whole)
     assert con.execute("SELECT question FROM example").fetchall() == [(question,)]
 
 

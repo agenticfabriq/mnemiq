@@ -97,7 +97,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help="the local-only machine's DuckDB platform, e.g. linux_amd64 (default: "
                          "this machine's); its refusal names it")
     xf.add_argument("names", nargs="*",
-                    help="the extensions to fetch (default: all mnemiq loads -- vss, fts, "
+                    help="the extensions to fetch (default: all mnemiq loads -- fts, "
                          "postgres, sqlite)")
     return p
 
