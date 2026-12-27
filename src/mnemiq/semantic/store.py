@@ -40,13 +40,14 @@ CREATE TABLE IF NOT EXISTS example (
 @contextmanager
 def _one_transaction(con: duckdb.DuckDBPyConnection) -> Iterator[None]:
     """The statements inside commit together, or leave the store as it was: DuckDB rolls the full-text and vector indexes
-    back with the rows. Interrupted at any point, the commit included, it leaves no transaction open on `con`."""
-    con.execute("BEGIN TRANSACTION")
+    back with the rows. Interrupted at any point, it leaves no transaction open on `con`.
+    `con` must have none open already: DuckDB refuses the nested one and abandons the caller's."""
     try:
+        con.execute("BEGIN TRANSACTION")
         yield
         con.execute("COMMIT")
     except BaseException:
-        with suppress(duckdb.TransactionException):  # a commit that failed has ended the transaction: its cause is raised
+        with suppress(duckdb.TransactionException):  # none open: it never began, or a commit that failed has ended it
             con.execute("ROLLBACK")
         raise
 
@@ -71,9 +72,9 @@ def _card_rows(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, embedder: Emb
     should never cost a network round trip for that -- the case that matters most in exactly the
     air-gapped deployment this width-from-the-embedder design is for.
 
-    The column is sized from embedder.dim, but only on first create: CREATE TABLE IF NOT EXISTS
-    is a no-op against a store already built at a different width, so a mismatch is refused here
-    (see refuse_if_mismatched), naming the remedy, rather than left to fail on the INSERT.
+    The column is sized from embedder.dim, but only on first create: a store already built keeps
+    the width it was built at, so a mismatch is refused here (see refuse_if_mismatched), naming
+    the remedy, rather than left to fail on the INSERT.
     """
     cards = build_cards(snapshot)
     if not cards:

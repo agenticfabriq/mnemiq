@@ -315,16 +315,18 @@ build_index(Killed(init_store({path!r})), _sized("v2", 2), FakeEmbedder(dim=32))
     assert len(_nearest(con, 32, limit=50)) == len(_searched(con, "unknown")) == found
 
 
-@pytest.mark.parametrize("at", ["create_fts_index", "COMMIT"])
+@pytest.mark.parametrize("at", ["BEGIN", "create_fts_index", "COMMIT"])
 def test_a_rebuild_interrupted_between_statements_keeps_the_live_cards(tmp_path, at):
-    # Ctrl-C once the new rows are in, before they are indexed or before they are committed. No statement failed, so
-    # DuckDB cancels nothing itself.
+    # Ctrl-C as the transaction has begun, once the new rows are in, or before they are committed. No statement failed,
+    # so DuckDB cancels nothing itself.
     class Interrupted:
         def __init__(self, con):
             self._con = con
 
         def execute(self, sql, *args):
             if at in sql:
+                if at == "BEGIN":
+                    self._con.execute(sql, *args)
                 raise KeyboardInterrupt
             return self._con.execute(sql, *args)
 
