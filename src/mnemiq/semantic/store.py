@@ -10,6 +10,7 @@ from mnemiq.contract import Snapshot
 from mnemiq.llm.embeddings import Embedder
 from mnemiq.semantic.cards import build_cards
 from mnemiq.semantic.embedding_width import declared_width, refuse_if_mismatched
+from mnemiq.sql.quoting import identifier
 
 
 def _ddl(dim: int) -> str:
@@ -117,7 +118,7 @@ def _replace_cards(con: duckdb.DuckDBPyConnection, source_id: str, dim: int, row
     # checkpoint then refuses to open.
     for (table,) in con.execute(
             "SELECT table_name FROM duckdb_tables() WHERE schema_name = 'fts_main_semantic_object'").fetchall():
-        con.execute(f'DROP TABLE fts_main_semantic_object."{table}"')
+        con.execute(f"DROP TABLE fts_main_semantic_object.{identifier(table, 'duckdb')}")
     con.execute("PRAGMA create_fts_index('semantic_object', 'object_id', 'card', overwrite=1)")
 
 
