@@ -35,7 +35,7 @@ from mnemiq.llm.embeddings import LLMEmbedder
 from mnemiq.mcp.server import build_mcp
 from mnemiq.runtime import build_runtime
 from mnemiq.semantic.cards import build_cards
-from mnemiq.semantic.store import build_example_index, build_index
+from mnemiq.semantic.store import build_example_index, build_index, build_indexes
 from mnemiq.server.app import build_app
 from mnemiq.sql.policy import build_access_policy
 from mnemiq.store.bootstrap import init_store
@@ -712,7 +712,7 @@ def test_the_eval_door_shows_the_writer_what_the_product_door_does(tmp_path, mod
 
     settings = _deployment(tmp_path, model)
     snapshot = _snapshot()
-    monkeypatch.setattr(engine, "build_index", lambda con, *a, **k: build_index(con, snapshot, LLMEmbedder(settings)))
+    monkeypatch.setattr(engine, "build_indexes", lambda con, *a, **k: build_indexes(con, snapshot, LLMEmbedder(settings)))
     adapter = build_runtime(settings).adapter
     ask, _ = engine.build_engine(snapshot, adapter=adapter, settings=settings,
                                  grants=GrantSet(frozenset(EVERY)))
@@ -737,7 +737,7 @@ def test_the_eval_door_holds_back_the_example_of_a_table_carrying_a_filtered_tab
 
     settings = _deployment(tmp_path, model)
     snapshot = _snapshot()
-    monkeypatch.setattr(engine, "build_index", lambda con, *a, **k: build_index(con, snapshot, LLMEmbedder(settings)))
+    monkeypatch.setattr(engine, "build_indexes", lambda con, *a, **k: build_indexes(con, snapshot, LLMEmbedder(settings)))
     ask, _ = engine.build_engine(snapshot, adapter=build_runtime(settings).adapter, settings=settings,
                                  grants=GrantSet(frozenset(EVERY)))
     ask("how many items went to the depot?", grants=GrantSet(frozenset(EVERY), row_filters={SUPPLIERS: "id > 0"}))
@@ -1439,8 +1439,8 @@ def test_every_door_that_answers_in_direct_mode_hands_the_agent_the_requests_own
             assert len(answered) == since + 1, (door, role, "the agent was not asked")
             seen[door, role] = _packet_withholds(answered[-1]["packet"])
     snapshot = _snapshot()
-    monkeypatch.setattr(engine, "build_index",
-                        lambda con, *a, **k: build_index(con, snapshot, LLMEmbedder(runtime.settings)))
+    monkeypatch.setattr(engine, "build_indexes",
+                        lambda con, *a, **k: build_indexes(con, snapshot, LLMEmbedder(runtime.settings)))
     ask, _ = engine.build_engine(snapshot, adapter=runtime.adapter, settings=runtime.settings,
                                  grants=GrantSet(frozenset(EVERY)))
     for role in DOOR_WITHHOLDS:

@@ -12,7 +12,7 @@ from mnemiq.contract import Definition, IdentityContext, Snapshot
 from mnemiq.llm.client import LLMClient
 from mnemiq.llm.embeddings import LLMEmbedder
 from mnemiq.semantic.retrieval import retrieve
-from mnemiq.semantic.store import build_example_index, build_index
+from mnemiq.semantic.store import build_indexes
 from mnemiq.semantic.values import build_value_index
 from mnemiq.semantic.withheld import filtered_scoped, withheld_from
 from mnemiq.store.bootstrap import init_store
@@ -116,8 +116,7 @@ def build_engine(
                          "from its arguments, so they would not run. Measure them through /v1/ask.")
     embedder = LLMEmbedder(settings)
     con = init_store(store_path, local_only=settings.local_only)
-    build_index(con, snapshot, embedder)
-    build_example_index(con, snapshot, embedder)
+    build_indexes(con, snapshot, embedder)
     build_value_index(index_adapter if index_adapter is not None else adapter, snapshot, con)
 
     ontology_index = None

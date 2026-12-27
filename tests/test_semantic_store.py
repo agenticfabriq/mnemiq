@@ -1,3 +1,9 @@
+import os
+import signal
+import subprocess
+import sys
+from pathlib import Path
+
 import duckdb
 import pytest
 
@@ -236,14 +242,89 @@ def test_a_rebuild_that_fails_keeps_the_live_cards_and_their_search(tmp_path, em
     assert con.execute("SELECT count(*) FROM duckdb_indexes() WHERE index_name = 'semantic_object_hnsw'").fetchone()[0] == 1
 
 
-def test_a_rebuild_interrupted_between_statements_keeps_the_live_cards(tmp_path):
-    # Ctrl-C once the new rows are in, before they are indexed. No statement failed, so DuckDB cancels nothing itself.
+def _sized(version, tables):
+    return Snapshot(version=version, source_id="acme", created_at="t", columns=[
+        Column(id=f"t{i}.id", object_id=f"t{i}", name="id") for i in range(tables)])
+
+
+def _nearest(con, dim, limit=10):
+    """The cards the vector index finds, by a query its plan shows it answers."""
+    query = (f"SELECT object_id FROM semantic_object ORDER BY array_cosine_distance(embedding, "
+             f"{FakeEmbedder(dim=dim).embed(['a card'])[0]}::FLOAT[{dim}]) LIMIT {limit}")
+    assert "HNSW_INDEX_SCAN" in con.execute("EXPLAIN " + query).fetchall()[0][1]
+    return {r[0] for r in con.execute(query).fetchall()}
+
+
+def test_the_vector_index_finds_every_card_of_a_smaller_rebuild(tmp_path):
+    # Built over rows its own transaction deleted, the index spends its answers on them and finds none of the live ones.
+    path = str(tmp_path / "s.duckdb")
+    con = init_store(path)
+    build_index(con, _sized("v1", 400), FakeEmbedder(dim=32))
+    build_index(con, _sized("v2", 2), FakeEmbedder(dim=32))
+    assert _nearest(con, 32) == {"t0", "t1"}
+    con.close()
+    assert _nearest(init_store(path), 32) == {"t0", "t1"}
+
+
+def test_a_rebuild_keeps_another_sources_cards_and_an_empty_one_leaves_none_in_the_search_indexes(tmp_path):
+    con = init_store(str(tmp_path / "s.duckdb"))
+    build_index(con, _sized("v1", 3), FakeEmbedder(dim=32))
+    other = Snapshot(version="o1", source_id="other", created_at="t", columns=[
+        Column(id="ledger.id", object_id="ledger", name="id")])
+    build_index(con, other, FakeEmbedder(dim=32))
+    assert _nearest(con, 32) == {"t0", "t1", "t2", "ledger"} == set(_searched(con, "unknown"))
+
+    build_index(con, Snapshot(version="v2", source_id="acme", created_at="t"), _NoTouchEmbedder())
+    assert _nearest(con, 32) == {"ledger"}
+    assert con.execute("SELECT name FROM fts_main_semantic_object.docs").fetchall() == [("ledger",)]
+
+
+@pytest.mark.parametrize("when, version, found", [("before", "v1", 20), ("after", "v2", 2)])
+def test_a_build_killed_at_its_commit_leaves_one_whole_index_on_disk(tmp_path, when, version, found):
+    # Killed, not interrupted: no handler runs, and the next process opens whatever reached the disk.
+    path = str(tmp_path / "s.duckdb")
+    con = init_store(path)
+    build_index(con, _sized("v1", 20), FakeEmbedder(dim=32))
+    con.close()
+    script = f"""
+import os, signal
+from mnemiq.llm.embeddings import FakeEmbedder
+from mnemiq.semantic.store import build_index
+from mnemiq.store.bootstrap import init_store
+from tests.test_semantic_store import _sized
+
+class Killed:
+    def __init__(self, con):
+        self._con = con
+    def execute(self, sql, *args):
+        if sql == "COMMIT" and {when!r} == "after":
+            self._con.execute(sql)
+        if sql == "COMMIT":
+            os.kill(os.getpid(), signal.SIGKILL)
+        return self._con.execute(sql, *args)
+    def __getattr__(self, name):
+        return getattr(self._con, name)
+
+build_index(Killed(init_store({path!r})), _sized("v2", 2), FakeEmbedder(dim=32))
+"""
+    killed = subprocess.run([sys.executable, "-c", script], cwd=Path(__file__).resolve().parent.parent, capture_output=True,
+                            text=True, env={**os.environ, "PYTHONPATH": os.pathsep.join(["src", "."])})
+    assert killed.returncode == -signal.SIGKILL, killed.stderr
+    con = init_store(path)
+    assert indexed_version(con, "acme") == version
+    assert len(_nearest(con, 32, limit=50)) == len(_searched(con, "unknown")) == found
+
+
+@pytest.mark.parametrize("at", ["create_fts_index", "COMMIT"])
+def test_a_rebuild_interrupted_between_statements_keeps_the_live_cards(tmp_path, at):
+    # Ctrl-C once the new rows are in, before they are indexed or before they are committed. No statement failed, so
+    # DuckDB cancels nothing itself.
     class Interrupted:
         def __init__(self, con):
             self._con = con
 
         def execute(self, sql, *args):
-            if "create_fts_index" in sql:
+            if at in sql:
                 raise KeyboardInterrupt
             return self._con.execute(sql, *args)
 
@@ -274,6 +355,12 @@ def test_a_first_build_that_fails_leaves_no_table_for_the_next_to_trip_on(tmp_pa
         with pytest.raises((RuntimeError, duckdb.Error)):
             build_index(con, _snapshot(), embedder)
     assert build_index(con, _snapshot(), FakeEmbedder(dim=64)) == 2
+
+
+def test_an_empty_first_build_makes_no_table_whose_width_is_a_guess(tmp_path):
+    con = init_store(str(tmp_path / "s.duckdb"))
+    assert build_index(con, Snapshot(version="v1", source_id="acme", created_at="t"), _NoTouchEmbedder()) == 0
+    assert build_index(con, _snapshot("v2"), FakeEmbedder(dim=64)) == 2
 
 
 def test_both_indexes_are_replaced_together_or_not_at_all(tmp_path):

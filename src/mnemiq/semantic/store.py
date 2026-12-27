@@ -2,14 +2,14 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 
 import duckdb
 
 from mnemiq.contract import Snapshot
 from mnemiq.llm.embeddings import Embedder
 from mnemiq.semantic.cards import build_cards
-from mnemiq.semantic.embedding_width import refuse_if_mismatched
+from mnemiq.semantic.embedding_width import declared_width, refuse_if_mismatched
 
 
 def _ddl(dim: int) -> str:
@@ -40,23 +40,24 @@ CREATE TABLE IF NOT EXISTS example (
 @contextmanager
 def _one_transaction(con: duckdb.DuckDBPyConnection) -> Iterator[None]:
     """The statements inside commit together, or leave the store as it was: DuckDB rolls the full-text and vector indexes
-    back with the rows."""
+    back with the rows. Interrupted at any point, the commit included, it leaves no transaction open on `con`."""
     con.execute("BEGIN TRANSACTION")
     try:
         yield
+        con.execute("COMMIT")
     except BaseException:
-        con.execute("ROLLBACK")
+        with suppress(duckdb.TransactionException):  # a commit that failed has ended the transaction: its cause is raised
+            con.execute("ROLLBACK")
         raise
-    con.execute("COMMIT")  # outside the try: DuckDB ends the transaction itself when a commit fails
 
 
-def _clear(con: duckdb.DuckDBPyConnection, table: str, source_id: str, *, sole: bool = False) -> None:
-    """Remove `source_id`'s rows from `table`, and every other source's too where it is to be the `sole` one."""
+def _clear_examples(con: duckdb.DuckDBPyConnection, source_id: str, *, sole: bool = False) -> None:
+    """Remove `source_id`'s examples, and every other source's too where it is to be the `sole` one."""
     try:
         if sole:
-            con.execute(f"DELETE FROM {table}")
+            con.execute("DELETE FROM example")
         else:
-            con.execute(f"DELETE FROM {table} WHERE source_id = ?", [source_id])
+            con.execute("DELETE FROM example WHERE source_id = ?", [source_id])
     except duckdb.CatalogException:
         pass  # nothing built yet for any source -- nothing to clear
 
@@ -96,14 +97,26 @@ def _example_rows(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, embedder: 
 
 
 def _replace_cards(con: duckdb.DuckDBPyConnection, source_id: str, dim: int, rows: list[list], *, sole: bool = False) -> None:
-    """`source_id`'s cards replaced by `rows`, and both search indexes rebuilt; run inside `_one_transaction`."""
-    _clear(con, "semantic_object", source_id, sole=sole)
-    if not rows:
-        return
-    con.execute(_ddl(dim))
-    con.executemany(
-        "INSERT INTO semantic_object (object_id, source_id, version, card, embedding) "
-        "VALUES (?, ?, ?, ?, ?)", rows)
+    """`source_id`'s cards replaced by `rows`, and both search indexes rebuilt over what the table then holds; run inside
+    `_one_transaction`. Other sources' cards are kept, unless it is to be the `sole` one.
+
+    The cards go into a table of their own that takes the old one's place, never into the old one. A vector index built
+    in the transaction that deleted rows from its table covers those rows too, and spends its answers on them: rebuilt
+    from 400 cards to 2, it found neither. And DuckDB does not promise to recover a vector index whose table had
+    uncommitted changes when the process was killed."""
+    if declared_width(con, "semantic_object") is not None:
+        con.execute("CREATE TABLE semantic_object_next AS SELECT * FROM semantic_object WHERE NOT ? AND source_id <> ?",
+                    [sole, source_id])
+        con.execute("DROP TABLE semantic_object")
+        con.execute("ALTER TABLE semantic_object_next RENAME TO semantic_object")
+    elif rows:
+        con.execute(_ddl(dim))
+    else:
+        return  # nothing built yet for any source, and nothing to build
+    if rows:
+        con.executemany(
+            "INSERT INTO semantic_object (object_id, source_id, version, card, embedding) "
+            "VALUES (?, ?, ?, ?, ?)", rows)
 
     # FTS indexes a point-in-time copy of the table: build it *after* the rows land, and
     # overwrite the previous one.
@@ -112,7 +125,6 @@ def _replace_cards(con: duckdb.DuckDBPyConnection, source_id: str, dim: int, row
     # HNSW on a persistent database is gated behind an experimental flag; without it the
     # CREATE INDEX below raises.
     con.execute("SET hnsw_enable_experimental_persistence = true")
-    con.execute("DROP INDEX IF EXISTS semantic_object_hnsw")
     con.execute(
         "CREATE INDEX semantic_object_hnsw ON semantic_object "
         "USING HNSW (embedding) WITH (metric = 'cosine')"
@@ -121,7 +133,7 @@ def _replace_cards(con: duckdb.DuckDBPyConnection, source_id: str, dim: int, row
 
 def _replace_examples(con: duckdb.DuckDBPyConnection, source_id: str, dim: int, rows: list[list], *, sole: bool = False) -> None:
     """`source_id`'s examples replaced by `rows`; run inside `_one_transaction`."""
-    _clear(con, "example", source_id, sole=sole)
+    _clear_examples(con, source_id, sole=sole)
     if not rows:
         return
     con.execute(_example_ddl(dim))
@@ -151,7 +163,7 @@ def clear_example_index(con: duckdb.DuckDBPyConnection, source_id: str) -> None:
     """Remove every example the index holds for `source_id`. Enrichment through Superset clears
     them in place of any build, since it keeps no examples: none read over a direct connection
     before survive it."""
-    _clear(con, "example", source_id)
+    _clear_examples(con, source_id)
 
 
 def build_example_index(

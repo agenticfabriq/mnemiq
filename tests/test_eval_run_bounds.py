@@ -69,8 +69,7 @@ def test_build_engine_builds_the_value_index_on_the_index_adapter_and_on_its_own
     built = []
     monkeypatch.setattr(engine, "LLMEmbedder", lambda settings: None)
     monkeypatch.setattr(engine, "init_store", lambda path, local_only=False: None)
-    monkeypatch.setattr(engine, "build_index", lambda con, snapshot, embedder: None)
-    monkeypatch.setattr(engine, "build_example_index", lambda con, snapshot, embedder: None)
+    monkeypatch.setattr(engine, "build_indexes", lambda con, snapshot, embedder: None)
 
     def build_value_index(adapter, snapshot, con):
         built.append(adapter)
