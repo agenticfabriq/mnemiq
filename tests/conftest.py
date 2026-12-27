@@ -1,10 +1,25 @@
 from __future__ import annotations
 
+import gc
 import os
 
 import pytest
 
 from tests.starter_fixtures import shipped_starters_untouched
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_call():
+    """The garbage collector runs between tests, never inside one. A collection walks every object the whole run holds,
+    a million of them once the tests are loaded, and inside a test it counts against whatever the test times: on CI it
+    outlasted one-second limits on work that takes milliseconds. A test that collects does it itself."""
+    on = gc.isenabled()
+    gc.disable()
+    try:
+        return (yield)
+    finally:
+        if on:
+            gc.enable()
 
 
 @pytest.fixture(autouse=True)

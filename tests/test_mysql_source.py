@@ -363,6 +363,7 @@ def test_an_attach_whose_kill_connection_stalls_finishes_without_it():
 
 
 def test_a_cancel_stuck_for_good_leaves_no_thread_that_keeps_the_process_alive():
+    before = set(threading.enumerate())  # a finished test's threads can outlive it until a garbage collection
     con = Blocking(finish_s=0.15)
     a = adapter(con)
     a._CANCEL_WAIT_S = 0.1
@@ -375,8 +376,7 @@ def test_a_cancel_stuck_for_good_leaves_no_thread_that_keeps_the_process_alive()
     try:
         with pytest.raises(QueryTimedOut):
             a._run("SELECT SLEEP(10)", 0.05)
-        alive = [t for t in threading.enumerate()
-                 if t is not threading.main_thread() and t.is_alive()]
+        alive = [t for t in threading.enumerate() if t not in before and t.is_alive()]
         assert alive and all(t.daemon for t in alive)
     finally:
         release.set()
