@@ -327,43 +327,44 @@ def ground_across_subsets(adapter, snapshot: Snapshot) -> Snapshot:
     have seen: a run whose scope left out the key's other end harvested its values, identifiers; one that saw some of
     its joins named its codes from those; and a join the source has dropped since named codes nothing names now. So they
     are replaced, never merged with what the column holds, and each says which column its name was read from, whatever
-    an earlier engine stored. The certified set and the dictionary, which outrank a lookup, are laid after
+    an earlier engine stored. A name whose join no longer makes its column a key goes when the snapshot is settled
+    (`observed.settle_observed_values`). The certified set and the dictionary, which outrank a lookup, are laid after
     (`reapply_overlays`), the mark of what a record stated with them.
 
     Where the source does not answer such a read, nothing is known to have changed: the names the key holds from that
     label column stay, and the meanings the operator gave. Nothing else does: no identifier a run read without seeing
     the key, no name that cannot say where it is from, and none whose join the merged snapshot does not record, since
-    whose rows a name is from is worked out from the joins (`semantic.withheld.lookup_sources`).
+    whose rows a name is from is worked out from the joins (`semantic.withheld.lookup_sources`). A table the last run
+    read again holds what that run read, so its keys have no earlier names to keep.
 
     One column ends otherwise than in one run: a key only a declared join told, since dropped from the source, is left
     with no codes, where one run would read its values as any other column's.
 
     No other column is grounded again: correlated grounding reads the codes a column holds, those a lookup created
     included, so a second pass over a run's columns would not end as the first did (Codex's fifth review of --add)."""
-    from mnemiq.catalog import is_key_like
     from mnemiq.enrichment.grounding import LOOKUP, ground_from_lookup, read_values
 
-    try:
-        keys = {(table, column) for table, column, _to, _to_column, _cid in adapter.foreign_keys()}
-    except Exception as exc:  # noqa: BLE001 -- as profiling's own read: a key is then known by its name or its codes
+    keys = {(relationship.from_, key.left) for relationship in snapshot.relationships for key in relationship.join_keys}
+    try:  # and those of a join the merged snapshot could not record
+        keys |= {(table, column) for table, column, _to, _to_column, _cid in adapter.foreign_keys()}
+    except Exception as exc:  # noqa: BLE001 -- as profiling's own read: a key is then known by its join
         logger.warning("the declared keys could not be read for the merged tables (%s)", type(exc).__name__)
-        keys = set()
-
-    def is_key(col) -> bool:
-        return ((col.object_id, col.name) in keys or is_key_like(col.name)
-                or any(value.source == LOOKUP for value in col.coded_values))
 
     unread: set[tuple[str, str]] = set()
     named = ground_from_lookup(adapter, snapshot, unread)
     unanswered = {column for column, _label in unread}
 
     def codes(col) -> list:
-        held = {value.code for value in col.coded_values if (col.id, value.read_from) in unread}
-        if held or (col.id in unanswered and col.id not in named):
-            return [value for value in col.coded_values if value.code in held or value.source == "dictionary"]
-        return list(read_values(named[col.id], LOOKUP).values()) if col.id in named else []
+        given = read_values(named[col.id], LOOKUP) if col.id in named else {}
+        if col.id not in unanswered:
+            return list(given.values())
+        held = {value.code: value for value in col.coded_values
+                if value.source == "dictionary" or (col.id, value.read_from) in unread}
+        if any(value.read_from for value in held.values()):
+            given = {}  # another join's names for the key are not the ones it holds
+        return list({**given, **held}.values())
 
     return snapshot.model_copy(update={"columns": [
         col.model_copy(update={"coded_values": codes(col), "certified_fields": col.certified_fields and [
             field for field in col.certified_fields if field != "coded_values"]})
-        if is_key(col) else col for col in snapshot.columns]}, deep=True)
+        if (col.object_id, col.name) in keys else col for col in snapshot.columns]}, deep=True)

@@ -99,8 +99,11 @@ _CODE_MAX_DISTINCT = 25  # keep parity with profiling.profile_table
 
 def ground_from_lookup(adapter, snapshot: Snapshot,
                        unread: set[tuple[str, str]] | None = None) -> dict[str, Meanings]:
-    """Ground a low-cardinality FK child column from its dimension table's label column. Each read the source did not
-    answer is added to `unread`, when given, as the ids of the child column and the label column.
+    """Ground a low-cardinality FK child column from its dimension table's label column.
+
+    `unread` is given for a merged snapshot (`accumulate.ground_across_subsets`). Each read the source did not answer is
+    added to it, as the ids of the child column and the label column; and a child is counted again before its names are
+    read, since the run that profiled it may be an earlier one, and a key grown since is no vocabulary.
 
     Independent of the structural code-harvest: FK children are excluded from harvesting
     (they are keys), so this is where dimension codes (film.language_id -> language.name)
@@ -127,6 +130,11 @@ def ground_from_lookup(adapter, snapshot: Snapshot,
             try:
                 right, shown, left = named(adapter, jk.right), named(adapter, label.name), named(adapter, jk.left)
                 child_table, lookup_table = named(adapter, rel.from_), named(adapter, rel.to)
+                if unread is not None:
+                    ((distinct,),) = adapter.execute(
+                        f'SELECT {source_count(adapter)}(DISTINCT {left}) FROM {child_table}')
+                    if distinct > _CODE_MAX_DISTINCT:
+                        continue
                 pairs = adapter.execute(
                     f'SELECT DISTINCT u.{right}, u.{shown} '
                     f'FROM {child_table} t JOIN {lookup_table} u ON t.{left} = u.{right} '

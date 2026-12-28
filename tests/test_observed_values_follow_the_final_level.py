@@ -20,6 +20,7 @@ from mnemiq.adapters.sqlite import SQLiteAdapter
 from mnemiq.authz.grants import GrantSet
 from mnemiq.cli import _cmd_enrich, _lay_records_and_annotate
 from mnemiq.config import Settings
+from mnemiq.contract import CodedValue
 from mnemiq.contract.records import CertifiedRecord
 from mnemiq.enrichment.certified import CertifiedSet, apply_certified_set
 from mnemiq.enrichment.dictionary import ColumnEntry, DataDictionary
@@ -576,11 +577,21 @@ def test_so_does_a_meaning_the_operator_gave(tmp_path, enriched):
 
 def test_a_kept_name_stays_where_only_another_of_its_joins_is_answered(tmp_path, enriched):
     _source(tmp_path, TWO_PARENTS.format(keys=_TO_STAFF + _TO_DESK) + OTHER)
+    con = sqlite3.connect(tmp_path / "acme.sqlite")
+    con.executescript("INSERT INTO desk VALUES (3, 'East'); INSERT INTO claim VALUES (6, 3);")
     named = _codes(enriched(["claim", "staff", "desk"]), "claim.owner")
     assert [meaning for _code, meaning, *_ in named] == list(PEOPLE), "the control: `staff` names it, not `desk`"
     assert _codes(enriched(["region"], add=True, source=_unanswering('JOIN "staff" u')), "claim.owner") == named
-    # And where the join that names it is the one answered, its names are read again.
-    assert _codes(enriched(["region"], add=True, source=_unanswering('JOIN "desk" u')), "claim.owner") == named
+
+    # And where the join that names it is the one answered, its names are read again, beside a meaning the operator gave.
+    dictionary = tmp_path / "dictionary.json"
+    dictionary.write_text(json.dumps({"columns": {"claim.owner": {"codes": {"1": "Desk one"}}}}))
+    enriched(["region"], add=True, dictionary=str(dictionary))
+    con.executescript("UPDATE staff SET name = 'Cy Example' WHERE id = 2;")
+    con.close()
+    after = enriched(["region"], add=True, source=_unanswering('JOIN "desk" u'), dictionary=str(dictionary))
+    assert _codes(after, "claim.owner") == [("1", "Desk one", "dictionary", None),
+                                            ("2", "Cy Example", "lookup", "staff.name")]
 
 
 @pytest.mark.parametrize("keys", [_TO_DESK, ""], ids=["another join left", "none left"])
@@ -628,11 +639,96 @@ def test_a_key_named_across_its_join_is_not_marked_as_a_record_stated_it(tmp_pat
     assert after.certified_fields == []
 
 
+def test_a_lookup_name_stays_only_beside_the_join_it_was_read_across(tmp_path, enriched):
+    # A record laid under the id of the join the source declares, to another table: the join the names were read across
+    # is recorded no more, and it is what says whose rows they are from (`lookup_sources`).
+    _source(tmp_path, TWO_PARENTS.format(keys=_TO_STAFF) + OTHER)
+    first = enriched(["claim", "staff", "desk"])
+    assert _held(first) == list(PEOPLE), "the control"
+    joined, = first.relationships
+    replacing = _record("relationship", joined.id, {
+        "id": joined.id, "from": "claim", "to": "desk", "cardinality": "many_to_one",
+        "join_keys": [{"left": "owner", "right": "id"}]})
+    after = enriched(["region"], add=True, records=[replacing])
+    assert [(r.from_, r.to) for r in after.relationships] == [("claim", "desk")], "the control"
+    assert _codes(after, "claim.owner") == []
+    assert _held(after) == []
+
+
+@pytest.mark.parametrize("handlers,named", [(25, 25), (26, 0)], ids=["as many as a vocabulary has", "one more"])
+def test_a_kept_key_grown_past_a_vocabulary_names_no_codes(tmp_path, enriched, handlers, named):
+    # The kept profile still counts the two values it had.
+    adapter = _source(tmp_path, LOOKUP + OTHER)
+    assert len(_codes(enriched(["claim", "handler"]), "claim.handler_id")) == 2, "the control"
+    con = sqlite3.connect(tmp_path / "acme.sqlite")
+    con.executemany("INSERT INTO handler VALUES (?, ?)", [(n, f"Handler {n}") for n in range(3, handlers + 1)])
+    con.executemany("INSERT INTO claim VALUES (?, ?)", [(n + 10, n) for n in range(3, handlers + 1)])
+    con.commit()
+    con.close()
+    assert adapter.execute("SELECT count(DISTINCT handler_id) FROM claim") == [(handlers,)], "the control"
+    added = _codes(enriched(["region"], add=True), "claim.handler_id")
+    assert len(added) == named
+    assert added == _codes(enriched(["claim", "handler", "region"]), "claim.handler_id")
+
+
+def test_a_meaning_the_operator_gives_no_more_gives_way_to_the_lookups(tmp_path, enriched):
+    _source(tmp_path, LOOKUP + OTHER)
+    dictionary = tmp_path / "dictionary.json"
+    dictionary.write_text(json.dumps({"columns": {"claim.handler_id": {"codes": {"1": "North desk"}}}}))
+    first = enriched(["claim", "handler"], dictionary=str(dictionary))
+    assert ("1", "North desk", "dictionary", None) in _codes(first, "claim.handler_id"), "the control"
+    after = enriched(["region"], add=True)
+    assert [meaning for _code, meaning, *_ in _codes(after, "claim.handler_id")] == list(PEOPLE)
+
+
+def test_a_declared_key_keeps_no_identifier_where_its_join_is_not_recorded(tmp_path):
+    from mnemiq.enrichment.accumulate import ground_across_subsets
+
+    named = _profiled(tmp_path, TWO_PARENTS.format(keys=_TO_DESK))
+    _column(named, "claim.owner").coded_values = [CodedValue(code="1"), CodedValue(code="2")]  # read by `claim` alone
+    after = ground_across_subsets(SQLiteAdapter(str(tmp_path / "acme.sqlite")),
+                                  named.model_copy(update={"relationships": []}))
+    assert _codes(after, "claim.owner") == []
+
+
+@pytest.mark.parametrize("answer", ["none", "an error"])
+def test_a_recorded_join_makes_its_column_a_key_whatever_the_source_says_next(tmp_path, answer):
+    from mnemiq.enrichment.accumulate import ground_across_subsets
+
+    class KeysReadOnce(SQLiteAdapter):
+        """The joins are recorded already; asked for its declared keys again, the source gives none."""
+
+        def foreign_keys(self):
+            if answer == "an error":
+                raise RuntimeError("no answer")
+            return []
+
+    named = _profiled(tmp_path, TWO_PARENTS.format(keys=_TO_DESK))
+    codes = _codes(named, "claim.owner")
+    assert [meaning for _code, meaning, *_ in codes] == ["North", "South"], "the control"
+    owner = _column(named, "claim.owner")  # as a run that saw `claim` alone read it
+    owner.coded_values = [CodedValue(code="1"), CodedValue(code="2")]
+    after = ground_across_subsets(KeysReadOnce(str(tmp_path / "acme.sqlite")), named)
+    assert _codes(after, "claim.owner") == codes
+
+
+@pytest.mark.parametrize("laid_again", [True, False], ids=["the dictionary laid again", "no dictionary now"])
+def test_the_operators_meanings_stay_where_only_another_join_is_answered(tmp_path, enriched, laid_again):
+    # `staff` names both codes, `desk` one of them.
+    _source(tmp_path, TWO_PARENTS.format(keys=_TO_STAFF + _TO_DESK).replace(", (2, 'South')", "") + OTHER)
+    dictionary = tmp_path / "dictionary.json"
+    dictionary.write_text(json.dumps({"columns": {"claim.owner": {"codes": {"1": "Desk one", "2": "Desk two"}}}}))
+    given = [("1", "Desk one", "dictionary", None), ("2", "Desk two", "dictionary", None)]
+    assert _codes(enriched(["claim", "staff", "desk"], dictionary=str(dictionary)), "claim.owner") == given
+    after = enriched(["region"], add=True, source=_unanswering('JOIN "staff" u'),
+                     dictionary=str(dictionary) if laid_again else None)
+    assert _codes(after, "claim.owner") == given
+
+
 # --- the contract --------------------------------------------------------------------------------------------------
 
 
 def test_where_a_name_was_read_is_an_additive_change_to_the_contract(tmp_path):
-    from mnemiq.contract import CodedValue
     from mnemiq.contract.schema import FORMAT_VERSION
 
     assert tuple(int(part) for part in FORMAT_VERSION.split(".")) >= (1, 13, 0)

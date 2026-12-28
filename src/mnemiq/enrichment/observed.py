@@ -9,6 +9,7 @@ a name is judged by the column it was read from, which is another column, often 
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Iterable, Mapping
+from functools import cache
 
 from mnemiq.contract import CodedValue, Column, Snapshot
 from mnemiq.enrichment.grounding import CORRELATED, LOOKUP, columns_by_table, label_columns
@@ -76,25 +77,27 @@ def _vouched(snapshot: Snapshot, open_ids: set[str]) -> Callable[[Column, CodedV
     """Whether a name read from a label column was read from one of `open_ids`, the snapshot's columns that are not
     personal.
 
-    A name says which column it was read from (`CodedValue.read_from`), and is not vouched for where the snapshot has no
-    such column. One an earlier engine stored does not say, so every column grounding could have read it from is asked, and where
-    there is none (a lookup whose join the snapshot does not record) it is not vouched for."""
+    It could have been read from a sibling, or from a table a join recorded for its column leads to. Where there is no
+    such column it is not vouched for: a lookup's join is what says whose rows its names are from, too
+    (`semantic.withheld.lookup_sources`), so no name stays once its own is recorded no more. A name says which of them
+    it was read from (`CodedValue.read_from`); one an earlier engine stored does not, so each of them is asked."""
     by_table = columns_by_table(snapshot)
     parents: dict[tuple[str, str], list[tuple[str, str]]] = {}
     for relationship in snapshot.relationships:
         for key in relationship.join_keys:
             parents.setdefault((relationship.from_, key.left), []).append((relationship.to, key.right))
 
-    def could_be_from(column: Column, source: str) -> list[Column]:
+    @cache
+    def could_be_from(table: str, name: str, source: str) -> frozenset[str]:
         if source == CORRELATED:
-            return label_columns(by_table[column.object_id], column.name)
-        return [label for table, key in parents.get((column.object_id, column.name), ())
-                for label in label_columns(by_table.get(table, []), key)]
+            return frozenset(label.id for label in label_columns(by_table[table], name))
+        return frozenset(label.id for parent, key in parents.get((table, name), ())
+                         for label in label_columns(by_table.get(parent, []), key))
 
     def vouched(column: Column, value: CodedValue) -> bool:
+        labels = could_be_from(column.object_id, column.name, value.source)
         if value.read_from is not None:
-            return value.read_from in open_ids
-        labels = could_be_from(column, value.source)
-        return bool(labels) and all(label.id in open_ids for label in labels)
+            labels &= {value.read_from}
+        return bool(labels) and labels <= open_ids
 
     return vouched
