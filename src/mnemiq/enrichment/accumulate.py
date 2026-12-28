@@ -347,7 +347,7 @@ def ground_across_subsets(adapter, snapshot: Snapshot) -> Snapshot:
     No other column is grounded again: correlated grounding reads the codes a column holds, those a lookup created
     included, so a second pass over a run's columns would not end as the first did (Codex's fifth review of --add)."""
     from mnemiq.catalog import is_key_like
-    from mnemiq.enrichment.grounding import LOOKUP, ground_from_lookup, read_values
+    from mnemiq.enrichment.grounding import LOOKUP, ground_from_lookup, is_nameless, read_values
 
     keys = {(relationship.from_, key.left) for relationship in snapshot.relationships for key in relationship.join_keys}
     try:  # and those of a join the merged snapshot could not record
@@ -366,7 +366,8 @@ def ground_across_subsets(adapter, snapshot: Snapshot) -> Snapshot:
         held = {value.code: value for value in col.coded_values
                 if value.source == "dictionary" or (col.id, value.read_from) in unread}
         if any(value.read_from for value in held.values()):
-            given = {}  # another join's names for the key are not the ones it holds
+            # Another join's names for the key are not the ones it holds. Its codes with none are the dictionary's.
+            given = {code: value for code, value in given.items() if is_nameless(value)}
         return list({**given, **held}.values())
 
     def read_again(col):

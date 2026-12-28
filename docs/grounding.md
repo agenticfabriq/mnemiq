@@ -23,7 +23,10 @@ ontology  <  correlated  <  lookup  <  dictionary
 - **correlated** — a sibling label column in the same table that the code functionally determines
   (e.g. `status_code` → `status_name`). Learned from data, no configuration.
 - **lookup** — a foreign-key dimension table's label column (e.g. `film.language_id` →
-  `language.name`). Learned from data, no configuration.
+  `language.name`). Learned from data, no configuration. A foreign key of several columns is matched
+  on all of them, and one of its columns gets names only where each of its codes has a single label
+  whatever the other columns hold: where desk 1 is a different desk for each tenant, neither the
+  tenant nor the desk number is named. Your dictionary can name them.
 - **dictionary** — your operator dictionary (below). Highest precedence: an explicit human
   statement overrides everything.
 

@@ -12,7 +12,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping
 from functools import cache
 
 from mnemiq.contract import CodedValue, Column, Snapshot
-from mnemiq.enrichment.grounding import CORRELATED, LOOKUP, columns_by_table, label_columns
+from mnemiq.enrichment.grounding import CORRELATED, LOOKUP, columns_by_table, is_nameless, label_columns
 from mnemiq.semantic.values import SENSITIVE_PII
 
 # A measurement is not a controlled vocabulary. A small sample makes one look like the other,
@@ -34,7 +34,8 @@ def settle_observed_values(snapshot: Snapshot, stated: Mapping[str, Collection[s
 
     A name read from a personal label column goes too, whatever the level of the column whose code it names. A code
     named by a sibling stays, bare: it is its own column's value. A code named by a lookup goes with its name: a lookup
-    names a key, whose values profiling leaves unread, so the code was there for the name alone.
+    names a key, whose values profiling leaves unread, so the code was there for the name alone. So does one a lookup
+    found no name for (`ground_from_lookup`) and the dictionary, laid before, gave none.
 
     A column nothing classified (the model gave no answer for it) is not personal here, as `build_access_policy` reads
     it: whoever may read its table reads it raw, so a name taken from it is kept too. `mnemiq enrich` names the tables
@@ -67,6 +68,8 @@ def _settled(column: Column, stated: Collection[str], vouched: Callable[[Column,
 
 def _with_names_vouched(column: Column, vouched: Callable[[Column, CodedValue], bool]) -> Iterable[CodedValue]:
     for value in column.coded_values:
+        if is_nameless(value):
+            continue
         if value.source not in (CORRELATED, LOOKUP) or vouched(column, value):
             yield value
         elif value.source == CORRELATED:
@@ -80,12 +83,22 @@ def _vouched(snapshot: Snapshot, open_ids: set[str]) -> Callable[[Column, CodedV
     It could have been read from a sibling, or from a table a join recorded for its column leads to. Where there is no
     such column it is not vouched for: a lookup's join is what says whose rows its names are from, too
     (`semantic.withheld.lookup_sources`), so no name stays once its own is recorded no more. A name says which of them
-    it was read from (`CodedValue.read_from`); one an earlier engine stored does not, so each of them is asked."""
+    it was read from (`CodedValue.read_from`); one an earlier engine stored does not, so each of them is asked.
+
+    A column with a join of its own is named across that one or not at all (`ground_from_lookup`), which is asked here
+    too: a record or a metrics file can lay that join after the names were read across a key of several columns. It is
+    asked by the label's table, since a name does not say which join it was read across. A join laid by hand is matched
+    whatever case it spells a name in."""
     by_table = columns_by_table(snapshot)
     parents: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    alone: dict[tuple[str, str], set[str]] = {}  # the tables a join of its own leads a column to
     for relationship in snapshot.relationships:
         for key in relationship.join_keys:
             parents.setdefault((relationship.from_, key.left), []).append((relationship.to, key.right))
+            if len(relationship.join_keys) == 1:
+                alone.setdefault((relationship.from_.casefold(), key.left.casefold()), set()).add(
+                    relationship.to.casefold())
+    table_of = {column.id: column.object_id.casefold() for column in snapshot.columns}
 
     @cache
     def could_be_from(table: str, name: str, source: str) -> frozenset[str]:
@@ -98,6 +111,9 @@ def _vouched(snapshot: Snapshot, open_ids: set[str]) -> Callable[[Column, CodedV
         labels = could_be_from(column.object_id, column.name, value.source)
         if value.read_from is not None:
             labels &= {value.read_from}
+            key = (column.object_id.casefold(), column.name.casefold())
+            if value.source == LOOKUP and key in alone and table_of.get(value.read_from) not in alone[key]:
+                return False
         return bool(labels) and labels <= open_ids
 
     return vouched
