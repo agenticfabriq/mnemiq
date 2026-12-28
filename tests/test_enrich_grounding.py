@@ -78,6 +78,18 @@ def test_lookup_skips_dimension_without_a_label_column(tmp_path):
     assert ground_from_lookup(adapter, snap).get("fact.dim_id") in (None, {})
 
 
+def test_a_column_named_like_a_label_is_not_its_own(tmp_path):
+    from mnemiq.enrichment.grounding import ground_from_correlated
+
+    adapter = _sqlite(tmp_path, "t", """
+        CREATE TABLE t (id INTEGER PRIMARY KEY, title_code TEXT);
+        INSERT INTO t VALUES (1,'A'),(2,'A'),(3,'B');
+    """)
+    snap = enrich_structural(adapter, "t")
+    assert next(c for c in snap.columns if c.name == "title_code").coded_values, "the control: it is coded"
+    assert ground_from_correlated(adapter, snap) == {}
+
+
 def test_ground_codes_precedence_dictionary_over_lookup(tmp_path):
     from mnemiq.enrichment.dictionary import ColumnEntry, DataDictionary
     from mnemiq.enrichment.grounding import ground_codes

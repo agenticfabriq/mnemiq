@@ -38,6 +38,18 @@
             "default": null,
             "title": "Meaning"
           },
+          "read_from": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Read From"
+          },
           "source": {
             "anyOf": [
               {
@@ -956,7 +968,7 @@
     "title": "CertifiedRecord",
     "type": "object"
   },
-  "format_version": "1.12.0",
+  "format_version": "1.13.0",
   "identity_context": {
     "properties": {
       "attributes": {
@@ -1246,6 +1258,18 @@
             ],
             "default": null,
             "title": "Meaning"
+          },
+          "read_from": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Read From"
           },
           "source": {
             "anyOf": [

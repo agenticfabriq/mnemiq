@@ -16,6 +16,7 @@ from mnemiq.contract import EvaluationCase, Snapshot
 from mnemiq.enrichment.enricher import LLMEnricher
 from mnemiq.enrichment.examples import LLMExampleGenerator, enrich_examples
 from mnemiq.enrichment.facts import LLMFactsEnricher, enrich_table_facts
+from mnemiq.enrichment.observed import settle_observed_values
 from mnemiq.enrichment.pipeline import enrich_structural
 from mnemiq.enrichment.semantic import enrich_semantic
 from mnemiq.eval.bird import bird_db_path
@@ -437,8 +438,10 @@ def enrich_bird_db(
     snapshot = enrich_structural(adapter, db_id)
     _dict = load_dictionary(settings.dictionary_path) if settings.dictionary_path else None
     _onto = load_records(settings.ontology_records_path) if settings.ontology_records_path else None
-    # precedence: ontology < correlated < lookup < certified < dictionary
-    snapshot = ground_codes(adapter, snapshot, dictionary=None, ontology=_onto)
+    # precedence: ontology < correlated < lookup < certified < dictionary. The dictionary is laid here too, as
+    # `mnemiq enrich` lays it before the annotation, which drops a code a lookup named from a personal column
+    # unless the operator gives it a meaning.
+    snapshot = ground_codes(adapter, snapshot, dictionary=_dict, ontology=_onto)
     snapshot, _protected = apply_certified_set(snapshot, _certified_set)
     if semantic:
         snapshot = enrich_semantic(snapshot, LLMEnricher(LLMClient(settings)), protected=_protected)
@@ -449,6 +452,10 @@ def enrich_bird_db(
                 snapshot, LLMExampleGenerator(LLMClient(settings)),
                 adapter, dialect=adapter.dialect, guard_fanout=settings.guard_fanout,
             )
+    else:
+        # The model classifies nothing here, but a certified record may: what was read is settled by its levels.
+        snapshot = settle_observed_values(snapshot, _protected)
+        snapshot.version = content_version(snapshot)
 
     if _dict:
         snapshot = apply_dictionary(snapshot, _dict)  # the operator's final override

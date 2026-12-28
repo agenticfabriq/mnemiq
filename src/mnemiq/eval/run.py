@@ -50,8 +50,10 @@ def run_acme(settings: Settings, golden: str = "evals/acme.json",
     _onto = load_records(settings.ontology_records_path) if settings.ontology_records_path else None
     _certified_set = fetch_certified_records(settings)
     require_certified(_certified_set, settings)
-    # precedence: ontology < correlated < lookup < certified < dictionary
-    _snap = ground_codes(adapter, _snap, dictionary=None, ontology=_onto)
+    # precedence: ontology < correlated < lookup < certified < dictionary. The dictionary is laid here too, as
+    # `mnemiq enrich` lays it before the annotation, which drops a code a lookup named from a personal column
+    # unless the operator gives it a meaning.
+    _snap = ground_codes(adapter, _snap, dictionary=_dict, ontology=_onto)
     _snap, _protected = apply_certified_set(_snap, _certified_set)
     _snap = enrich_semantic(_snap, LLMEnricher(LLMClient(settings)), protected=_protected)
     if _dict:

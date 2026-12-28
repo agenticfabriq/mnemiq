@@ -1189,8 +1189,8 @@ def _modules_reading(attribute: str) -> set[str]:
 FIELD_READERS = {
     "coded_values": {
         # enrichment and the ontology binder, offline, over the source
-        "enrichment/accumulate.py", "enrichment/certified.py", "enrichment/grounding.py", "enrichment/semantic.py",
-        "enrichment/statistics.py", "ontology/binder.py",
+        "enrichment/accumulate.py", "enrichment/certified.py", "enrichment/grounding.py", "enrichment/observed.py",
+        "enrichment/semantic.py", "enrichment/statistics.py", "ontology/binder.py",
         # at answer time: the renderers the runtime hands the request's snapshot, and the scoping that makes it
         "semantic/cards.py", "semantic/starters.py", "semantic/withheld.py",
     },

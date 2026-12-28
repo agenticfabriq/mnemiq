@@ -286,9 +286,13 @@ def reapply_overlays(snapshot: Snapshot, certified, dictionary, *, metrics=None,
     certified standalone records and `certified:*` jobs) is taken out first, since laying appends rather than replaces.
     Precedence stays as one run's: certified, then the dictionary, the operator's final override. The operator's metrics
     file (`metrics`, an `ImportedSemantics`) is laid after the certified set, as in one run: what an earlier run laid
-    of it is taken out first by id, so it is held once."""
+    of it is taken out first by id, so it is held once.
+
+    The levels are final only now, so what enrichment read is settled again (`settle_observed_values`): a kept column
+    may be personal only since this laying, and a name `ground_across_subsets` read may be from a personal column."""
     from mnemiq.enrichment.certified import _STANDALONE, apply_certified_set
     from mnemiq.enrichment.grounding import apply_dictionary
+    from mnemiq.enrichment.observed import settle_observed_values
 
     payloads: dict[str, list] = {}
     for record in certified.records:
@@ -304,56 +308,71 @@ def reapply_overlays(snapshot: Snapshot, certified, dictionary, *, metrics=None,
                             ("relationships", metrics.relationships)):
             ids = {item.id for item in items}
             update[attr] = [entry for entry in update.get(attr, getattr(snapshot, attr)) if entry.id not in ids]
-    laid, _protected = apply_certified_set(snapshot.model_copy(update=update, deep=True), certified)
+    laid, stated = apply_certified_set(snapshot.model_copy(update=update, deep=True), certified)
     if metrics is not None:
         from mnemiq.enrichment.metrics_file import apply_metrics_file
 
         laid = apply_metrics_file(laid, metrics, dialect=dialect)
-    return apply_dictionary(laid, dictionary) if dictionary else laid
+    if dictionary:
+        laid = apply_dictionary(laid, dictionary)
+    return settle_observed_values(laid, stated)
 
 
-def ground_across_subsets(adapter, snapshot: Snapshot, crossing: list[Relationship]) -> Snapshot:
-    """What grounding a single run over the union does that no subset's run could, and nothing more: grounding is not
-    idempotent (lookup grounding creates codes, which a second pass's correlated grounding then reads), so the tables
-    a run grounded are not grounded again (Codex's fifth review of --add).
+def ground_across_subsets(adapter, snapshot: Snapshot) -> Snapshot:
+    """Every key column's codes read again across the joins of the merged tables, as one run over them reads them; every
+    other column's codes stay as its own run read them.
 
-    Two things only. A declared key column carries no harvested vocabulary in a run that sees the key, since profiling
-    leaves key columns unharvested: its codes are the ones lookup grounding gives it. A run whose scope left out the
-    key's other end harvested its values, identifiers, so on every declared key column a code stays only if its lookup
-    gives it, whatever an overlay has since restated (the dictionary marks a code it restates `dictionary`, so the mark
-    cannot tell; Codex's sixth review). Then lookup grounding runs once along the joins no single run saw (`crossing`),
-    with the precedence `ground_codes` gives it over what the column holds. The certified set and the dictionary, which
-    outrank it, are laid after (`reapply_overlays`)."""
-    from mnemiq.contract import CodedValue
-    from mnemiq.enrichment.grounding import _safe, ground_from_lookup
+    Profiling leaves a key's values unread, so all the codes a run gives a key column are the ones lookup grounding
+    names across its joins (`ground_from_lookup`). They depend on every join the column has, which no subset's run may
+    have seen: a run whose scope left out the key's other end harvested its values, identifiers; one that saw some of
+    its joins named its codes from those; and a join the source has dropped since named codes nothing names now. So they
+    are replaced, never merged with what the column holds, and each says which column its name was read from, whatever
+    an earlier engine stored. The certified set and the dictionary, which outrank a lookup, are laid after
+    (`reapply_overlays`), the mark of what a record stated with them.
 
-    try:
-        keys = {(table, column) for table, column, _to, _to_column, _cid in adapter.foreign_keys()}
-    except Exception as exc:  # noqa: BLE001 -- as profiling's own read: no keys read, no codes taken out
+    Where the source does not answer such a read across a recorded join, nothing is known to have changed: the names the
+    key holds from that label column stay, and the meanings the operator gave. Nothing else does: no identifier a run
+    read without seeing the key, no name that cannot say where it is from, and none whose join the merged snapshot does
+    not record, since whose rows a name is from is worked out from the joins (`semantic.withheld.lookup_sources`). A
+    table the last run read again holds what that run read, so its keys have no earlier names to keep.
+
+    A column that is a key no more, the source having dropped the declared join that alone told it, loses the names a
+    lookup gave it and keeps the rest: a join a record lays for it after must not be taken for the one they were read
+    across.
+
+    A kept table's profile is not read again, so a column can still end otherwise than in one run. For one, that column:
+    one run would read its values as any other column's. For another, a key its own run counted no values of, or more
+    than a vocabulary has: it is not counted again, so it names no codes though it may have few by now.
+
+    No other column is grounded again: correlated grounding reads the codes a column holds, those a lookup created
+    included, so a second pass over a run's columns would not end as the first did (Codex's fifth review of --add)."""
+    from mnemiq.catalog import is_key_like
+    from mnemiq.enrichment.grounding import LOOKUP, ground_from_lookup, read_values
+
+    keys = {(relationship.from_, key.left) for relationship in snapshot.relationships for key in relationship.join_keys}
+    try:  # and those of a join the merged snapshot could not record
+        keys |= {(table, column) for table, column, _to, _to_column, _cid in adapter.foreign_keys()}
+    except Exception as exc:  # noqa: BLE001 -- as profiling's own read: a key is then known by its join or name
         logger.warning("the declared keys could not be read for the merged tables (%s)", type(exc).__name__)
-        keys = set()
-    key_joins = [r for r in snapshot.relationships if any((r.from_, k.left) in keys for k in r.join_keys)]
-    provided = (_safe(ground_from_lookup, adapter, snapshot.model_copy(update={"relationships": key_joins}))
-                if key_joins else {})
-    columns = []
-    for col in snapshot.columns:
-        if (col.object_id, col.name) in keys:
-            given = provided.get(col.id, {})
-            col = col.model_copy(update={"coded_values": [cv for cv in col.coded_values if cv.code in given]})
-        columns.append(col)
-    snapshot = snapshot.model_copy(update={"columns": columns})
-    if not crossing:
-        return snapshot
-    look = _safe(ground_from_lookup, adapter, snapshot.model_copy(update={"relationships": list(crossing)}))
-    grounded = []
-    for col in snapshot.columns:
-        meanings = look.get(col.id)
-        if not meanings:
-            grounded.append(col)
-            continue
-        existing = {cv.code: cv for cv in col.coded_values}
-        codes = list(existing) + [code for code in meanings if code not in existing]
-        grounded.append(col.model_copy(update={"coded_values": [
-            CodedValue(code=code, meaning=meanings[code], source="lookup") if code in meanings else existing[code]
-            for code in codes]}))
-    return snapshot.model_copy(update={"columns": grounded}, deep=True)
+
+    unread: set[tuple[str, str]] = set()
+    named = ground_from_lookup(adapter, snapshot, unread)
+    unanswered = {column for column, _label in unread}
+
+    def codes(col) -> list:
+        given = read_values(named[col.id], LOOKUP) if col.id in named else {}
+        if col.id not in unanswered:
+            return list(given.values())
+        held = {value.code: value for value in col.coded_values
+                if value.source == "dictionary" or (col.id, value.read_from) in unread}
+        if any(value.read_from for value in held.values()):
+            given = {}  # another join's names for the key are not the ones it holds
+        return list({**given, **held}.values())
+
+    def read_again(col):
+        if (col.object_id, col.name) not in keys and not is_key_like(col.name):
+            return col.model_copy(update={"coded_values": [v for v in col.coded_values if v.source != LOOKUP]})
+        return col.model_copy(update={"coded_values": codes(col), "certified_fields": col.certified_fields and [
+            field for field in col.certified_fields if field != "coded_values"]})
+
+    return snapshot.model_copy(update={"columns": [read_again(col) for col in snapshot.columns]}, deep=True)
