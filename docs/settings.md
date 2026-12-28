@@ -443,11 +443,14 @@ names.
 **DuckDB's secrets are not kept in a Postgres source.** DuckDB can keep the secrets it connects by in a table of a
 PostgreSQL database (its ATTACH option `SECRET_STORAGE_TABLE`, a table named `duckdb_secrets` unless told otherwise).
 mnemiq attaches every Postgres source without one, alone or in a federation: such a table is read as any other table of
-the source, and no secret in it is used. Put what a connection needs in that source's own connection string. DuckDB's
-unnamed persistent secret for PostgreSQL, where one is kept on the machine mnemiq runs on, does give every source a
-setting its connection string leaves out (`hostaddr` or `sslmode`, say), ahead of a `PG*` variable or libpq's default.
-mnemiq's own first connection to the source does not read that secret, so name the host, port, user, password and
-database in the string.
+the source, and no secret in it is used. Put what a connection needs in that source's own connection string. Nor does
+mnemiq connect to a Postgres source by a secret DuckDB keeps on the machine mnemiq runs on. The one for PostgreSQL that
+has no name is what DuckDB connects by wherever no secret is named: where it sets something a source's connection string
+does not (`hostaddr` or `sslmode`, say), mnemiq does not start, and its message names the settings. (Its `options` do not
+count, nor its `connect_timeout` where mnemiq sets one: mnemiq's own take their place.) Put in the string what the source
+needs of the secret, or drop the secret in DuckDB (`DROP PERSISTENT SECRET __default_postgres`). Nor does mnemiq start
+with a Postgres source while DuckDB cannot read a file it keeps a secret in. The message names the folder and gives
+DuckDB's own words, which name the file for most faults; mnemiq needs none of the files there.
 
 **DuckDB sends a Postgres source no filter.** DuckDB's PostgreSQL scanner can send PostgreSQL the filter of a read
 (`WHERE "vc" = 'a'`, `IN`, a LIKE's prefix), and PostgreSQL would resolve its operators on the connection's search path,

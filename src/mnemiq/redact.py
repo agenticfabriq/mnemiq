@@ -94,9 +94,10 @@ def _value_end(text: str, value: int) -> int | None:
 
 # What a connection string becomes in a driver's error. It names where the source is -- host, port, database, service --
 # and nothing of who connects or how: no user, password or option. Keys by allow-list, and a value only when it is
-# plain (letters, digits and `._-:,/[]%`), so no value shown can hold a key=value pair or a URI of its own.
+# plain (letters, digits and `._-:,/[]%`), so no value shown can hold a key=value pair or a URI of its own. A PostgreSQL
+# source is attached by the same keys, the rest given to DuckDB apart (`mnemiq.adapters.duckdb._attach_by_its_place`).
 WITHHELD = "connection string withheld"
-_SHOWN_KEYS = ("host", "hostaddr", "port", "dbname", "service")
+SHOWN_KEYS = ("host", "hostaddr", "port", "dbname", "service")
 _PLAIN_VALUE = re.compile(r"[\w.\-:,/\[\]%]{1,255}")
 # The rest of a message that quotes a connection string this cannot read, or could not tell where one ends.
 _WITHHELD_TO_THE_END = f"<{WITHHELD}, with the rest of this message>"
@@ -121,6 +122,9 @@ _QUOTED_AFTER = (
     'DPY-4021: invalid protocol "',
     "DPY-4022: invalid value for enumeration ",
 )
+# A placeholder a string was withheld to inside another placeholder, whose place holds that string's: read as one, the
+# words around the inner one taken out and nothing it shows.
+_PLACEHOLDER_WITHIN = re.compile(rf"(<{WITHHELD}: [^<>]*)<{WITHHELD}(?:: ([^<>]*))?>")
 # DuckDB's excerpt of a statement it could not parse, a window of the statement's own text: of an ATTACH, a window of
 # its connection string, which can begin or end inside the password.
 _STATEMENT_EXCERPT = re.compile(r"\n+LINE \d+:")
@@ -136,7 +140,7 @@ def _placeholder(connection_string: str) -> str | None:
         parsed = conninfo_to_dict(connection_string)
     except Exception:  # noqa: BLE001 -- its message can quote the string, and is not kept
         return None
-    named = " ".join(f"{key}={parsed[key]}" for key in _SHOWN_KEYS
+    named = " ".join(f"{key}={parsed[key]}" for key in SHOWN_KEYS
                      if isinstance(parsed.get(key), str) and _PLAIN_VALUE.fullmatch(parsed[key]))
     return f"<{WITHHELD}: {named}>" if named else f"<{WITHHELD}>"
 
@@ -173,7 +177,7 @@ def withhold_connection_strings(text: str, connection_strings: Iterable[str] = (
                 continue
             if shown is None:
                 return scrub_credentials(text[:at]) + _WITHHELD_TO_THE_END
-            text = text.replace(spelling, shown)
+            text = _PLACEHOLDER_WITHIN.sub(r"\1\2", text.replace(spelling, shown))
     if statement_excerpts and (excerpt := _STATEMENT_EXCERPT.search(text)):
         text = text[:excerpt.start()] + "\n(the statement's excerpt is withheld: the statement holds a connection string)"
     cut = None

@@ -116,13 +116,18 @@ class _RecordingCon:
     `statement_timeout` in ms, as `pg_settings` reports it; None makes the read fail."""
 
     def __init__(self, limit="0"):
-        self.sql, self.limit = [], limit
+        self.sql, self.given, self.limit = [], [], limit
 
     def execute(self, sql, *args):
         self.sql.append(sql)
+        self.given.append((sql, args[0] if args else None))
         return self
 
     def fetchone(self):  # the probe: the source's own statement_timeout from pg_settings
+        if "duckdb_secrets()" in self.sql[-1]:  # DuckDB keeps no unnamed secret on this machine
+            return None
+        if "secret_directory" in self.sql[-1]:  # nor a folder of them
+            return ("",)
         if "pg_experimental_filter_pushdown" in self.sql[-1]:  # read back as DuckDB answers once it is off
             return (False,)
         if "current_setting('threads')" in self.sql[-1]:  # DuckDB's threads, which size a pool left unset
@@ -142,11 +147,18 @@ class _RecordingCon:
     def close(self):
         pass
 
+    def options(self) -> list[str]:
+        """The `options` each ATTACH of a Postgres source gives its connections, in the secret it names."""
+        made = {sql.split()[3]: given for sql, given in self.given if sql.startswith("CREATE TEMPORARY SECRET ")}
+        return [made[sql.rsplit(" ", 1)[1].rstrip(")")]["options"] for sql in self.sql
+                if sql.startswith("ATTACH ") and ", SECRET " in sql]
 
-def _attaches(monkeypatch, module, build, limit="0", kept=None):
+
+def _attaches(monkeypatch, module, build, limit="0", kept=None, options=None):
     """The ATTACH and DETACH statements an adapter issues, so the bound is checked where it is
-    applied without a live Postgres; and, into `kept`, the statement timeout each catalog was
-    attached under, as the check caps its bounds by it (`_source_limits`)."""
+    applied without a live Postgres; into `kept`, the statement timeout each catalog was
+    attached under, as the check caps its bounds by it (`_source_limits`); and into `options`, those
+    each ATTACH of a Postgres source gives its connections."""
     con = _RecordingCon(limit)
     # the search path a connection would have, read as `search_path_pinned` reads it, without a server
     import mnemiq.adapters.duckdb as attaching  # where every Postgres ATTACH reads its search path
@@ -158,16 +170,19 @@ def _attaches(monkeypatch, module, build, limit="0", kept=None):
     build()
     if kept is not None:
         kept.update(attaching._source_limits(con))
+    if options is not None:
+        options += con.options()
     return [s for s in con.sql if s.startswith(("ATTACH", "DETACH"))]
 
 
 def test_a_source_with_no_limit_is_re_attached_with_the_bound(monkeypatch):
     import mnemiq.adapters.duckdb as module
 
+    options = []
     statements = _attaches(monkeypatch, module, lambda: DuckDBAdapter.postgres(
-        "host=h dbname=d", statement_timeout_s=30))
-    assert statements[1] == "DETACH src"
-    assert "options=''-c statement_timeout=30000 -c search_path=pg_catalog," in statements[-1], statements
+        "host=h dbname=d", statement_timeout_s=30), options=options)
+    assert statements[1] == "DETACH src" and len(options) == 2, statements
+    assert options[-1].startswith("-c statement_timeout=30000 -c search_path=pg_catalog,"), options
 
 
 def test_a_source_whose_own_limit_is_tighter_keeps_it(monkeypatch):
@@ -175,17 +190,19 @@ def test_a_source_whose_own_limit_is_tighter_keeps_it(monkeypatch):
     limited to 2 s read 30s with ours applied. A tighter source limit is left alone."""
     import mnemiq.adapters.duckdb as module
 
+    options = []
     statements = _attaches(monkeypatch, module, lambda: DuckDBAdapter.postgres(
-        "host=h dbname=d", statement_timeout_s=30), limit="2000")
-    assert len(statements) == 1 and "statement_timeout" not in statements[0], statements
+        "host=h dbname=d", statement_timeout_s=30), limit="2000", options=options)
+    assert len(statements) == len(options) == 1 and "statement_timeout" not in statements[0] + options[0], options
 
 
 def test_a_source_whose_limit_cannot_be_read_is_bounded_anyway(monkeypatch):
     import mnemiq.adapters.duckdb as module
 
-    statements = _attaches(monkeypatch, module, lambda: DuckDBAdapter.postgres(
-        "host=h dbname=d", statement_timeout_s=30), limit=None)
-    assert "statement_timeout=30000" in statements[-1], statements
+    options = []
+    _attaches(monkeypatch, module, lambda: DuckDBAdapter.postgres(
+        "host=h dbname=d", statement_timeout_s=30), limit=None, options=options)
+    assert "statement_timeout=30000" in options[-1], options
 
 
 @pytest.mark.parametrize(("limit", "timeout_s", "kept"), [
@@ -212,10 +229,11 @@ def test_a_source_whose_own_option_wins_over_ours_keeps_ours_for_the_check(monke
     not be read, whatever the operator's sets."""
     import mnemiq.adapters.duckdb as module
 
-    limits = {}
-    statements = _attaches(monkeypatch, module, lambda: DuckDBAdapter.postgres(
-        f"host=h dbname=d options='-c statement_timeout={own}'", statement_timeout_s=30), limit=read, kept=limits)
-    assert f"-c statement_timeout=30000 -c statement_timeout={own}" in statements[-1], statements
+    limits, options = {}, []
+    _attaches(monkeypatch, module, lambda: DuckDBAdapter.postgres(
+        f"host=h dbname=d options='-c statement_timeout={own}'", statement_timeout_s=30), limit=read, kept=limits,
+        options=options)
+    assert f"-c statement_timeout=30000 -c statement_timeout={own}" in options[-1], options
     assert limits == {"src": 30000}
 
 
@@ -258,10 +276,12 @@ def test_the_federated_adapter_bounds_each_postgres_catalog_only(monkeypatch):
     specs = [SourceSpec(id="a", kind="postgres", target="host=h dbname=d", catalog="pg",
                         schema="public"),
              SourceSpec(id="b", kind="sqlite", target="/tmp/x.db", catalog="lite", schema="main")]
+    options = []
     statements = _attaches(monkeypatch, module,
-                           lambda: module.FederatedAdapter(specs, statement_timeout_s=30))
+                           lambda: module.FederatedAdapter(specs, statement_timeout_s=30), options=options)
     pg = [s for s in statements if " pg " in s or s.endswith(" pg")]
-    assert "statement_timeout=30000" in pg[-1], statements
+    # attached, detached and attached again: the one Postgres source's, and the bound on the last
+    assert len(pg) == 3 and len(options) == 2 and "statement_timeout=30000" in options[-1], statements
     lite = [s for s in statements if "AS lite" in s]
     assert lite and "statement_timeout" not in lite[0]
 

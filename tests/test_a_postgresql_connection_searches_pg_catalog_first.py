@@ -21,7 +21,7 @@ from pathlib import Path
 import psycopg
 import pytest
 from psycopg import sql as pgsql
-from psycopg.conninfo import conninfo_to_dict
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 import mnemiq.adapters.duckdb as duckdb_module
 from mnemiq.adapters.duckdb import DuckDBAdapter, UnparseableDSN, UnpinnedSearchPath, search_path_pinned
@@ -170,12 +170,17 @@ class _RecordingCon:
 
     def __init__(self) -> None:
         self.sql: list[str] = []
+        self.secrets: dict[str, dict] = {}
 
     def execute(self, sql, *args):
         self.sql.append(sql)
+        if made := re.match(r"CREATE TEMPORARY SECRET (\w+) ", sql):
+            self.secrets[made.group(1)] = args[0]
         return self
 
     def fetchone(self):
+        if "duckdb_secrets()" in self.sql[-1]:  # DuckDB keeps no unnamed secret on this machine
+            return None
         if "pg_experimental_filter_pushdown" in self.sql[-1]:  # read back as DuckDB answers once it is off
             return (False,)
         if "current_setting('threads')" in self.sql[-1]:
@@ -192,7 +197,7 @@ class _RecordingCon:
 
 
 def _attached(monkeypatch, build) -> list[str]:
-    """The DSN of each ATTACH an adapter issues, read back from its literal."""
+    """The DSN of each ATTACH an adapter issues, read back from its literal and the secret it names."""
     con = _RecordingCon()
     monkeypatch.setattr(duckdb_module, "_search_path_of", _probe("from_dsn"))
     monkeypatch.setattr(duckdb_module, "connect_duckdb", lambda **kw: con)
@@ -204,8 +209,9 @@ def _attached(monkeypatch, build) -> list[str]:
     monkeypatch.setattr(federated, "load_extension", lambda *a, **kw: None, raising=False)
     monkeypatch.setattr(federated, "lock_configuration", lambda *a, **kw: None, raising=False)
     build()
-    return [re.match(r"ATTACH '((?:[^']|'')*)'", sql).group(1).replace("''", "'")
-            for sql in con.sql if sql.startswith("ATTACH '")]
+    attached = [re.match(r"ATTACH '((?:[^']|'')*)'.*, SECRET (\w+)\)$", sql) for sql in con.sql
+                if sql.startswith("ATTACH '")]
+    return [make_conninfo(attach.group(1).replace("''", "'"), **con.secrets[attach.group(2)]) for attach in attached]
 
 
 def test_every_attach_of_a_postgres_source_carries_the_pin_last(monkeypatch):

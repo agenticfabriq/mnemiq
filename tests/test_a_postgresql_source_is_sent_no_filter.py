@@ -83,6 +83,8 @@ class _Con:
         return self
 
     def fetchone(self):
+        if "duckdb_secrets()" in self.sql[-1]:  # DuckDB keeps no unnamed secret on this machine
+            return None
         if SETTING in self.sql[-1]:
             return (self.reads,)
         if "current_setting('threads')" in self.sql[-1]:
