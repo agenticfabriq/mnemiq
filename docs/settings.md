@@ -440,6 +440,15 @@ when mnemiq starts, with a message saying which (name the file with `PGSERVICEFI
 path, a source's connections would search `pg_catalog` and the temporary schema alone, in place of the schemas its path
 names.
 
+**DuckDB's secrets are not kept in a Postgres source.** DuckDB can keep the secrets it connects by in a table of a
+PostgreSQL database (its ATTACH option `SECRET_STORAGE_TABLE`, a table named `duckdb_secrets` unless told otherwise).
+mnemiq attaches every Postgres source without one, alone or in a federation: such a table is read as any other table of
+the source, and no secret in it is used. Put what a connection needs in that source's own connection string. DuckDB's
+unnamed persistent secret for PostgreSQL, where one is kept on the machine mnemiq runs on, does give every source a
+setting its connection string leaves out (`hostaddr` or `sslmode`, say), ahead of a `PG*` variable or libpq's default.
+mnemiq's own first connection to the source does not read that secret, so name the host, port, user, password and
+database in the string.
+
 **DuckDB sends a Postgres source no filter.** DuckDB's PostgreSQL scanner can send PostgreSQL the filter of a read
 (`WHERE "vc" = 'a'`, `IN`, a LIKE's prefix), and PostgreSQL would resolve its operators on the connection's search path,
 where an exact match of the argument types anywhere on the path comes before a builtin that converts a value,
