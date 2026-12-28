@@ -4,7 +4,6 @@ from collections.abc import Collection, Mapping
 
 from mnemiq.contract import Column, Job, Snapshot
 from mnemiq.enrichment.enricher import Enricher
-from mnemiq.enrichment.grounding import is_nameless
 from mnemiq.enrichment.observed import settle_observed_values
 from mnemiq.enrichment.pipeline import content_version
 from mnemiq.enrichment.prompts import ColumnFacts
@@ -26,7 +25,7 @@ def _facts(
         ColumnFacts(
             name=c.name,
             data_type=c.data_type or "unknown",
-            codes=[cv.code for cv in c.coded_values if not is_nameless(cv)],
+            codes=[cv.code for cv in c.coded_values],
             row_count=c.row_count,
             distinct_count=c.distinct_count,
             null_count=c.null_count,
@@ -82,6 +81,9 @@ def enrich_semantic(
         # A set of column ids once meant "leave each column whole"; read as fields it would keep nothing.
         raise TypeError("protected maps a column id to the meaning fields its certified record states "
                         "(apply_certified_set returns it), not a set of column ids")
+    # Settled before the model is asked as well as after: a value the records, the metrics file or the joins already
+    # take out is not sent. The model's levels can only take out more.
+    snapshot = settle_observed_values(snapshot, protected)
     by_table: dict[str, list[Column]] = {}
     for column in snapshot.columns:
         by_table.setdefault(column.object_id, []).append(column)

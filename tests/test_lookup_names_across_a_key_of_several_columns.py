@@ -348,11 +348,76 @@ def test_a_join_laid_after_the_read_takes_its_column_from_another(tmp_path, grou
     """)
     read = ground(adapter, _profiled(adapter))
     assert _names(read, "claim.tenant") == {"1": "North", "2": "Zebra"}, "the control: each tenant has one desk"
-    own = Relationship(id="claim-tenant", from_="claim", to="tenant", cardinality="many_to_one",
-                       join_keys=[JoinKey(left="tenant", right="id")])
-    out = settle_observed_values(read.model_copy(update={"relationships": [*read.relationships, own]}), {})
-    assert _names(out, "claim.tenant") == {}
+    # Its table, however the join spells its column, and the desk's by the same column, which names it no other way.
+    for to, right, left, kept in (("tenant", "id", "tenant", {}), ("tenant", "id", "TENANT", {}),
+                                  ("desk", "tenant", "tenant", {"1": "North", "2": "Zebra"})):
+        own = Relationship(id="claim-tenant", from_="claim", to=to, cardinality="many_to_one",
+                           join_keys=[JoinKey(left=left, right=right)])
+        out = settle_observed_values(read.model_copy(update={"relationships": [*read.relationships, own]}), {})
+        assert _names(out, "claim.tenant") == kept, (to, right, left)
+        assert _names(out, "claim.owner") == {"1": "North", "2": "Zebra"}
+
+
+# A desk is known by its id alone, and by two of its columns: its tenant and its id or its number, or its title and id.
+OWN_AND_SHARED = """
+    CREATE TABLE desk (id INTEGER PRIMARY KEY, tenant INTEGER, num INTEGER, title TEXT,
+                       UNIQUE (tenant, id), UNIQUE (tenant, num), UNIQUE (title, id));
+    CREATE TABLE claim (n INTEGER PRIMARY KEY, tenant INTEGER, desk_title TEXT, owner INTEGER REFERENCES desk(id),
+                        FOREIGN KEY {by});
+    INSERT INTO desk VALUES (1, 1, 1, 'North'), (2, 2, 2, 'Zebra');
+    INSERT INTO claim VALUES (1, 1, 'North', 1), (2, 2, 'Zebra', 2);
+"""
+SHARED = pytest.mark.parametrize("by", [
+    "(tenant, owner) REFERENCES desk(tenant, id)", "(tenant, owner) REFERENCES desk(tenant, num)",
+    "(desk_title, owner) REFERENCES desk(title, id)"], ids=["tenant and id", "tenant and number", "title and id"])
+
+
+@both
+@SHARED
+def test_a_name_read_across_its_own_join_stays_beside_another_to_the_same_table(tmp_path, ground, by):
+    adapter = _source(tmp_path, OWN_AND_SHARED.format(by=by))
+    out = ground(adapter, _profiled(adapter))
+    assert sorted(len(r.join_keys) for r in out.relationships) == [1, 2], "the control"
     assert _names(out, "claim.owner") == {"1": "North", "2": "Zebra"}
+
+
+@SHARED
+@pytest.mark.parametrize("unread", ["own", "shared", "both"])
+def test_and_stays_where_either_goes_unread(tmp_path, unread, by):
+    class Unanswering(SQLiteAdapter):
+        def execute(self, sql, timeout_s=None):
+            if 'JOIN "desk" u' in sql and unread in ("both", "shared" if " AND u." in sql else "own"):
+                raise RuntimeError("no answer")
+            return super().execute(sql, timeout_s)
+
+    adapter = _source(tmp_path, OWN_AND_SHARED.format(by=by))
+    first = _one_run(adapter, _profiled(adapter))
+    con = sqlite3.connect(tmp_path / "acme.sqlite")
+    con.execute("UPDATE desk SET title = 'East' WHERE id = 1")
+    con.commit()
+    con.close()
+    after = _added(Unanswering(str(tmp_path / "acme.sqlite")), first)
+    # Read again across its own join where that is answered, whatever becomes of the other, which names it nothing.
+    assert _names(after, "claim.owner") == {"1": "East" if unread == "shared" else "North", "2": "Zebra"}
+
+
+def test_a_name_from_beside_the_column_is_no_joins_to_take(tmp_path):
+    # `status` is named by its sibling. Its table's rows point to one another by it, and it has a join of its own.
+    adapter = _source(tmp_path, """
+        CREATE TABLE claim (n INTEGER PRIMARY KEY, tenant INTEGER, status TEXT, status_name TEXT);
+        CREATE TABLE status (code TEXT PRIMARY KEY, rank INTEGER);
+        INSERT INTO claim VALUES (1, 1, 'A', 'Active'), (2, 1, 'B', 'Blocked'), (3, 1, 'A', 'Active');
+        INSERT INTO status VALUES ('A', 1), ('B', 2);
+    """)
+    read = _one_run(adapter, _profiled(adapter))
+    joins = [Relationship(id="own", from_="claim", to="status", cardinality="many_to_one",
+                          join_keys=[JoinKey(left="status", right="code")]),
+             Relationship(id="self", from_="claim", to="claim", cardinality="many_to_many",
+                          join_keys=[JoinKey(left="tenant", right="tenant"), JoinKey(left="status", right="status")])]
+    out = settle_observed_values(read.model_copy(update={"relationships": joins}), {})
+    status = next(c for c in out.columns if c.id == "claim.status")
+    assert [(v.code, v.meaning, v.source) for v in status.coded_values] == [
+        ("A", "Active", "correlated"), ("B", "Blocked", "correlated")]
 
 
 @both
@@ -440,6 +505,88 @@ def test_a_name_ruled_out_does_not_come_back_where_the_codes_go_unread(tmp_path,
         if column.id == "claim.owner" else column for column in stored.columns]})
     out = _added(Unanswering(str(tmp_path / "acme.sqlite")), stored)
     assert _names(out, "claim.owner") == left, "where nothing was learnt, nothing is known to have changed"
+
+
+def test_nor_where_another_join_to_the_same_titles_goes_unread(tmp_path):
+    # `x` is a desk of each tenant, read across the first key; the second leads to the same titles and is not answered.
+    script = """
+        CREATE TABLE desk (tenant INTEGER, code TEXT, title TEXT, PRIMARY KEY (tenant, code));
+        CREATE TABLE claim (n INTEGER PRIMARY KEY, tenant INTEGER, was INTEGER, code TEXT,
+                            FOREIGN KEY (tenant, code) REFERENCES desk(tenant, code),
+                            FOREIGN KEY (was, code) REFERENCES desk(tenant, code));
+        INSERT INTO desk VALUES (1, 'x', 'First'), (2, 'x', 'Zebra');
+        INSERT INTO claim VALUES (1, 1, 1, 'x');
+    """
+    asked = []
+
+    class Unanswering(SQLiteAdapter):
+        def execute(self, sql, timeout_s=None):
+            if "HAVING" in sql and '"code" IN' in sql:
+                asked.append(sql)
+                if len(asked) == 2:
+                    raise RuntimeError("no answer")
+            return super().execute(sql, timeout_s)
+
+    adapter = _source(tmp_path, script)
+    stored = _profiled(adapter)
+    stored = stored.model_copy(update={"columns": [
+        column.model_copy(update={"coded_values": [
+            CodedValue(code="x", meaning="First", source="lookup", read_from="desk.title")]})
+        if column.id == "claim.code" else column for column in stored.columns]})
+    assert _names(_added(Unanswering(str(tmp_path / "acme.sqlite")), stored), "claim.code") == {}
+    assert len(asked) == 2, "the control"
+    asked.clear()
+    named = _added(Unanswering(str(tmp_path / "acme.sqlite")), stored, _dictionary(code={"x": "Ex"}))
+    assert _names(named, "claim.code") == {"x": "Ex"}
+
+
+@pytest.mark.parametrize("ruling", ["(tenant, code) REFERENCES desk(tenant, code)", "(title, code) REFERENCES desk(title, code)"],
+                         ids=["a code of two titles", "the title in the key"])
+def test_a_name_stays_where_only_a_join_by_other_columns_ruled_it_out(tmp_path, ruling):
+    # Read across `alt`, each code has one title. That join goes unread, and what another finds says nothing of it.
+    adapter = _source(tmp_path, f"""
+        CREATE TABLE desk (tenant INTEGER, code TEXT, alt TEXT, title TEXT, PRIMARY KEY (tenant, code),
+                           UNIQUE (tenant, alt), UNIQUE (title, code));
+        CREATE TABLE claim (n INTEGER PRIMARY KEY, tenant INTEGER, title TEXT, code TEXT,
+                            FOREIGN KEY (tenant, code) REFERENCES desk(tenant, alt), FOREIGN KEY {ruling});
+        INSERT INTO desk VALUES (1, 'x', 'x', 'North'), (2, 'x', 'y', 'Zebra');
+        INSERT INTO claim VALUES (1, 1, 'North', 'x');
+    """)
+
+    class Unanswering(SQLiteAdapter):
+        def execute(self, sql, timeout_s=None):
+            if 'u."alt"' in sql:
+                raise RuntimeError("no answer")
+            return super().execute(sql, timeout_s)
+
+    first = _one_run(adapter, _profiled(adapter))
+    assert _names(first, "claim.code") == {"x": "North"}, "the control"
+    assert _names(_added(Unanswering(str(tmp_path / "acme.sqlite")), first), "claim.code") == {"x": "North"}
+
+
+def test_a_code_one_join_finds_reaches_the_dictionary_beside_a_name_kept_from_another(tmp_path):
+    # `y` is found across the second list, which has no titles; the first, which named `x`, is not answered.
+    adapter = _source(tmp_path, """
+        CREATE TABLE list_a (tenant INTEGER, code TEXT, title TEXT, PRIMARY KEY (tenant, code));
+        CREATE TABLE list_b (tenant INTEGER, code TEXT, title TEXT, PRIMARY KEY (tenant, code));
+        CREATE TABLE claim (n INTEGER PRIMARY KEY, in_a INTEGER, in_b INTEGER, code TEXT,
+                            FOREIGN KEY (in_a, code) REFERENCES list_a(tenant, code),
+                            FOREIGN KEY (in_b, code) REFERENCES list_b(tenant, code));
+        INSERT INTO list_a VALUES (1, 'x', 'Ex');
+        INSERT INTO list_b VALUES (1, 'y', NULL);
+        INSERT INTO claim VALUES (1, 1, NULL, 'x'), (2, NULL, 1, 'y');
+    """)
+
+    class Unanswering(SQLiteAdapter):
+        def execute(self, sql, timeout_s=None):
+            if 'JOIN "list_a" u' in sql:
+                raise RuntimeError("no answer")
+            return super().execute(sql, timeout_s)
+
+    first = _one_run(adapter, _profiled(adapter))
+    assert _names(first, "claim.code") == {"x": "Ex"}, "the control"
+    after = _added(Unanswering(str(tmp_path / "acme.sqlite")), first, _dictionary(code={"y": "Why"}))
+    assert _names(after, "claim.code") == {"x": "Ex", "y": "Why"}
 
 
 def test_asking_for_two_labels_costs_what_the_tables_hold_not_their_product(tmp_path):

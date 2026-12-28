@@ -139,6 +139,10 @@ def ground_from_lookup(adapter, snapshot: Snapshot,
     by_table = columns_by_table(snapshot)
     out: dict[str, Meanings] = {}
     codes: dict[str, dict[str, None]] = {}  # each column's codes, by whichever of its joins found them
+    # By the child column, the label column and the parent column the codes are matched on: the labels found to give one
+    # of the codes two, which is so across every join by that parent column, and the reads the source did not answer.
+    two_labels: set[tuple[str, str, str]] = set()
+    missed: set[tuple[str, str, str]] = set()
 
     estimated = estimated_tables(snapshot)
     alone = {(rel.from_, rel.join_keys[0].left) for rel in snapshot.relationships if len(rel.join_keys) == 1}
@@ -173,16 +177,16 @@ def ground_from_lookup(adapter, snapshot: Snapshot,
                 matched = " AND ".join(
                     f'u.{named(adapter, k.right)} = t.{named(adapter, k.left)}' for k in rel.join_keys)
                 joined = f'FROM {child_table} t JOIN {lookup_table} u ON {matched} WHERE t.{left} IS NOT NULL'
-                nameless = nameless or several and _has_a_code_of_two_labels(adapter, rel, jk, label)
+                if several and not nameless and _has_a_code_of_two_labels(adapter, rel, jk, label):
+                    two_labels.add((child.id, label.id, jk.right))
+                    nameless = True
                 if nameless:
                     pairs = [(code, None) for code, in adapter.execute(f'SELECT DISTINCT u.{right} {joined}')]
                 else:
                     pairs = adapter.execute(f'SELECT DISTINCT u.{right}, u.{shown} {joined}')
             except Exception as exc:
                 logger.warning("lookup grounding failed for %s.%s: %s", rel.from_, jk.left, exc)
-                if unread is not None:
-                    # Read for the codes alone, a lookup names none of them, so no name it gave before stays.
-                    unread.add((child.id, "" if nameless else label.id))
+                missed.add((child.id, "" if nameless else label.id, jk.right))
                 continue
             labels_of: dict[str, set[str | None]] = {}
             for code, lbl in pairs:
@@ -192,6 +196,8 @@ def ground_from_lookup(adapter, snapshot: Snapshot,
             codes.setdefault(child.id, {}).update(dict.fromkeys(names))
             if any(names.values()):
                 out[child.id] = Meanings(names, read_from=label.id)
+    if unread is not None:
+        unread |= {(column, "" if (column, label_id, key) in two_labels else label_id) for column, label_id, key in missed}
     for column, found in codes.items():
         given = out.get(column, Meanings({}, read_from=None))
         out[column] = Meanings({**found, **given}, read_from=given.read_from)

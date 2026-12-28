@@ -681,6 +681,35 @@ def test_a_meaning_the_operator_gives_no_more_gives_way_to_the_lookups(tmp_path,
     assert [meaning for _code, meaning, *_ in _codes(after, "claim.handler_id")] == list(PEOPLE)
 
 
+def test_the_model_is_sent_no_value_that_what_is_known_already_takes_out(tmp_path, enriched):
+    # A record says `handler` is personal, and another gives `owner` a join to other titles than its codes were named by.
+    _source(tmp_path, """
+        CREATE TABLE desk (tenant INTEGER, id INTEGER, title TEXT, PRIMARY KEY (tenant, id));
+        CREATE TABLE room (id INTEGER PRIMARY KEY, name TEXT);
+        CREATE TABLE claim (n INTEGER PRIMARY KEY, handler TEXT, tenant INTEGER, owner INTEGER,
+                            FOREIGN KEY (tenant, owner) REFERENCES desk(tenant, id));
+        INSERT INTO desk VALUES (1, 1, 'North');
+        INSERT INTO room VALUES (1, 'Blue');
+        INSERT INTO claim VALUES (1, 'H1', 1, 1), (2, 'H2', 1, 1), (3, 'H1', 1, 1), (4, 'H2', 1, 1);
+    """)
+    asked: dict[str, list[str]] = {}
+
+    class Model(_Model):
+        def annotate(self, table, facts, grounding=""):
+            asked.update({f"{table}.{fact.name}": fact.codes for fact in facts})
+            return super().annotate(table, facts, grounding)
+
+    tables = ["claim", "desk", "room"]
+    enriched(tables, model=Model())
+    assert (asked["claim.handler"], asked["claim.owner"]) == (["H1", "H2"], ["1"]), "the control"
+    to_room = _record("relationship", "claim-room", {
+        "id": "claim-room", "from": "claim", "to": "room", "cardinality": "many_to_one",
+        "join_keys": [{"left": "owner", "right": "id"}]})
+    out = enriched(tables, model=Model(), records=[_personal_dimension("claim", "handler"), to_room])
+    assert _codes(out, "claim.handler") == [] == _codes(out, "claim.owner")
+    assert (asked["claim.handler"], asked["claim.owner"]) == ([], [])
+
+
 @pytest.mark.parametrize("batches", [[["claim", "desk", "region"]], [["claim", "desk"], ["region"]]],
                          ids=["one run", "--add"])
 def test_the_dictionary_names_a_key_column_no_lookup_can_and_the_model_is_sent_no_other_code(tmp_path, enriched, batches):

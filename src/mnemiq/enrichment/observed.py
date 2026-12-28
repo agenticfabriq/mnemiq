@@ -86,7 +86,9 @@ def _vouched(snapshot: Snapshot, open_ids: set[str]) -> Callable[[Column, CodedV
     it was read from (`CodedValue.read_from`); one an earlier engine stored does not, so each of them is asked.
 
     A column with a join of its own is named across that one or not at all (`ground_from_lookup`), which is asked here
-    too: a record or a metrics file can lay that join after the names were read across a key of several columns."""
+    too: a record or a metrics file can lay that join after the names were read across a key of several columns. It is
+    asked by the label's table, since a name does not say which join it was read across. A join laid by hand is matched
+    whatever case it spells a name in."""
     by_table = columns_by_table(snapshot)
     parents: dict[tuple[str, str], list[tuple[str, str]]] = {}
     alone: dict[tuple[str, str], set[str]] = {}  # the tables a join of its own leads a column to
@@ -94,8 +96,9 @@ def _vouched(snapshot: Snapshot, open_ids: set[str]) -> Callable[[Column, CodedV
         for key in relationship.join_keys:
             parents.setdefault((relationship.from_, key.left), []).append((relationship.to, key.right))
             if len(relationship.join_keys) == 1:
-                alone.setdefault((relationship.from_, key.left), set()).add(relationship.to)
-    table_of = {column.id: column.object_id for column in snapshot.columns}
+                alone.setdefault((relationship.from_.casefold(), key.left.casefold()), set()).add(
+                    relationship.to.casefold())
+    table_of = {column.id: column.object_id.casefold() for column in snapshot.columns}
 
     @cache
     def could_be_from(table: str, name: str, source: str) -> frozenset[str]:
@@ -108,8 +111,8 @@ def _vouched(snapshot: Snapshot, open_ids: set[str]) -> Callable[[Column, CodedV
         labels = could_be_from(column.object_id, column.name, value.source)
         if value.read_from is not None:
             labels &= {value.read_from}
-            own = alone.get((column.object_id, column.name))
-            if value.source == LOOKUP and own is not None and table_of.get(value.read_from) not in own:
+            key = (column.object_id.casefold(), column.name.casefold())
+            if value.source == LOOKUP and key in alone and table_of.get(value.read_from) not in alone[key]:
                 return False
         return bool(labels) and labels <= open_ids
 
