@@ -292,8 +292,9 @@ entries, every other table in the latest snapshot keeps its own (descriptions in
 most of a run's time), and the joins are read again over all of them: declared keys from the
 dictionary for every table, and inference among the tables profiled exactly, each table in the
 mode its own run used, so no estimated table's rows are read. The names a lookup table gives a key's
-codes are read again across those joins, so they follow a key added or dropped since an earlier batch:
-two short queries for each key with few values. Views are discovered again too, and
+codes are read again across those joins, so they follow a key added or dropped since an earlier batch.
+That is two queries for each join whose key has few values, each reading the key's whole column. A join
+to or from an estimated table is not read, so it gives no names. Views are discovered again too, and
 if an earlier run's view discovery did not complete, the view inventory stays unavailable (row-
 filtered views are refused) until a run without `--add` discovers them. The certified set and the
 dictionary are laid again over every table, so a certification made since an earlier batch reaches its
