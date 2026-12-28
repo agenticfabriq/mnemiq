@@ -208,7 +208,7 @@ def test_a_store_that_does_not_open_for_another_reason_says_which(acme, run, mon
     import duckdb
 
     def unreachable(*_args, **_kwargs):
-        raise duckdb.IOException("Failed to download extension \"fts\" at URL \"http://extensions.example\"")
+        raise duckdb.IOException("Failed to download extension \"fts\" at URL \"http://extensions.example/blocks\"")
 
     monkeypatch.setattr("mnemiq.store.bootstrap.init_store", unreachable)
     code, said = _feedback(run)

@@ -180,7 +180,7 @@ def _source(settings) -> tuple[str, Callable[[str], Checked | Failed]]:
     try:
         con = init_store(settings.store_path, local_only=settings.local_only)
     except duckdb.IOException as exc:
-        if "lock" in str(exc).lower():
+        if "Could not set lock on file" in str(exc):
             raise CorrectionsError(f"another process has the store {settings.store_path} open: try again once the "
                                    "`enrich`, `build` or server using it has ended") from exc
         raise CorrectionsError(f"the store {settings.store_path} could not be opened: {exc}") from exc

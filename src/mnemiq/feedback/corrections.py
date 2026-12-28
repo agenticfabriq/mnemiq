@@ -79,7 +79,8 @@ def changing(path: str) -> Iterator[list[Correction]]:
     `save_corrections` then writes leaves out nothing saved meanwhile. The lock is a file beside it, freed as it closes."""
     import fcntl  # POSIX, as the sweep's locks are
 
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    path = os.path.realpath(path)  # one file has one lock, whichever way it is reached
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     lock = _lock_file(path)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)

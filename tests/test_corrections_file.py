@@ -1,5 +1,6 @@
 """The file a deployment keeps its corrections in: read whole or refused in a sentence, and never left half written."""
 
+import fcntl
 import json
 import os
 import stat
@@ -69,8 +70,6 @@ def test_a_write_cut_short_leaves_the_file_as_it_was(tmp_path, monkeypatch):
 
 
 def test_one_change_is_made_at_a_time(tmp_path):
-    import fcntl
-
     path = str(tmp_path / "new" / "corrections.json")
     with changing(path) as held:
         assert held == []
@@ -120,6 +119,9 @@ def test_a_file_elsewhere_is_written_where_it_is(tmp_path):
     path.symlink_to(kept)
     save_corrections(str(path), [_one()])
     assert path.is_symlink() and [c.id for c in load_corrections(str(kept))] == ["fb-1"]
+    with changing(str(path)):  # and whoever changes it by another path takes the same turn
+        with open(f"{kept}.lock") as other, pytest.raises(BlockingIOError):
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def test_who_may_read_the_file_does_not_change_when_it_is_written_again(tmp_path):
