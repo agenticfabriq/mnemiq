@@ -353,6 +353,22 @@ class ValueIndex:
         twin._say_if_pruned()
         return twin
 
+    def copied_to(self, con) -> ValueIndex:
+        """This reader's rows copied to `con`, and a reader of them there: for one that outlives the store being open."""
+        import pyarrow as pa
+
+        ensure_value_index(con)
+        rows = self._rows("SELECT object_id, column_name, value_text FROM value_index WHERE TRUE", [])
+        copied = pa.table({name: pa.array([row[i] for row in rows], pa.string())
+                           for i, name in enumerate(("object_id", "column_name", "value_text"))})
+        con.register("copied_values", copied)
+        con.execute("INSERT INTO value_index (source_id, object_id, column_name, value_text, generation) "
+                    "SELECT ?, object_id, column_name, value_text, ? FROM copied_values", [self._source_id, self.generation])
+        con.unregister("copied_values")
+        twin = copy.copy(self)
+        twin._con = con
+        return twin
+
     def _say_if_pruned(self) -> None:
         """Once per (source, generation) in a process: a bound generation with no rows was pruned, unless it is the empty
         harvest's (an attempted harvest that found nothing) or NULL (a snapshot without a digest: Superset mode, a merged

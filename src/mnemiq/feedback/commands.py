@@ -5,12 +5,15 @@ from __future__ import annotations
 
 import os
 import sys
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
+from functools import partial
 
 from mnemiq.feedback.capture import capture_fix, case_id
 from mnemiq.feedback.check import Checked, Failed, check_correction
 from mnemiq.feedback.corrections import (
-    Correction, CorrectionsError, at_odds, corrections_path, load_corrections, save_corrections,
+    Correction, CorrectionsError, at_odds, changing, corrections_path, load_corrections, save_corrections,
 )
 
 _NOT_SHOWN = "It is not shown to the model: this version keeps corrections and does not serve them."
@@ -32,31 +35,41 @@ def _said(command, settings, args) -> int:
         return 1
 
 
+@contextmanager
+def _changing(path: str) -> Iterator[list[Correction]]:
+    try:
+        with changing(path) as held:
+            yield held
+    except OSError as exc:  # the folder is not writable, or the disk is full
+        raise CorrectionsError(f"the corrections file {path} could not be changed: {exc}") from exc
+
+
 def _feedback(settings, args) -> int:
     by, path = _who(settings, args), corrections_path(settings)
-    held = load_corrections(path)  # before the source is read: a file that cannot be used costs nothing
-    source_id, snapshot, adapter = _source(settings)
-    checked = check_correction(args.sql, snapshot, adapter)
+    load_corrections(path)  # before the source is read: a file that cannot be used costs nothing
+    source_id, check = _source(settings)
+    checked = check(args.sql)
     if isinstance(checked, Failed):
         raise CorrectionsError(f"not saved: {checked.reason}")
     mine = Correction(id=case_id(args.question, args.sql, source_id), source_id=source_id, question=args.question,
                       sql=args.sql, by=by, at=_now(), note=args.note)
-    before = next((c for c in held if c.id == mine.id), None)
-    if before is None:
-        save_corrections(path, [*held, mine])
-        print(f"saved {mine.id} as waiting -> {path}")
-    else:
-        print(f"{mine.id} is already saved, {before.state} -> {path}")
     golden = args.golden or os.path.join(os.path.dirname(path) or ".", "eval-cases.json")
-    try:
-        capture_fix(args.question, args.sql, source_id, golden)
-        print(f"kept as an eval case -> {golden}")
-    except (OSError, ValueError) as exc:
-        raise CorrectionsError(f"the correction is saved, and its eval case is not: {golden}: {exc}") from exc
+    with _changing(path) as held:  # read again: the check can take as long as the SQL does
+        before = next((c for c in held if c.id == mine.id), None)
+        if before is None:
+            save_corrections(path, [*held, mine])
+        try:  # in the same turn, since another command may add its own case
+            capture_fix(args.question, args.sql, source_id, golden)
+        except (OSError, ValueError) as exc:
+            raise CorrectionsError(f"{mine.id} is saved, and its eval case is not: {golden}: {exc}") from exc
+    print(f"saved {mine.id} as waiting -> {path}" if before is None else
+          f"{mine.id} is already saved, {before.state} -> {path}")
+    print(f"kept as an eval case -> {golden}")
     if other := at_odds(mine, held):
         print(f"{', '.join(other)} is approved and answers this question another way: retire it before approving this one")
     if checked.personal:
-        print("It compares a personal column with a value: approving it will ask for --yes")
+        print("It reads a personal column and holds a written value, so it may name a person: approving it will ask for "
+              "--yes")
     print(f"To approve it: mnemiq corrections approve {mine.id}\n{_NOT_SHOWN}")
     return 0
 
@@ -67,59 +80,72 @@ def _list(settings, args) -> int:
     if not held:
         print(f"no corrections in {path}")
         return 0
-    source_id = snapshot = adapter = None
-    if args.check:
-        source_id, snapshot, adapter = _source(settings)
+    if not args.check:
+        _print(held, lambda one: None)
+        return 0
+    source_id, check = _source(settings)
+    _print(held, partial(_standing, held=held, source_id=source_id, check=check))
+    return 0
+
+
+def _print(held: list[Correction], standing: Callable[[Correction], str | None]) -> None:
     for one in held:
         approved = f", approved by {one.approved_by} {_day(one.approved_at)}" if one.approved_by else ""
         print(f"{one.id}  {one.state:<8}  {one.source_id}  by {one.by} {_day(one.at)}{approved}  {one.question}")
-        if one.note:
-            print(f"    note: {one.note}")
-        if args.check and one.state != "retired":
-            if one.source_id != source_id:
-                print(f"    not checked: this deployment reads {source_id}")
-            elif isinstance(checked := check_correction(one.sql, snapshot, adapter), Failed):
-                print(f"    FAILS: {checked.reason}")
-            elif other := at_odds(one, held):
-                print(f"    AT ODDS with {', '.join(other)}, which answers its question another way")
-            else:
-                print(f"    passes, reading {', '.join(checked.tables)}")
-    return 0
+        for line in (f"note: {one.note}" if one.note else None, standing(one)):
+            if line:
+                print(f"    {line}")
+
+
+def _standing(one: Correction, held: list[Correction], source_id: str, check) -> str | None:
+    """What `--check` says of a correction; nothing of a retired one."""
+    if one.state == "retired":
+        return None
+    if one.source_id != source_id:
+        return f"not checked: this deployment reads {source_id}"
+    checked = check(one.sql)
+    if isinstance(checked, Failed):
+        return f"FAILS: {checked.reason}"
+    if other := at_odds(one, held):
+        return f"AT ODDS with {', '.join(other)}, which answers its question another way"
+    return f"passes, reading {', '.join(checked.tables)}"
 
 
 def _approve(settings, args) -> int:
     by, path = _who(settings, args), corrections_path(settings)
-    held = load_corrections(path)
-    mine = _find(held, args.id, path)
+    mine = _find(load_corrections(path), args.id, path)
     if mine.state == "approved":
         print(f"{mine.id} is already approved, by {mine.approved_by}")
         return 0
-    source_id, snapshot, adapter = _source(settings)
+    source_id, check = _source(settings)
     if mine.source_id != source_id:
-        raise CorrectionsError(f"not approved: {mine.id} is for source {mine.source_id}, and this deployment reads {source_id}")
-    checked: Checked | Failed = check_correction(mine.sql, snapshot, adapter)
+        raise CorrectionsError(f"not approved: {mine.id} is for source {mine.source_id}, and this deployment reads "
+                               f"{source_id}")
+    checked: Checked | Failed = check(mine.sql)
     if isinstance(checked, Failed):
         raise CorrectionsError(f"not approved: {checked.reason}")
-    if other := at_odds(mine, held):
-        raise CorrectionsError(f"not approved: {', '.join(other)} is approved and answers this question another way. "
-                               f"Retire it first: mnemiq corrections retire {other[0]}")
     if checked.personal and not args.yes:
-        raise CorrectionsError("not approved: it compares a personal column with a value, and its question may name the "
-                               "person. Read both, then pass --yes")
-    _replace(path, held, mine.model_copy(update={"state": "approved", "approved_by": by, "approved_at": _now()}))
+        raise CorrectionsError("not approved: it reads a personal column and holds a written value, so it or its question "
+                               "may name a person. Read both, then pass --yes")
+    with _changing(path) as held:  # read again: what was checked is what is approved, beside what is approved by now
+        if _find(held, args.id, path) != mine:
+            raise CorrectionsError(f"not approved: {mine.id} was changed while it was checked. Look at it again: mnemiq "
+                                   "corrections list")
+        if other := at_odds(mine, held):
+            raise CorrectionsError(f"not approved: {', '.join(other)} is approved and answers this question another way. "
+                                   f"Retire it first: mnemiq corrections retire {other[0]}")
+        _replace(path, held, mine.model_copy(update={"state": "approved", "approved_by": by, "approved_at": _now()}))
     print(f"approved {mine.id}, reading {', '.join(checked.tables)}\n{_NOT_SHOWN}")
     return 0
 
 
 def _retire(settings, args) -> int:
     path = corrections_path(settings)
-    held = load_corrections(path)
-    mine = _find(held, args.id, path)
-    if mine.state == "retired":
-        print(f"{mine.id} is already retired")
-        return 0
-    _replace(path, held, mine.model_copy(update={"state": "retired", "approved_by": None, "approved_at": None}))
-    print(f"retired {mine.id}")
+    with _changing(path) as held:
+        mine = _find(held, args.id, path)
+        if mine.state != "retired":
+            _replace(path, held, mine.model_copy(update={"state": "retired", "approved_by": None, "approved_at": None}))
+    print(f"{mine.id} is already retired" if mine.state == "retired" else f"retired {mine.id}")
     return 0
 
 
@@ -131,10 +157,16 @@ def _who(settings, args) -> str:
     return by
 
 
-def _source(settings):
-    """The source this deployment reads: its id, its latest snapshot, and the adapter `mnemiq enrich` reads it through."""
+def _source(settings) -> tuple[str, Callable[[str], Checked | Failed]]:
+    """The id of the source this deployment reads, and the check of a statement against it: over its latest snapshot and
+    the values that was saved with, through the adapter `mnemiq enrich` reads it by. The store is closed by then: one
+    process has it open at a time, and an `enrich` may want it while a person's SQL runs."""
+    import duckdb
+
     from mnemiq.adapters.resolve import SourceUnconfigured, UnknownSourceKind
     from mnemiq.cli import _enrichment_source
+    from mnemiq.duckdb_extensions import connect_duckdb
+    from mnemiq.semantic.values import ValueIndex
     from mnemiq.store.bootstrap import init_store
     from mnemiq.store.snapshot_store import current_version, load_snapshot
 
@@ -145,15 +177,24 @@ def _source(settings):
         spec, adapter = _enrichment_source(settings)
     except (SourceUnconfigured, UnknownSourceKind) as exc:
         raise CorrectionsError(str(exc)) from exc
-    con = init_store(settings.store_path, local_only=settings.local_only)
+    try:
+        con = init_store(settings.store_path, local_only=settings.local_only)
+    except duckdb.IOException as exc:
+        if "lock" in str(exc).lower():
+            raise CorrectionsError(f"another process has the store {settings.store_path} open: try again once the "
+                                   "`enrich`, `build` or server using it has ended") from exc
+        raise CorrectionsError(f"the store {settings.store_path} could not be opened: {exc}") from exc
     try:
         version = current_version(con, spec.id)
         if version is None:
             raise CorrectionsError(f"no snapshot for {spec.id!r}: run `mnemiq enrich` first, so the correction can be "
                                    "checked")
-        return spec.id, load_snapshot(con, version), adapter
+        snapshot = load_snapshot(con, version)
+        values = ValueIndex(con, source_id=snapshot.source_id).at(snapshot.value_index_digest).copied_to(
+            connect_duckdb(local_only=settings.local_only))
     finally:
         con.close()
+    return spec.id, lambda sql: check_correction(sql, snapshot, adapter, values=values)
 
 
 def _find(held: list[Correction], id_: str, path: str) -> Correction:

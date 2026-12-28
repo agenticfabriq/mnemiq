@@ -9,7 +9,7 @@ import pytest
 from mnemiq.config import Settings
 from mnemiq.feedback import corrections as module
 from mnemiq.feedback.corrections import (
-    Correction, CorrectionsError, at_odds, corrections_path, load_corrections, same_question, save_corrections,
+    Correction, CorrectionsError, at_odds, changing, corrections_path, load_corrections, same_question, save_corrections,
 )
 
 
@@ -66,6 +66,60 @@ def test_a_write_cut_short_leaves_the_file_as_it_was(tmp_path, monkeypatch):
         save_corrections(path, [_one(), _one("fb-2")])
     assert [c.id for c in load_corrections(path)] == ["fb-1"]
     assert os.listdir(tmp_path) == ["corrections.json"]
+
+
+def test_one_change_is_made_at_a_time(tmp_path):
+    import fcntl
+
+    path = str(tmp_path / "new" / "corrections.json")
+    with changing(path) as held:
+        assert held == []
+        with open(f"{path}.lock") as other, pytest.raises(BlockingIOError):
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        save_corrections(path, [_one()])
+    with changing(path) as held:
+        assert [c.id for c in held] == ["fb-1"], "read once it is held, not before"
+
+
+def test_whoever_may_change_the_file_may_take_a_turn(tmp_path):
+    path = str(tmp_path / "corrections.json")
+    save_corrections(path, [_one()])
+    os.chmod(path, 0o660)
+    before = os.umask(0o077)  # its owner's own files are private, and this one was opened to a group
+    try:
+        with changing(path):
+            pass
+    finally:
+        os.umask(before)
+    assert stat.S_IMODE(os.stat(f"{path}.lock").st_mode) == 0o660
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root may write any file")
+def test_a_lock_file_this_account_may_only_read_still_gives_a_turn(tmp_path):
+    path = str(tmp_path / "corrections.json")
+    save_corrections(path, [_one()])
+    (tmp_path / "corrections.json.lock").touch(mode=0o444)
+    with changing(path) as held:
+        assert [c.id for c in held] == ["fb-1"]
+
+
+def test_a_new_file_is_made_for_whoever_this_account_makes_files_for(tmp_path):
+    path = str(tmp_path / "corrections.json")
+    before = os.umask(0o027)
+    try:
+        save_corrections(path, [_one()])
+    finally:
+        os.umask(before)
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o640
+
+
+def test_a_file_elsewhere_is_written_where_it_is(tmp_path):
+    (tmp_path / "shared").mkdir()
+    kept, path = tmp_path / "shared" / "kept.json", tmp_path / "corrections.json"
+    save_corrections(str(kept), [])
+    path.symlink_to(kept)
+    save_corrections(str(path), [_one()])
+    assert path.is_symlink() and [c.id for c in load_corrections(str(kept))] == ["fb-1"]
 
 
 def test_who_may_read_the_file_does_not_change_when_it_is_written_again(tmp_path):

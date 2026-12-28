@@ -9,9 +9,11 @@ from __future__ import annotations
 
 import json
 import os
-import tempfile
 from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from typing import Literal
+from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -28,7 +30,7 @@ class Correction(BaseModel):
     id: str
     source_id: str
     question: str
-    sql: str  # as the person wrote it: what is served is the plan the check approved, made again for each snapshot
+    sql: str  # as the person wrote it
     state: Literal["waiting", "approved", "retired"] = "waiting"
     by: str
     at: str  # UTC, ISO 8601
@@ -71,21 +73,53 @@ def load_corrections(path: str) -> list[Correction]:
     return held
 
 
-def save_corrections(path: str, corrections: list[Correction]) -> None:
-    """Writes the file whole, beside itself first and then in its place, so one cut short never replaces a good one."""
-    folder = os.path.dirname(path) or "."
-    os.makedirs(folder, exist_ok=True)
-    text = json.dumps({"version": _VERSION, "corrections": [c.model_dump(exclude_none=True) for c in corrections]},
-                      indent=2, ensure_ascii=False) + "\n"
-    handle, beside = tempfile.mkstemp(prefix=".corrections-", suffix=".json", dir=folder)
+@contextmanager
+def changing(path: str) -> Iterator[list[Correction]]:
+    """The corrections at `path`, held for one change: read once no other command is changing them, so what
+    `save_corrections` then writes leaves out nothing saved meanwhile. The lock is a file beside it, freed as it closes."""
+    import fcntl  # POSIX, as the sweep's locks are
+
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    lock = _lock_file(path)
     try:
-        with os.fdopen(handle, "w", encoding="utf-8") as fh:
-            fh.write(text)
-        if os.path.exists(path):
-            os.chmod(beside, os.stat(path).st_mode & 0o777)  # `mkstemp` gives the owner alone, which would lock others out
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield load_corrections(path)
+    finally:
+        os.close(lock)
+
+
+def _lock_file(path: str) -> int:
+    """The lock file beside `path`, open: made for whoever may change the corrections, and enough to be read by one of
+    them, which is all a local file system asks for a lock."""
+    beside = f"{path}.lock"
+    try:
+        lock = os.open(beside, os.O_RDWR | os.O_CREAT, 0o666)
+    except PermissionError:
+        return os.open(beside, os.O_RDONLY)
+    with suppress(OSError):  # no corrections yet, or another account's lock file
+        os.fchmod(lock, os.stat(path).st_mode & 0o777)
+    return lock
+
+
+def save_corrections(path: str, corrections: list[Correction]) -> None:
+    write_whole(path, {"version": _VERSION, "corrections": [c.model_dump(exclude_none=True) for c in corrections]})
+
+
+def write_whole(path: str, held) -> None:
+    """Writes `held` as the JSON file at `path`, or the one it links to: beside it first and then in its place, so one cut
+    short never replaces a good one. A file already there keeps who may read it, and a new one is made as any other."""
+    path = os.path.realpath(path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    beside = f"{path}.{uuid4().hex}.writing"
+    try:
+        with open(beside, "x", encoding="utf-8") as fh:
+            if os.path.exists(path):
+                os.fchmod(fh.fileno(), os.stat(path).st_mode & 0o777)
+            fh.write(json.dumps(held, indent=2, ensure_ascii=False) + "\n")
         os.replace(beside, path)
     except BaseException:
-        os.unlink(beside)
+        with suppress(FileNotFoundError):
+            os.unlink(beside)
         raise
 
 

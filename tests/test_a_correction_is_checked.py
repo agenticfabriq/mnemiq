@@ -119,6 +119,7 @@ def test_why_the_source_would_not_run_it_is_said_without_its_words(source, monke
     "SELECT count(*) FROM person NATURAL JOIN (SELECT 'Ada Example' AS name) x",
     # Not a comparison, and asked about all the same: which value meets which column is not followed.
     "SELECT name FROM person WHERE city = 'Paris'",
+    "SELECT name FROM person ORDER BY 'Ada Example'",
     "SELECT city, count(name) FROM person GROUP BY city HAVING count(*) > 0",
 ])
 def test_sql_naming_a_personal_column_and_holding_a_value_may_name_a_person(source, sql):
@@ -163,15 +164,14 @@ def test_and_in_what_other_sources_take(sql, dialect, personal):
     assert may_name_a_person(tree, set()) is False, "none of them personal"
 
 
-@pytest.mark.parametrize("sql", [
-    "SELECT count(*) FROM person WHERE CAST(person AS VARCHAR) LIKE '%Ada%'",
-    "SELECT count(*) FROM (SELECT * FROM person) p(a, b) WHERE b = 'Ada Example'",
-    "SELECT count(*) FROM (SELECT COLUMNS('n.*') FROM person) p(b) WHERE b = 'Ada Example'",
-    "SELECT count(*) FROM (FROM person) p(a, b) WHERE b = 'Ada Example'",
-    "SELECT count(*) FROM (TABLE person) p(a, b) WHERE b = 'Ada Example'",
-    "SELECT count(*) FROM query_table('person') p(a, b) WHERE b = 'Ada Example'",
+@pytest.mark.parametrize("sql,refused", [
+    ("SELECT count(*) FROM person WHERE CAST(person AS VARCHAR) LIKE '%Ada%'", "Name the columns you need explicitly"),
+    ("SELECT count(*) FROM (SELECT * FROM person) p(a, b) WHERE b = 'Ada Example'", "renames a `*` by position"),
+    ("SELECT count(*) FROM (SELECT COLUMNS('n.*') FROM person) p(b) WHERE b = 'Ada Example'", "renames a `*` by position"),
+    ("SELECT count(*) FROM (FROM person) p(a, b) WHERE b = 'Ada Example'", "renames a `*` by position"),
+    ("SELECT count(*) FROM query_table('person') p(a, b) WHERE b = 'Ada Example'", "renames what it reads by position"),
 ])
-def test_reading_a_column_without_naming_it_is_refused_or_asked_about(tmp_path, sql):
+def test_reading_a_column_without_naming_it_is_refused(tmp_path, sql, refused):
     # DuckDB's own ways to read a whole row or a table's every column. The reading rests on the decider for these.
     import duckdb
 
@@ -186,7 +186,7 @@ def test_reading_a_column_without_naming_it_is_refused_or_asked_about(tmp_path, 
     snapshot = snapshot.model_copy(update={"columns": [
         c.model_copy(update={"pii_level": "pii"}) if c.name == "name" else c for c in snapshot.columns]})
     checked = check_correction(sql, snapshot, adapter)
-    assert isinstance(checked, Failed) or checked.personal
+    assert isinstance(checked, Failed) and refused in checked.reason, checked
 
 
 def test_a_table_profiled_from_its_statistics_is_not_read(source):

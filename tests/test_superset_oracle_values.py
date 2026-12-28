@@ -1214,7 +1214,7 @@ FIELD_READERS = {
         "runtime.py", "semantic/fit.py", "semantic/withheld.py", "superset/harvested.py",  # the request's snapshot
     },
     "examples": {
-        "cli.py", "enrichment/accumulate.py", "semantic/federation.py", "semantic/store.py",
+        "enrichment/accumulate.py", "semantic/federation.py", "semantic/store.py",
         "generate/prompts.py",  # a packet's, which Superset mode empties and direct mode retrieves from tables shown
         "semantic/starters.py", "semantic/withheld.py", "superset/harvested.py",  # the request's snapshot
         "semantic/retrieval.py",  # the request's snapshot, scoped: the examples it may serve, none it was stripped of
@@ -1360,8 +1360,9 @@ def test_the_server_and_the_builder_hand_the_snapshot_only_to_known_non_readers(
 
 
 # Where a value index is opened: direct mode's components, and the runtime, for its advisories and, in Superset mode,
-# once at boot, the reader `served_values` hands each request.
-INDEX_OPENERS = {"assembly.py", "runtime.py"}
+# once at boot, the reader `served_values` hands each request. And the corrections commands, which an operator runs and
+# which refuse Superset mode before they open anything (`feedback.commands._source`).
+INDEX_OPENERS = {"assembly.py", "runtime.py", "feedback/commands.py"}
 
 
 def test_the_value_index_is_opened_only_where_known():

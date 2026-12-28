@@ -13,8 +13,9 @@ mnemiq feedback --question "How much was claimed in 2025?" \
 ```
 
 The SQL is held to what a question's own SQL is held to: one `SELECT`, over tables and columns the snapshot holds, with
-no total a join has multiplied. It is then run, and has to return a row. If it does not pass, nothing is kept and the
-command says why. (A table profiled from Oracle's statistics is not read: SQL over one is planned and not run.)
+no total a join has multiplied, and no filter on a value missing from a column whose values mnemiq keeps. It is then run,
+and has to return a row. If it does not pass, nothing is kept and the command says why. (A table profiled from Oracle's
+statistics is not read: SQL over one is planned and not run.)
 
 `--by` says who is giving it, and defaults to `MNEMIQ_PRINCIPAL`. `--note` is for whoever approves it. The question and
 its SQL are also added to `eval-cases.json` beside the corrections, or to the file `--golden` names, so you can ask it
@@ -32,8 +33,9 @@ mnemiq corrections retire fb-1a2b3c4d5e6f
 - Approving checks the SQL again, since the schema may have moved on. The person who gave a correction may approve it;
   the file records both names.
 - One question has one approved answer. Approving a second is refused until the first is retired.
-- SQL that compares a personal column (`pii` or `phi`) with a value, such as `WHERE name = '...'`, asks for `--yes`. Its
-  question may name the person too, so read both first.
+- SQL that reads a personal column (`pii` or `phi`) and holds a written value may name a person, as `WHERE name = '...'`
+  does, and its question with it. Approving one asks for `--yes`: read both first. mnemiq does not work out which value
+  meets which column, so it asks about some that name nobody.
 
 ## The file
 
@@ -41,7 +43,8 @@ Corrections are in one JSON file, `corrections.json` beside the store, or wherev
 be read, reviewed and kept in version control. It holds questions and SQL as people wrote them, values included, so keep
 it where your data's readers are the only readers.
 
-A file mnemiq cannot read as written is refused whole, with the reason, and never written over.
+A file mnemiq cannot read as written is refused whole, with the reason, and never written over. Two commands that
+change it at once take turns, by the empty `corrections.json.lock` beside it.
 
 In [Superset mode](superset.md) corrections are not kept: that mode shows the model no example, because a correction's
 SQL can hold a value read outside Superset's own row rules.

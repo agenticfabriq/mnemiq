@@ -72,7 +72,8 @@ def build_parser() -> argparse.ArgumentParser:
     kl = ks.add_parser("list", help="every correction: its state, who gave and who approved it")
     kl.add_argument("--check", action="store_true", help="also check each against the source again")
     ka = ks.add_parser("approve", help="check a correction again and approve it")
-    ka.add_argument("--yes", action="store_true", help="approve one that compares a personal column with a value")
+    ka.add_argument("--yes", action="store_true", help="approve one that may name a person: it reads a personal "
+                                                             "column and holds a written value")
     kr = ks.add_parser("retire", help="take a correction back; it stays in the file, retired")
     for one in (ka, kr):
         one.add_argument("id", help="the correction's id, as `mnemiq corrections list` gives it")
