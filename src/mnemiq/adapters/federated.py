@@ -6,6 +6,8 @@ import pyarrow as pa
 
 from mnemiq.adapters.base import TableKind, TargetFacts
 from mnemiq.adapters.duckdb import (
+    COLUMNS,
+    OUTSIDE_THE_SOURCE,
     UNBOUNDED,
     Admission,
     UnparseableDSN,
@@ -146,11 +148,11 @@ class FederatedAdapter:
         """Every column of every attached source, keyed `catalog.table` as `object_key` keys a
         federated table (M225): the live-column check needs an inventory from the execution source,
         and the federated adapter is that source. Over the one connection, across all attached
-        catalogs; DuckDB's information_schema lists generated columns. Restricted to the registry's
+        catalogs; DuckDB's catalogue (`COLUMNS`) lists generated columns. Restricted to the registry's
         catalogs, so DuckDB's own `system`/`temp` catalogs do not enter the set."""
         with admitted_cursor(self._con, (), self._admission) as cur:
             rows = cur.execute(
-                "SELECT table_catalog, table_schema, table_name, column_name, data_type FROM information_schema.columns"
+                f"SELECT database_name, schema_name, table_name, column_name, data_type FROM {COLUMNS}"
             ).fetchall()
         # Only each catalog's registered schema, the one expansion reads: a same-named table in another
         # schema of the catalog lent its columns to catalog.table (Codex's third review). Matched as
@@ -167,8 +169,8 @@ class FederatedAdapter:
         query, for a caller that makes the exact match itself (`guard.live_written_columns`)."""
         with admitted_cursor(self._con, (), self._admission) as cur:
             rows = cur.execute(
-                "SELECT table_catalog, table_schema, table_name, column_name, data_type FROM information_schema.columns "
-                "WHERE lower(table_name) = lower(?)", [name]
+                f"SELECT database_name, schema_name, table_name, column_name, data_type FROM {COLUMNS} "
+                "WHERE system.main.lower(table_name) = system.main.lower(?)", [name]
             ).fetchall()
         registered = {catalog.casefold(): schema.casefold() for catalog, schema in self.registry.items()}
         return [(f"{cat}.{tbl}", col, (typ or "unknown")) for cat, sch, tbl, col, typ in rows
@@ -215,7 +217,7 @@ class FederatedAdapter:
         if unknown:
             raise LookupError(f"the write names catalogs this federation does not attach: {', '.join(unknown)}")
         setup = tuple(f"USE {_identifier(catalog)}.{_identifier(self.registry[catalog])}" for catalog in taken)
-        return execute_rows_bounded(self._con, sql, timeout_s, (*setup, "RESET search_path") if setup else (),
+        return execute_rows_bounded(self._con, sql, timeout_s, (*setup, OUTSIDE_THE_SOURCE) if setup else (),
                                     admission=self._admission, before_send=before_send, checked=self._checked)
 
     def execute_arrow(self, sql: str, timeout_s: float | None = None, *,

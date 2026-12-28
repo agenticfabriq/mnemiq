@@ -55,7 +55,7 @@ from fnmatch import fnmatchcase
 import duckdb
 import pyarrow as pa
 
-from mnemiq.adapters.duckdb import COPY_STATE_TABLE, KEYS_SCHEMA, KEYS_TABLE
+from mnemiq.adapters.duckdb import COLUMNS, COPY_STATE_TABLE, KEYS_SCHEMA, KEYS_TABLE, RELATIONS
 from mnemiq.config import ManifestError, Settings, SourceSpec
 from mnemiq.duckdb_extensions import connect_duckdb
 
@@ -64,6 +64,9 @@ REFUSED = 2
 # source's tables sees them): the one source the file is a copy of, and each table copied whole from it.
 SOURCE_TABLE = "copy_source"
 COMPLETED_TABLE = "copied_tables"
+# This file's rows of DuckDB's own catalogue. Its functions are named in full, since the copied tables stand in the file
+# under the names their source gives them (`COLUMNS` and `RELATIONS`, the relations the DuckDB adapter reads).
+_IN_THIS_FILE = "database_name = system.main.current_database()"
 
 _TABLES = "SELECT table_name, num_rows, avg_row_len FROM all_tables WHERE owner = :owner ORDER BY table_name"
 _COLUMNS = ("SELECT table_name, column_name FROM all_tab_columns WHERE owner = :owner "
@@ -177,10 +180,10 @@ def stale_comment_clears(duck, tables: list[str], current_tables: dict[str, str]
     without these the file would keep a comment the source dropped (Codex's third review)."""
     wanted = set(tables)
     held_tables = duck.execute(
-        "SELECT table_name FROM duckdb_tables() WHERE database_name = current_database() AND schema_name = 'main' "
+        f"SELECT table_name FROM system.main.duckdb_tables() WHERE {_IN_THIS_FILE} AND schema_name = 'main' "
         "AND comment IS NOT NULL AND comment <> ''").fetchall()
     held_columns = duck.execute(
-        "SELECT table_name, column_name FROM duckdb_columns() WHERE database_name = current_database() "
+        f"SELECT table_name, column_name FROM system.main.duckdb_columns() WHERE {_IN_THIS_FILE} "
         "AND schema_name = 'main' AND comment IS NOT NULL AND comment <> ''").fetchall()
     clears = [f"COMMENT ON TABLE {_quoted(t)} IS NULL" for (t,) in held_tables
               if t in wanted and t not in current_tables]
@@ -441,13 +444,12 @@ def _discard(out: str) -> None:
 def _file_state(duck) -> _FileState:
     """What the file records, read through the copy's own write connection."""
     held = {(schema, name) for schema, name in duck.execute(
-        "SELECT table_schema, table_name FROM information_schema.tables "
-        "WHERE table_catalog = current_database()").fetchall()}
+        f"SELECT schema_name, table_name FROM {RELATIONS} WHERE {_IN_THIS_FILE}").fetchall()}
     sources = []
     if (KEYS_SCHEMA, SOURCE_TABLE) in held:
         columns = {c for (c,) in duck.execute(
-            "SELECT column_name FROM information_schema.columns WHERE table_catalog = current_database() "
-            "AND table_schema = ? AND table_name = ?", [KEYS_SCHEMA, SOURCE_TABLE]).fetchall()}
+            f"SELECT column_name FROM {COLUMNS} WHERE {_IN_THIS_FILE} AND schema_name = ? AND table_name = ?",
+            [KEYS_SCHEMA, SOURCE_TABLE]).fetchall()}
         if "db_unique_name" not in columns:
             raise _Refused(f"{KEYS_SCHEMA}.{SOURCE_TABLE} records its source without the database's names (an "
                            "earlier version of this script), so which database it copied cannot be checked; copy "
@@ -506,22 +508,22 @@ def _record_source(duck, source: CopySource) -> None:
 
 
 def _completed(duck) -> set[str]:
-    found = duck.execute("SELECT count(*) FROM information_schema.tables WHERE table_catalog = current_database() "
-                         "AND table_schema = ? AND table_name = ?", [KEYS_SCHEMA, COMPLETED_TABLE]).fetchone()[0]
+    found = duck.execute(f"SELECT table_name FROM {RELATIONS} WHERE {_IN_THIS_FILE} AND schema_name = ? "
+                         "AND table_name = ?", [KEYS_SCHEMA, COMPLETED_TABLE]).fetchall()
     return {r[0] for r in duck.execute(f"SELECT table_name FROM {KEYS_SCHEMA}.{COMPLETED_TABLE}").fetchall()} \
         if found else set()
 
 
 def _duck_tables(duck) -> list[str]:
     return [r[0] for r in duck.execute(
-        "SELECT table_name FROM information_schema.tables "
-        "WHERE table_catalog = current_database() AND table_schema = 'main' ORDER BY table_name").fetchall()]
+        f"SELECT table_name FROM {RELATIONS} WHERE {_IN_THIS_FILE} AND schema_name = 'main' "
+        "ORDER BY table_name").fetchall()]
 
 
 def _duck_columns(duck, table: str) -> set[str]:
     return {r[0] for r in duck.execute(
-        "SELECT column_name FROM information_schema.columns "
-        "WHERE table_catalog = current_database() AND table_schema = 'main' AND table_name = ?", [table]).fetchall()}
+        f"SELECT column_name FROM {COLUMNS} WHERE {_IN_THIS_FILE} AND schema_name = 'main' AND table_name = ?",
+        [table]).fetchall()}
 
 
 def _write_keys(duck, rows: list[KeyRow]) -> None:
