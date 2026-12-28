@@ -83,13 +83,14 @@ def changing(path: str) -> Iterator[list[Correction]]:
 
 
 @contextmanager
-def one_at_a_time(path: str) -> Iterator[None]:
-    """A turn at the file at `path`, whichever way it is reached. The lock is a file beside it, freed as it closes."""
+def one_at_a_time(path: str, *, like: str | None = None) -> Iterator[None]:
+    """A turn at the file at `path`, whichever way it is reached, for whoever may read it, or `like` where there is none
+    yet. The lock is a file beside it, freed as it closes."""
     import fcntl  # POSIX, as the sweep's locks are
 
     path = os.path.realpath(path)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    lock = _lock_file(path)
+    lock = _lock_file(path, path if like is None or os.path.exists(path) else like)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
         yield
@@ -97,10 +98,10 @@ def one_at_a_time(path: str) -> Iterator[None]:
         os.close(lock)
 
 
-def _lock_file(path: str) -> int:
-    """The lock file beside `path`, open: made for whoever may change that file, and enough to be read by one of them,
-    which is all a local file system asks for a lock. One that is a link to another file is refused: it would be given
-    this one's readers."""
+def _lock_file(path: str, example: str) -> int:
+    """The lock file beside `path`, open: made for whoever may change the file `example`, and enough to be read by one of
+    them, which is all a local file system asks for a lock. One that is a link to another file is refused: it would be
+    given those readers."""
     beside = f"{path}.lock"
     try:
         lock = os.open(beside, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o666)
@@ -110,10 +111,10 @@ def _lock_file(path: str) -> int:
     if not stat.S_ISREG(held.st_mode) or held.st_nlink != 1:
         os.close(lock)
         raise OSError(f"{beside} is another file, not a lock")
-    with suppress(OSError):  # nothing at `path` yet, or a group this account cannot give a file to
-        os.fchown(lock, -1, os.stat(path).st_gid)
-    with suppress(OSError):  # nothing at `path` yet, or another account's lock file
-        os.fchmod(lock, os.stat(path).st_mode & 0o777)
+    with suppress(OSError):  # no such file yet, or a group this account cannot give a file to
+        os.fchown(lock, -1, os.stat(example).st_gid)
+    with suppress(OSError):  # no such file yet, or another account's lock file
+        os.fchmod(lock, os.stat(example).st_mode & 0o777)
     return lock
 
 
@@ -124,11 +125,12 @@ def save_corrections(path: str, corrections: list[Correction]) -> None:
 def write_whole(path: str, held, *, like: str | None = None) -> None:
     """Writes `held` as the JSON file at `path`, or the one it links to: beside it first and then in its place, so one cut
     short never replaces a good one. A file already there keeps its group and who may read it, or is left as it is where
-    this account cannot give a file to that group; a new one is given those of `like`, or is made as any other."""
+    this account cannot give a file to that group; a new one is given those of `like`, or not made where it cannot be, or
+    is made as any other where there is no `like`."""
     path = os.path.realpath(path)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     beside = f"{path}.{uuid4().hex}.writing"
-    example = next((os.stat(one) for one in (path, like) if one is not None and os.path.exists(one)), None)
+    example = os.stat(path) if os.path.exists(path) else os.stat(like) if like is not None else None
     handle = os.open(beside, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666 if example is None else 0o600)
     try:
         with open(handle, "w", encoding="utf-8") as fh:

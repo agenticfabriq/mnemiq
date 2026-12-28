@@ -411,3 +411,11 @@ def test_the_options_that_are_gone_are_refused():
     for option in ("--tables", "--examples"):
         with pytest.raises(SystemExit):
             build_parser().parse_args(["feedback", "--question", "q", "--sql", "s", option, "x"])
+
+
+def test_the_eval_command_refuses_a_case_of_a_source_it_does_not_read(acme, run, monkeypatch):
+    _feedback(run)
+    golden = str(acme / "kept" / "eval-cases.json")
+    monkeypatch.setenv("MNEMIQ_PG_DSN", "host=127.0.0.1 port=9 dbname=nowhere")
+    code, said = run("eval", "--golden", golden)
+    assert code == 1 and "acme-claims" in said and _held(acme)[0].id in said and "mnemiq sweep" in said
