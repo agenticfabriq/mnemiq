@@ -310,6 +310,22 @@ def test_the_list_says_who_and_when_and_with_check_what_holds(acme, run):
     assert "not checked: this deployment reads acme-claims" in said
 
 
+def test_two_approved_answers_a_merge_brought_together_are_listed_as_that(acme, run):
+    path = str(acme / "kept" / "corrections.json")
+    one = Correction(id="fb-a", source_id="acme-claims", question=TOTAL[0], sql=TOTAL[1], by="ada", state="approved",
+                     at="2026-12-28T16:00:00+00:00", approved_by="bo", approved_at="2026-12-28T17:00:00+00:00")
+    save_corrections(path, [one, one.model_copy(update={"id": "fb-b", "sql": "SELECT 1", "question": "how much was claimed"})])
+    code, said = run("corrections", "list")
+    assert code == 0 and said.count("AT ODDS") == 2
+    code, said = run("corrections", "approve", "fb-a")
+    assert code == 1 and "fb-b" in said
+
+
+def test_retiring_says_that_the_eval_case_stays(acme, run):
+    _feedback(run)
+    assert "eval case" in run("corrections", "retire", _held(acme)[0].id)[1]
+
+
 def test_one_kept_for_another_source_is_not_approved_here(acme, run):
     _feedback(run)
     path = str(acme / "kept" / "corrections.json")

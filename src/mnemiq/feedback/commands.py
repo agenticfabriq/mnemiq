@@ -81,7 +81,7 @@ def _list(settings, args) -> int:
         print(f"no corrections in {path}")
         return 0
     if not args.check:
-        _print(held, lambda one: None)
+        _print(held, lambda one: _odds(one, held) if one.state == "approved" else None)
         return 0
     source_id, check = _source(settings)
     _print(held, partial(_standing, held=held, source_id=source_id, check=check))
@@ -106,15 +106,22 @@ def _standing(one: Correction, held: list[Correction], source_id: str, check) ->
     checked = check(one.sql)
     if isinstance(checked, Failed):
         return f"FAILS: {checked.reason}"
-    if other := at_odds(one, held):
-        return f"AT ODDS with {', '.join(other)}, which answers its question another way"
-    return f"passes, reading {', '.join(checked.tables)}"
+    return _odds(one, held) or f"passes, reading {', '.join(checked.tables)}"
+
+
+def _odds(one: Correction, held: list[Correction]) -> str | None:
+    other = at_odds(one, held)
+    return f"AT ODDS with {', '.join(other)}, which answers its question another way" if other else None
 
 
 def _approve(settings, args) -> int:
     by, path = _who(settings, args), corrections_path(settings)
-    mine = _find(load_corrections(path), args.id, path)
+    held = load_corrections(path)
+    mine = _find(held, args.id, path)
     if mine.state == "approved":
+        if other := at_odds(mine, held):  # two people's approvals, brought together by a merge of the file
+            raise CorrectionsError(f"{mine.id} is already approved, and so is {', '.join(other)}, which answers its question "
+                                   "another way. Retire one of them")
         print(f"{mine.id} is already approved, by {mine.approved_by}")
         return 0
     source_id, check = _source(settings)
@@ -145,7 +152,8 @@ def _retire(settings, args) -> int:
         mine = _find(held, args.id, path)
         if mine.state != "retired":
             _replace(path, held, mine.model_copy(update={"state": "retired", "approved_by": None, "approved_at": None}))
-    print(f"{mine.id} is already retired" if mine.state == "retired" else f"retired {mine.id}")
+    print(f"{mine.id} is already retired" if mine.state == "retired" else
+          f"retired {mine.id}\nIts eval case stays where `mnemiq feedback` put it: take it out if its SQL is wrong")
     return 0
 
 

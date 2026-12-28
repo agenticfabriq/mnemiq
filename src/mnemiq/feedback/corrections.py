@@ -108,14 +108,19 @@ def save_corrections(path: str, corrections: list[Correction]) -> None:
 
 def write_whole(path: str, held) -> None:
     """Writes `held` as the JSON file at `path`, or the one it links to: beside it first and then in its place, so one cut
-    short never replaces a good one. A file already there keeps who may read it, and a new one is made as any other."""
+    short never replaces a good one. A file already there keeps its group and who may read it, or is left as it is where
+    this account cannot give a file to that group; a new one is made as any other."""
     path = os.path.realpath(path)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     beside = f"{path}.{uuid4().hex}.writing"
     try:
         with open(beside, "x", encoding="utf-8") as fh:
-            if os.path.exists(path):
-                os.fchmod(fh.fileno(), os.stat(path).st_mode & 0o777)
+            if os.path.exists(path):  # settled while the file is empty
+                there = os.stat(path)
+                if os.fstat(fh.fileno()).st_gid != there.st_gid:
+                    os.fchmod(fh.fileno(), 0o600)
+                    os.fchown(fh.fileno(), -1, there.st_gid)
+                os.fchmod(fh.fileno(), there.st_mode & 0o777)
             fh.write(json.dumps(held, indent=2, ensure_ascii=False) + "\n")
         os.replace(beside, path)
     except BaseException:

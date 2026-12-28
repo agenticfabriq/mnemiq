@@ -124,6 +124,42 @@ def test_a_file_elsewhere_is_written_where_it_is(tmp_path):
             fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
+def test_nor_does_the_group_that_may(tmp_path, monkeypatch):
+    path = str(tmp_path / "corrections.json")
+    save_corrections(path, [_one()])
+    others = [group for group in os.getgroups() if group != os.stat(path).st_gid]
+    if not others:
+        pytest.skip("this account is in one group")
+    os.chown(path, -1, others[0])
+    save_corrections(path, [_one(), _one("fb-2")])
+    assert os.stat(path).st_gid == others[0]
+
+    def refused(*_args):
+        raise PermissionError("Operation not permitted")
+
+    monkeypatch.setattr(module.os, "fchown", refused)
+    before = os.stat(path).st_ino
+    os.chown(path, -1, others[0])
+    monkeypatch.setattr(module.os, "stat", _in_group(os.stat, path, 987654))
+    with pytest.raises(PermissionError):
+        save_corrections(path, [])
+    monkeypatch.undo()
+    assert os.stat(path).st_ino == before and len(load_corrections(path)) == 2, "left as it was"
+
+
+def _in_group(stat_, path: str, group: int):
+    """`os.stat`, but for `path`, which is another group's."""
+    import types
+
+    def stat_of(asked, *args, **kwargs):
+        real = stat_(asked, *args, **kwargs)
+        if str(asked) != os.path.realpath(path):
+            return real
+        return types.SimpleNamespace(st_mode=real.st_mode, st_gid=group, st_ino=real.st_ino)
+
+    return stat_of
+
+
 def test_who_may_read_the_file_does_not_change_when_it_is_written_again(tmp_path):
     path = str(tmp_path / "corrections.json")
     save_corrections(path, [_one()])

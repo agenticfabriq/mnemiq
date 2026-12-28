@@ -9,8 +9,8 @@ from dataclasses import dataclass
 import sqlglot
 from sqlglot import exp
 
-from mnemiq.authz.grants import GrantSet
-from mnemiq.contract import PII_LEVELS, Snapshot
+from mnemiq.authz.grants import GrantSet, classified_levels
+from mnemiq.contract import Snapshot
 from mnemiq.enrichment.statistics import estimated_tables
 from mnemiq.execute.runner import DEFAULT_TIMEOUT_S, ExecutionError, run
 from mnemiq.feedback.personal import may_name_a_person
@@ -48,7 +48,7 @@ def check_correction(sql: str, snapshot: Snapshot, adapter, *, values=None,
     A statement reading a table profiled from the source's statistics is planned and not run: nothing after the profile
     reads such a table's rows (`estimated_tables`)."""
     dialect = getattr(adapter, "dialect", "duckdb")
-    everything = GrantSet(frozenset(column.object_id for column in snapshot.columns), pii_clearance=frozenset(PII_LEVELS))
+    everything = GrantSet(frozenset(column.object_id for column in snapshot.columns), pii_clearance=classified_levels(snapshot))
     verdict = decide_with_snapshot(sql, snapshot=snapshot, grants=everything, adapter=adapter, dialect=dialect,
                                    target=dialect, values=values, guard_fanout=True)
     if not isinstance(verdict, Approved):

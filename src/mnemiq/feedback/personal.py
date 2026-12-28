@@ -7,9 +7,13 @@ was asked about, while a wrong yes is a person asked once more.
 
 from __future__ import annotations
 
+import string
+
 from sqlglot import exp
 
 _WRITTEN = (exp.Literal, exp.National, exp.RawString, exp.UnicodeString, exp.ByteString, exp.HexString, exp.BitString)
+# What is written with nothing else in it only holds other text apart.
+_SEPARATORS = frozenset(string.punctuation + string.whitespace)
 # Directly in one of these, a written number is a count or a position.
 _COUNTS = (exp.Limit, exp.Offset, exp.Fetch, exp.Ordered, exp.Group)
 
@@ -17,7 +21,7 @@ _COUNTS = (exp.Limit, exp.Offset, exp.Fetch, exp.Ordered, exp.Group)
 def may_name_a_person(tree: exp.Expression, personal: set[str]) -> bool:
     """`personal`: the names, casefolded, of the personal columns of the tables `tree` reads."""
     return bool(personal) and _reads_one(tree, personal) and any(
-        any(character.isalnum() for character in value.name)
+        set(value.name) - _SEPARATORS
         and not (isinstance(value.parent, _COUNTS) and isinstance(value, exp.Literal) and not value.is_string)
         for value in tree.find_all(*_WRITTEN))
 

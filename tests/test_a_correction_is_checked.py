@@ -141,6 +141,14 @@ def test_sql_that_does_one_or_neither_does_not(source, sql):
     assert checked.personal is False
 
 
+def test_every_level_the_snapshot_holds_may_be_read_here(source):
+    # A certified dimension's own level, one no list of levels names, included.
+    adapter, snapshot = source
+    marked = snapshot.model_copy(update={"columns": [
+        c.model_copy(update={"dimension_pii_levels": ["pci"]}) if c.id == "person.city" else c for c in snapshot.columns]})
+    assert isinstance(_check(source, "SELECT count(city) FROM person", snapshot=marked), Checked)
+
+
 def test_a_column_is_personal_in_its_own_table_alone(source):
     adapter, snapshot = source
     marked = snapshot.model_copy(update={"columns": [
@@ -155,6 +163,8 @@ def test_a_column_is_personal_in_its_own_table_alone(source):
     ("SELECT count(*) FROM person NATURAL JOIN (SELECT 'Ada Example' AS n) x", "duckdb", True),
     ("SELECT count(*) FROM person WHERE \"Name\" = 'Ada Example'", "postgres", True),
     ("SELECT count(*) FROM person WHERE name = N'Ada Example'", "oracle", True),
+    ("SELECT count(*) FROM person WHERE name = '\U0001F98A'", "duckdb", True),
+    ("SELECT name || ' / ' || city FROM person", "duckdb", False),
     ("SELECT count(*) FROM person p WHERE city = 'Paris'", "duckdb", False),
     ("SELECT name FROM person FETCH FIRST 5 ROWS ONLY", "oracle", False),
 ])
