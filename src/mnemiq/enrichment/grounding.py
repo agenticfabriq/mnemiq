@@ -178,7 +178,7 @@ def ground_from_lookup(adapter, snapshot: Snapshot,
                     f'u.{named(adapter, k.right)} = t.{named(adapter, k.left)}' for k in rel.join_keys)
                 joined = f'FROM {child_table} t JOIN {lookup_table} u ON {matched} WHERE t.{left} IS NOT NULL'
                 if several and not nameless and _has_a_code_of_two_labels(adapter, rel, jk, label):
-                    two_labels.add((child.id, label.id, jk.right))
+                    two_labels.add((child.id, label.id, jk.right.casefold()))
                     nameless = True
                 if nameless:
                     pairs = [(code, None) for code, in adapter.execute(f'SELECT DISTINCT u.{right} {joined}')]
@@ -186,7 +186,7 @@ def ground_from_lookup(adapter, snapshot: Snapshot,
                     pairs = adapter.execute(f'SELECT DISTINCT u.{right}, u.{shown} {joined}')
             except Exception as exc:
                 logger.warning("lookup grounding failed for %s.%s: %s", rel.from_, jk.left, exc)
-                missed.add((child.id, "" if nameless else label.id, jk.right))
+                missed.add((child.id, "" if nameless else label.id, jk.right.casefold()))
                 continue
             labels_of: dict[str, set[str | None]] = {}
             for code, lbl in pairs:

@@ -507,12 +507,13 @@ def test_a_name_ruled_out_does_not_come_back_where_the_codes_go_unread(tmp_path,
     assert _names(out, "claim.owner") == left, "where nothing was learnt, nothing is known to have changed"
 
 
-def test_nor_where_another_join_to_the_same_titles_goes_unread(tmp_path):
+@pytest.mark.parametrize("spelled", ["code", "CODE"])
+def test_nor_where_another_join_to_the_same_titles_goes_unread(tmp_path, spelled):
     # `x` is a desk of each tenant, read across the first key; the second leads to the same titles and is not answered.
-    script = """
+    script = f"""
         CREATE TABLE desk (tenant INTEGER, code TEXT, title TEXT, PRIMARY KEY (tenant, code));
         CREATE TABLE claim (n INTEGER PRIMARY KEY, tenant INTEGER, was INTEGER, code TEXT,
-                            FOREIGN KEY (tenant, code) REFERENCES desk(tenant, code),
+                            FOREIGN KEY (tenant, code) REFERENCES desk(tenant, {spelled}),
                             FOREIGN KEY (was, code) REFERENCES desk(tenant, code));
         INSERT INTO desk VALUES (1, 'x', 'First'), (2, 'x', 'Zebra');
         INSERT INTO claim VALUES (1, 1, 1, 'x');
@@ -521,7 +522,7 @@ def test_nor_where_another_join_to_the_same_titles_goes_unread(tmp_path):
 
     class Unanswering(SQLiteAdapter):
         def execute(self, sql, timeout_s=None):
-            if "HAVING" in sql and '"code" IN' in sql:
+            if "HAVING" in sql and '"code" in' in sql.lower():
                 asked.append(sql)
                 if len(asked) == 2:
                     raise RuntimeError("no answer")
