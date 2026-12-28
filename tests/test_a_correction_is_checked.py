@@ -4,7 +4,6 @@ person said it reads."""
 import sqlite3
 
 import pytest
-import sqlglot
 
 from mnemiq.adapters.sqlite import SQLiteAdapter
 from mnemiq.contract import Job
@@ -62,6 +61,12 @@ def test_one_that_does_not_says_why(source, sql, says):
     failed = _check(source, sql)
     assert isinstance(failed, Failed)
     assert failed.reason and says in failed.reason
+
+
+@pytest.mark.parametrize("typed", ["{};", "{};;", ";{}"])
+def test_the_limit_a_person_wrote_is_kept_whatever_semicolons_stand_about_it(source, typed):
+    checked = _check(source, typed.format("SELECT claim_id FROM claim LIMIT 1200"))
+    assert isinstance(checked, Failed) or checked.gold.endswith("LIMIT 1200"), checked
 
 
 def test_a_value_its_column_does_not_hold_is_said(source, tmp_path):
@@ -166,13 +171,15 @@ def test_a_column_is_personal_in_its_own_table_alone(source):
     ("SELECT count(*) FROM person WHERE \"Name\" = 'Ada Example'", "postgres", True),
     ("SELECT count(*) FROM person WHERE name = N'Ada Example'", "oracle", True),
     ("SELECT count(*) FROM person WHERE name = '___'", "duckdb", True),
+    ("SELECT json_extract(name, '$.Ada') FROM person", "duckdb", True),
+    ("SELECT name -> 'Ada' FROM person", "postgres", True),
+    ("SELECT name * 1.5 FROM person", "duckdb", True),
     ("SELECT count(*) FROM person p WHERE city = 'Paris'", "duckdb", False),
     ("SELECT name FROM person FETCH FIRST 5 ROWS ONLY", "oracle", False),
 ])
 def test_and_in_what_other_sources_take(sql, dialect, personal):
-    tree = sqlglot.parse_one(sql, read=dialect)
-    assert may_name_a_person(tree, {"name"}) is personal
-    assert may_name_a_person(tree, set()) is False, "none of them personal"
+    assert may_name_a_person(sql, dialect, {"name"}) is personal
+    assert may_name_a_person(sql, dialect, set()) is False, "none of them personal"
 
 
 @pytest.mark.parametrize("sql,refused", [

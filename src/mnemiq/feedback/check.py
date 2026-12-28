@@ -71,12 +71,14 @@ def check_correction(sql: str, snapshot: Snapshot, adapter, *, values=None,
     read = {table.casefold() for table in tables}
     personal = {column.name.casefold() for column in snapshot.columns
                 if column.object_id.casefold() in read and column.pii_levels() & classified}
-    plan, gold = sqlglot.parse_one(verdict.plan_sql, read=dialect), verdict.plan_sql
+    gold = verdict.plan_sql
     if verdict.row_cap is not None:
-        uncut = plan.copy()
-        uncut.set("limit", sqlglot.parse_one(sql, read=dialect).args.get("limit"))
-        gold = uncut.sql(dialect=dialect)
-    return Checked(sql=verdict.plan_sql, gold=gold, tables=tables, personal=may_name_a_person(plan, personal))
+        written = next(one for one in sqlglot.parse(sql, read=dialect) if isinstance(one, exp.Query))
+        plan = sqlglot.parse_one(gold, read=dialect)
+        plan.set("limit", written.args.get("limit"))
+        gold = plan.sql(dialect=dialect)
+    return Checked(sql=verdict.plan_sql, gold=gold, tables=tables,
+                   personal=may_name_a_person(verdict.plan_sql, dialect, personal))
 
 
 def _not_in_the_snapshot(sql: str, held: frozenset[str], dialect: str) -> list[str]:

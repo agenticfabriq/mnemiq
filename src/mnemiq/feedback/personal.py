@@ -7,18 +7,26 @@ was asked about, while a wrong yes is a person asked once more.
 
 from __future__ import annotations
 
+import sqlglot
 from sqlglot import exp
+from sqlglot.tokens import TokenType
 
-_WRITTEN = (exp.Literal, exp.National, exp.RawString, exp.UnicodeString, exp.ByteString, exp.HexString, exp.BitString)
+_TEXT = frozenset({TokenType.STRING, TokenType.NATIONAL_STRING, TokenType.RAW_STRING, TokenType.NATIONAL_RAW_STRING,
+                   TokenType.HEREDOC_STRING, TokenType.UNICODE_STRING, TokenType.BYTE_STRING, TokenType.HEX_STRING,
+                   TokenType.BIT_STRING})
 # Directly in one of these, a written number is a count or a position.
 _COUNTS = (exp.Limit, exp.Offset, exp.Fetch, exp.Ordered, exp.Group)
 
 
-def may_name_a_person(tree: exp.Expression, personal: set[str]) -> bool:
-    """`personal`: the names, casefolded, of the personal columns of the tables `tree` reads."""
-    return bool(personal) and _reads_one(tree, personal) and any(
-        not (isinstance(value.parent, _COUNTS) and isinstance(value, exp.Literal) and not value.is_string)
-        for value in tree.find_all(*_WRITTEN))
+def may_name_a_person(sql: str, dialect: str, personal: set[str]) -> bool:
+    """`personal`: the names, casefolded, of the personal columns of the tables `sql`, one statement, reads."""
+    if not personal:
+        return False
+    tree = sqlglot.parse_one(sql, read=dialect)
+    return _reads_one(tree, personal) and (
+        # Text by the words of the statement, since a parse keeps some of it, a JSON path's, as something else.
+        any(token.token_type in _TEXT for token in sqlglot.tokenize(sql, read=dialect))
+        or any(not number.is_string and not isinstance(number.parent, _COUNTS) for number in tree.find_all(exp.Literal)))
 
 
 def _reads_one(tree: exp.Expression, personal: set[str]) -> bool:
