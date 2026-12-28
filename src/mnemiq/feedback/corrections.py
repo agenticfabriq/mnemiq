@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
@@ -76,55 +77,65 @@ def load_corrections(path: str) -> list[Correction]:
 @contextmanager
 def changing(path: str) -> Iterator[list[Correction]]:
     """The corrections at `path`, held for one change: read once no other command is changing them, so what
-    `save_corrections` then writes leaves out nothing saved meanwhile. The lock is a file beside it, freed as it closes."""
+    `save_corrections` then writes leaves out nothing saved meanwhile."""
+    with one_at_a_time(path):
+        yield load_corrections(path)
+
+
+@contextmanager
+def one_at_a_time(path: str) -> Iterator[None]:
+    """A turn at the file at `path`, whichever way it is reached. The lock is a file beside it, freed as it closes."""
     import fcntl  # POSIX, as the sweep's locks are
 
-    path = os.path.realpath(path)  # one file has one lock, whichever way it is reached
+    path = os.path.realpath(path)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     lock = _lock_file(path)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        yield load_corrections(path)
+        yield
     finally:
         os.close(lock)
 
 
 def _lock_file(path: str) -> int:
-    """The lock file beside `path`, open: made for whoever may change the corrections, and enough to be read by one of
-    them, which is all a local file system asks for a lock."""
+    """The lock file beside `path`, open: made for whoever may change that file, and enough to be read by one of them,
+    which is all a local file system asks for a lock. One that is a link to another file is refused: it would be given
+    this one's readers."""
     beside = f"{path}.lock"
     try:
-        lock = os.open(beside, os.O_RDWR | os.O_CREAT, 0o666)
+        lock = os.open(beside, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o666)
     except PermissionError:
-        return os.open(beside, os.O_RDONLY)
-    with suppress(OSError):  # no corrections yet, or another account's lock file
-        _open_to_the_same(lock, path)
+        lock = os.open(beside, os.O_RDONLY | os.O_NOFOLLOW)
+    held = os.fstat(lock)
+    if not stat.S_ISREG(held.st_mode) or held.st_nlink != 1:
+        os.close(lock)
+        raise OSError(f"{beside} is another file, not a lock")
+    with suppress(OSError):  # nothing at `path` yet, or a group this account cannot give a file to
+        os.fchown(lock, -1, os.stat(path).st_gid)
+    with suppress(OSError):  # nothing at `path` yet, or another account's lock file
+        os.fchmod(lock, os.stat(path).st_mode & 0o777)
     return lock
-
-
-def _open_to_the_same(handle: int, path: str) -> None:
-    """Gives the open file the group and the mode of the one at `path`."""
-    there = os.stat(path)
-    if os.fstat(handle).st_gid != there.st_gid:
-        os.fchown(handle, -1, there.st_gid)
-    os.fchmod(handle, there.st_mode & 0o777)
 
 
 def save_corrections(path: str, corrections: list[Correction]) -> None:
     write_whole(path, {"version": _VERSION, "corrections": [c.model_dump(exclude_none=True) for c in corrections]})
 
 
-def write_whole(path: str, held) -> None:
+def write_whole(path: str, held, *, like: str | None = None) -> None:
     """Writes `held` as the JSON file at `path`, or the one it links to: beside it first and then in its place, so one cut
     short never replaces a good one. A file already there keeps its group and who may read it, or is left as it is where
-    this account cannot give a file to that group; a new one is made as any other."""
+    this account cannot give a file to that group; a new one is given those of `like`, or is made as any other."""
     path = os.path.realpath(path)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     beside = f"{path}.{uuid4().hex}.writing"
+    example = next((os.stat(one) for one in (path, like) if one is not None and os.path.exists(one)), None)
+    handle = os.open(beside, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666 if example is None else 0o600)
     try:
-        with open(beside, "x", encoding="utf-8") as fh:
-            if os.path.exists(path):
-                _open_to_the_same(fh.fileno(), path)  # while it is empty
+        with open(handle, "w", encoding="utf-8") as fh:
+            if example is not None:
+                if os.fstat(handle).st_gid != example.st_gid:
+                    os.fchown(handle, -1, example.st_gid)
+                os.fchmod(handle, example.st_mode & 0o777)
             fh.write(json.dumps(held, indent=2, ensure_ascii=False) + "\n")
         os.replace(beside, path)
     except BaseException:

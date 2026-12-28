@@ -93,6 +93,18 @@ def test_whoever_may_change_the_file_may_take_a_turn(tmp_path):
     assert stat.S_IMODE(os.stat(f"{path}.lock").st_mode) == 0o660
 
 
+@pytest.mark.parametrize("link", [os.symlink, os.link], ids=["a symbolic link", "a hard link"])
+def test_a_lock_file_that_is_another_file_is_refused_and_that_file_left_alone(tmp_path, link):
+    path, theirs = str(tmp_path / "corrections.json"), tmp_path / "private"
+    save_corrections(path, [_one()])
+    os.chmod(path, 0o666)
+    theirs.touch(mode=0o600)
+    link(theirs, f"{path}.lock")
+    with pytest.raises(OSError), changing(path):
+        pass
+    assert stat.S_IMODE(os.stat(theirs).st_mode) == 0o600
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root may write any file")
 def test_a_lock_file_this_account_may_only_read_still_gives_a_turn(tmp_path):
     path = str(tmp_path / "corrections.json")
@@ -148,7 +160,15 @@ def test_a_file_of_a_group_this_account_cannot_give_to_is_left_as_it_was(tmp_pat
     monkeypatch.setattr(module.os, "stat", _in_group(os.stat, path, 987654))
     with pytest.raises(PermissionError):
         save_corrections(path, [])
+    umask = os.umask(0o077)
+    try:
+        with changing(path):  # the lock holds nothing, so it is opened to whoever it can be
+            pass
+    finally:
+        os.umask(umask)
     monkeypatch.undo()
+    assert stat.S_IMODE(os.stat(f"{path}.lock").st_mode) == stat.S_IMODE(os.stat(path).st_mode)
+    os.unlink(f"{path}.lock")
     assert os.stat(path).st_ino == before and len(load_corrections(path)) == 1
     assert os.listdir(tmp_path) == ["corrections.json"]
 
