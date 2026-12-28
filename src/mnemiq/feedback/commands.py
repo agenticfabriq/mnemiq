@@ -58,10 +58,10 @@ def _feedback(settings, args) -> int:
         before = next((c for c in held if c.id == mine.id), None)
         if before is None:
             save_corrections(path, [*held, mine])
-        try:  # in the same turn, since another command may add its own case
-            capture_fix(args.question, args.sql, source_id, golden)
-        except (OSError, ValueError) as exc:
-            raise CorrectionsError(f"{mine.id} is saved, and its eval case is not: {golden}: {exc}") from exc
+    try:
+        capture_fix(mine.id, args.question, checked.gold, source_id, golden, like=path)
+    except (OSError, ValueError) as exc:
+        raise CorrectionsError(f"{mine.id} is saved, and its eval case is not: {golden}: {exc}") from exc
     print(f"saved {mine.id} as waiting -> {path}" if before is None else
           f"{mine.id} is already saved, {before.state} -> {path}")
     print(f"kept as an eval case -> {golden}")

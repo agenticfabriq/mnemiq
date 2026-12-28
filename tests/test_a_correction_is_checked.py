@@ -47,7 +47,7 @@ def test_one_that_passes_gives_its_plan_and_the_tables_it_reads(source):
     assert "-- mine" not in checked.sql and checked.sql.startswith("SELECT"), "the plan, not what was typed"
     assert sorted(checked.tables) == ["claim", "person"]
     assert source[0].execute(checked.sql) == [(30,)], "the plan is the statement"
-    assert _check(source, checked.sql) == checked, "checked again, it is the same"
+    assert _check(source, checked.gold) == checked, "checked again, it is the same"
 
 
 @pytest.mark.parametrize("sql,says", [

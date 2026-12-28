@@ -22,9 +22,13 @@ from mnemiq.sql.verdict import Approved
 class Checked:
     """A correction that passed. `sql` is the plan the check approved and `tables` what that plan reads, which are what
     a person is told, never what they typed. `personal` says it names a personal column and holds a written value, so it
-    may name a person, and its question with it (`feedback.personal`)."""
+    may name a person, and its question with it (`feedback.personal`).
+
+    `gold` is the plan with the row limit the person wrote, or none, where the plan has the engine's own: an eval has to
+    see that a result is longer than an answer may be (`eval.harness.run_case`)."""
 
     sql: str
+    gold: str
     tables: list[str]
     personal: bool
 
@@ -67,8 +71,12 @@ def check_correction(sql: str, snapshot: Snapshot, adapter, *, values=None,
     read = {table.casefold() for table in tables}
     personal = {column.name.casefold() for column in snapshot.columns
                 if column.object_id.casefold() in read and column.pii_levels() & classified}
-    return Checked(sql=verdict.plan_sql, tables=tables,
-                   personal=may_name_a_person(sqlglot.parse_one(verdict.plan_sql, read=dialect), personal))
+    plan, gold = sqlglot.parse_one(verdict.plan_sql, read=dialect), verdict.plan_sql
+    if verdict.row_cap is not None:
+        uncut = plan.copy()
+        uncut.set("limit", sqlglot.parse_one(sql, read=dialect).args.get("limit"))
+        gold = uncut.sql(dialect=dialect)
+    return Checked(sql=verdict.plan_sql, gold=gold, tables=tables, personal=may_name_a_person(plan, personal))
 
 
 def _not_in_the_snapshot(sql: str, held: frozenset[str], dialect: str) -> list[str]:

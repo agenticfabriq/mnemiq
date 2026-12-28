@@ -75,7 +75,44 @@ def test_feedback_saves_a_correction_that_passes_as_waiting_and_says_it_is_not_s
     assert (one.state, one.by, one.note, one.source_id, one.approved_by) == ("waiting", "ada", "gross", "acme-claims", None)
     assert one.id in said and "not shown to the model" in said
     case, = load_cases(str(acme / "kept" / "eval-cases.json"))
-    assert (case.id, case.question, case.gold_sql, case.db_id) == (one.id, *TOTAL, "acme-claims")
+    assert (case.id, case.question, case.db_id) == (one.id, TOTAL[0], "acme-claims")
+    assert SQLiteAdapter(str(acme / "acme.sqlite")).execute(case.gold_sql) == [(60,)]
+
+
+def test_the_eval_case_holds_the_sql_that_was_run_not_the_one_typed(acme, run, monkeypatch):
+    # A day compared with a time is read as the whole day, as in a question, and the eval runs its SQL as it is.
+    import duckdb
+
+    from mnemiq.adapters.duckdb import DuckDBAdapter
+
+    source, store = str(acme / "acme.duckdb"), str(acme / "kept" / "store.duckdb")
+    con = duckdb.connect(source)
+    con.execute("CREATE TABLE claim (id INTEGER, opened TIMESTAMP); INSERT INTO claim VALUES (1, '2025-03-04 14:00')")
+    con.close()
+    (acme / "sources.json").write_text(json.dumps([{"id": "acme-claims", "kind": "duckdb", "target": source,
+                                                    "catalog": "acme", "schema": "main"}]))
+    con = init_store(store)
+    save_snapshot(con, enrich_structural(DuckDBAdapter.duckdb(source), "acme-claims"))
+    con.close()
+    typed = "SELECT id FROM claim WHERE opened = '2025-03-04'"
+    assert _feedback(run, "What was opened on 4 March 2025?", typed)[0] == 0
+    case, = load_cases(str(acme / "kept" / "eval-cases.json"))
+    assert DuckDBAdapter.duckdb(source).execute(typed) == [], "the control"
+    assert DuckDBAdapter.duckdb(source).execute(case.gold_sql) == [(1,)]
+    assert _held(acme)[0].sql == typed and case.id == _held(acme)[0].id
+
+
+@pytest.mark.parametrize("limit,rows", [("", 1_503), (" LIMIT 1200", 1_200), (" LIMIT 7", 7)],
+                         ids=["none written", "one over the engine's", "one under it"])
+def test_nor_the_limit_the_engine_puts_on_every_answer(acme, run, limit, rows):
+    # An eval says it cannot grade an answer longer than that. Cut to it, the case would call a right answer wrong.
+    con = sqlite3.connect(acme / "acme.sqlite")
+    con.executemany("INSERT INTO claim VALUES (?, 1, 1)", [(n,) for n in range(10, 1_510)])
+    con.commit()
+    con.close()
+    assert _feedback(run, "Which claims are there?", f"SELECT claim_id FROM claim{limit}")[0] == 0
+    case, = load_cases(str(acme / "kept" / "eval-cases.json"))
+    assert len(SQLiteAdapter(str(acme / "acme.sqlite")).execute(case.gold_sql)) == rows
 
 
 def test_the_same_feedback_twice_adds_nothing(acme, run):

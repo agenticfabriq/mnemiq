@@ -64,8 +64,8 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument("--sql", required=True, help="the SELECT that answers it; it is checked, then run")
     f.add_argument("--note", default=None, help="anything the person approving it should know")
     f.add_argument("--by", default=None, help="who is giving it (defaults to MNEMIQ_PRINCIPAL)")
-    f.add_argument("--golden", default=None, help="the file its eval case is added to, which `mnemiq eval --golden` "
-                                                  "reads (default: eval-cases.json beside the corrections)")
+    f.add_argument("--golden", default=None, help="the file its eval case is added to, a question file for "
+                                                  "`mnemiq sweep` (default: eval-cases.json beside the corrections)")
 
     k = sub.add_parser("corrections", help="list, approve or retire what `mnemiq feedback` kept")
     ks = k.add_subparsers(dest="corrections_command", required=True)
