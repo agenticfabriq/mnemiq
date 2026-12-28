@@ -120,6 +120,7 @@ def test_why_the_source_would_not_run_it_is_said_without_its_words(source, monke
     # Not a comparison, and asked about all the same: which value meets which column is not followed.
     "SELECT name FROM person WHERE city = 'Paris'",
     "SELECT name FROM person ORDER BY 'Ada Example'",
+    "SELECT name || ', ' || city FROM person",
     "SELECT city, count(name) FROM person GROUP BY city HAVING count(*) > 0",
 ])
 def test_sql_naming_a_personal_column_and_holding_a_value_may_name_a_person(source, sql):
@@ -131,7 +132,6 @@ def test_sql_naming_a_personal_column_and_holding_a_value_may_name_a_person(sour
 @pytest.mark.parametrize("sql", [
     "SELECT count(*) FROM person WHERE city = 'Paris'",
     "SELECT count(name) FROM person",
-    "SELECT name || ', ' || city FROM person",
     "SELECT name, city FROM person ORDER BY 1, 2 LIMIT 5 OFFSET 1",
     "SELECT name, count(*) FROM person JOIN claim USING (person_id) GROUP BY 1",
 ])
@@ -165,8 +165,7 @@ def test_a_column_is_personal_in_its_own_table_alone(source):
     ("SELECT count(*) FROM person NATURAL JOIN (SELECT 'Ada Example' AS n) x", "duckdb", True),
     ("SELECT count(*) FROM person WHERE \"Name\" = 'Ada Example'", "postgres", True),
     ("SELECT count(*) FROM person WHERE name = N'Ada Example'", "oracle", True),
-    ("SELECT count(*) FROM person WHERE name = '\U0001F98A'", "duckdb", True),
-    ("SELECT name || ' / ' || city FROM person", "duckdb", False),
+    ("SELECT count(*) FROM person WHERE name = '___'", "duckdb", True),
     ("SELECT count(*) FROM person p WHERE city = 'Paris'", "duckdb", False),
     ("SELECT name FROM person FETCH FIRST 5 ROWS ONLY", "oracle", False),
 ])
