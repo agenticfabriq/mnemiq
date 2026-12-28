@@ -23,6 +23,7 @@ import datetime as dt
 import ipaddress
 import re
 import socket
+import time
 import uuid
 from pathlib import Path
 
@@ -284,13 +285,14 @@ def world(server):
 
 @pytest.fixture
 def relays(server, tmp_path):
-    """Makes relays to the server, each with a record of its own."""
+    """Makes relays to the server, each with a record of its own and told what it may be given, by name."""
     made: list[Relay] = []
 
-    def make(certificate: tuple[str, str] | None = None) -> Relay:
+    def make(certificate: tuple[str, str] | None = None, **may_give: str) -> Relay:
         directory = tmp_path / f"relay-{len(made)}"
         directory.mkdir()
-        made.append(Relay(server["host"], server["port"], directory, certificate))
+        made.append(Relay(server["host"], server["port"], directory, {given: name for name, given in may_give.items()},
+                          certificate))
         return made[-1]
 
     yield make
@@ -350,15 +352,31 @@ def _source_says(adapter, catalog: str, statement: str):
         return value
 
 
+def test_the_relay_tells_the_password_it_was_told_of_from_another_and_from_none(world, relays, monkeypatch):
+    """What each case below reads of a connection, on connections made here."""
+    for variable in ("PGPASSWORD", "PGPASSFILE"):
+        monkeypatch.delenv(variable, raising=False)
+    first, second = _made_up("first"), _made_up("second")
+    relay = relays(first=first, second=second)
+    for given in ({"password": second}, {"password": first}, {"password": first + "x"}):
+        psycopg.connect(_through(relay, world, **given)).close()
+    with pytest.raises(psycopg.OperationalError, match="no password supplied"):
+        psycopg.connect(_through(relay, world, passfile="/dev/null"))
+    until = time.monotonic() + 10
+    while len(relay.seen()) < 4 and time.monotonic() < until:  # a client with none to give ends before its record is made
+        time.sleep(0.01)
+    assert [each["gave"] for each in relay.seen()] == ["second", "first", "another", None]
+
+
 @pytest.mark.parametrize("shape", SHAPES)
 def test_duckdb_lists_a_source_by_its_place_alone(world, relays, build, tmp_path, shape):
     values = {name: _made_up(name) for name in ("password", "sslpassword", "application_name", "tenant")}
-    relay = relays()
+    relay = relays(ours=values["password"])
     dsn = _through(relay, world, password=values["password"], sslpassword=values["sslpassword"],
                    application_name=values["application_name"], options=f"-c app.tenant_id={values['tenant']}")
     adapter = build(shape, dsn)
     assert [_rows(adapter, catalog) for catalog in _catalogs(shape)] == [[("its own",)]] * len(_catalogs(shape))
-    assert {each["password"] == values["password"] for each in relay.seen()} == {True}  # it was the string's
+    assert {each["gave"] for each in relay.seen()} == {"ours"}
     values["user"] = world.reader
     con, written = adapter._con.cursor(), tmp_path / "listed.csv"
     con.execute(f"COPY (SELECT * FROM duckdb_databases()) TO {attach_literal(str(written))}")
@@ -383,7 +401,7 @@ def test_no_secret_can_be_named_while_the_source_is_attached(world, relays, buil
         monkeypatch.setattr(module, "connect_duckdb", watched)
     adapter = build(shape, world.as_reader)
     assert _rows(adapter, _catalogs(shape)[0]) == [("its own",)]
-    listener = relays()
+    listener = relays(mine="mine")
     con = adapter._con.cursor()
     assert con.execute("SELECT name FROM duckdb_secrets()").fetchall() == []
     to_the_listener = f"ATTACH 'host=127.0.0.1 port={listener.port} dbname={world.name}' AS z (TYPE postgres, SECRET "
@@ -393,7 +411,7 @@ def test_no_secret_can_be_named_while_the_source_is_attached(world, relays, buil
     assert listener.seen() == []
     con.execute(f"CREATE TEMPORARY SECRET mine (TYPE postgres, user '{world.reader}', password 'mine')")
     con.execute(f"{to_the_listener}mine)")
-    assert [each["password"] for each in listener.seen()] == ["mine"]
+    assert [each["gave"] for each in listener.seen()] == ["mine"]
     assert len(names) == 2 * len(_catalogs(shape)), "each ATTACH is given a secret of its own"
 
 
@@ -420,11 +438,11 @@ PASSWORDS = {"quotes": "it's \"q\" '' x", "spaces": " two  words ", "backslashes
 @pytest.mark.parametrize("password", PASSWORDS)
 @pytest.mark.parametrize("shape", SHAPES)
 def test_the_source_is_given_the_password_as_the_string_has_it(world, relays, build, shape, password):
-    relay = relays()
+    relay = relays(ours=PASSWORDS[password])
     adapter = build(shape, _through(relay, world, password=PASSWORDS[password]))
     assert [_rows(adapter, catalog) for catalog in _catalogs(shape)] == [[("its own",)]] * len(_catalogs(shape))
-    given = [each["password"] == PASSWORDS[password] for each in relay.seen()]
-    assert len(given) > 2 and all(given), given
+    given = [each["gave"] for each in relay.seen()]
+    assert len(given) > 2 and set(given) == {"ours"}, given
 
 
 SESSION = ("SELECT concat_ws('|', current_user, pg_catalog.current_setting('application_name'), "
@@ -437,11 +455,12 @@ SESSION = ("SELECT concat_ws('|', current_user, pg_catalog.current_setting('appl
 @pytest.mark.parametrize("shape", SHAPES)
 def test_a_session_is_what_the_string_says(world, server, relays, build, monkeypatch, tmp_path, shape, case):
     """By what the source reports of it, and for a password by what arrived."""
-    relay, password = relays(), _made_up("password")
+    password = _made_up("password")
+    relay = relays(ours=password)
     plain = {"host": "127.0.0.1", "port": relay.port, "dbname": world.name, "user": world.reader}
-    name, tenant, arrives = "", None, password
+    name, tenant, arrives = "", None, {"ours"}
     if case == "no password":  # to the server itself, which asks for none
-        dsn, arrives = make_conninfo("", **{**plain, "host": server["host"], "port": server["port"]}), None
+        dsn, arrives = make_conninfo("", **{**plain, "host": server["host"], "port": server["port"]}), set()
     elif case == "options and an application name":
         name, tenant = "it's an \"app\"", "it's two"
         dsn = make_conninfo("", **plain, password=password, application_name=name,
@@ -464,8 +483,7 @@ def test_a_session_is_what_the_string_says(world, server, relays, build, monkeyp
     session = "|".join(part for part in (world.reader, name, tenant, "30s", "pg_catalog, pg_temp, \"$user\", public")
                        if part is not None)
     assert [_source_says(adapter, catalog, SESSION) for catalog in _catalogs(shape)] == [session] * len(_catalogs(shape))
-    arrived = {each["password"] == arrives for each in relay.seen()}
-    assert arrived == (set() if arrives is None else {True})
+    assert {each["gave"] for each in relay.seen()} == arrives
 
 
 def _closed_port() -> int:
@@ -521,13 +539,14 @@ def test_duckdbs_own_connection_is_held_to_the_strings_tls(world, relays, build,
     """The connection mnemiq reads the search path on is left out, so the one refused is DuckDB's."""
     speaks, added, refusal = TLS[case]
     monkeypatch.setattr(duckdb_module, "_search_path_of", lambda dsn: ("public", None))
-    relay, password = relays((certificates["certificate"], certificates["key"]) if speaks else None), _made_up("password")
+    password = _made_up("password")
+    relay = relays((certificates["certificate"], certificates["key"]) if speaks else None, ours=password)
     dsn = make_conninfo(_through(relay, world, password=password),
                         **{key: certificates.get(value, value) for key, value in added.items()})
     if refusal is None:
         adapter = build(shape, dsn)
         assert _rows(adapter, _catalogs(shape)[0]) == [("its own",)]
-        assert {(each["tls"], each["password"] == password) for each in relay.seen()} == {(True, True)}
+        assert {(each["tls"], each["gave"]) for each in relay.seen()} == {(True, "ours")}
     else:
         with pytest.raises(duckdb.IOException, match=f"Unable to connect to Postgres[^$]*{refusal}"):
             build(shape, dsn)
@@ -536,7 +555,8 @@ def test_duckdbs_own_connection_is_held_to_the_strings_tls(world, relays, build,
 
 @pytest.mark.parametrize("shape", SHAPES)
 def test_a_connection_made_after_the_source_ended_the_others_is_the_strings(world, relays, build, shape):
-    relay, password = relays(), _made_up("password")
+    password = _made_up("password")
+    relay = relays(ours=password)
     adapter = build(shape, _through(relay, world, password=password))
     catalog = _catalogs(shape)[0]
     assert _rows(adapter, catalog) == [("its own",)]
@@ -546,12 +566,12 @@ def test_a_connection_made_after_the_source_ended_the_others_is_the_strings(worl
                               [world.reader]).fetchall()
     assert ended and set(ended) == {(True,)}
     assert [_rows(adapter, catalog) for _ in range(3)] == [[("its own",)]] * 3
-    after = [each["password"] == password for each in relay.seen()[before:]]
-    assert after and all(after)
+    assert {each["gave"] for each in relay.seen()[before:]} == {"ours"}
 
 
 def test_two_sources_with_one_user_are_each_given_their_own_password(world, relays, build):
-    relay, passwords = relays(), {"first": _made_up("first"), "second": _made_up("second")}
+    passwords = {"first": _made_up("first"), "second": _made_up("second")}
+    relay = relays(**passwords)
     adapter = build("federation", *(_through(relay, world, password=password, application_name=name)
                                     for name, password in passwords.items()))
     before = len(relay.seen())
@@ -563,9 +583,8 @@ def test_two_sources_with_one_user_are_each_given_their_own_password(world, rela
     for cursor in held:
         cursor.execute("COMMIT")
         cursor.close()
-    given = [(each["application_name"], each["password"] == passwords[each["application_name"]])
-             for each in relay.seen()]
-    assert set(given) == {("first", True), ("second", True)}
+    given = [(each["application_name"], each["gave"]) for each in relay.seen()]
+    assert set(given) == {("first", "first"), ("second", "second")}
     assert {name for name, _ in given[before:]} == {"first", "second"}, "no connection was made after the attach"
 
 
@@ -726,11 +745,12 @@ ADDS_NOTHING = {  # the secret's settings and its name
 def test_a_secret_that_adds_nothing_changes_nothing(world, relays, scanner, build, shape, case):
     """The session is the string's."""
     _keep(scanner, *ADDS_NOTHING[case])
-    relay, password = relays(), _made_up("password")
+    password = _made_up("password")
+    relay = relays(ours=password)
     adapter = build(shape, _through(relay, world, password=password))
     for catalog in _catalogs(shape):
         assert _source_says(adapter, catalog, SESSION) == f"{world.reader}||30s|pg_catalog, pg_temp, \"$user\", public"
-    assert {each["password"] == password for each in relay.seen()} == {True}
+    assert {each["gave"] for each in relay.seen()} == {"ours"}
 
 
 @pytest.mark.parametrize("shape", SHAPES)
