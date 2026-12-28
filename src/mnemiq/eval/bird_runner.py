@@ -16,6 +16,7 @@ from mnemiq.contract import EvaluationCase, Snapshot
 from mnemiq.enrichment.enricher import LLMEnricher
 from mnemiq.enrichment.examples import LLMExampleGenerator, enrich_examples
 from mnemiq.enrichment.facts import LLMFactsEnricher, enrich_table_facts
+from mnemiq.enrichment.observed import settle_observed_values
 from mnemiq.enrichment.pipeline import enrich_structural
 from mnemiq.enrichment.semantic import enrich_semantic
 from mnemiq.eval.bird import bird_db_path
@@ -451,6 +452,10 @@ def enrich_bird_db(
                 snapshot, LLMExampleGenerator(LLMClient(settings)),
                 adapter, dialect=adapter.dialect, guard_fanout=settings.guard_fanout,
             )
+    else:
+        # The model classifies nothing here, but a certified record may: what was read is settled by its levels.
+        snapshot = settle_observed_values(snapshot, _protected)
+        snapshot.version = content_version(snapshot)
 
     if _dict:
         snapshot = apply_dictionary(snapshot, _dict)  # the operator's final override

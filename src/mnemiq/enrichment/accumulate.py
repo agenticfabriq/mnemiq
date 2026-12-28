@@ -318,46 +318,35 @@ def reapply_overlays(snapshot: Snapshot, certified, dictionary, *, metrics=None,
     return settle_observed_values(laid, stated)
 
 
-def ground_across_subsets(adapter, snapshot: Snapshot, crossing: list[Relationship]) -> Snapshot:
-    """What grounding a single run over the union does that no subset's run could, and nothing more: grounding is not
-    idempotent (lookup grounding creates codes, which a second pass's correlated grounding then reads), so the tables
-    a run grounded are not grounded again (Codex's fifth review of --add).
+def ground_across_subsets(adapter, snapshot: Snapshot) -> Snapshot:
+    """Every key column's codes read again across the joins of the merged tables, as one run over them reads them; every
+    other column's codes stay as its own run read them.
 
-    Two things only. A declared key column carries no harvested vocabulary in a run that sees the key, since profiling
-    leaves key columns unharvested: its codes are the ones lookup grounding gives it. A run whose scope left out the
-    key's other end harvested its values, identifiers, so on every declared key column a code stays only if its lookup
-    gives it, whatever an overlay has since restated (the dictionary marks a code it restates `dictionary`, so the mark
-    cannot tell; Codex's sixth review). Then lookup grounding runs once along the joins no single run saw (`crossing`),
-    with the precedence `ground_codes` gives it over what the column holds. The certified set and the dictionary, which
-    outrank it, are laid after (`reapply_overlays`)."""
+    Profiling leaves a key's values unread, so all the codes a run gives a key column are the ones lookup grounding
+    names across its joins (`ground_from_lookup`). They depend on every join the column has, which no subset's run may
+    have seen: a run whose scope left out the key's other end harvested its values, identifiers; one that saw some of
+    its joins named its codes from those; and a join the source has dropped since named codes nothing names now. So they
+    are replaced, never merged with what the column holds, and each says which column its name was read from, whatever
+    an earlier engine stored. The certified set and the dictionary, which outrank a lookup, are laid after
+    (`reapply_overlays`).
+
+    No other column is grounded again: correlated grounding reads the codes a column holds, those a lookup created
+    included, so a second pass over a run's columns would not end as the first did (Codex's fifth review of --add)."""
+    from mnemiq.catalog import is_key_like
     from mnemiq.enrichment.grounding import LOOKUP, _safe, ground_from_lookup, read_values
 
     try:
         keys = {(table, column) for table, column, _to, _to_column, _cid in adapter.foreign_keys()}
-    except Exception as exc:  # noqa: BLE001 -- as profiling's own read: no keys read, no codes taken out
+    except Exception as exc:  # noqa: BLE001 -- as profiling's own read: a key is then known by its name or its codes
         logger.warning("the declared keys could not be read for the merged tables (%s)", type(exc).__name__)
         keys = set()
-    key_joins = [r for r in snapshot.relationships if any((r.from_, k.left) in keys for k in r.join_keys)]
-    provided = (_safe(ground_from_lookup, adapter, snapshot.model_copy(update={"relationships": key_joins}))
-                if key_joins else {})
-    columns = []
-    for col in snapshot.columns:
-        if (col.object_id, col.name) in keys:
-            given = provided.get(col.id, {})
-            col = col.model_copy(update={"coded_values": [cv for cv in col.coded_values if cv.code in given]})
-        columns.append(col)
-    snapshot = snapshot.model_copy(update={"columns": columns})
-    if not crossing:
-        return snapshot
-    look = _safe(ground_from_lookup, adapter, snapshot.model_copy(update={"relationships": list(crossing)}))
-    grounded = []
-    for col in snapshot.columns:
-        meanings = look.get(col.id)
-        if not meanings:
-            grounded.append(col)
-            continue
-        # A code held keeps its place, with the meaning just read; the others follow.
-        held = {cv.code: cv for cv in col.coded_values}
-        grounded.append(col.model_copy(update={
-            "coded_values": list({**held, **read_values(meanings, LOOKUP)}.values())}))
-    return snapshot.model_copy(update={"columns": grounded}, deep=True)
+
+    def is_key(col) -> bool:
+        return ((col.object_id, col.name) in keys or is_key_like(col.name)
+                or any(value.source == LOOKUP for value in col.coded_values))
+
+    named = _safe(ground_from_lookup, adapter, snapshot)
+    return snapshot.model_copy(update={"columns": [
+        col.model_copy(update={"coded_values": list(read_values(named[col.id], LOOKUP).values())
+                               if col.id in named else []})
+        if is_key(col) else col for col in snapshot.columns]}, deep=True)

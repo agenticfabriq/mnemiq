@@ -256,6 +256,46 @@ def test_a_benchmark_builds_its_snapshot_so_too(tmp_path, monkeypatch):
     assert _held(out) == []
 
 
+def test_the_insurance_benchmark_builds_its_snapshot_so_too(tmp_path, monkeypatch):
+    from mnemiq.eval import run
+
+    class Built(Exception):
+        """Stops the run once its snapshot is made: the rest needs a model."""
+
+    def built(snapshot, *_args, **_kwargs):
+        raise Built(snapshot)
+
+    adapter = _source(tmp_path, LOOKUP)
+    dictionary = tmp_path / "dictionary.json"
+    dictionary.write_text(json.dumps({"columns": {"claim.handler_id": {"codes": {"1": "North desk"}}}}))
+    monkeypatch.setattr(run, "DuckDBPostgresAdapter", lambda dsn, **_kwargs: adapter)
+    monkeypatch.setattr(run, "LLMClient", lambda settings: None)
+    monkeypatch.setattr(run, "LLMEnricher", lambda client: _Model("handler.name"))
+    monkeypatch.setattr(run, "build_engine", built)
+    with pytest.raises(Built) as stopped:
+        run.run_acme(Settings(pg_dsn="postgresql://127.0.0.1:9/acme", dictionary_path=str(dictionary)))
+    snapshot, = stopped.value.args
+    assert _codes(snapshot, "claim.handler_id") == [("1", "North desk", "dictionary", None)]
+    assert _held(snapshot) == []
+
+
+def test_a_benchmark_the_model_does_not_annotate_keeps_no_name_a_record_makes_personal(tmp_path, monkeypatch):
+    from mnemiq.eval import bird_runner
+
+    _source(tmp_path, LOOKUP)
+    record = _record("column", "handler.name", {"id": "handler.name", "object_id": "handler", "name": "name",
+                                                "pii_level": "pii"})
+    monkeypatch.setattr("mnemiq.enrichment.certified.fetch_certified_records", lambda settings: CertifiedSet([record]))
+    cache = tmp_path / "cache"
+    settings = Settings(llm_model="m", enrich_facts=False, enrich_examples=False)
+    out = bird_runner.enrich_bird_db(str(tmp_path), "acme", settings, cache_dir=str(cache), semantic=False,
+                                     db_path_fn=lambda root, db: str(tmp_path / f"{db}.sqlite"))
+    assert _column(out, "handler.name").pii_level == "pii", "the control"
+    assert _held(out) == []
+    assert out.version == content_version(out)
+    assert not [name for path in cache.iterdir() for name in PEOPLE if name in path.read_text()]
+
+
 # --- a personal column's own values --------------------------------------------------------------------------------
 
 
@@ -411,6 +451,77 @@ def test_a_meaning_the_operator_gives_a_code_read_across_subsets_stays(tmp_path,
     enriched(["handler"], model=_Model("handler.name"))
     after = enriched(["claim"], add=True, dictionary=str(dictionary))
     assert _codes(after, "claim.handler_id") == [("1", "North desk", "dictionary", None)]
+
+
+def test_a_meaning_the_operator_gives_a_kept_tables_code_later_stays(tmp_path, enriched):
+    # The first run took the code out with its personal name; the operator has said since what it means.
+    _source(tmp_path, LOOKUP + OTHER)
+    assert _codes(enriched(["claim", "handler"], model=_Model("handler.name")), "claim.handler_id") == [], "the control"
+    dictionary = tmp_path / "dictionary.json"
+    dictionary.write_text(json.dumps({"columns": {"claim.handler_id": {"codes": {"1": "North desk"}}}}))
+    after = enriched(["region"], add=True, dictionary=str(dictionary))
+    assert _codes(after, "claim.handler_id") == [("1", "North desk", "dictionary", None)]
+    one_run = enriched(["claim", "handler", "region"], model=_Model("handler.name"), dictionary=str(dictionary))
+    assert _codes(one_run, "claim.handler_id") == _codes(after, "claim.handler_id")
+
+
+# A key that names a row of two tables, a person's and a desk's.
+TWO_PARENTS = """
+CREATE TABLE staff (id INTEGER PRIMARY KEY, name TEXT);
+CREATE TABLE desk (id INTEGER PRIMARY KEY, title TEXT);
+CREATE TABLE claim (id INTEGER PRIMARY KEY, owner INTEGER{keys});
+INSERT INTO staff VALUES (1, 'Ada Example'), (2, 'Bo Example');
+INSERT INTO desk VALUES (1, 'North'), (2, 'South');
+INSERT INTO claim VALUES (1, 1), (2, 2), (3, 1), (4, 2), (5, 1);
+"""
+_TO_STAFF, _TO_DESK = ", FOREIGN KEY (owner) REFERENCES staff(id)", ", FOREIGN KEY (owner) REFERENCES desk(id)"
+
+
+@pytest.mark.parametrize("keys", [_TO_STAFF + _TO_DESK, _TO_DESK + _TO_STAFF], ids=["staff first", "desk first"])
+@pytest.mark.parametrize("first,second", [(["claim", "staff"], ["desk"]), (["claim", "desk"], ["staff"]),
+                                          (["staff", "desk"], ["claim"])], ids=["desk after", "staff after", "claim after"])
+@pytest.mark.parametrize("personal", [(), ("staff.name",)], ids=["open", "personal"])
+def test_a_key_of_two_tables_is_named_as_one_run_names_it(tmp_path, enriched, keys, first, second, personal):
+    _source(tmp_path, TWO_PARENTS.format(keys=keys))
+    enriched(first, model=_Model(*personal))
+    added = _codes(enriched(second, add=True, model=_Model(*personal)), "claim.owner")
+    assert added == _codes(enriched([*first, *second], model=_Model(*personal)), "claim.owner")
+
+
+@pytest.mark.parametrize("recorded", [True, False], ids=["as stored now", "as an older engine stored it"])
+def test_a_kept_name_goes_with_the_join_it_was_read_across(tmp_path, enriched, recorded):
+    # Which of its parents a name came from cannot be told once that join is gone, so it is read again.
+    _source(tmp_path, TWO_PARENTS.format(keys=_TO_STAFF + _TO_DESK) + OTHER)
+    assert _held(enriched(["claim", "staff", "desk"])) == list(PEOPLE), "the control: `staff` names it, not `desk`"
+    (tmp_path / "acme.sqlite").unlink()
+    _source(tmp_path, TWO_PARENTS.format(keys=_TO_DESK) + OTHER)
+    after = enriched(["region"], add=True, records=[_personal_dimension("staff", "name")],
+                     between=None if recorded else _without_read_from)
+    assert _held(after) == []
+    assert _codes(after, "claim.owner") == [("1", "North", "lookup", "desk.title"), ("2", "South", "lookup", "desk.title")]
+
+
+def test_a_kept_name_goes_with_the_only_join_it_could_be_read_across(tmp_path, enriched):
+    # Its label is open: one run over the source as it is now would not name the code, so neither does this one.
+    _source(tmp_path, TWO_PARENTS.format(keys=_TO_DESK) + OTHER)
+    assert _codes(enriched(["claim", "desk"]), "claim.owner") == [
+        ("1", "North", "lookup", "desk.title"), ("2", "South", "lookup", "desk.title")], "the control"
+    (tmp_path / "acme.sqlite").unlink()
+    _source(tmp_path, TWO_PARENTS.format(keys="") + OTHER)
+    assert _codes(enriched(["region"], add=True), "claim.owner") == []
+
+
+@pytest.mark.parametrize("personal", [(), ("handler.name",)], ids=["open", "personal"])
+@pytest.mark.parametrize("first,second", [(["claim"], ["handler"]), (["handler"], ["claim"]),
+                                          (["claim", "handler"], ["region"])],
+                         ids=["lookup after", "claim after", "neither"])
+def test_a_join_only_the_key_s_name_tells_names_codes_as_one_run_does(tmp_path, enriched, first, second, personal):
+    _source(tmp_path, LOOKUP.replace(" REFERENCES handler(handler_id)", "") + OTHER)
+    enriched(first, model=_Model(*personal))
+    added = _codes(enriched(second, add=True, model=_Model(*personal)), "claim.handler_id")
+    assert added == _codes(enriched([*first, *second], model=_Model(*personal)), "claim.handler_id")
+    assert added == ([] if personal else [("1", "Ada Example", "lookup", "handler.name"),
+                                          ("2", "Bo Example", "lookup", "handler.name")])
 
 
 # --- the contract --------------------------------------------------------------------------------------------------
