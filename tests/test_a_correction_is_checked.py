@@ -4,11 +4,13 @@ person said it reads."""
 import sqlite3
 
 import pytest
+import sqlglot
 
 from mnemiq.adapters.sqlite import SQLiteAdapter
 from mnemiq.contract import Job
 from mnemiq.enrichment.pipeline import enrich_structural
 from mnemiq.feedback.check import Checked, Failed, check_correction
+from mnemiq.feedback.personal import may_name_a_person
 
 ACME = """
 CREATE TABLE region (region_id INTEGER PRIMARY KEY, label TEXT);
@@ -98,46 +100,93 @@ def test_why_the_source_would_not_run_it_is_said_without_its_words(source, monke
     assert _check(source, "SELECT count(*) FROM claim") == Failed("The source rejected this query.")
 
 
-@pytest.mark.parametrize("where,personal", [
-    ("name = 'Ada Example'", True),
-    ("lower(name) = 'ada example'", True),
-    ("name IN ('Ada Example', 'Bo Example')", True),
-    ("name LIKE 'Ada%'", True),
-    ("instr(name, 'Ada')", True),
-    ("city = 'Paris'", False),
-    ("city = 'Paris' AND name IS NOT NULL", False),
-    ("instr(city, 'Par') AND name IS NOT NULL", False),
-    ("name = CASE WHEN 1 = 1 THEN 'Ada Example' END", True),
-    ("CASE WHEN city = 'Paris' THEN 'Ada Example' END = name", True),
-    ("CASE name WHEN 'Ada Example' THEN 1 ELSE 0 END = 1", True),
-    ("CASE WHEN city = 'Oslo' THEN NULL ELSE 'Ada Example' END = name", True),
-    ("person_id = 1", False),
+@pytest.mark.parametrize("sql", [
+    "SELECT count(*) FROM person WHERE name = 'Ada Example'",
+    "SELECT count(*) FROM person WHERE instr(name, 'Ada')",
+    "SELECT count(*) FROM person WHERE CASE WHEN city = 'Oslo' THEN NULL ELSE 'Ada Example' END = name",
+    "SELECT count(*) FROM person WHERE name IN (SELECT 'Ada Example' FROM region WHERE region_id = 1)",
+    "SELECT count(CASE WHEN name = 'Ada Example' THEN 1 END) FROM person",
+    "SELECT count(nullif(name, 'Ada Example')) FROM person",
+    "SELECT 'Ada Example' AS who, count(*) FROM person WHERE name = who",
+    "SELECT 'Ada Example' AS n, city FROM person ORDER BY name = n",
+    "WITH p AS (SELECT upper(name) AS who FROM person), q AS (SELECT who AS it FROM p) "
+    "SELECT count(*) FROM q WHERE it = 'ADA EXAMPLE'",
+    "WITH x(n) AS (SELECT name FROM person) SELECT count(*) FROM x WHERE n = 'Ada Example'",
+    "WITH p AS (SELECT city AS c FROM person UNION SELECT name FROM person) SELECT count(*) FROM p WHERE c = 'Ada Example'",
+    "SELECT count(*) FROM (SELECT name FROM person INTERSECT SELECT 'Ada Example') q",
+    "SELECT count(*) FROM person JOIN ((SELECT 'Ada Example' AS n)) AS x ON name = n",
+    "SELECT count(*) FROM person JOIN (SELECT 'Ada Example' AS name) x USING (name)",
+    "SELECT count(*) FROM person NATURAL JOIN (SELECT 'Ada Example' AS name) x",
+    # Not a comparison, and asked about all the same: which value meets which column is not followed.
+    "SELECT name FROM person WHERE city = 'Paris'",
+    "SELECT city, count(name) FROM person GROUP BY city HAVING count(*) > 0",
 ])
-def test_it_says_where_a_personal_column_is_compared_with_a_value(source, where, personal):
-    checked = _check(source, f"SELECT count(*) FROM person WHERE {where}")
-    assert isinstance(checked, Checked), checked
-    assert checked.personal is personal
-
-
-@pytest.mark.parametrize("sql,personal", [
-    ("SELECT count(*) FROM (SELECT name AS who FROM person) p WHERE who = 'Ada Example'", True),
-    ("WITH p AS (SELECT upper(name) AS who FROM person), q AS (SELECT who AS it FROM p) "
-     "SELECT count(*) FROM q WHERE it = 'ADA EXAMPLE'", True),
-    ("SELECT sum(CASE WHEN name = 'Ada Example' THEN 1 ELSE 0 END) FROM person", True),
-    ("SELECT sum(instr(name, 'Ada')) FROM person", True),
-    ("SELECT count(*) FROM person JOIN (SELECT 'Ada Example' AS n) x ON name = x.n", True),
-    ("WITH x AS (SELECT 'Ada Example' AS n) SELECT count(*) FROM person JOIN x ON name = n", True),
-    ("SELECT name, city FROM person WHERE city = 'Paris' ORDER BY 1 LIMIT 5", False),
-    ("SELECT city, count(name) FROM person GROUP BY city HAVING count(*) > 0", False),
-    ("SELECT sum(CASE WHEN city = 'Paris' THEN 1 ELSE 0 END), count(name) FROM person", False),
-    ("SELECT count(name) FROM person", False),
-    ("SELECT name || ', ' || city FROM person", False),
-    ("WITH n AS (SELECT city, count(*) AS people FROM person GROUP BY city) SELECT city FROM n WHERE people > 0", False),
-])
-def test_by_another_name_as_well(source, sql, personal):
+def test_sql_naming_a_personal_column_and_holding_a_value_may_name_a_person(source, sql):
     checked = _check(source, sql)
     assert isinstance(checked, Checked), checked
-    assert checked.personal is personal
+    assert checked.personal is True
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT count(*) FROM person WHERE city = 'Paris'",
+    "SELECT count(name) FROM person",
+    "SELECT name || ', ' || city FROM person",
+    "SELECT name, city FROM person ORDER BY 1, 2 LIMIT 5 OFFSET 1",
+    "SELECT name, count(*) FROM person JOIN claim USING (person_id) GROUP BY 1",
+])
+def test_sql_that_does_one_or_neither_does_not(source, sql):
+    checked = _check(source, sql)
+    assert isinstance(checked, Checked), checked
+    assert checked.personal is False
+
+
+def test_a_column_is_personal_in_its_own_table_alone(source):
+    adapter, snapshot = source
+    marked = snapshot.model_copy(update={"columns": [
+        c.model_copy(update={"pii_level": "phi"}) if c.id == "person.region_id" else c for c in snapshot.columns]})
+    assert _check(source, "SELECT label FROM region WHERE region_id = 1", snapshot=marked).personal is False
+    assert _check(source, "SELECT city FROM person WHERE region_id = 1", snapshot=marked).personal is True
+
+
+# Shapes SQLite does not take, asked of the reading itself.
+@pytest.mark.parametrize("sql,dialect,personal", [
+    ("SELECT count(*) FROM person AS p(a, who, c, d) WHERE who = 'Ada Example'", "duckdb", True),
+    ("SELECT count(*) FROM person NATURAL JOIN (SELECT 'Ada Example' AS n) x", "duckdb", True),
+    ("SELECT count(*) FROM person WHERE \"Name\" = 'Ada Example'", "postgres", True),
+    ("SELECT count(*) FROM person WHERE name = N'Ada Example'", "oracle", True),
+    ("SELECT count(*) FROM person p WHERE city = 'Paris'", "duckdb", False),
+    ("SELECT name FROM person FETCH FIRST 5 ROWS ONLY", "oracle", False),
+])
+def test_and_in_what_other_sources_take(sql, dialect, personal):
+    tree = sqlglot.parse_one(sql, read=dialect)
+    assert may_name_a_person(tree, {"name"}) is personal
+    assert may_name_a_person(tree, set()) is False, "none of them personal"
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT count(*) FROM person WHERE CAST(person AS VARCHAR) LIKE '%Ada%'",
+    "SELECT count(*) FROM (SELECT * FROM person) p(a, b) WHERE b = 'Ada Example'",
+    "SELECT count(*) FROM (SELECT COLUMNS('n.*') FROM person) p(b) WHERE b = 'Ada Example'",
+    "SELECT count(*) FROM (FROM person) p(a, b) WHERE b = 'Ada Example'",
+    "SELECT count(*) FROM (TABLE person) p(a, b) WHERE b = 'Ada Example'",
+    "SELECT count(*) FROM query_table('person') p(a, b) WHERE b = 'Ada Example'",
+])
+def test_reading_a_column_without_naming_it_is_refused_or_asked_about(tmp_path, sql):
+    # DuckDB's own ways to read a whole row or a table's every column. The reading rests on the decider for these.
+    import duckdb
+
+    from mnemiq.adapters.duckdb import DuckDBAdapter
+
+    path = str(tmp_path / "acme.duckdb")
+    con = duckdb.connect(path)
+    con.execute("CREATE TABLE person (person_id INTEGER, name VARCHAR); INSERT INTO person VALUES (1, 'Ada Example')")
+    con.close()
+    adapter = DuckDBAdapter.duckdb(path)
+    snapshot = enrich_structural(adapter, "acme")
+    snapshot = snapshot.model_copy(update={"columns": [
+        c.model_copy(update={"pii_level": "pii"}) if c.name == "name" else c for c in snapshot.columns]})
+    checked = check_correction(sql, snapshot, adapter)
+    assert isinstance(checked, Failed) or checked.personal
 
 
 def test_a_table_profiled_from_its_statistics_is_not_read(source):
