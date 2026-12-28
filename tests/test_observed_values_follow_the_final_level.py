@@ -681,6 +681,26 @@ def test_a_meaning_the_operator_gives_no_more_gives_way_to_the_lookups(tmp_path,
     assert [meaning for _code, meaning, *_ in _codes(after, "claim.handler_id")] == list(PEOPLE)
 
 
+@pytest.mark.parametrize("batches", [[["claim", "desk", "region"]], [["claim", "desk"], ["region"]]],
+                         ids=["one run", "--add"])
+def test_the_dictionary_names_a_key_column_no_lookup_can_and_the_model_leaves_it(tmp_path, enriched, batches):
+    # Desk 1 is another desk for each tenant, so the lookup names no owner: the codes reach the dictionary all the same.
+    _source(tmp_path, OTHER + """
+        CREATE TABLE desk (tenant INTEGER, id INTEGER, title TEXT, PRIMARY KEY (tenant, id));
+        CREATE TABLE claim (n INTEGER PRIMARY KEY, tenant INTEGER, owner INTEGER,
+                            FOREIGN KEY (tenant, owner) REFERENCES desk(tenant, id));
+        INSERT INTO desk VALUES (1, 1, 'North'), (1, 2, 'South'), (2, 1, 'Zebra'), (2, 2, 'Yak');
+        INSERT INTO claim VALUES (1, 1, 1), (2, 1, 2), (3, 2, 1), (4, 2, 2);
+    """)
+    dictionary = tmp_path / "dictionary.json"
+    dictionary.write_text(json.dumps({"columns": {"claim.owner": {"codes": {"1": "First desk"}}}}))
+    for n, tables in enumerate(batches):
+        out = enriched(tables, add=n > 0, dictionary=str(dictionary))
+    assert _codes(out, "claim.owner") == [("1", "First desk", "dictionary", None)]
+    assert _codes(out, "claim.tenant") == []
+    assert _held(out, ("North", "South", "Zebra", "Yak")) == []
+
+
 def test_a_name_an_older_engine_stored_is_not_judged_by_a_join_laid_since(tmp_path, enriched):
     # `staff` named it, and the source has dropped that join; a record joins the column to `desk`, whose label is open.
     _source(tmp_path, TWO_PARENTS.format(keys=_TO_STAFF) + OTHER)

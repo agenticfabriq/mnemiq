@@ -34,7 +34,8 @@ def settle_observed_values(snapshot: Snapshot, stated: Mapping[str, Collection[s
 
     A name read from a personal label column goes too, whatever the level of the column whose code it names. A code
     named by a sibling stays, bare: it is its own column's value. A code named by a lookup goes with its name: a lookup
-    names a key, whose values profiling leaves unread, so the code was there for the name alone.
+    names a key, whose values profiling leaves unread, so the code was there for the name alone. So does one a lookup
+    found no name for (`ground_from_lookup`) and the dictionary, laid before, gave none.
 
     A column nothing classified (the model gave no answer for it) is not personal here, as `build_access_policy` reads
     it: whoever may read its table reads it raw, so a name taken from it is kept too. `mnemiq enrich` names the tables
@@ -67,6 +68,8 @@ def _settled(column: Column, stated: Collection[str], vouched: Callable[[Column,
 
 def _with_names_vouched(column: Column, vouched: Callable[[Column, CodedValue], bool]) -> Iterable[CodedValue]:
     for value in column.coded_values:
+        if value.source == LOOKUP and value.meaning is None:
+            continue
         if value.source not in (CORRELATED, LOOKUP) or vouched(column, value):
             yield value
         elif value.source == CORRELATED:
