@@ -29,11 +29,13 @@ import traceback
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 
 import duckdb
 import pytest
 
+from mnemiq.adapters.base import SourceNotReached
 from mnemiq.adapters.duckdb import DuckDBAdapter, UnparseableDSN, unavailable_fault
 from mnemiq.adapters.federated import FederatedAdapter
 from mnemiq.config import Settings, SourceSpec
@@ -1008,16 +1010,17 @@ def test_a_value_probe(failing, caplog):
     _check(source, caplog, "")
 
 
-@pytest.mark.parametrize("read", ["introspect", "list_columns", "view_definitions", "user_functions"])
+@pytest.mark.parametrize("read", ["introspect", "list_columns", "table_columns", "view_definitions", "user_functions",
+                                  "builtin_functions", "reachable_user_functions"])
 def test_a_catalogue_read(failing, caplog, read):
     source, cause = failing
     adapter = _attached(source)
     caplog.set_level(logging.DEBUG)
     cause()
-    outcome = _outcome(getattr(adapter, read))
-    assert isinstance(outcome, Exception)
-    # A connect that fails is the source not answering, on every read: `view_definitions` too.
-    assert unavailable_fault(outcome), type(outcome).__name__
+    outcome = _outcome(partial(getattr(adapter, read), *(["claim"] if read == "table_columns" else [])))
+    # A connect that fails is the source not answering, on each of these reads, and raised in the one way: a reading
+    # DuckDB could answer from what it holds, a list of its functions among them, connects first.
+    assert isinstance(outcome, SourceNotReached) and unavailable_fault(outcome), type(outcome).__name__
     _check(source, caplog, outcome)
     assert source.placeholder in str(outcome)
 

@@ -118,22 +118,23 @@ class ExtensionsNotReady(RuntimeError):
 
 
 def _extension_row(con: duckdb.DuckDBPyConnection, name: str) -> tuple[str, bool] | None:
-    # By name or alias: an adapter asks for `postgres`, which DuckDB lists as `postgres_scanner`.
+    # By name or alias: an adapter asks for `postgres`, which DuckDB lists as `postgres_scanner`. DuckDB's functions named
+    # in full, as every reading of its catalogue is where a source is attached (`mnemiq.adapters.duckdb.COLUMNS`).
     return con.execute(
-        "SELECT extension_name, installed FROM duckdb_extensions() "
-        "WHERE extension_name = ? OR list_contains(aliases, ?)",
+        "SELECT extension_name, installed FROM system.main.duckdb_extensions() "
+        "WHERE extension_name = ? OR system.main.list_contains(aliases, ?)",
         [name, name],
     ).fetchone()
 
 
 def _platform(con: duckdb.DuckDBPyConnection) -> str:
-    return con.execute("PRAGMA platform").fetchone()[0]
+    return con.execute("SELECT platform FROM system.main.pragma_platform()").fetchone()[0]
 
 
 def _preseed(con: duckdb.DuckDBPyConnection, names: Iterable[str]) -> str:
     """How to pre-seed `names` here: where DuckDB looks -- a versioned, per-platform directory under
     the extension directory -- and the command that fetches them on a connected machine."""
-    root = con.execute("SELECT current_setting('extension_directory')").fetchone()[0]
+    root = con.execute("SELECT system.main.current_setting('extension_directory')").fetchone()[0]
     platform, version = _platform(con), f"v{duckdb.__version__}"
     return (f"On a connected machine, run `mnemiq extensions fetch --platform {platform} --out "
             f"<dir> {' '.join(names)}` (the same mnemiq release, so DuckDB {duckdb.__version__}), "

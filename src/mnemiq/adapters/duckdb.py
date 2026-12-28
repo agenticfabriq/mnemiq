@@ -168,6 +168,25 @@ def postgres_target_facts(cursor, catalog: str, schema: str, tables: Sequence[st
     return found
 
 
+# DuckDB's own catalogue, as mnemiq reads it on a connection a source is attached to. mnemiq names DuckDB's catalogue
+# functions in full and reads them outside the source's schema, so a relation or macro of the source's with one of those
+# names does not take their place: each function a reading calls is named with its catalog and schema, `lower` as
+# `duckdb_columns()`; none reads a view of DuckDB's; and an adapter's run on a cursor whose search path is reset first
+# (`DuckDBAdapter._catalogue_cursor`; a federation's never holds a source's schema), for `duckdb_columns()` looks names
+# up in that path itself. These two relations hold the rows of `information_schema.columns` and
+# `information_schema.tables` (its tables, then its views), in their order.
+COLUMNS = ("(SELECT database_name, schema_name, table_name, column_name, column_index, data_type "
+           "FROM system.main.duckdb_columns() WHERE NOT internal)")
+RELATIONS = ("(SELECT database_name, schema_name, table_name FROM system.main.duckdb_tables() UNION ALL "
+             "SELECT database_name, schema_name, view_name FROM system.main.duckdb_views() WHERE NOT internal)")
+# The rows of either, or of a function of DuckDB's catalogue, in one catalog, and in one schema of it, each given as a
+# parameter and matched without regard to case, as DuckDB matches a name.
+_IN_CATALOG = "system.main.lower(database_name) = system.main.lower(?)"
+_IN_SCHEMA = f"{_IN_CATALOG} AND system.main.lower(schema_name) = system.main.lower(?)"
+# Takes a cursor back to the search path it opened with, DuckDB's own, once the setup of a call has used a source.
+OUTSIDE_THE_SOURCE = "RESET search_path"
+
+
 def duckdb_user_functions(con) -> list[str]:
     """Function names a DuckDB connection defines itself, anywhere in any attached catalog.
 
@@ -178,24 +197,30 @@ def duckdb_user_functions(con) -> list[str]:
     one connection -- and a second copy of these three queries is a second thing to keep true.
     """
     return [r[0] for r in con.execute(
-        "SELECT DISTINCT lower(function_name) FROM duckdb_functions() WHERE NOT internal"
+        "SELECT DISTINCT system.main.lower(function_name) FROM system.main.duckdb_functions() WHERE NOT internal"
     ).fetchall()]
 
 
 def duckdb_builtin_functions(con) -> list[str]:
     """The other half of the same catalogue, split on the same flag."""
     return [r[0] for r in con.execute(
-        "SELECT DISTINCT lower(function_name) FROM duckdb_functions() WHERE internal"
+        "SELECT DISTINCT system.main.lower(function_name) FROM system.main.duckdb_functions() WHERE internal"
     ).fetchall()]
 
 
-def duckdb_reachable_user_functions(con) -> list[str]:
-    """Those an unqualified call can reach: the ones whose schema is on the search path."""
-    path = con.execute("SELECT current_setting('search_path')").fetchall()[0][0]
-    entries = {e.strip().strip('"').lower() for e in str(path).split(",") if e.strip()}
+def duckdb_search_path(con) -> str:
+    """The search path an unqualified name is looked up in on `con`, as DuckDB writes it."""
+    return str(con.execute("SELECT system.main.current_setting('search_path')").fetchall()[0][0])
+
+
+def duckdb_reachable_user_functions(con, path: str | None = None) -> list[str]:
+    """Those an unqualified call can reach: the ones whose schema is on the search path, `path` where it is given, else
+    `con`'s own."""
+    path = duckdb_search_path(con) if path is None else path
+    entries = {e.strip().strip('"').lower() for e in path.split(",") if e.strip()}
     return [fn for db, schema, fn in con.execute(
-        "SELECT DISTINCT lower(database_name), lower(schema_name), lower(function_name) "
-        "FROM duckdb_functions() WHERE NOT internal").fetchall()
+        "SELECT DISTINCT system.main.lower(database_name), system.main.lower(schema_name), "
+        "system.main.lower(function_name) FROM system.main.duckdb_functions() WHERE NOT internal").fetchall()
         if f"{db}.{schema}" in entries or schema in entries]
 
 
@@ -213,7 +238,7 @@ def attached_connection_strings(con) -> list[str]:
     cursor = con.cursor()
     try:
         return [path for (path,) in cursor.execute(
-            "SELECT path FROM duckdb_databases() WHERE type = 'postgres'").fetchall() if path]
+            "SELECT path FROM system.main.duckdb_databases() WHERE type = 'postgres'").fetchall() if path]
     finally:
         cursor.close()
 
@@ -800,7 +825,8 @@ _POSTGRES_CATALOGS = ("SELECT database_name FROM system.main.duckdb_databases() 
 _RECORDED_NAMES = (
     "SELECT DISTINCT c.database_name, c.table_name FROM system.main.duckdb_columns() AS c "
     "JOIN system.main.duckdb_databases() AS d ON d.database_name = c.database_name AND d.type = 'postgres' "
-    "WHERE list_contains(?, c.table_name) OR contains(c.table_name, chr(10))")
+    "WHERE system.main.list_contains(?, c.table_name) "
+    "OR system.main.contains(c.table_name, system.main.chr(10))")
 # What has DuckDB read an attached PostgreSQL source's catalogue again, on the statement after it: sent holding the
 # database's catalogue lock exclusive (`_Hold.read_again`).
 _READ_CATALOGUE_AGAIN = "CALL pg_clear_cache()"
@@ -1629,6 +1655,14 @@ class DuckDBAdapter:
         with admitted_cursor(self._con, self._connection_state, self._admission) as cursor:
             yield cursor
 
+    @contextmanager
+    def _catalogue_cursor(self) -> Iterator[duckdb.DuckDBPyConnection]:
+        """A cursor of `_con` for a reading of DuckDB's own catalogue: `_cursor`'s, its search path then reset, so the
+        reading runs outside the source's schema (`OUTSIDE_THE_SOURCE`). The setup before that is what connects to the
+        source, so a PostgreSQL server that cannot be reached raises `SourceNotReached` here too (`admitted_cursor`)."""
+        with admitted_cursor(self._con, (*self._connection_state, OUTSIDE_THE_SOURCE), self._admission) as cursor:
+            yield cursor
+
     @classmethod
     def postgres(cls, dsn: str, schema: str = "src", read_only: bool = True, *,
                  local_only: bool = False,
@@ -1668,20 +1702,17 @@ class DuckDBAdapter:
         # parameter: configured as `MAIN` while DuckDB reports `main`, a case-sensitive predicate
         # returned nothing, so the live-column inventory was empty and a guarded word read a column
         # unchecked (M225, Codex's seventh review).
-        with self._cursor() as cur:
+        with self._catalogue_cursor() as cur:
             rows = cur.execute(
-                "SELECT table_name FROM information_schema.tables "
-                "WHERE lower(table_catalog) = lower(?) AND lower(table_schema) = lower(?)",
-                [self._catalog, self._table_schema],
+                f"SELECT table_name FROM {RELATIONS} WHERE {_IN_SCHEMA}", [self._catalog, self._table_schema],
             ).fetchall()
         return [r[0] for r in rows]
 
     def list_columns(self) -> list[tuple[str, str, str]]:
-        with self._cursor() as cur:
+        with self._catalogue_cursor() as cur:
             rows = cur.execute(
-                "SELECT table_name, column_name, data_type FROM information_schema.columns "
-                "WHERE lower(table_catalog) = lower(?) AND lower(table_schema) = lower(?) "
-                "ORDER BY table_name, ordinal_position",
+                f"SELECT table_name, column_name, data_type FROM {COLUMNS} WHERE {_IN_SCHEMA} "
+                "ORDER BY table_name, column_index",
                 [self._catalog, self._table_schema],
             ).fetchall()
         return [(r[0], r[1], r[2]) for r in rows]
@@ -1691,11 +1722,10 @@ class DuckDBAdapter:
         one table's columns read where the caller needs no other's (the columns an INSERT writing every column of a
         table writes, `guard.live_written_columns`), which makes the exact match itself. The name is a predicate of
         the query, so the source returns only those rows."""
-        with self._cursor() as cur:
+        with self._catalogue_cursor() as cur:
             rows = cur.execute(
-                "SELECT table_name, column_name, data_type FROM information_schema.columns "
-                "WHERE lower(table_catalog) = lower(?) AND lower(table_schema) = lower(?) "
-                "AND lower(table_name) = lower(?) ORDER BY table_name, ordinal_position",
+                f"SELECT table_name, column_name, data_type FROM {COLUMNS} WHERE {_IN_SCHEMA} "
+                "AND system.main.lower(table_name) = system.main.lower(?) ORDER BY table_name, column_index",
                 [self._catalog, self._table_schema, name],
             ).fetchall()
         return [(r[0], r[1], r[2]) for r in rows]
@@ -1715,16 +1745,14 @@ class DuckDBAdapter:
         if not names:
             return {}, {}
         scope = [self._catalog, self._table_schema, names]
-        with self._cursor() as cur:
+        with self._catalogue_cursor() as cur:
             table_comments = {table: text for table, text in cur.execute(
-                "SELECT table_name, comment FROM duckdb_tables() "
-                "WHERE lower(database_name) = lower(?) AND lower(schema_name) = lower(?) "
-                "AND list_contains(?, table_name) AND comment IS NOT NULL AND comment <> '' "
+                f"SELECT table_name, comment FROM system.main.duckdb_tables() WHERE {_IN_SCHEMA} "
+                "AND system.main.list_contains(?, table_name) AND comment IS NOT NULL AND comment <> '' "
                 "ORDER BY table_name", scope).fetchall()}
             column_comments = {(table, column): text for table, column, text in cur.execute(
-                "SELECT table_name, column_name, comment FROM duckdb_columns() "
-                "WHERE lower(database_name) = lower(?) AND lower(schema_name) = lower(?) "
-                "AND list_contains(?, table_name) AND comment IS NOT NULL AND comment <> '' "
+                f"SELECT table_name, column_name, comment FROM system.main.duckdb_columns() WHERE {_IN_SCHEMA} "
+                "AND system.main.list_contains(?, table_name) AND comment IS NOT NULL AND comment <> '' "
                 "ORDER BY table_name, column_index", scope).fetchall()}
         return table_comments, column_comments
 
@@ -1767,13 +1795,13 @@ class DuckDBAdapter:
         for every other kind this class attaches."""
         if self._attach_type != "DUCKDB":
             return None
-        with self._cursor() as cur:
+        with self._catalogue_cursor() as cur:
             found = cur.execute(
-                "SELECT table_catalog FROM information_schema.tables "
-                "WHERE lower(table_catalog) = lower(?) AND table_schema = ? AND table_name = ?",
+                f"SELECT database_name FROM {RELATIONS} WHERE {_IN_CATALOG} AND schema_name = ? AND table_name = ?",
                 [self._catalog, KEYS_SCHEMA, COPY_STATE_TABLE]).fetchall()
-            if not found:
-                return None
+        if not found:
+            return None
+        with self._cursor() as cur:  # the source's own rows, read with it in use, as a statement reads them
             row = cur.execute(
                 f"SELECT state FROM {_quoted(found[0][0])}.{KEYS_SCHEMA}.{COPY_STATE_TABLE}").fetchone()
         return row[0] if row else None
@@ -1784,18 +1812,18 @@ class DuckDBAdapter:
         DuckDB enforces no key a copy could carry over without refusing an orphan row, so the copy records Oracle's
         declared keys as rows in `mnemiq.declared_keys` (`KEYS_SCHEMA`, `KEYS_TABLE`). It lives outside `main` so that
         `introspect` and `list_columns`, which read only the configured schema, never enrich it as a table. Read only
-        when `information_schema.tables` holds it in this file's catalog; a file without one reports no keys. Ordered by
+        when DuckDB's catalogue holds it in this file's catalog; a file without one reports no keys. Ordered by
         `from_table, constraint_name, position`, `position` being the pair's place in its key
         (`ALL_CONS_COLUMNS.position`), so a composite key's pairs come out in the order it declares them, the order
         `OracleAdapter.foreign_keys` reads: sorted by column name instead, a key on (Z, A) became (A, Z), and the
         relationship's id differed from a run on Oracle."""
-        with self._cursor() as cur:
+        with self._catalogue_cursor() as cur:
             found = cur.execute(
-                "SELECT table_catalog FROM information_schema.tables "
-                "WHERE lower(table_catalog) = lower(?) AND table_schema = ? AND table_name = ?",
+                f"SELECT database_name FROM {RELATIONS} WHERE {_IN_CATALOG} AND schema_name = ? AND table_name = ?",
                 [self._catalog, KEYS_SCHEMA, KEYS_TABLE]).fetchall()
-            if not found:
-                return []
+        if not found:
+            return []
+        with self._cursor() as cur:  # the source's own rows, read with it in use, as a statement reads them
             try:
                 rows = cur.execute(
                     "SELECT from_table, from_column, to_table, to_column, constraint_name "
@@ -1884,7 +1912,7 @@ class DuckDBAdapter:
         A failure RAISES, like `view_definitions`. Returning `[]` would tell the caller this
         source defines nothing, which is a different claim from being unable to look.
         """
-        with self._cursor() as cur:
+        with self._catalogue_cursor() as cur:
             return duckdb_user_functions(cur)
 
     def reachable_user_functions(self) -> list[str]:
@@ -1908,7 +1936,9 @@ class DuckDBAdapter:
         holds either.
         """
         with self._cursor() as cur:  # set up as `_con` is: its search path is the one read
-            return duckdb_reachable_user_functions(cur)
+            path = duckdb_search_path(cur)
+            cur.execute(OUTSIDE_THE_SOURCE)
+            return duckdb_reachable_user_functions(cur, path)
 
     def builtin_functions(self) -> list[str]:
         """The other half of `duckdb_functions()`: names this engine considers its own.
@@ -1932,7 +1962,7 @@ class DuckDBAdapter:
         function at all then has every read AND every write against it refused. It is the
         conservative reading and it is not a soft one.
         """
-        with self._cursor() as cur:
+        with self._catalogue_cursor() as cur:
             return duckdb_builtin_functions(cur)
 
     def view_definitions(self) -> list[tuple[str, str, str]]:
@@ -1973,9 +2003,9 @@ class DuckDBAdapter:
                 raise RuntimeError(f"could not read view definitions from Postgres: {exc}") from exc
             return [(r[0], r[1], "postgres") for r in rows]
         try:
-            with self._cursor() as cur:
+            with self._catalogue_cursor() as cur:
                 rows = cur.execute(
-                    "SELECT view_name, sql FROM duckdb_views() WHERE NOT internal "
+                    "SELECT view_name, sql FROM system.main.duckdb_views() WHERE NOT internal "
                     "AND schema_name = ? ORDER BY view_name", [self._table_schema]
                 ).fetchall()
         except Exception as exc:  # the caller records `discover:views` failed

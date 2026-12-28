@@ -31,6 +31,7 @@ from scripts.copy_oracle_to_duckdb import (
     select_tables,
     source_entry,
 )
+from tests.test_duckdb_s_own_catalogue_is_named_in_full import RELATIONS, not_in_full
 
 _ORDERS = pa.schema([("ID", pa.int64()), ("Status", pa.large_string())])
 _CUSTOMER = pa.schema([("ID", pa.int64()), ("NAME", pa.large_string())])
@@ -785,6 +786,48 @@ def test_a_table_and_one_named_like_its_old_staging_copy_are_both_copied(deploym
     deployment.manifest.write_text(json.dumps([{**_SOURCE, "tables": ["ORDERS*"]}]))
     assert deployment(fake) == 0
     assert _tables(deployment.out) == {"ORDERS": 1, "ORDERS__PARTIAL": 2}
+
+
+def test_a_copy_resumes_in_a_file_holding_tables_named_as_duckdbs_own_catalogue(deployment, capsys, monkeypatch):
+    """Tables stand in the file under the names their source gives them. Each reading the script makes of the file names
+    DuckDB's catalogue in full, so a table with one of its names does not take its place: a resume finds the tables it
+    finished, and the comments it writes and clears are theirs."""
+    held = {"ORDERS": "sales orders"}, {("ORDERS", "Status"): "open or not"}
+    assert deployment(_shop(table_comments=held[0], column_comments=held[1])) == 0
+    con = duckdb.connect(deployment.out)
+    for name, columns in RELATIONS.items():
+        cells = ", ".join(f'"{column.upper()}" VARCHAR' for column, _ in columns[:3])
+        con.execute(f'CREATE TABLE main."{name.upper()}" ({cells})')
+    assert {name for name, in con.execute("SELECT table_name FROM system.main.duckdb_tables() WHERE schema_name = 'main'"
+                                          ).fetchall()} == {"ORDERS", "CUSTOMER", *(n.upper() for n in RELATIONS)}
+    con.close()
+    capsys.readouterr()
+
+    sent: list[str] = []
+    real = copy.connect_duckdb
+
+    class Kept:
+        """The script's connection, each statement it is given kept."""
+
+        def __init__(self, con) -> None:
+            self._con = con
+
+        def execute(self, sql, *args):
+            sent.append(sql)
+            return self._con.execute(sql, *args)
+
+        def __getattr__(self, name):
+            return getattr(self._con, name)
+
+    monkeypatch.setattr(copy, "connect_duckdb", lambda out, *, local_only: Kept(real(out, local_only=local_only)))
+    assert deployment(_shop(table_comments=held[0], column_comments=held[1])) == 0
+    assert "0 copied, 2 already there" in capsys.readouterr().out
+    assert DuckDBAdapter.duckdb(deployment.out).comments(["ORDERS", "CUSTOMER"]) == held
+    assert deployment(_shop()) == 0  # both comments are gone from the source, so a resume clears them
+    assert DuckDBAdapter.duckdb(deployment.out).comments(["ORDERS", "CUSTOMER"]) == ({}, {})
+    asked = [sql for sql in sent if sql.startswith("SELECT")]
+    assert sum("system.main." in sql for sql in asked) >= 8, asked
+    assert {sql: found for sql in asked if (found := not_in_full(sql, every_function=False))} == {}
 
 
 def test_a_pattern_matching_no_table_is_refused(deployment, capsys):
