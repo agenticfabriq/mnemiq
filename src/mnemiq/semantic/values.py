@@ -15,11 +15,11 @@ from mnemiq.semantic.textmatch import similarity
 from mnemiq.sql.quoting import named
 from mnemiq.store.bootstrap import store_cursor
 
-# Personal-data levels the semantic pass assigns -- never indexed. Mirrors
-# enrichment.semantic._SENSITIVE; the deterministic first line is is_sensitive_name.
-# The levels that keep a column out of the value index. Public because `enrichment.certified` gates
-# on the same set when deciding whether an unattested record may lower a level (M1) -- one set, so
-# the trust check and the harvesting gate cannot drift apart.
+# Personal-data levels the semantic pass assigns -- never indexed; the deterministic first line is
+# is_sensitive_name. The levels that keep a column out of the value index. Public because
+# `enrichment.certified` gates on the same set when deciding whether an unattested record may lower
+# a level (M1), and `enrichment.observed` when deciding which observed values a snapshot keeps --
+# one set, so they cannot drift apart.
 SENSITIVE_PII = frozenset({"pii", "phi"})
 
 # Longer than this, a value is a document, not a code (M139: BEAVER's nova keeps JSON of up to 2,975

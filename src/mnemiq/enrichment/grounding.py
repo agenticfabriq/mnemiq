@@ -3,7 +3,7 @@ from __future__ import annotations
 import logging
 
 from mnemiq.catalog import is_key_like
-from mnemiq.contract import CodedValue, Snapshot
+from mnemiq.contract import CodedValue, Column, Snapshot
 from mnemiq.enrichment.pipeline import content_version
 from mnemiq.enrichment.profiling import source_count
 from mnemiq.enrichment.statistics import estimated_tables
@@ -16,17 +16,34 @@ logger = logging.getLogger(__name__)
 # status_name). This admits those while never reading arbitrary (possibly-PII) columns.
 _LABEL_TOKENS = ("name", "title", "label", "desc")
 
+# Where a meaning was read, as `CodedValue.source` names it: a sibling label column, or a lookup table's.
+CORRELATED, LOOKUP = "correlated", "lookup"
+
+
+class Meanings(dict):
+    """A column's codes to their meanings, as a plain dict compares; `read_from`: the id of the label column they were
+    read from, which decides whether they may be kept (`observed.settle_observed_values`)."""
+
+    def __init__(self, meanings: dict[str, str], read_from: str):
+        super().__init__(meanings)
+        self.read_from = read_from
+
 
 def _label_like(name: str) -> bool:
     low = name.lower()
     return any(tok in low for tok in _LABEL_TOKENS)
 
 
-def _columns_by_table(snapshot: Snapshot) -> dict[str, list]:
-    by_table: dict[str, list] = {}
+def columns_by_table(snapshot: Snapshot) -> dict[str, list[Column]]:
+    by_table: dict[str, list[Column]] = {}
     for col in snapshot.columns:
         by_table.setdefault(col.object_id, []).append(col)
     return by_table
+
+
+def label_columns(columns: list[Column], key: str) -> list[Column]:
+    """The columns of a table, given as `columns`, that could say what the values of its column `key` mean."""
+    return [c for c in columns if c.name != key and _label_like(c.name) and not is_key_like(c.name)]
 
 
 def _is_functional(adapter, table: str, c: str, d: str) -> bool:
@@ -47,26 +64,23 @@ def _safe_functional(adapter, table: str, c: str, d: str) -> bool:
         return False
 
 
-def ground_from_correlated(adapter, snapshot: Snapshot) -> dict[str, dict[str, str]]:
+def ground_from_correlated(adapter, snapshot: Snapshot) -> dict[str, Meanings]:
     """Ground a coded column from a sibling label column it functionally determines."""
-    out: dict[str, dict[str, str]] = {}
+    out: dict[str, Meanings] = {}
     estimated = estimated_tables(snapshot)
-    for table, cols in _columns_by_table(snapshot).items():
+    for table, cols in columns_by_table(snapshot).items():
         if table in estimated:
             continue  # profiled from the source's statistics: checking a label sibling would read its rows
         for col in cols:
             if not col.coded_values:
                 continue
-            candidates = [
-                d.name for d in cols
-                if d.name != col.name and _label_like(d.name) and not is_key_like(d.name)
-            ]
-            functional = [d for d in candidates if _safe_functional(adapter, table, col.name, d)]
+            functional = [d for d in label_columns(cols, col.name)
+                          if _safe_functional(adapter, table, col.name, d.name)]
             if len(functional) != 1:
                 continue  # zero or ambiguous -> ground nothing
             d = functional[0]
             try:
-                code, label, from_ = named(adapter, col.name), named(adapter, d), named(adapter, table)
+                code, label, from_ = named(adapter, col.name), named(adapter, d.name), named(adapter, table)
                 pairs = adapter.execute(
                     f'SELECT DISTINCT {code}, {label} FROM {from_} '
                     f'WHERE {code} IS NOT NULL AND {label} IS NOT NULL'
@@ -76,14 +90,14 @@ def ground_from_correlated(adapter, snapshot: Snapshot) -> dict[str, dict[str, s
                 continue
             mapping = {str(code): str(label) for code, label in pairs if str(label) != ""}
             if mapping:
-                out[col.id] = mapping
+                out[col.id] = Meanings(mapping, read_from=d.id)
     return out
 
 
 _CODE_MAX_DISTINCT = 25  # keep parity with profiling.profile_table
 
 
-def ground_from_lookup(adapter, snapshot: Snapshot) -> dict[str, dict[str, str]]:
+def ground_from_lookup(adapter, snapshot: Snapshot) -> dict[str, Meanings]:
     """Ground a low-cardinality FK child column from its dimension table's label column.
 
     Independent of the structural code-harvest: FK children are excluded from harvesting
@@ -91,8 +105,8 @@ def ground_from_lookup(adapter, snapshot: Snapshot) -> dict[str, dict[str, str]]
     actually get grounded.
     """
     by_id = {(c.object_id, c.name): c for c in snapshot.columns}
-    by_table = _columns_by_table(snapshot)
-    out: dict[str, dict[str, str]] = {}
+    by_table = columns_by_table(snapshot)
+    out: dict[str, Meanings] = {}
 
     estimated = estimated_tables(snapshot)
     for rel in snapshot.relationships:
@@ -104,15 +118,12 @@ def ground_from_lookup(adapter, snapshot: Snapshot) -> dict[str, dict[str, str]]
                 continue
             if not (0 < child.distinct_count <= _CODE_MAX_DISTINCT):
                 continue
-            labels = [
-                c.name for c in by_table.get(rel.to, [])
-                if _label_like(c.name) and c.name != jk.right and not is_key_like(c.name)
-            ]
+            labels = label_columns(by_table.get(rel.to, []), jk.right)
             if len(labels) != 1:
                 continue  # no clear label, or ambiguous -> skip
             label = labels[0]
             try:
-                right, shown, left = named(adapter, jk.right), named(adapter, label), named(adapter, jk.left)
+                right, shown, left = named(adapter, jk.right), named(adapter, label.name), named(adapter, jk.left)
                 child_table, lookup_table = named(adapter, rel.from_), named(adapter, rel.to)
                 pairs = adapter.execute(
                     f'SELECT DISTINCT u.{right}, u.{shown} '
@@ -124,8 +135,14 @@ def ground_from_lookup(adapter, snapshot: Snapshot) -> dict[str, dict[str, str]]
                 continue
             mapping = {str(code): str(lbl) for code, lbl in pairs if str(lbl) != ""}
             if mapping:
-                out[child.id] = mapping
+                out[child.id] = Meanings(mapping, read_from=label.id)
     return out
+
+
+def read_values(meanings: Meanings, source: str) -> dict[str, CodedValue]:
+    """`meanings` as the coded values a column holds, each saying where its meaning was read."""
+    return {code: CodedValue(code=code, meaning=meaning, source=source, read_from=meanings.read_from)
+            for code, meaning in meanings.items()}
 
 
 def ontology_meanings(snapshot: Snapshot, records) -> dict[str, dict[str, str]]:
@@ -208,14 +225,14 @@ def ground_codes(adapter, snapshot: Snapshot, dictionary=None, ontology=None) ->
     corr = _safe(ground_from_correlated, adapter, snapshot)
     look = _safe(ground_from_lookup, adapter, snapshot)
 
-    # column_id -> {code: (meaning, source)}; later sources overwrite earlier ones
-    merged: dict[str, dict[str, tuple[str, str]]] = {}
+    # column_id -> {code: its value as grounded}; later sources overwrite earlier ones
+    merged: dict[str, dict[str, CodedValue]] = {}
     for col_id, m in onto.items():
-        merged.setdefault(col_id, {}).update({k: (v, "ontology") for k, v in m.items()})
-    for col_id, m in corr.items():
-        merged.setdefault(col_id, {}).update({k: (v, "correlated") for k, v in m.items()})
-    for col_id, m in look.items():
-        merged.setdefault(col_id, {}).update({k: (v, "lookup") for k, v in m.items()})
+        merged.setdefault(col_id, {}).update(
+            {k: CodedValue(code=k, meaning=v, source="ontology") for k, v in m.items()})
+    for source, found in ((CORRELATED, corr), (LOOKUP, look)):
+        for col_id, m in found.items():
+            merged.setdefault(col_id, {}).update(read_values(m, source))
 
     new_cols = []
     for col in snapshot.columns:
@@ -225,13 +242,7 @@ def ground_codes(adapter, snapshot: Snapshot, dictionary=None, ontology=None) ->
             continue
         existing = {cv.code: cv for cv in col.coded_values}
         codes = list(existing) + [c for c in grounded if c not in existing]  # preserve order
-        coded = []
-        for code in codes:
-            if code in grounded:
-                meaning, source = grounded[code]
-                coded.append(CodedValue(code=code, meaning=meaning, source=source))
-            else:
-                coded.append(existing[code])
+        coded = [grounded.get(code) or existing[code] for code in codes]
         new_cols.append(col.model_copy(update={"coded_values": coded}))
 
     grounded_snap = snapshot.model_copy(update={"columns": new_cols}, deep=True)

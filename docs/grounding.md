@@ -33,6 +33,14 @@ describes the world, so the database wins wherever it speaks. A human operator o
 Every grounded meaning records where it came from, so a card can show `R = Restricted` and the
 provenance is auditable.
 
+A **correlated** or **lookup** meaning is a value of another column, so it also records which column
+it was read from (`read_from`), and it is kept only while that column is not personal data (`pii` or
+`phi`, by its own level or a certified dimension's). Where the label turns out to be personal, a
+correlated code stays without its meaning, and a lookup's code goes with its meaning, since a key's
+values are read only to be named. A meaning your dictionary gives stays: you wrote it. A label nothing
+has classified counts as not personal, as it does for access. Classification is read when a snapshot is
+made, so run `mnemiq enrich` again after changing it.
+
 ---
 
 ## Ontology grounding

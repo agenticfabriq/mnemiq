@@ -286,9 +286,13 @@ def reapply_overlays(snapshot: Snapshot, certified, dictionary, *, metrics=None,
     certified standalone records and `certified:*` jobs) is taken out first, since laying appends rather than replaces.
     Precedence stays as one run's: certified, then the dictionary, the operator's final override. The operator's metrics
     file (`metrics`, an `ImportedSemantics`) is laid after the certified set, as in one run: what an earlier run laid
-    of it is taken out first by id, so it is held once."""
+    of it is taken out first by id, so it is held once.
+
+    The levels are final only now, so what enrichment read is settled again (`settle_observed_values`): a kept column
+    may be personal only since this laying, and a name `ground_across_subsets` read may be from a personal column."""
     from mnemiq.enrichment.certified import _STANDALONE, apply_certified_set
     from mnemiq.enrichment.grounding import apply_dictionary
+    from mnemiq.enrichment.observed import settle_observed_values
 
     payloads: dict[str, list] = {}
     for record in certified.records:
@@ -304,12 +308,14 @@ def reapply_overlays(snapshot: Snapshot, certified, dictionary, *, metrics=None,
                             ("relationships", metrics.relationships)):
             ids = {item.id for item in items}
             update[attr] = [entry for entry in update.get(attr, getattr(snapshot, attr)) if entry.id not in ids]
-    laid, _protected = apply_certified_set(snapshot.model_copy(update=update, deep=True), certified)
+    laid, stated = apply_certified_set(snapshot.model_copy(update=update, deep=True), certified)
     if metrics is not None:
         from mnemiq.enrichment.metrics_file import apply_metrics_file
 
         laid = apply_metrics_file(laid, metrics, dialect=dialect)
-    return apply_dictionary(laid, dictionary) if dictionary else laid
+    if dictionary:
+        laid = apply_dictionary(laid, dictionary)
+    return settle_observed_values(laid, stated)
 
 
 def ground_across_subsets(adapter, snapshot: Snapshot, crossing: list[Relationship]) -> Snapshot:
@@ -324,8 +330,7 @@ def ground_across_subsets(adapter, snapshot: Snapshot, crossing: list[Relationsh
     cannot tell; Codex's sixth review). Then lookup grounding runs once along the joins no single run saw (`crossing`),
     with the precedence `ground_codes` gives it over what the column holds. The certified set and the dictionary, which
     outrank it, are laid after (`reapply_overlays`)."""
-    from mnemiq.contract import CodedValue
-    from mnemiq.enrichment.grounding import _safe, ground_from_lookup
+    from mnemiq.enrichment.grounding import LOOKUP, _safe, ground_from_lookup, read_values
 
     try:
         keys = {(table, column) for table, column, _to, _to_column, _cid in adapter.foreign_keys()}
@@ -351,9 +356,8 @@ def ground_across_subsets(adapter, snapshot: Snapshot, crossing: list[Relationsh
         if not meanings:
             grounded.append(col)
             continue
-        existing = {cv.code: cv for cv in col.coded_values}
-        codes = list(existing) + [code for code in meanings if code not in existing]
-        grounded.append(col.model_copy(update={"coded_values": [
-            CodedValue(code=code, meaning=meanings[code], source="lookup") if code in meanings else existing[code]
-            for code in codes]}))
+        # A code held keeps its place, with the meaning just read; the others follow.
+        held = {cv.code: cv for cv in col.coded_values}
+        grounded.append(col.model_copy(update={
+            "coded_values": list({**held, **read_values(meanings, LOOKUP)}.values())}))
     return snapshot.model_copy(update={"columns": grounded}, deep=True)

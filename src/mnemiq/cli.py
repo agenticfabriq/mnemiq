@@ -524,6 +524,10 @@ def _lay_records_and_annotate(snap, certified_set, *, metrics, dictionary, diale
         snap = apply_metrics_file(snap, metrics, dialect=dialect)
         snap.version = content_version(snap)
     retriever = retriever_for(snap)
+    if dictionary:
+        # Before the annotation too: that drops a code a lookup named from a personal column, and a code the operator
+        # gives a meaning is theirs, whatever the lookup said.
+        snap = apply_dictionary(snap, dictionary)
     snap = enrich_semantic(snap, enricher_for(), protected=protected, concurrency=concurrency, retriever=retriever)
     if dictionary:
         snap = apply_dictionary(snap, dictionary)     # the operator's final override

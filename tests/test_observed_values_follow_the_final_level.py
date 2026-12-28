@@ -1,0 +1,427 @@
+"""What a snapshot keeps of the values enrichment read follows each column's final level.
+
+Profiling and grounding read values before anything has said which columns are personal: a column's codes, the
+partitions of a two-valued one, and the names a label column, a sibling or a lookup table's, gives another column's
+codes. The certified records, the operator's metrics and the model classify the columns after. So what was read is
+settled once every level is known, in one run and under `--add`, where a kept table's columns can be classified later.
+
+The sources are SQLite, read by the real profiling and grounding; the model is scripted: the columns it is given are
+personal, every other is not.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+
+import pytest
+
+from mnemiq.adapters.sqlite import SQLiteAdapter
+from mnemiq.authz.grants import GrantSet
+from mnemiq.cli import _cmd_enrich, _lay_records_and_annotate
+from mnemiq.config import Settings
+from mnemiq.contract.records import CertifiedRecord
+from mnemiq.enrichment.certified import CertifiedSet, apply_certified_set
+from mnemiq.enrichment.dictionary import ColumnEntry, DataDictionary
+from mnemiq.enrichment.grounding import ground_codes
+from mnemiq.enrichment.pipeline import content_version, enrich_structural
+from mnemiq.enrichment.proposals import ColumnAnnotation, TableAnnotation
+from mnemiq.enrichment.semantic import enrich_semantic
+from mnemiq.semantic.cards import build_cards
+from mnemiq.sql.policy import build_access_policy
+from mnemiq.store.bootstrap import init_store
+from mnemiq.store.snapshot_store import current_version, load_snapshot, save_snapshot
+
+PEOPLE = ("Ada Example", "Bo Example")
+
+# A claim's handler, named beside it: `handler` holds a code, `handler_name` who that is.
+SIBLING = """
+CREATE TABLE claim (id INTEGER PRIMARY KEY, handler TEXT, handler_name TEXT);
+INSERT INTO claim VALUES (1, 'H1', 'Ada Example'), (2, 'H2', 'Bo Example'), (3, 'H1', 'Ada Example'),
+                         (4, 'H2', 'Bo Example'), (5, 'H1', 'Ada Example');
+"""
+# The same, the names in a table of their own that `claim.handler_id` points to.
+LOOKUP = """
+CREATE TABLE handler (handler_id INTEGER PRIMARY KEY, name TEXT);
+CREATE TABLE claim (id INTEGER PRIMARY KEY, handler_id INTEGER REFERENCES handler(handler_id));
+INSERT INTO handler VALUES (1, 'Ada Example'), (2, 'Bo Example');
+INSERT INTO claim VALUES (1, 1), (2, 2), (3, 1), (4, 2), (5, 1);
+"""
+# Two results per visit number, one of each value, so either value's rows hold `visit_no` once; and a date most rows
+# leave empty.
+VISIT = """
+CREATE TABLE visit (id INTEGER PRIMARY KEY, visit_no INTEGER, result TEXT, ended DATE);
+INSERT INTO visit VALUES (1, 1, 'Positive', NULL), (2, 1, 'Negative', '2026-01-02'), (3, 2, 'Positive', NULL),
+                         (4, 2, 'Negative', '2026-01-03'), (5, 3, 'Positive', NULL), (6, 3, 'Negative', '2026-01-04');
+"""
+
+
+class _Model:
+    """The model's part, scripted: `personal` columns are personal, `silent` ones get no answer, every other is not
+    personal."""
+
+    def __init__(self, *personal: str, silent: tuple[str, ...] = ()):
+        self.personal, self.silent = personal, silent
+
+    def annotate(self, table, facts, grounding=""):
+        return TableAnnotation(table=table, columns=[
+            ColumnAnnotation(name=f.name, description=f"what {f.name} holds", semantic_type="code",
+                             pii_level="pii" if f"{table}.{f.name}" in self.personal else "none")
+            for f in facts if f"{table}.{f.name}" not in self.silent])
+
+
+def _source(tmp_path, script: str) -> SQLiteAdapter:
+    path = tmp_path / "acme.sqlite"
+    con = sqlite3.connect(path)
+    con.executescript(script)
+    con.commit()
+    con.close()
+    return SQLiteAdapter(str(path))
+
+
+def _profiled(tmp_path, script: str):
+    adapter = _source(tmp_path, script)
+    return ground_codes(adapter, enrich_structural(adapter, "acme"))
+
+
+def _column(snapshot, column_id: str):
+    return next(c for c in snapshot.columns if c.id == column_id)
+
+
+def _codes(snapshot, column_id: str) -> list[tuple]:
+    return sorted((v.code, v.meaning, v.source, v.read_from) for v in _column(snapshot, column_id).coded_values)
+
+
+def _held(snapshot, words=PEOPLE) -> list[str]:
+    """Which of `words` the snapshot, as it is stored, holds anywhere."""
+    stored = snapshot.model_dump_json(by_alias=True)
+    return [word for word in words if word in stored]
+
+
+def _record(object_type: str, object_id: str, payload: dict) -> CertifiedRecord:
+    return CertifiedRecord.model_validate({
+        "envelope": {"object_type": object_type, "object_id": object_id, "version": "h1", "source_system": "verity",
+                     "provenance": {"status": "certified", "certifier": "steward@acme.example"}},
+        "payload": payload})
+
+
+def _personal_dimension(table: str, column: str) -> CertifiedRecord:
+    """A certified dimension over `column` that is personal: the column itself keeps the level it has."""
+    return _record("dimension", f"{column}_dim", {"id": f"{column}_dim", "label": column, "source": table,
+                                                  "expr": column, "pii_level": "pii"})
+
+
+# --- a name read from a label column -------------------------------------------------------------------------------
+
+
+def test_a_name_read_from_a_sibling_the_model_finds_personal_is_dropped_and_its_code_stays(tmp_path):
+    profiled = _profiled(tmp_path, SIBLING)
+    assert _codes(profiled, "claim.handler") == [("H1", "Ada Example", "correlated", "claim.handler_name"),
+                                                 ("H2", "Bo Example", "correlated", "claim.handler_name")], "the control"
+
+    out = enrich_semantic(profiled, _Model("claim.handler_name"))
+    # The codes are the column's own values, and it is not personal.
+    assert _codes(out, "claim.handler") == [("H1", None, None, None), ("H2", None, None, None)]
+    assert _held(out) == []
+    assert out.version == content_version(out)
+    uncleared = build_access_policy(out, GrantSet(frozenset({"claim"})))
+    assert not [card for card in build_cards(out, policy=uncleared) if any(name in card.text for name in PEOPLE)]
+
+
+def test_a_name_read_from_a_lookup_table_goes_with_the_key_it_was_read_for(tmp_path):
+    # Profiling never reads a key's values: the only reason `claim.handler_id` holds any is the names it was given.
+    profiled = _profiled(tmp_path, LOOKUP)
+    assert _codes(profiled, "claim.handler_id") == [("1", "Ada Example", "lookup", "handler.name"),
+                                                    ("2", "Bo Example", "lookup", "handler.name")], "the control"
+
+    out = enrich_semantic(profiled, _Model("handler.name"))
+    assert _codes(out, "claim.handler_id") == []
+    assert _held(out) == []
+
+
+@pytest.mark.parametrize("script,coded,label", [(SIBLING, "claim.handler", "claim.handler_name"),
+                                                (LOOKUP, "claim.handler_id", "handler.name")], ids=["sibling", "lookup"])
+def test_a_name_read_from_a_column_that_is_not_personal_stays(tmp_path, script, coded, label):
+    profiled = _profiled(tmp_path, script)
+    out = enrich_semantic(profiled, _Model())
+    assert _codes(out, coded) == _codes(profiled, coded)
+    assert {read_from for *_, read_from in _codes(out, coded)} == {label}
+
+
+@pytest.mark.parametrize("script,coded,label", [(SIBLING, "claim.handler", "claim.handler_name"),
+                                                (LOOKUP, "claim.handler_id", "handler.name")], ids=["sibling", "lookup"])
+def test_a_label_only_its_certified_dimension_makes_personal_gives_no_names(tmp_path, script, coded, label):
+    laid, stated = apply_certified_set(_profiled(tmp_path, script),
+                                       CertifiedSet([_personal_dimension(*label.split("."))]))
+    out = enrich_semantic(laid, _Model(), protected=stated)
+    assert _column(out, label).pii_level == "none", "the control: its own level says nothing"
+    assert not [meaning for _code, meaning, *_ in _codes(out, coded) if meaning]
+    assert _held(out) == []
+
+
+@pytest.mark.parametrize("script,coded,label", [(SIBLING, "claim.handler", "claim.handler_name"),
+                                                (LOOKUP, "claim.handler_id", "handler.name")], ids=["sibling", "lookup"])
+def test_a_label_nothing_classified_is_read_as_the_access_policy_reads_it(tmp_path, script, coded, label):
+    # The model gave no answer for it: whoever may read its table reads it raw, and the names read from it stay.
+    profiled = _profiled(tmp_path, script)
+    out = enrich_semantic(profiled, _Model(silent=(label,)))
+    assert _column(out, label).pii_level is None, "the control"
+    table, name = label.split(".")
+    assert (table, name) not in build_access_policy(out, GrantSet(frozenset({table}))).denied
+    assert _codes(out, coded) == _codes(profiled, coded)
+
+
+def test_another_personal_label_beside_the_one_read_costs_nothing(tmp_path):
+    # `customer_name` looks like a label too, but no code decides it, so nothing was read from it.
+    out = enrich_semantic(_profiled(tmp_path, """
+        CREATE TABLE claim (id INTEGER PRIMARY KEY, status TEXT, status_name TEXT, customer_name TEXT);
+        INSERT INTO claim VALUES (1, 'A', 'Active', 'Ada Example'), (2, 'A', 'Active', 'Bo Example'),
+                                 (3, 'B', 'Blocked', 'Ada Example'), (4, 'B', 'Blocked', 'Bo Example');
+    """), _Model("claim.customer_name"))
+    assert _codes(out, "claim.status") == [("A", "Active", "correlated", "claim.status_name"),
+                                           ("B", "Blocked", "correlated", "claim.status_name")]
+
+
+def _without_read_from(snapshot):
+    """`snapshot` as an engine that did not record the label column stored it."""
+    return snapshot.model_copy(update={"columns": [
+        c.model_copy(update={"coded_values": [v.model_copy(update={"read_from": None}) for v in c.coded_values]})
+        for c in snapshot.columns]}, deep=True)
+
+
+@pytest.mark.parametrize("script,coded,label", [(SIBLING, "claim.handler", "claim.handler_name"),
+                                                (LOOKUP, "claim.handler_id", "handler.name")], ids=["sibling", "lookup"])
+def test_a_name_that_does_not_say_where_it_was_read_is_judged_by_every_column_it_could_be_from(
+        tmp_path, script, coded, label):
+    older = _without_read_from(_profiled(tmp_path, script))
+    assert _held(older) == list(PEOPLE), "the control"
+    assert _held(enrich_semantic(older, _Model(label)), PEOPLE) == []
+    assert [meaning for _code, meaning, *_ in _codes(enrich_semantic(older, _Model()), coded)] == list(PEOPLE)
+
+
+def test_such_a_name_is_dropped_where_any_column_it_could_be_from_is_personal(tmp_path):
+    older = _without_read_from(_profiled(tmp_path, """
+        CREATE TABLE claim (id INTEGER PRIMARY KEY, handler TEXT, desk_label TEXT, handler_name TEXT);
+        INSERT INTO claim VALUES (1, 'H1', 'North', 'Ada Example'), (2, 'H2', 'South', 'Bo Example'),
+                                 (3, 'H1', 'East', 'Ada Example'), (4, 'H2', 'West', 'Bo Example');
+    """))
+    assert _held(older) == list(PEOPLE), "the control"
+    assert _held(enrich_semantic(older, _Model("claim.handler_name"))) == []
+
+
+def test_a_name_whose_lookup_is_recorded_nowhere_is_dropped(tmp_path):
+    # Which table it came from cannot be told, so nor can whether it is personal.
+    older = _without_read_from(_profiled(tmp_path, LOOKUP)).model_copy(update={"relationships": []})
+    assert _codes(enrich_semantic(older, _Model()), "claim.handler_id") == []
+
+
+def test_a_name_read_from_a_column_the_snapshot_no_longer_has_is_dropped(tmp_path):
+    profiled = _profiled(tmp_path, SIBLING)
+    gone = profiled.model_copy(update={"columns": [c for c in profiled.columns if c.id != "claim.handler_name"]})
+    assert _held(enrich_semantic(gone, _Model())) == []
+
+
+# --- the operator's dictionary -------------------------------------------------------------------------------------
+
+
+def _annotated(profiled, model, *, dictionary=None):
+    return _lay_records_and_annotate(profiled, CertifiedSet([]), metrics=None, dictionary=dictionary, dialect="sqlite",
+                                     enricher_for=lambda: model, retriever_for=lambda laid: None, concurrency=1)
+
+
+@pytest.mark.parametrize("script,coded,label,code,other", [
+    (SIBLING, "claim.handler", "claim.handler_name", "H1", [("H2", None, None, None)]),
+    (LOOKUP, "claim.handler_id", "handler.name", "1", []),
+], ids=["sibling", "lookup"])
+def test_a_meaning_the_operator_gives_a_code_stays_whatever_its_label_is(tmp_path, script, coded, label, code, other):
+    dictionary = DataDictionary(columns={coded: ColumnEntry(codes={code: "North desk"})})
+    out = _annotated(_profiled(tmp_path, script), _Model(label), dictionary=dictionary)
+    assert _codes(out, coded) == [(code, "North desk", "dictionary", None), *other]
+    assert _held(out) == []
+    assert out.version == content_version(out)
+
+
+def test_a_benchmark_builds_its_snapshot_so_too(tmp_path, monkeypatch):
+    from mnemiq.eval import bird_runner
+
+    _source(tmp_path, LOOKUP)
+    dictionary = tmp_path / "dictionary.json"
+    dictionary.write_text(json.dumps({"columns": {"claim.handler_id": {"codes": {"1": "North desk"}}}}))
+    monkeypatch.setattr(bird_runner, "LLMClient", lambda settings: None)
+    monkeypatch.setattr(bird_runner, "LLMEnricher", lambda client: _Model("handler.name"))
+    settings = Settings(llm_model="m", dictionary_path=str(dictionary), enrich_facts=False, enrich_examples=False)
+    out = bird_runner.enrich_bird_db(str(tmp_path), "acme", settings,
+                                     db_path_fn=lambda root, db: str(tmp_path / f"{db}.sqlite"))
+    assert _codes(out, "claim.handler_id") == [("1", "North desk", "dictionary", None)]
+    assert _held(out) == []
+
+
+# --- a personal column's own values --------------------------------------------------------------------------------
+
+
+def test_a_column_the_model_finds_personal_keeps_no_partition_naming_a_value(tmp_path):
+    profiled = _profiled(tmp_path, VISIT)
+    assert set(_column(profiled, "visit.result").unique_within) == {"='Positive'", "='Negative'"}, "the control"
+
+    out = enrich_semantic(profiled, _Model("visit.result"))
+    result = _column(out, "visit.result")
+    assert (result.coded_values, result.unique_within) == ([], None)
+    assert _held(out, ("Positive", "Negative")) == []
+    assert _column(enrich_semantic(profiled, _Model()), "visit.result").unique_within == (
+        _column(profiled, "visit.result").unique_within), "one that is not personal keeps them"
+
+
+def test_a_personal_column_keeps_the_partition_of_its_empty_rows(tmp_path):
+    # `IS NULL` names no value, and it is what proves a history unique on its open rows.
+    profiled = _profiled(tmp_path, VISIT)
+    within = _column(profiled, "visit.ended").unique_within
+    assert within == {"IS NULL": ["visit_no"]}, "the control"
+    assert _column(enrich_semantic(profiled, _Model("visit.ended")), "visit.ended").unique_within == within
+
+
+@pytest.mark.parametrize("model", [_Model(), _Model(silent=("visit.result",)),
+                                   _Model(silent=tuple(f"visit.{c}" for c in ("id", "visit_no", "result", "ended")))],
+                         ids=["answered", "the column skipped", "the table failed"])
+def test_a_column_only_its_certified_dimension_makes_personal_keeps_no_value(tmp_path, model):
+    laid, stated = apply_certified_set(_profiled(tmp_path, VISIT), CertifiedSet([_personal_dimension("visit", "result")]))
+    out = enrich_semantic(laid, model, protected=stated)
+    result = _column(out, "visit.result")
+    assert result.pii_level != "pii" and result.pii_levels() == {"pii"}, "the control: the dimension alone says so"
+    assert (result.coded_values, result.unique_within) == ([], None)
+    assert _held(out, ("Positive", "Negative")) == []
+
+
+def test_codes_a_record_states_stay_on_a_personal_column_and_its_partitions_go(tmp_path):
+    # A person wrote the codes down as a vocabulary; the partitions were read from the rows.
+    record = _record("column", "visit.result", {
+        "id": "visit.result", "object_id": "visit", "name": "result", "pii_level": "phi",
+        "coded_values": [{"code": "Positive", "meaning": "Detected"}]})
+    laid, stated = apply_certified_set(_profiled(tmp_path, VISIT), CertifiedSet([record]))
+    out = enrich_semantic(laid, _Model(), protected=stated)
+    result = _column(out, "visit.result")
+    assert [(v.code, v.meaning, v.source) for v in result.coded_values] == [("Positive", "Detected", "certified")]
+    assert "coded_values" in result.certified_fields
+    assert result.unique_within is None
+
+
+# --- `mnemiq enrich --add` -----------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def enriched(tmp_path, monkeypatch):
+    """Runs `mnemiq enrich` over a source, and `--add` after it, with a scripted model and certified records."""
+    said = {"model": _Model(), "records": []}
+    monkeypatch.setattr("mnemiq.adapters.resolve._adapter_for",
+                        lambda *a, **k: SQLiteAdapter(str(tmp_path / "acme.sqlite")))
+    monkeypatch.setattr("mnemiq.enrichment.enricher.LLMEnricher", lambda client: said["model"])
+    monkeypatch.setattr("mnemiq.enrichment.certified.fetch_certified_records",
+                        lambda settings: CertifiedSet(said["records"], available=True))
+    store = str(tmp_path / "store.duckdb")
+
+    def run(tables: list[str], *, add: bool = False, model=None, records=(), between=None, dictionary=None):
+        said.update(model=model or _Model(), records=list(records))
+        manifest = tmp_path / "sources.json"
+        manifest.write_text(json.dumps([{"id": "acme", "kind": "sqlite", "target": str(tmp_path / "acme.sqlite"),
+                                         "catalog": "acme", "schema": "main", "tables": tables}]))
+        settings = Settings(sources_path=str(manifest), store_path=store, llm_base_url="http://127.0.0.1:9/v1",
+                            llm_api_key="x", llm_model="m", enrich_examples=False, enrich_facts=False,
+                            dictionary_path=dictionary)
+        if between is not None:  # what the store holds, changed before this run reads it
+            con = init_store(store)
+            try:
+                changed = between(load_snapshot(con, current_version(con, "acme")))
+                changed.version = content_version(changed)
+                save_snapshot(con, changed)
+            finally:
+                con.close()
+        assert _cmd_enrich(settings, add=add) == 0
+        con = init_store(store)
+        try:
+            return load_snapshot(con, current_version(con, "acme"))
+        finally:
+            con.close()
+
+    return run
+
+
+def test_names_read_across_a_join_only_the_union_sees_are_judged_too(tmp_path, enriched):
+    _source(tmp_path, LOOKUP)
+    enriched(["handler"], model=_Model("handler.name"))
+    snapshot = enriched(["claim"], add=True)
+    assert _column(snapshot, "handler.name").pii_level == "pii", "the control: kept from the first run"
+    assert _codes(snapshot, "claim.handler_id") == []
+    assert _held(snapshot) == []
+
+
+def test_such_a_name_from_a_column_that_is_not_personal_says_where_it_was_read(tmp_path, enriched):
+    _source(tmp_path, LOOKUP)
+    enriched(["handler"])
+    assert _codes(enriched(["claim"], add=True), "claim.handler_id") == [
+        ("1", "Ada Example", "lookup", "handler.name"), ("2", "Bo Example", "lookup", "handler.name")]
+
+
+OTHER = "CREATE TABLE region (id INTEGER PRIMARY KEY, zone TEXT); INSERT INTO region VALUES (1, 'N'), (2, 'S'), (3, 'N');"
+
+
+@pytest.mark.parametrize("recorded", [True, False], ids=["as stored now", "as an older engine stored it"])
+@pytest.mark.parametrize("script,tables,coded,label", [
+    (SIBLING, ["claim"], "claim.handler", "claim.handler_name"),
+    (LOOKUP, ["claim", "handler"], "claim.handler_id", "handler.name"),
+], ids=["sibling", "lookup"])
+def test_a_kept_tables_names_go_when_their_column_is_certified_personal_later(
+        tmp_path, enriched, script, tables, coded, label, recorded):
+    _source(tmp_path, script + OTHER)
+    first = enriched(tables)
+    assert _held(first) == list(PEOPLE), "the control: nothing said they were personal yet"
+    after = enriched(["region"], add=True, records=[_personal_dimension(*label.split("."))],
+                     between=None if recorded else _without_read_from)
+    assert _held(after) == []
+    assert not [meaning for _code, meaning, *_ in _codes(after, coded) if meaning]
+
+
+def test_a_kept_columns_own_values_go_when_it_is_certified_personal_later(tmp_path, enriched):
+    _source(tmp_path, VISIT + OTHER)
+    first = enriched(["visit"])
+    assert _held(first, ("Positive", "Negative")) == ["Positive", "Negative"], "the control"
+    after = enriched(["region"], add=True, records=[_personal_dimension("visit", "result")])
+    assert _held(after, ("Positive", "Negative")) == []
+    assert _column(after, "visit.result").unique_within is None
+
+
+def test_codes_a_record_states_stay_on_a_kept_personal_column_while_the_record_stands(tmp_path, enriched):
+    _source(tmp_path, VISIT + OTHER)
+    record = _record("column", "visit.result", {
+        "id": "visit.result", "object_id": "visit", "name": "result", "pii_level": "pii",
+        "coded_values": [{"code": "Positive", "meaning": "Detected"}]})
+    enriched(["visit"], records=[record])
+    kept = _column(enriched(["region"], add=True, records=[record]), "visit.result")
+    assert [(v.code, v.meaning) for v in kept.coded_values] == [("Positive", "Detected")]
+    assert "coded_values" in kept.certified_fields
+
+    # The record withdrawn, nothing states the codes any more, and the column is personal still.
+    after = _column(enriched(["region"], add=True), "visit.result")
+    assert after.pii_level == "pii" and after.coded_values == []
+    assert "coded_values" not in after.certified_fields, "what a record stated is not what is left"
+
+
+def test_a_meaning_the_operator_gives_a_code_read_across_subsets_stays(tmp_path, enriched):
+    _source(tmp_path, LOOKUP)
+    dictionary = tmp_path / "dictionary.json"
+    dictionary.write_text(json.dumps({"columns": {"claim.handler_id": {"codes": {"1": "North desk"}}}}))
+    enriched(["handler"], model=_Model("handler.name"))
+    after = enriched(["claim"], add=True, dictionary=str(dictionary))
+    assert _codes(after, "claim.handler_id") == [("1", "North desk", "dictionary", None)]
+
+
+# --- the contract --------------------------------------------------------------------------------------------------
+
+
+def test_where_a_name_was_read_is_an_additive_change_to_the_contract(tmp_path):
+    from mnemiq.contract import CodedValue
+    from mnemiq.contract.schema import FORMAT_VERSION
+
+    assert tuple(int(part) for part in FORMAT_VERSION.split(".")) >= (1, 13, 0)
+    assert CodedValue.model_validate({"code": "H1", "meaning": "x", "source": "lookup"}).read_from is None
+    # A snapshot stored without it keeps its version.
+    older = _without_read_from(_profiled(tmp_path, SIBLING))
+    assert "read_from" not in older.model_dump_json(exclude_defaults=True)
