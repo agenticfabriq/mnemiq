@@ -28,6 +28,7 @@ from mnemiq.enrichment.pipeline import content_version, enrich_structural
 from mnemiq.enrichment.proposals import ColumnAnnotation, TableAnnotation
 from mnemiq.enrichment.semantic import enrich_semantic
 from mnemiq.semantic.cards import build_cards
+from mnemiq.semantic.withheld import filtered_scoped
 from mnemiq.sql.policy import build_access_policy
 from mnemiq.store.bootstrap import init_store
 from mnemiq.store.snapshot_store import current_version, load_snapshot, save_snapshot
@@ -350,16 +351,17 @@ def test_codes_a_record_states_stay_on_a_personal_column_and_its_partitions_go(t
 @pytest.fixture
 def enriched(tmp_path, monkeypatch):
     """Runs `mnemiq enrich` over a source, and `--add` after it, with a scripted model and certified records."""
-    said = {"model": _Model(), "records": []}
+    said = {"model": _Model(), "records": [], "source": SQLiteAdapter}
     monkeypatch.setattr("mnemiq.adapters.resolve._adapter_for",
-                        lambda *a, **k: SQLiteAdapter(str(tmp_path / "acme.sqlite")))
+                        lambda *a, **k: said["source"](str(tmp_path / "acme.sqlite")))
     monkeypatch.setattr("mnemiq.enrichment.enricher.LLMEnricher", lambda client: said["model"])
     monkeypatch.setattr("mnemiq.enrichment.certified.fetch_certified_records",
                         lambda settings: CertifiedSet(said["records"], available=True))
     store = str(tmp_path / "store.duckdb")
 
-    def run(tables: list[str], *, add: bool = False, model=None, records=(), between=None, dictionary=None):
-        said.update(model=model or _Model(), records=list(records))
+    def run(tables: list[str], *, add: bool = False, model=None, records=(), between=None, dictionary=None,
+            source=SQLiteAdapter):
+        said.update(model=model or _Model(), records=list(records), source=source)
         manifest = tmp_path / "sources.json"
         manifest.write_text(json.dumps([{"id": "acme", "kind": "sqlite", "target": str(tmp_path / "acme.sqlite"),
                                          "catalog": "acme", "schema": "main", "tables": tables}]))
@@ -522,6 +524,108 @@ def test_a_join_only_the_key_s_name_tells_names_codes_as_one_run_does(tmp_path, 
     assert added == _codes(enriched([*first, *second], model=_Model(*personal)), "claim.handler_id")
     assert added == ([] if personal else [("1", "Ada Example", "lookup", "handler.name"),
                                           ("2", "Bo Example", "lookup", "handler.name")])
+
+
+def _unanswering(sent: str):
+    """A source that does not answer a statement holding `sent`."""
+
+    class Unanswering(SQLiteAdapter):
+        def execute(self, sql, timeout_s=None):
+            if sent in sql:
+                raise RuntimeError("no answer")
+            return super().execute(sql, timeout_s)
+
+    return Unanswering
+
+
+_NamesUnread = _unanswering("SELECT DISTINCT u.")  # what names a key's codes across a join
+_UNDECLARED = LOOKUP.replace(" REFERENCES handler(handler_id)", "")
+_DECLARED_OR_NOT = pytest.mark.parametrize("script", [LOOKUP, _UNDECLARED], ids=["declared", "told by its name"])
+
+
+@_DECLARED_OR_NOT
+def test_a_kept_name_stays_where_the_source_does_not_answer_for_it(tmp_path, enriched, script):
+    _source(tmp_path, script + OTHER)
+    named = _codes(enriched(["claim", "handler"]), "claim.handler_id")
+    assert [meaning for _code, meaning, *_ in named] == list(PEOPLE), "the control"
+    after = enriched(["region"], add=True, source=_NamesUnread)
+    assert _codes(after, "claim.handler_id") == named
+    # Its join is recorded still, which is what says whose rows the names are from under a row filter.
+    filtered = GrantSet(frozenset({"claim", "handler"}), row_filters={"handler": "handler_id = 2"})
+    assert _held(filtered_scoped(after, filtered, shown=True)) == []
+
+
+@_DECLARED_OR_NOT
+@pytest.mark.parametrize("recorded", [True, False], ids=["as stored now", "as an older engine stored it"])
+def test_such_a_name_is_still_judged_by_its_column(tmp_path, enriched, script, recorded):
+    _source(tmp_path, script + OTHER)
+    enriched(["claim", "handler"])
+    after = enriched(["region"], add=True, records=[_personal_dimension("handler", "name")], source=_NamesUnread,
+                     between=None if recorded else _without_read_from)
+    assert _held(after) == []
+
+
+def test_so_does_a_meaning_the_operator_gave(tmp_path, enriched):
+    _source(tmp_path, LOOKUP + OTHER)
+    dictionary = tmp_path / "dictionary.json"
+    dictionary.write_text(json.dumps({"columns": {"claim.handler_id": {"codes": {"1": "North desk"}}}}))
+    enriched(["claim", "handler"], model=_Model("handler.name"), dictionary=str(dictionary))
+    after = enriched(["region"], add=True, source=_NamesUnread, dictionary=str(dictionary))
+    assert _codes(after, "claim.handler_id") == [("1", "North desk", "dictionary", None)]
+
+
+def test_a_kept_name_stays_where_only_another_of_its_joins_is_answered(tmp_path, enriched):
+    _source(tmp_path, TWO_PARENTS.format(keys=_TO_STAFF + _TO_DESK) + OTHER)
+    named = _codes(enriched(["claim", "staff", "desk"]), "claim.owner")
+    assert [meaning for _code, meaning, *_ in named] == list(PEOPLE), "the control: `staff` names it, not `desk`"
+    assert _codes(enriched(["region"], add=True, source=_unanswering('JOIN "staff" u')), "claim.owner") == named
+    # And where the join that names it is the one answered, its names are read again.
+    assert _codes(enriched(["region"], add=True, source=_unanswering('JOIN "desk" u')), "claim.owner") == named
+
+
+@pytest.mark.parametrize("keys", [_TO_DESK, ""], ids=["another join left", "none left"])
+def test_a_name_whose_join_is_gone_goes_unanswered_or_not(tmp_path, enriched, keys):
+    # What a request with a row filter on `staff` is shown is worked out from the joins recorded (`lookup_sources`), so
+    # no name outlives its own.
+    _source(tmp_path, TWO_PARENTS.format(keys=_TO_STAFF + _TO_DESK) + OTHER)
+    assert _held(enriched(["claim", "staff", "desk"])) == list(PEOPLE), "the control"
+    (tmp_path / "acme.sqlite").unlink()
+    _source(tmp_path, TWO_PARENTS.format(keys=keys) + OTHER)
+    after = enriched(["region"], add=True, source=_NamesUnread)
+    assert _codes(after, "claim.owner") == []
+    assert _held(after) == []
+
+
+def test_a_join_that_could_not_be_checked_takes_its_names_and_no_others(tmp_path, enriched):
+    # The merged snapshot records no such join, and says one went unchecked; the declared one is recorded and answered.
+    _source(tmp_path, _UNDECLARED + TWO_PARENTS.format(keys=_TO_DESK).replace("claim", "ticket"))
+    first = enriched(["claim", "handler", "ticket", "desk", "staff"])
+    after = enriched(["staff"], add=True, source=_unanswering("NOT EXISTS"))
+    assert next(j.status for j in after.jobs if j.id == "infer:relationships") == "partial", "the control"
+    assert _codes(after, "claim.handler_id") == []
+    assert _codes(after, "ticket.owner") == _codes(first, "ticket.owner") != []
+
+
+def test_a_key_keeps_no_identifier_where_its_names_go_unread(tmp_path, enriched):
+    # A run that sees no key there reads its values as codes; nothing has named them, so there is no name to keep.
+    _source(tmp_path, TWO_PARENTS.format(keys=_TO_DESK))
+    assert [code for code, *_ in _codes(enriched(["claim"]), "claim.owner")] == ["1", "2"], "the control"
+    assert _codes(enriched(["desk"], add=True, source=_NamesUnread), "claim.owner") == []
+
+
+def test_a_key_named_across_its_join_is_not_marked_as_a_record_stated_it(tmp_path, enriched):
+    _source(tmp_path, LOOKUP + OTHER)
+    record = _record("column", "claim.handler_id", {
+        "id": "claim.handler_id", "object_id": "claim", "name": "handler_id",
+        "coded_values": [{"code": "1", "meaning": "North desk"}]})
+    stated = _column(enriched(["claim", "handler"], records=[record]), "claim.handler_id")
+    assert [v.source for v in stated.coded_values] == ["certified"] and stated.certified_fields == ["coded_values"]
+    kept = _column(enriched(["region"], add=True, records=[record]), "claim.handler_id")
+    assert (kept.coded_values, kept.certified_fields) == (stated.coded_values, stated.certified_fields)
+
+    after = _column(enriched(["region"], add=True), "claim.handler_id")
+    assert {v.source for v in after.coded_values} == {"lookup"}, "the record withdrawn, the lookup names it"
+    assert after.certified_fields == []
 
 
 # --- the contract --------------------------------------------------------------------------------------------------

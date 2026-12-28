@@ -328,12 +328,20 @@ def ground_across_subsets(adapter, snapshot: Snapshot) -> Snapshot:
     its joins named its codes from those; and a join the source has dropped since named codes nothing names now. So they
     are replaced, never merged with what the column holds, and each says which column its name was read from, whatever
     an earlier engine stored. The certified set and the dictionary, which outrank a lookup, are laid after
-    (`reapply_overlays`).
+    (`reapply_overlays`), the mark of what a record stated with them.
+
+    Where the source does not answer such a read, nothing is known to have changed: the names the key holds from that
+    label column stay, and the meanings the operator gave. Nothing else does: no identifier a run read without seeing
+    the key, no name that cannot say where it is from, and none whose join the merged snapshot does not record, since
+    whose rows a name is from is worked out from the joins (`semantic.withheld.lookup_sources`).
+
+    One column ends otherwise than in one run: a key only a declared join told, since dropped from the source, is left
+    with no codes, where one run would read its values as any other column's.
 
     No other column is grounded again: correlated grounding reads the codes a column holds, those a lookup created
     included, so a second pass over a run's columns would not end as the first did (Codex's fifth review of --add)."""
     from mnemiq.catalog import is_key_like
-    from mnemiq.enrichment.grounding import LOOKUP, _safe, ground_from_lookup, read_values
+    from mnemiq.enrichment.grounding import LOOKUP, ground_from_lookup, read_values
 
     try:
         keys = {(table, column) for table, column, _to, _to_column, _cid in adapter.foreign_keys()}
@@ -345,8 +353,17 @@ def ground_across_subsets(adapter, snapshot: Snapshot) -> Snapshot:
         return ((col.object_id, col.name) in keys or is_key_like(col.name)
                 or any(value.source == LOOKUP for value in col.coded_values))
 
-    named = _safe(ground_from_lookup, adapter, snapshot)
+    unread: set[tuple[str, str]] = set()
+    named = ground_from_lookup(adapter, snapshot, unread)
+    unanswered = {column for column, _label in unread}
+
+    def codes(col) -> list:
+        held = {value.code for value in col.coded_values if (col.id, value.read_from) in unread}
+        if held or (col.id in unanswered and col.id not in named):
+            return [value for value in col.coded_values if value.code in held or value.source == "dictionary"]
+        return list(read_values(named[col.id], LOOKUP).values()) if col.id in named else []
+
     return snapshot.model_copy(update={"columns": [
-        col.model_copy(update={"coded_values": list(read_values(named[col.id], LOOKUP).values())
-                               if col.id in named else []})
+        col.model_copy(update={"coded_values": codes(col), "certified_fields": col.certified_fields and [
+            field for field in col.certified_fields if field != "coded_values"]})
         if is_key(col) else col for col in snapshot.columns]}, deep=True)

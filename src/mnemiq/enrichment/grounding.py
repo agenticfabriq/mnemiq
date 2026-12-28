@@ -97,8 +97,10 @@ def ground_from_correlated(adapter, snapshot: Snapshot) -> dict[str, Meanings]:
 _CODE_MAX_DISTINCT = 25  # keep parity with profiling.profile_table
 
 
-def ground_from_lookup(adapter, snapshot: Snapshot) -> dict[str, Meanings]:
-    """Ground a low-cardinality FK child column from its dimension table's label column.
+def ground_from_lookup(adapter, snapshot: Snapshot,
+                       unread: set[tuple[str, str]] | None = None) -> dict[str, Meanings]:
+    """Ground a low-cardinality FK child column from its dimension table's label column. Each read the source did not
+    answer is added to `unread`, when given, as the ids of the child column and the label column.
 
     Independent of the structural code-harvest: FK children are excluded from harvesting
     (they are keys), so this is where dimension codes (film.language_id -> language.name)
@@ -132,6 +134,8 @@ def ground_from_lookup(adapter, snapshot: Snapshot) -> dict[str, Meanings]:
                 )
             except Exception as exc:
                 logger.warning("lookup grounding failed for %s.%s: %s", rel.from_, jk.left, exc)
+                if unread is not None:
+                    unread.add((child.id, label.id))
                 continue
             mapping = {str(code): str(lbl) for code, lbl in pairs if str(lbl) != ""}
             if mapping:
