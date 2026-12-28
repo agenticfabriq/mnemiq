@@ -66,7 +66,7 @@ def test_one_that_does_not_says_why(source, sql, says):
 @pytest.mark.parametrize("typed", ["{};", "{};;", ";{}"])
 def test_the_limit_a_person_wrote_is_kept_whatever_semicolons_stand_about_it(source, typed):
     checked = _check(source, typed.format("SELECT claim_id FROM claim LIMIT 1200"))
-    assert isinstance(checked, Failed) or checked.gold.endswith("LIMIT 1200"), checked
+    assert isinstance(checked, Checked) and checked.gold.endswith("LIMIT 1200"), checked
 
 
 def test_a_value_its_column_does_not_hold_is_said(source, tmp_path):

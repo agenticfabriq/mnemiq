@@ -39,10 +39,12 @@ def run_acme(settings: Settings, golden: str = "evals/acme.json",
         return 1
     cases = load_cases(golden)
     # A case kept by `mnemiq feedback` says which source it is of. Asked of this one, it could be graded all the same.
-    other = next((c for c in cases if getattr(c, "db_id", None) not in (None, settings.source_id)), None)
+    # By the ids the deployment gives them: a DSN says none.
+    other = next((c for c in cases if c.db_id not in (None, settings.source_id)), None)
     if other is not None:
-        print(f"{golden}: {other.id} is of source {other.db_id!r}, and this command reads {settings.source_id!r}, the one "
-              "MNEMIQ_PG_DSN names. `mnemiq sweep` runs a question file over any source")
+        print(f"{golden}: {other.id} is of source {other.db_id!r}, and this command reads MNEMIQ_PG_DSN as "
+              f"{settings.source_id!r}. If they are one database, set MNEMIQ_SOURCE_ID to {other.db_id!r}; if not, `mnemiq "
+              "sweep` runs a question file over any source")
         return 1
     from mnemiq.enrichment.certified import (
         apply_certified_set, fetch_certified_records, require_certified)

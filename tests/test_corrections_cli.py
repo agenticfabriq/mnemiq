@@ -418,4 +418,5 @@ def test_the_eval_command_refuses_a_case_of_a_source_it_does_not_read(acme, run,
     golden = str(acme / "kept" / "eval-cases.json")
     monkeypatch.setenv("MNEMIQ_PG_DSN", "host=127.0.0.1 port=9 dbname=nowhere")
     code, said = run("eval", "--golden", golden)
-    assert code == 1 and "acme-claims" in said and _held(acme)[0].id in said and "mnemiq sweep" in said
+    assert code == 1 and "acme-claims" in said and _held(acme)[0].id in said
+    assert "MNEMIQ_SOURCE_ID" in said and "mnemiq sweep" in said

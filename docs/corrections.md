@@ -21,9 +21,9 @@ statistics is not read: SQL over one is planned and not run.)
 the SQL as it was checked, less the engine's own row limit, are also added to `eval-cases.json` beside the corrections,
 or to the file `--golden` names, so you can ask it again later and compare. That file is a
 [question file](sweeps.md#the-question-file) for `mnemiq sweep`, over any source; `mnemiq eval --golden` reads it too,
-over the PostgreSQL source `MNEMIQ_PG_DSN` names, and refuses a case of another. Running the cases puts each question to
-the model, as anyone asking it would; the SQL is run beside it, and the two results compared. Retiring a correction
-leaves its case there.
+over the PostgreSQL source `MNEMIQ_PG_DSN` reaches, and refuses a case whose source is not `MNEMIQ_SOURCE_ID`. Running
+the cases puts each question to the model, as anyone asking it would; the SQL is run beside it, and the two results
+compared. Retiring a correction leaves its case there.
 
 ## Approve or retire it
 
