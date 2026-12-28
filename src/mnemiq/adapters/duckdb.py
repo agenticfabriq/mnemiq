@@ -659,8 +659,8 @@ def attach_postgres(con, target: str, catalog: str, clause: str,
                     statement_timeout_s: float | None, pool_max: int) -> None:
     """ATTACH a Postgres source, its pool sized at `pool_max` (`bound_pool`), every connection searching `pg_catalog`
     first (`search_path_pinned`), sent no filter of a read (`withhold_filters`, first, before any connection is made),
-    and bounded server-side at `statement_timeout_s` unless the source already bounds it tighter (M152). Every Postgres
-    source either adapter attaches is attached here.
+    given no table for DuckDB's secrets, and bounded server-side at `statement_timeout_s` unless the source already
+    bounds it tighter (M152). Every Postgres source either adapter attaches is attached here.
 
     Startup options override a role's `ALTER ROLE ... SET statement_timeout` -- measured: a role
     limited to 2 s read 30s once our option was on its connection -- so the bound is not applied
@@ -691,6 +691,9 @@ def attach_postgres(con, target: str, catalog: str, clause: str,
             known.append(pinned)
         attached = pinned
         bound_pool(con, pool_max)
+        # Without DuckDB's table of secrets: each source is connected to by its own connection string. Sent always, with no
+        # fallback: a scanner that does not know the option fails the ATTACH, and the source is not attached without it.
+        clause = f"{clause.removesuffix(')')}, SECRET_STORAGE_TABLE '')"
         con.execute(f"ATTACH {attach_literal(attached)} AS {catalog} {clause}")
         limits = _source_limits(con)
         limits[catalog] = None

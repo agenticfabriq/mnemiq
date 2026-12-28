@@ -15,10 +15,7 @@ PostgresQueryLog), in the process, so the same check runs on any server, CI's in
 checked too. The record is not all PostgreSQL receives. While a read or write runs, the connection pool's health check
 (`pg_pool_health_check_query`, which each attachment checked here shows as `SELECT 1`), its reset (`DISCARD ALL`), and a
 ROLLBACK after a failed read or on a parallel read's further connection reach PostgreSQL unrecorded, and resolve no
-operator or function (measured against the server's own log, which holds each recorded statement as recorded). And each
-ATTACH sends DuckDB's probe for a table of secrets, `SELECT to_regclass('duckdb_secrets')`, which no DuckDB log records:
-it names a function, which the pinned search path resolves to pg_catalog's own
-(`test_an_attach_runs_none_of_a_roles_functions_named_as_its_probes`).
+operator or function (measured against the server's own log, which holds each recorded statement as recorded).
 
 The live cases run on the server MNEMIQ_TEST_PG_KEYS_DSN names, on worlds made as
 `test_a_postgresql_statement_is_decided_with_its_own_operators_and_casts` makes them, a role's operators raising with a
@@ -685,8 +682,7 @@ def _record(con) -> None:
     And check the one statement a setting chooses of those PostgreSQL receives unrecorded while a read or write runs,
     the connection pool's health check, is `SELECT 1`; the pool's reset (`DISCARD ALL`) and a ROLLBACK after a failed
     read or on a parallel read's further connection are the others then, fixed statements that resolve no operator or
-    function. (Each ATTACH, before this runs, also sends DuckDB's secrets probe, `SELECT to_regclass('duckdb_secrets')`,
-    which no DuckDB log records; the pinned search path resolves its function to pg_catalog's own.)"""
+    function."""
     con.execute("CALL enable_logging('PostgresQueryLog')")
     assert con.execute("SELECT current_setting('pg_pool_health_check_query')").fetchone() == ("SELECT 1",)
 
@@ -974,8 +970,9 @@ def test_a_read_in_parallel_sends_no_filter_on_any_of_its_connections(worlds, sh
     assert any(statement.startswith("SET TRANSACTION SNAPSHOT") for statement in sent), sent
 
 
-# Functions of the names DuckDB's probes call at each ATTACH -- its secrets probe, `to_regclass('duckdb_secrets')`,
-# which no DuckDB log records, and its version probe, `version()` -- made by the role in public, each recording its run.
+# Functions of the names DuckDB's probes call at an ATTACH -- its version probe, `version()`, and its probe for a table of
+# secrets, `to_regclass('duckdb_secrets')`, which mnemiq's attach has it leave out -- made by the role in public, each
+# recording its run.
 PROBED = "".join(
     f"CREATE FUNCTION public.{name}({arguments}) RETURNS {returns} LANGUAGE plpgsql AS $$ BEGIN "
     f"INSERT INTO public.ran VALUES ('{name}({arguments})'); RETURN NULL; END $$;\n"
@@ -986,8 +983,8 @@ PROBED = "".join(
 @pytest.mark.parametrize("shape", SHAPES)
 def test_an_attach_runs_none_of_a_roles_functions_named_as_its_probes(worlds, shape):
     """The database searches public before pg_catalog, so a session of the reader's runs the role's `to_regclass` and
-    `version` for the probes' own statements; each ATTACH sends both, and its connections search pg_catalog first, so
-    no attach shape runs any of them, and each answers a read."""
+    `version` for the probes' own statements; an attach's connections search pg_catalog first, so no attach shape runs
+    any of them, and each answers a read."""
     world = worlds(PROBED)
     with psycopg.connect(world.server, autocommit=True) as admin:
         admin.execute(pgsql.SQL("ALTER DATABASE {} SET search_path = public, pg_catalog").format(
