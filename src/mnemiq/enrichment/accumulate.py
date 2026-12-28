@@ -327,20 +327,22 @@ def ground_across_subsets(adapter, snapshot: Snapshot) -> Snapshot:
     have seen: a run whose scope left out the key's other end harvested its values, identifiers; one that saw some of
     its joins named its codes from those; and a join the source has dropped since named codes nothing names now. So they
     are replaced, never merged with what the column holds, and each says which column its name was read from, whatever
-    an earlier engine stored. A name whose join no longer makes its column a key goes when the snapshot is settled
-    (`observed.settle_observed_values`). The certified set and the dictionary, which outrank a lookup, are laid after
+    an earlier engine stored. The certified set and the dictionary, which outrank a lookup, are laid after
     (`reapply_overlays`), the mark of what a record stated with them.
 
-    Where the source does not answer such a read, nothing is known to have changed: the names the key holds from that
-    label column stay, and the meanings the operator gave. Nothing else does: no identifier a run read without seeing
-    the key, no name that cannot say where it is from, and none whose join the merged snapshot does not record, since
-    whose rows a name is from is worked out from the joins (`semantic.withheld.lookup_sources`). A table the last run
-    read again holds what that run read, so its keys have no earlier names to keep.
+    Where the source does not answer such a read across a recorded join, nothing is known to have changed: the names the
+    key holds from that label column stay, and the meanings the operator gave. Nothing else does: no identifier a run
+    read without seeing the key, no name that cannot say where it is from, and none whose join the merged snapshot does
+    not record, since whose rows a name is from is worked out from the joins (`semantic.withheld.lookup_sources`). A
+    table the last run read again holds what that run read, so its keys have no earlier names to keep.
 
-    Two columns may end otherwise than in one run, since a kept table's profile is not read again. A key only a declared
-    join told, not its name, that the source has dropped since: it loses the names read across that join, where one run
-    would read its values as any other column's. And a key its own run counted no values of, or more than a vocabulary
-    has: it is not counted again, so it names no codes though it may have few by now.
+    A column that is a key no more, the source having dropped the declared join that alone told it, loses the names a
+    lookup gave it and keeps the rest: a join a record lays for it after must not be taken for the one they were read
+    across.
+
+    A kept table's profile is not read again, so a column can still end otherwise than in one run. For one, that column:
+    one run would read its values as any other column's. For another, a key its own run counted no values of, or more
+    than a vocabulary has: it is not counted again, so it names no codes though it may have few by now.
 
     No other column is grounded again: correlated grounding reads the codes a column holds, those a lookup created
     included, so a second pass over a run's columns would not end as the first did (Codex's fifth review of --add)."""
@@ -367,7 +369,10 @@ def ground_across_subsets(adapter, snapshot: Snapshot) -> Snapshot:
             given = {}  # another join's names for the key are not the ones it holds
         return list({**given, **held}.values())
 
-    return snapshot.model_copy(update={"columns": [
-        col.model_copy(update={"coded_values": codes(col), "certified_fields": col.certified_fields and [
+    def read_again(col):
+        if (col.object_id, col.name) not in keys and not is_key_like(col.name):
+            return col.model_copy(update={"coded_values": [v for v in col.coded_values if v.source != LOOKUP]})
+        return col.model_copy(update={"coded_values": codes(col), "certified_fields": col.certified_fields and [
             field for field in col.certified_fields if field != "coded_values"]})
-        if (col.object_id, col.name) in keys or is_key_like(col.name) else col for col in snapshot.columns]}, deep=True)
+
+    return snapshot.model_copy(update={"columns": [read_again(col) for col in snapshot.columns]}, deep=True)

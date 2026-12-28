@@ -681,6 +681,34 @@ def test_a_meaning_the_operator_gives_no_more_gives_way_to_the_lookups(tmp_path,
     assert [meaning for _code, meaning, *_ in _codes(after, "claim.handler_id")] == list(PEOPLE)
 
 
+def test_a_name_an_older_engine_stored_is_not_judged_by_a_join_laid_since(tmp_path, enriched):
+    # `staff` named it, and the source has dropped that join; a record joins the column to `desk`, whose label is open.
+    _source(tmp_path, TWO_PARENTS.format(keys=_TO_STAFF) + OTHER)
+    assert _held(enriched(["claim", "staff", "desk"])) == list(PEOPLE), "the control"
+    (tmp_path / "acme.sqlite").unlink()
+    _source(tmp_path, TWO_PARENTS.format(keys="") + OTHER)
+    to_desk = _record("relationship", "claim-desk", {
+        "id": "claim-desk", "from": "claim", "to": "desk", "cardinality": "many_to_one",
+        "join_keys": [{"left": "owner", "right": "id"}]})
+    after = enriched(["region"], add=True, records=[to_desk], between=_without_read_from)
+    assert [(r.from_, r.to) for r in after.relationships] == [("claim", "desk")], "the control"
+    assert _held(after) == []
+
+
+@pytest.mark.parametrize("codes", [{"1": "Desk one"}, {"1": "Desk one", "2": "Desk two"}], ids=["one code", "each code"])
+def test_a_column_that_is_a_key_no_more_loses_the_names_read_for_it_and_no_others(tmp_path, enriched, codes):
+    # Its name does not say it is a key, so its values are codes now, and the operator still says what they mean.
+    _source(tmp_path, TWO_PARENTS.format(keys=_TO_STAFF) + OTHER)
+    dictionary = tmp_path / "dictionary.json"
+    dictionary.write_text(json.dumps({"columns": {"claim.owner": {"codes": codes}}}))
+    first = enriched(["claim", "staff"], dictionary=str(dictionary))
+    assert len(_codes(first, "claim.owner")) == 2, "the control"
+    (tmp_path / "acme.sqlite").unlink()
+    _source(tmp_path, TWO_PARENTS.format(keys="") + OTHER)
+    after = enriched(["region"], add=True, dictionary=str(dictionary))
+    assert _codes(after, "claim.owner") == [(code, meaning, "dictionary", None) for code, meaning in codes.items()]
+
+
 @pytest.mark.parametrize("stated", ["the operator", "a record"])
 def test_what_was_stated_of_a_key_goes_with_its_join_once_nothing_states_it(tmp_path, enriched, stated):
     # Neither the join nor the statement is there any more, and a key's values are never read: one run gives no codes.
