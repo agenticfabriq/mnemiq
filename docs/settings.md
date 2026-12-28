@@ -560,6 +560,7 @@ it from mnemiq's own frames. Configure such a tracker not to capture frame local
 | `metrics_path` | unset | The operator's metrics file: metrics, dimensions and relationships this deployment defines, read at enrich and never certified. See [metrics.md](metrics.md). |
 | `ontology_records_path` | unset | Ontology records' JSON file, which binds code schemes and grounds bare codes. |
 | `definition_index_max_concepts` | `500` | The most concepts per scheme in the index enrichment builds for grounding definitions. |
+| `corrections_path` | unset | The file `mnemiq feedback` keeps corrections in; unset puts `corrections.json` beside the store. See [corrections.md](corrections.md). |
 | `binding_suggestions_path` | unset | Where enrichment writes its suggested ontology bindings; unset puts them beside the store. |
 
 ### Keys

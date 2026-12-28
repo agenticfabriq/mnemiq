@@ -231,15 +231,15 @@ def test_the_mcp_server_tells_its_client_a_manifest_is_refused_without_its_detai
     assert "manifest" in text and "secret-layout" not in text, text
 
 
-def test_feedback_reads_no_source_and_runs_without_a_readable_manifest(tmp_path, monkeypatch):
+def test_feedback_checks_its_sql_against_the_source_so_a_refused_manifest_refuses_it(tmp_path, monkeypatch, capsys):
     from mnemiq.cli import main
 
     monkeypatch.setenv("MNEMIQ_SOURCES_PATH", str(tmp_path / "missing.json"))
-    golden, examples = tmp_path / "golden.json", tmp_path / "examples.json"
-    golden.write_text("[]")
-    assert main(["feedback", "--question", "q", "--sql", "SELECT 1", "--golden", str(golden),
-                 "--examples", str(examples)]) == 0
-    assert examples.exists()
+    monkeypatch.setenv("MNEMIQ_STORE_PATH", str(tmp_path / "store.duckdb"))
+    golden = tmp_path / "golden.json"
+    assert main(["feedback", "--question", "q", "--sql", "SELECT 1", "--by", "ada", "--golden", str(golden)]) == 2
+    assert "missing.json" in capsys.readouterr().err
+    assert not golden.exists() and not (tmp_path / "corrections.json").exists()
 
 
 def test_the_stdio_server_starts_without_a_readable_manifest_and_says_so_on_the_first_call(tmp_path, monkeypatch):
@@ -362,7 +362,7 @@ def test_local_only_checks_no_source_scanner_for_a_command_that_reads_no_source(
     assert checked == [sorted(STORE_EXTENSIONS), sorted([*STORE_EXTENSIONS, "sqlite"])], checked
 
 
-@pytest.mark.parametrize("command,checks", [(["feedback", "--question", "q", "--sql", "SELECT 1"], (False, True)),
+@pytest.mark.parametrize("command,checks", [(["feedback", "--question", "q", "--sql", "SELECT 1"], (True, True)),
                                             (["eval"], (False, True)), (["serve"], (False, False)),
                                             (["metrics"], (True, True))])
 def test_main_checks_source_scanners_only_for_a_command_that_reads_sources(monkeypatch, command, checks):

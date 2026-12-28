@@ -57,12 +57,26 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--principal", default=None, help="identity principal (defaults to MNEMIQ_PRINCIPAL)")
     w.add_argument("--roles", default=None, help="comma-separated (defaults to MNEMIQ_ROLES)")
 
-    f = sub.add_parser("feedback", help="record a fixed failure as a golden case + example")
-    f.add_argument("--question", required=True)
-    f.add_argument("--sql", required=True)
-    f.add_argument("--tables", default="", help="comma-separated")
-    f.add_argument("--golden", default="evals/acme.json")
-    f.add_argument("--examples", default="evals/captured_examples.json")
+    f = sub.add_parser("feedback", help="keep the right SQL for a question the engine got wrong or declined, once it "
+                                        "passes the engine's checks, for a person to approve; nothing kept is shown to "
+                                        "the model")
+    f.add_argument("--question", required=True, help="the question, as it was asked")
+    f.add_argument("--sql", required=True, help="the SELECT that answers it; it is checked, then run")
+    f.add_argument("--note", default=None, help="anything the person approving it should know")
+    f.add_argument("--by", default=None, help="who is giving it (defaults to MNEMIQ_PRINCIPAL)")
+    f.add_argument("--golden", default=None, help="the file its eval case is added to, which `mnemiq eval --golden` "
+                                                  "reads (default: eval-cases.json beside the corrections)")
+
+    k = sub.add_parser("corrections", help="list, approve or retire what `mnemiq feedback` kept")
+    ks = k.add_subparsers(dest="corrections_command", required=True)
+    kl = ks.add_parser("list", help="every correction: its state, who gave and who approved it")
+    kl.add_argument("--check", action="store_true", help="also check each against the source again")
+    ka = ks.add_parser("approve", help="check a correction again and approve it")
+    ka.add_argument("--yes", action="store_true", help="approve one that compares a personal column with a value")
+    kr = ks.add_parser("retire", help="take a correction back; it stays in the file, retired")
+    for one in (ka, kr):
+        one.add_argument("id", help="the correction's id, as `mnemiq corrections list` gives it")
+    ka.add_argument("--by", default=None, help="who is approving it (defaults to MNEMIQ_PRINCIPAL)")
 
     c = sub.add_parser("config", help="print a .env.example template (all knobs, defaults, docs)")
     c.add_argument("action", nargs="?", choices=["example"], default="example")
@@ -1134,15 +1148,6 @@ def _cmd_write(settings: Settings, args) -> int:
     return 0
 
 
-def _cmd_feedback(args) -> int:
-    from mnemiq.feedback.capture import capture_fix
-
-    tables = [t for t in args.tables.split(",") if t]
-    cid = capture_fix(args.question, args.sql, tables, "acme", args.golden, args.examples)
-    print(f"captured {cid} -> {args.golden}, {args.examples}")
-    return 0
-
-
 def _cmd_metrics(settings: Settings) -> int:
     from mnemiq.observability.metrics import NullSink, PostgresSink, aggregate
     from mnemiq.runtime import SnapshotMissing, load_current_snapshot
@@ -1211,7 +1216,6 @@ def _cmd_serve(settings: Settings) -> int:
 # so a new command is pinned until it is placed here: one that needs no manifest then fails in a sentence rather than
 # one that does reading it more than once.
 _UNPINNED = frozenset({
-    "feedback",  # writes a golden case and an example from its arguments: it reads no source
     "eval",  # builds its adapters from the DSN it is given
     # A server reads its sources where it builds its runtime: over stdio at the first tool call, over HTTP at startup
     # and, if its setup is not ready, at a later request. Either way it starts, and the runtime checks its own
@@ -1278,8 +1282,10 @@ def _run_command(args, settings: Settings) -> int:
         return _cmd_check_search(settings, args)
     if args.command == "write":
         return _cmd_write(settings, args)
-    if args.command == "feedback":
-        return _cmd_feedback(args)
+    if args.command in ("feedback", "corrections"):
+        from mnemiq.feedback import commands
+
+        return getattr(commands, args.command)(settings, args)
     if args.command == "metrics":
         return _cmd_metrics(settings)
     if args.command == "serve":
