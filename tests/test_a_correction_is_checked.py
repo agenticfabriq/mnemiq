@@ -62,12 +62,29 @@ def test_one_that_does_not_says_why(source, sql, says):
     assert failed.reason and says in failed.reason
 
 
+def test_a_value_its_column_does_not_hold_is_said(source, tmp_path):
+    # It runs, and an aggregate over no row is a row, so nothing else would say that the value is misspelled.
+    from mnemiq.semantic.values import ValueIndex, harvest_values, keyed_by_values, save_with_values
+    from mnemiq.store.bootstrap import init_store
+
+    adapter, snapshot = source
+    rows = harvest_values(adapter, snapshot)
+    snapshot = keyed_by_values(snapshot, rows)
+    con = init_store(str(tmp_path / "store.duckdb"))
+    save_with_values(con, snapshot, rows)
+    values = ValueIndex(con, source_id="acme").at(snapshot.value_index_digest)
+    sql = "SELECT count(*) FROM person WHERE city = '{}'"
+    assert isinstance(check_correction(sql.format("Paris"), snapshot, adapter, values=values), Checked)
+    failed = check_correction(sql.format("Pariss"), snapshot, adapter, values=values)
+    assert isinstance(failed, Failed) and "city" in failed.reason
+
+
 def test_a_table_the_snapshot_does_not_hold_is_named_to_a_person_who_may_read_everything(source):
     # The refusal's own words are the model's: that it may not query the table, and to use the ones it was given.
     failed = _check(source, "WITH c AS (SELECT * FROM claim) SELECT count(*) FROM c JOIN invoice i ON i.id = c.claim_id")
     assert isinstance(failed, Failed)
     assert "invoice" in failed.reason and "mnemiq enrich" in failed.reason
-    assert "may not" not in failed.reason and "'c'" not in failed.reason
+    assert "may not" not in failed.reason and "holds no invoice:" in failed.reason, "nor the name the statement gives"
 
 
 def test_why_the_source_would_not_run_it_is_said_without_its_words(source, monkeypatch):
@@ -90,6 +107,10 @@ def test_why_the_source_would_not_run_it_is_said_without_its_words(source, monke
     ("city = 'Paris'", False),
     ("city = 'Paris' AND name IS NOT NULL", False),
     ("instr(city, 'Par') AND name IS NOT NULL", False),
+    ("name = CASE WHEN 1 = 1 THEN 'Ada Example' END", True),
+    ("CASE WHEN city = 'Paris' THEN 'Ada Example' END = name", True),
+    ("CASE name WHEN 'Ada Example' THEN 1 ELSE 0 END = 1", True),
+    ("CASE WHEN city = 'Oslo' THEN NULL ELSE 'Ada Example' END = name", True),
     ("person_id = 1", False),
 ])
 def test_it_says_where_a_personal_column_is_compared_with_a_value(source, where, personal):
@@ -103,6 +124,12 @@ def test_it_says_where_a_personal_column_is_compared_with_a_value(source, where,
     ("WITH p AS (SELECT upper(name) AS who FROM person), q AS (SELECT who AS it FROM p) "
      "SELECT count(*) FROM q WHERE it = 'ADA EXAMPLE'", True),
     ("SELECT sum(CASE WHEN name = 'Ada Example' THEN 1 ELSE 0 END) FROM person", True),
+    ("SELECT sum(instr(name, 'Ada')) FROM person", True),
+    ("SELECT count(*) FROM person JOIN (SELECT 'Ada Example' AS n) x ON name = x.n", True),
+    ("WITH x AS (SELECT 'Ada Example' AS n) SELECT count(*) FROM person JOIN x ON name = n", True),
+    ("SELECT name, city FROM person WHERE city = 'Paris' ORDER BY 1 LIMIT 5", False),
+    ("SELECT city, count(name) FROM person GROUP BY city HAVING count(*) > 0", False),
+    ("SELECT sum(CASE WHEN city = 'Paris' THEN 1 ELSE 0 END), count(name) FROM person", False),
     ("SELECT count(name) FROM person", False),
     ("SELECT name || ', ' || city FROM person", False),
     ("WITH n AS (SELECT city, count(*) AS people FROM person GROUP BY city) SELECT city FROM n WHERE people > 0", False),

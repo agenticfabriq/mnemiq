@@ -66,8 +66,8 @@ def compose_starters(
     """
     out: list[str] = []
 
-    # Curated first: `mnemiq feedback` writes these, and a question a human wrote about this
-    # source beats anything composed. Scoped by the tables it reads, not by its own name.
+    # The snapshot's own examples first: a question written for this source, by enrichment or a certified record, beats
+    # anything composed. Scoped by the tables it reads, not by its own name.
     for example in snapshot.examples:
         question = (example.question or "").strip()
         reads = example.tables or ([example.object_id] if example.object_id else [])
