@@ -681,6 +681,27 @@ def test_a_meaning_the_operator_gives_no_more_gives_way_to_the_lookups(tmp_path,
     assert [meaning for _code, meaning, *_ in _codes(after, "claim.handler_id")] == list(PEOPLE)
 
 
+@pytest.mark.parametrize("stated", ["the operator", "a record"])
+def test_what_was_stated_of_a_key_goes_with_its_join_once_nothing_states_it(tmp_path, enriched, stated):
+    # Neither the join nor the statement is there any more, and a key's values are never read: one run gives no codes.
+    script = LOOKUP.replace("handler_id INTEGER REFERENCES", "boss_id INTEGER REFERENCES") + OTHER
+    _source(tmp_path, script)
+    dictionary = tmp_path / "dictionary.json"
+    dictionary.write_text(json.dumps({"columns": {"claim.boss_id": {"codes": {"1": "North desk", "2": "South desk"}}}}))
+    record = _record("column", "claim.boss_id", {"id": "claim.boss_id", "object_id": "claim", "name": "boss_id",
+                                                 "coded_values": [{"code": "1", "meaning": "North desk"}]})
+    first = enriched(["claim", "handler"], **({"dictionary": str(dictionary)} if stated == "the operator"
+                                              else {"records": [record]}))
+    assert {v.source for v in _column(first, "claim.boss_id").coded_values} == {
+        "dictionary" if stated == "the operator" else "certified"}, "the control"
+    (tmp_path / "acme.sqlite").unlink()
+    _source(tmp_path, script.replace(" REFERENCES handler(handler_id)", ""))
+    after = _column(enriched(["region"], add=True), "claim.boss_id")
+    one_run = _column(enriched(["claim", "handler", "region"]), "claim.boss_id")
+    assert after.coded_values == one_run.coded_values == []
+    assert not after.certified_fields and not one_run.certified_fields
+
+
 def test_a_declared_key_keeps_no_identifier_where_its_join_is_not_recorded(tmp_path):
     from mnemiq.enrichment.accumulate import ground_across_subsets
 
