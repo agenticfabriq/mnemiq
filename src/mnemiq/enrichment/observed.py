@@ -12,7 +12,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping
 from functools import cache
 
 from mnemiq.contract import CodedValue, Column, Snapshot
-from mnemiq.enrichment.grounding import CORRELATED, LOOKUP, columns_by_table, label_columns
+from mnemiq.enrichment.grounding import CORRELATED, LOOKUP, columns_by_table, is_nameless, label_columns
 from mnemiq.semantic.values import SENSITIVE_PII
 
 # A measurement is not a controlled vocabulary. A small sample makes one look like the other,
@@ -68,7 +68,7 @@ def _settled(column: Column, stated: Collection[str], vouched: Callable[[Column,
 
 def _with_names_vouched(column: Column, vouched: Callable[[Column, CodedValue], bool]) -> Iterable[CodedValue]:
     for value in column.coded_values:
-        if value.source == LOOKUP and value.meaning is None:
+        if is_nameless(value):
             continue
         if value.source not in (CORRELATED, LOOKUP) or vouched(column, value):
             yield value
@@ -83,12 +83,19 @@ def _vouched(snapshot: Snapshot, open_ids: set[str]) -> Callable[[Column, CodedV
     It could have been read from a sibling, or from a table a join recorded for its column leads to. Where there is no
     such column it is not vouched for: a lookup's join is what says whose rows its names are from, too
     (`semantic.withheld.lookup_sources`), so no name stays once its own is recorded no more. A name says which of them
-    it was read from (`CodedValue.read_from`); one an earlier engine stored does not, so each of them is asked."""
+    it was read from (`CodedValue.read_from`); one an earlier engine stored does not, so each of them is asked.
+
+    A column with a join of its own is named across that one or not at all (`ground_from_lookup`), which is asked here
+    too: a record or a metrics file can lay that join after the names were read across a key of several columns."""
     by_table = columns_by_table(snapshot)
     parents: dict[tuple[str, str], list[tuple[str, str]]] = {}
+    alone: dict[tuple[str, str], set[str]] = {}  # the tables a join of its own leads a column to
     for relationship in snapshot.relationships:
         for key in relationship.join_keys:
             parents.setdefault((relationship.from_, key.left), []).append((relationship.to, key.right))
+            if len(relationship.join_keys) == 1:
+                alone.setdefault((relationship.from_, key.left), set()).add(relationship.to)
+    table_of = {column.id: column.object_id for column in snapshot.columns}
 
     @cache
     def could_be_from(table: str, name: str, source: str) -> frozenset[str]:
@@ -101,6 +108,9 @@ def _vouched(snapshot: Snapshot, open_ids: set[str]) -> Callable[[Column, CodedV
         labels = could_be_from(column.object_id, column.name, value.source)
         if value.read_from is not None:
             labels &= {value.read_from}
+            own = alone.get((column.object_id, column.name))
+            if value.source == LOOKUP and own is not None and table_of.get(value.read_from) not in own:
+                return False
         return bool(labels) and labels <= open_ids
 
     return vouched

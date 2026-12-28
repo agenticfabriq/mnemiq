@@ -4,6 +4,7 @@ from collections.abc import Collection, Mapping
 
 from mnemiq.contract import Column, Job, Snapshot
 from mnemiq.enrichment.enricher import Enricher
+from mnemiq.enrichment.grounding import is_nameless
 from mnemiq.enrichment.observed import settle_observed_values
 from mnemiq.enrichment.pipeline import content_version
 from mnemiq.enrichment.prompts import ColumnFacts
@@ -25,7 +26,7 @@ def _facts(
         ColumnFacts(
             name=c.name,
             data_type=c.data_type or "unknown",
-            codes=[cv.code for cv in c.coded_values],
+            codes=[cv.code for cv in c.coded_values if not is_nameless(cv)],
             row_count=c.row_count,
             distinct_count=c.distinct_count,
             null_count=c.null_count,

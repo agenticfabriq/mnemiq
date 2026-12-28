@@ -310,3 +310,163 @@ def test_nor_of_one_its_sibling_named_since_the_profile_was_read(tmp_path):
     status = next(c for c in _one_run(adapter, profiled.model_copy(update={"relationships": [joined]})).columns
                   if c.id == "claim.status")
     assert {v.code: v.meaning for v in status.coded_values} == {"A": "Active", "B": "Blocked"}
+
+
+@pytest.mark.parametrize("first", ["a", "b"])
+@both
+def test_the_dictionary_names_the_codes_each_of_two_joins_finds(tmp_path, ground, first):
+    # `x` meets only the first list and `y` only the second: a claim points to one of them, and neither has titles.
+    keys = {"a": "FOREIGN KEY (in_a, code) REFERENCES list_a(tenant, code)",
+            "b": "FOREIGN KEY (in_b, code) REFERENCES list_b(tenant, code)"}
+    ordered = [keys.pop(first), *keys.values()]
+    adapter = _source(tmp_path, f"""
+        CREATE TABLE list_a (tenant INTEGER, code TEXT, title TEXT, PRIMARY KEY (tenant, code));
+        CREATE TABLE list_b (tenant INTEGER, code TEXT, title TEXT, PRIMARY KEY (tenant, code));
+        CREATE TABLE claim (n INTEGER PRIMARY KEY, in_a INTEGER, in_b INTEGER, code TEXT, {', '.join(ordered)});
+        INSERT INTO list_a VALUES (1, 'x', NULL);
+        INSERT INTO list_b VALUES (1, 'y', NULL);
+        INSERT INTO claim VALUES (1, 1, NULL, 'x'), (2, NULL, 1, 'y');
+    """)
+    out = ground(adapter, _profiled(adapter), _dictionary(code={"x": "Ex", "y": "Why"}))
+    assert _names(out, "claim.code") == {"x": "Ex", "y": "Why"}
+
+
+# --- what else the join is ------------------------------------------------------------------------------------------
+
+
+@both
+def test_a_join_laid_after_the_read_takes_its_column_from_another(tmp_path, ground):
+    # A metrics file or a record can give `tenant` a join of its own, after its names were read across the desk's.
+    adapter = _source(tmp_path, """
+        CREATE TABLE tenant (id INTEGER PRIMARY KEY, name TEXT);
+        CREATE TABLE desk (tenant INTEGER, id INTEGER, title TEXT, PRIMARY KEY (tenant, id));
+        CREATE TABLE claim (n INTEGER PRIMARY KEY, tenant INTEGER, owner INTEGER,
+                            FOREIGN KEY (tenant, owner) REFERENCES desk(tenant, id));
+        INSERT INTO tenant VALUES (1, 'Acme'), (2, 'Globex');
+        INSERT INTO desk VALUES (1, 1, 'North'), (2, 2, 'Zebra');
+        INSERT INTO claim VALUES (1, 1, 1), (2, 2, 2);
+    """)
+    read = ground(adapter, _profiled(adapter))
+    assert _names(read, "claim.tenant") == {"1": "North", "2": "Zebra"}, "the control: each tenant has one desk"
+    own = Relationship(id="claim-tenant", from_="claim", to="tenant", cardinality="many_to_one",
+                       join_keys=[JoinKey(left="tenant", right="id")])
+    out = settle_observed_values(read.model_copy(update={"relationships": [*read.relationships, own]}), {})
+    assert _names(out, "claim.tenant") == {}
+    assert _names(out, "claim.owner") == {"1": "North", "2": "Zebra"}
+
+
+@both
+def test_a_column_of_the_key_spelled_another_way_is_not_its_label(tmp_path, ground):
+    # SQLite reports a key's parent column as the reference spells it.
+    adapter = _source(tmp_path, """
+        CREATE TABLE desk (Tenant_Name TEXT, id INTEGER, PRIMARY KEY (Tenant_Name, id));
+        CREATE TABLE claim (n INTEGER PRIMARY KEY, tenant_name TEXT, owner INTEGER,
+                            FOREIGN KEY (tenant_name, owner) REFERENCES desk(TENANT_NAME, id));
+        INSERT INTO desk VALUES ('Acme', 1), ('Acme', 2);
+        INSERT INTO claim VALUES (1, 'Acme', 1), (2, 'Acme', 2);
+    """)
+    profiled = _profiled(adapter)
+    assert [k.right for r in profiled.relationships for k in r.join_keys] == ["TENANT_NAME", "id"], "the control"
+    assert _names(ground(adapter, profiled), "claim.owner") == {}
+
+
+@both
+def test_nor_is_the_one_column_a_key_has(tmp_path, ground):
+    adapter = _source(tmp_path, """
+        CREATE TABLE tenant (Name TEXT PRIMARY KEY);
+        CREATE TABLE claim (n INTEGER PRIMARY KEY, tenant TEXT REFERENCES tenant(NAME));
+        INSERT INTO tenant VALUES ('Acme'), ('Globex');
+        INSERT INTO claim VALUES (1, 'Acme'), (2, 'Globex');
+    """)
+    assert _names(ground(adapter, _profiled(adapter)), "claim.tenant") == {}
+
+
+@both
+def test_the_key_is_compared_as_its_parent_compares_it(tmp_path, ground):
+    # What SQLite asks of a reference: the parent column's collation, not the child's.
+    adapter = _source(tmp_path, """
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE desk (tenant TEXT COLLATE NOCASE, id INTEGER, title TEXT, PRIMARY KEY (tenant, id));
+        CREATE TABLE claim (n INTEGER PRIMARY KEY, tenant TEXT, owner INTEGER,
+                            FOREIGN KEY (tenant, owner) REFERENCES desk(tenant, id));
+        INSERT INTO desk VALUES ('Acme', 1, 'North'), ('Acme', 2, 'South');
+        INSERT INTO claim VALUES (1, 'ACME', 1), (2, 'acme', 2);
+    """)
+    assert _names(ground(adapter, _profiled(adapter)), "claim.owner") == {"1": "North", "2": "South"}
+
+
+@both
+@pytest.mark.parametrize("claims", ["(1, 1, 'A'), (2, 1, 'a')", "(1, 1, 'a'), (2, 1, 'A')"], ids=["A first", "a first"])
+def test_codes_the_parent_holds_apart_are_each_asked_for(tmp_path, ground, claims):
+    # The child takes `A` and `a` for one value. The parent does not, and `a` is a code of each tenant.
+    adapter = _source(tmp_path, f"""
+        CREATE TABLE desk (tenant INTEGER, code TEXT, title TEXT, PRIMARY KEY (tenant, code));
+        CREATE TABLE claim (n INTEGER PRIMARY KEY, tenant INTEGER, code TEXT COLLATE NOCASE,
+                            FOREIGN KEY (tenant, code) REFERENCES desk(tenant, code));
+        INSERT INTO desk VALUES (1, 'A', 'North'), (1, 'a', 'South'), (2, 'a', 'Zebra');
+        INSERT INTO claim VALUES {claims};
+    """)
+    assert _names(ground(adapter, _profiled(adapter)), "claim.code") == {}
+
+
+@both
+@pytest.mark.parametrize("spelled", ["Tenant_Name, Desk_Name", "TENANT_NAME, DESK_NAME"], ids=["alike", "another way"])
+def test_the_dictionary_names_a_key_of_two_labels_however_it_is_spelled(tmp_path, ground, spelled):
+    adapter = _source(tmp_path, f"""
+        CREATE TABLE desk (Tenant_Name TEXT, Desk_Name TEXT, PRIMARY KEY (Tenant_Name, Desk_Name));
+        CREATE TABLE claim (n INTEGER PRIMARY KEY, tenant TEXT, desk TEXT,
+                            FOREIGN KEY (tenant, desk) REFERENCES desk({spelled}));
+        INSERT INTO desk VALUES ('Acme', 'N'), ('Acme', 'S');
+        INSERT INTO claim VALUES (1, 'Acme', 'N'), (2, 'Acme', 'S');
+    """)
+    assert _names(ground(adapter, _profiled(adapter), _dictionary(desk={"N": "North"})), "claim.desk") == {"N": "North"}
+
+
+@pytest.mark.parametrize("fails,left", [("SELECT DISTINCT u.", {}), ("HAVING", {"1": "Zebra", "2": "Yak"})],
+                         ids=["the codes, once two labels were found", "whether a code has two"])
+def test_a_name_ruled_out_does_not_come_back_where_the_codes_go_unread(tmp_path, fails, left):
+    class Unanswering(SQLiteAdapter):
+        def execute(self, sql, timeout_s=None):
+            if fails in sql:
+                raise RuntimeError("no answer")
+            return super().execute(sql, timeout_s)
+
+    adapter = _source(tmp_path, SHARED_IDS + TENANT_1)
+    stored = _profiled(adapter)
+    stored = stored.model_copy(update={"columns": [
+        column.model_copy(update={"coded_values": [
+            CodedValue(code="1", meaning="Zebra", source="lookup", read_from="desk.title"),
+            CodedValue(code="2", meaning="Yak", source="lookup", read_from="desk.title")]})
+        if column.id == "claim.owner" else column for column in stored.columns]})
+    out = _added(Unanswering(str(tmp_path / "acme.sqlite")), stored)
+    assert _names(out, "claim.owner") == left, "where nothing was learnt, nothing is known to have changed"
+
+
+def test_asking_for_two_labels_costs_what_the_tables_hold_not_their_product(tmp_path):
+    # No index on the claim's side, and most desks are no claim's. Counted in SQLite's own steps, not in time.
+    def steps(rows: int) -> int:
+        folder = tmp_path / str(rows)
+        folder.mkdir()
+        adapter = _source(folder, DESK)
+        con = sqlite3.connect(folder / "acme.sqlite")
+        con.executemany("INSERT INTO desk VALUES (1, ?, 'North')", [(n,) for n in range(rows)])
+        con.executemany("INSERT INTO claim VALUES (?, 1, 1)", [(n,) for n in range(rows)])
+        con.commit()
+        sent = []
+
+        class Recording(SQLiteAdapter):
+            def execute(self, sql, timeout_s=None):
+                sent.append(sql)
+                return super().execute(sql, timeout_s)
+
+        assert _names(_one_run(Recording(str(folder / "acme.sqlite")), _profiled(adapter)), "claim.owner") == {"1": "North"}
+        asked = [sql for sql in sent if "HAVING" in sql]
+        assert asked, "the control"
+        taken = [0]
+        con.set_progress_handler(lambda: taken.__setitem__(0, taken[0] + 1), 100)
+        for sql in asked:
+            con.execute(sql).fetchall()
+        con.close()
+        return taken[0]
+
+    assert steps(1_600) < 3 * steps(800)

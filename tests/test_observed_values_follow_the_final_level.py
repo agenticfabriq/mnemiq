@@ -683,7 +683,7 @@ def test_a_meaning_the_operator_gives_no_more_gives_way_to_the_lookups(tmp_path,
 
 @pytest.mark.parametrize("batches", [[["claim", "desk", "region"]], [["claim", "desk"], ["region"]]],
                          ids=["one run", "--add"])
-def test_the_dictionary_names_a_key_column_no_lookup_can_and_the_model_leaves_it(tmp_path, enriched, batches):
+def test_the_dictionary_names_a_key_column_no_lookup_can_and_the_model_is_sent_no_other_code(tmp_path, enriched, batches):
     # Desk 1 is another desk for each tenant, so the lookup names no owner: the codes reach the dictionary all the same.
     _source(tmp_path, OTHER + """
         CREATE TABLE desk (tenant INTEGER, id INTEGER, title TEXT, PRIMARY KEY (tenant, id));
@@ -694,8 +694,16 @@ def test_the_dictionary_names_a_key_column_no_lookup_can_and_the_model_leaves_it
     """)
     dictionary = tmp_path / "dictionary.json"
     dictionary.write_text(json.dumps({"columns": {"claim.owner": {"codes": {"1": "First desk"}}}}))
+    asked: dict[str, list[str]] = {}
+
+    class Model(_Model):
+        def annotate(self, table, facts, grounding=""):
+            asked.update({f"{table}.{fact.name}": fact.codes for fact in facts})
+            return super().annotate(table, facts, grounding)
+
     for n, tables in enumerate(batches):
-        out = enriched(tables, add=n > 0, dictionary=str(dictionary))
+        out = enriched(tables, add=n > 0, dictionary=str(dictionary), model=Model())
+    assert (asked["claim.owner"], asked["claim.tenant"]) == (["1"], []), "a key's values are read only to be named"
     assert _codes(out, "claim.owner") == [("1", "First desk", "dictionary", None)]
     assert _codes(out, "claim.tenant") == []
     assert _held(out, ("North", "South", "Zebra", "Yak")) == []
