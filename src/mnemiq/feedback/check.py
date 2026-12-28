@@ -15,7 +15,6 @@ from mnemiq.enrichment.statistics import estimated_tables
 from mnemiq.execute.runner import DEFAULT_TIMEOUT_S, ExecutionError, run
 from mnemiq.feedback.personal import may_name_a_person
 from mnemiq.generate.plan_query import decide_with_snapshot
-from mnemiq.semantic.values import SENSITIVE_PII
 from mnemiq.sql.verdict import Approved
 
 
@@ -48,7 +47,8 @@ def check_correction(sql: str, snapshot: Snapshot, adapter, *, values=None,
     A statement reading a table profiled from the source's statistics is planned and not run: nothing after the profile
     reads such a table's rows (`estimated_tables`)."""
     dialect = getattr(adapter, "dialect", "duckdb")
-    everything = GrantSet(frozenset(column.object_id for column in snapshot.columns), pii_clearance=classified_levels(snapshot))
+    classified = classified_levels(snapshot)
+    everything = GrantSet(frozenset(column.object_id for column in snapshot.columns), pii_clearance=classified)
     verdict = decide_with_snapshot(sql, snapshot=snapshot, grants=everything, adapter=adapter, dialect=dialect,
                                    target=dialect, values=values, guard_fanout=True)
     if not isinstance(verdict, Approved):
@@ -66,7 +66,7 @@ def check_correction(sql: str, snapshot: Snapshot, adapter, *, values=None,
             return Failed("it ran and returned no row, so nothing shows that it answers the question")
     read = {table.casefold() for table in tables}
     personal = {column.name.casefold() for column in snapshot.columns
-                if column.object_id.casefold() in read and column.pii_levels() & SENSITIVE_PII}
+                if column.object_id.casefold() in read and column.pii_levels() & classified}
     return Checked(sql=verdict.plan_sql, tables=tables,
                    personal=may_name_a_person(sqlglot.parse_one(verdict.plan_sql, read=dialect), personal))
 

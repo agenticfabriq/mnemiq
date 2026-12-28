@@ -142,11 +142,13 @@ def test_sql_that_does_one_or_neither_does_not(source, sql):
 
 
 def test_every_level_the_snapshot_holds_may_be_read_here(source):
-    # A certified dimension's own level, one no list of levels names, included.
+    # One no list of levels names included, and it is personal as any other.
     adapter, snapshot = source
     marked = snapshot.model_copy(update={"columns": [
         c.model_copy(update={"dimension_pii_levels": ["pci"]}) if c.id == "person.city" else c for c in snapshot.columns]})
-    assert isinstance(_check(source, "SELECT count(city) FROM person", snapshot=marked), Checked)
+    for sql, personal in (("SELECT count(city) FROM person", False), ("SELECT count(*) FROM person WHERE city = 'Paris'", True)):
+        checked = _check(source, sql, snapshot=marked)
+        assert isinstance(checked, Checked) and checked.personal is personal, sql
 
 
 def test_a_column_is_personal_in_its_own_table_alone(source):

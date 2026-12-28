@@ -19,8 +19,8 @@ statistics is not read: SQL over one is planned and not run.)
 
 `--by` says who is giving it, and defaults to `MNEMIQ_PRINCIPAL`. `--note` is for whoever approves it. The question and
 its SQL are also added to `eval-cases.json` beside the corrections, or to the file `--golden` names, so you can ask it
-again later and compare. Running those cases puts each question to the model, as anyone asking it would; the SQL is only
-compared with the answer. Retiring a correction leaves its case there.
+again later and compare. Running those cases puts each question to the model, as anyone asking it would; the SQL is run
+beside it, and the two results compared. Retiring a correction leaves its case there.
 
 ## Approve or retire it
 
@@ -35,9 +35,9 @@ mnemiq corrections retire fb-1a2b3c4d5e6f
   the file records both names.
 - One question has one approved answer. Approving a second is refused until the first is retired. Where merging two
   copies of the file brings two together, the list marks both `AT ODDS`.
-- SQL that reads a personal column (`pii` or `phi`) and holds a written value may name a person, as `WHERE name = '...'`
-  does, and its question with it. Approving one asks for `--yes`: read both first. mnemiq does not work out which value
-  meets which column, so it asks about some that name nobody.
+- SQL that reads a personal column (`pii`, `phi` or any other level) and holds a written value may name a person, as
+  `WHERE name = '...'` does, and its question with it. Approving one asks for `--yes`: read both first. mnemiq does not
+  work out which value meets which column, so it asks about some that name nobody.
 
 ## The file
 

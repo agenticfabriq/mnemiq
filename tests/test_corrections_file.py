@@ -131,20 +131,26 @@ def test_nor_does_the_group_that_may(tmp_path, monkeypatch):
     if not others:
         pytest.skip("this account is in one group")
     os.chown(path, -1, others[0])
-    save_corrections(path, [_one(), _one("fb-2")])
-    assert os.stat(path).st_gid == others[0]
+    with changing(path):
+        save_corrections(path, [_one(), _one("fb-2")])
+    assert os.stat(path).st_gid == others[0] == os.stat(f"{path}.lock").st_gid
+
+
+def test_a_file_of_a_group_this_account_cannot_give_to_is_left_as_it_was(tmp_path, monkeypatch):
+    path = str(tmp_path / "corrections.json")
+    save_corrections(path, [_one()])
+    before = os.stat(path).st_ino
 
     def refused(*_args):
         raise PermissionError("Operation not permitted")
 
     monkeypatch.setattr(module.os, "fchown", refused)
-    before = os.stat(path).st_ino
-    os.chown(path, -1, others[0])
     monkeypatch.setattr(module.os, "stat", _in_group(os.stat, path, 987654))
     with pytest.raises(PermissionError):
         save_corrections(path, [])
     monkeypatch.undo()
-    assert os.stat(path).st_ino == before and len(load_corrections(path)) == 2, "left as it was"
+    assert os.stat(path).st_ino == before and len(load_corrections(path)) == 1
+    assert os.listdir(tmp_path) == ["corrections.json"]
 
 
 def _in_group(stat_, path: str, group: int):

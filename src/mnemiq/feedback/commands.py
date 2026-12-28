@@ -81,37 +81,37 @@ def _list(settings, args) -> int:
         print(f"no corrections in {path}")
         return 0
     if not args.check:
-        _print(held, lambda one: _odds(one, held) if one.state == "approved" else None)
+        _print(held, lambda one: _odds(one, held) if one.state == "approved" else [])
         return 0
     source_id, check = _source(settings)
     _print(held, partial(_standing, held=held, source_id=source_id, check=check))
     return 0
 
 
-def _print(held: list[Correction], standing: Callable[[Correction], str | None]) -> None:
+def _print(held: list[Correction], standing: Callable[[Correction], list[str]]) -> None:
     for one in held:
         approved = f", approved by {one.approved_by} {_day(one.approved_at)}" if one.approved_by else ""
         print(f"{one.id}  {one.state:<8}  {one.source_id}  by {one.by} {_day(one.at)}{approved}  {one.question}")
-        for line in (f"note: {one.note}" if one.note else None, standing(one)):
-            if line:
-                print(f"    {line}")
+        for line in ([f"note: {one.note}"] if one.note else []) + standing(one):
+            print(f"    {line}")
 
 
-def _standing(one: Correction, held: list[Correction], source_id: str, check) -> str | None:
+def _standing(one: Correction, held: list[Correction], source_id: str, check) -> list[str]:
     """What `--check` says of a correction; nothing of a retired one."""
     if one.state == "retired":
-        return None
+        return []
+    odds = _odds(one, held)
     if one.source_id != source_id:
-        return f"not checked: this deployment reads {source_id}"
+        return [f"not checked: this deployment reads {source_id}", *odds]
     checked = check(one.sql)
     if isinstance(checked, Failed):
-        return f"FAILS: {checked.reason}"
-    return _odds(one, held) or f"passes, reading {', '.join(checked.tables)}"
+        return [f"FAILS: {checked.reason}", *odds]
+    return odds or [f"passes, reading {', '.join(checked.tables)}"]
 
 
-def _odds(one: Correction, held: list[Correction]) -> str | None:
+def _odds(one: Correction, held: list[Correction]) -> list[str]:
     other = at_odds(one, held)
-    return f"AT ODDS with {', '.join(other)}, which answers its question another way" if other else None
+    return [f"AT ODDS with {', '.join(other)}, which answers its question another way"] if other else []
 
 
 def _approve(settings, args) -> int:

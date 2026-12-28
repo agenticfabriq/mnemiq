@@ -317,6 +317,11 @@ def test_two_approved_answers_a_merge_brought_together_are_listed_as_that(acme, 
     save_corrections(path, [one, one.model_copy(update={"id": "fb-b", "sql": "SELECT 1", "question": "how much was claimed"})])
     code, said = run("corrections", "list")
     assert code == 0 and said.count("AT ODDS") == 2
+    con = sqlite3.connect(acme / "acme.sqlite")
+    con.executescript("ALTER TABLE claim RENAME COLUMN amount TO gross;")
+    con.close()
+    code, said = run("corrections", "list", "--check")
+    assert code == 0 and said.count("AT ODDS") == 2 and said.count("FAILS") == 1, "both, and what else is said of one"
     code, said = run("corrections", "approve", "fb-a")
     assert code == 1 and "fb-b" in said
 

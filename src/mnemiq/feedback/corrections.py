@@ -98,8 +98,16 @@ def _lock_file(path: str) -> int:
     except PermissionError:
         return os.open(beside, os.O_RDONLY)
     with suppress(OSError):  # no corrections yet, or another account's lock file
-        os.fchmod(lock, os.stat(path).st_mode & 0o777)
+        _open_to_the_same(lock, path)
     return lock
+
+
+def _open_to_the_same(handle: int, path: str) -> None:
+    """Gives the open file the group and the mode of the one at `path`."""
+    there = os.stat(path)
+    if os.fstat(handle).st_gid != there.st_gid:
+        os.fchown(handle, -1, there.st_gid)
+    os.fchmod(handle, there.st_mode & 0o777)
 
 
 def save_corrections(path: str, corrections: list[Correction]) -> None:
@@ -115,12 +123,8 @@ def write_whole(path: str, held) -> None:
     beside = f"{path}.{uuid4().hex}.writing"
     try:
         with open(beside, "x", encoding="utf-8") as fh:
-            if os.path.exists(path):  # settled while the file is empty
-                there = os.stat(path)
-                if os.fstat(fh.fileno()).st_gid != there.st_gid:
-                    os.fchmod(fh.fileno(), 0o600)
-                    os.fchown(fh.fileno(), -1, there.st_gid)
-                os.fchmod(fh.fileno(), there.st_mode & 0o777)
+            if os.path.exists(path):
+                _open_to_the_same(fh.fileno(), path)  # while it is empty
             fh.write(json.dumps(held, indent=2, ensure_ascii=False) + "\n")
         os.replace(beside, path)
     except BaseException:
