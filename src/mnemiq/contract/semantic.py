@@ -195,11 +195,15 @@ class Example(BaseModel):
     sql: str
     tables: list[str] = Field(default_factory=list)
     object_id: str
-    # Who supplied it: a person here, as a correction they approved, or a certified record. None for one enrichment
-    # wrote. Set as it is laid (`feedback.lay`), never taken from a record.
-    source: Literal["correction", "certified"] | None = None
-    # The id a correction has in the deployment's corrections file; None on every other.
-    correction_id: str | None = None
+    # "certified" where a certified record supplied it, None where enrichment wrote it. Set as it is laid
+    # (`feedback.lay`), never taken from a record.
+    source: Literal["certified"] | None = None
+
+
+class ApprovedCorrection(Example):
+    """A question and the SQL a person here approved for it, under the id it has in the deployment's corrections file."""
+
+    correction_id: str
 
 
 class Relationship(BaseModel):
@@ -315,6 +319,9 @@ class Snapshot(BaseModel):
     compatibility_profiles: list[CompatibilityProfile] = Field(default_factory=list)
     table_facts: list[TableFacts] = Field(default_factory=list)
     examples: list[Example] = Field(default_factory=list)
+    # Beside the examples and never among them: a question of these can name a person, and an engine from before the field
+    # offers what `examples` holds as starter questions. That engine passes over this.
+    corrections: list[ApprovedCorrection] = Field(default_factory=list)
     # A digest of the distinct values enrichment harvested into the value index (`semantic.values.value_index_digest`),
     # which lives outside the snapshot: content, so a value replaced at the source moves `content_version` as a value
     # kept in `coded_values` does. None where none were harvested, and on a snapshot enriched before the field, whose

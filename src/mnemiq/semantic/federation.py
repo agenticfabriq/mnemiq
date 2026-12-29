@@ -58,11 +58,24 @@ def _sql_named_in(catalog: str, example: Example) -> str | None:
     return tree.sql(dialect="duckdb")
 
 
+def _owned(catalog: str, example: Example, **named) -> Example:
+    return example.model_copy(update={"object_id": qualify_object_id(catalog, example.object_id),
+                                      "tables": [qualify_object_id(catalog, t) for t in example.tables], **named})
+
+
+def _qualified(spec: SourceSpec, snap: Snapshot, example: Example, which: str) -> Example | None:
+    """`example`, one a person supplied, as the federation holds it; None, and said, where its SQL cannot be named so."""
+    if (sql := _sql_named_in(spec.catalog, example)) is None:
+        _say_left_out(snap.source_id, snap.version, spec.catalog, which)
+        return None
+    return _owned(spec.catalog, example, sql=sql)
+
+
 def merge_snapshots(pairs: list[tuple[SourceSpec, Snapshot]]) -> FederatedSnapshot:
     """Union N per-source snapshots into one qualified FederatedSnapshot. object_ids (and the
     table refs inside examples) are prefixed with each source's catalog so nothing collides in
     a single shared index."""
-    columns, table_facts, examples, bindings, definitions = [], [], [], [], []
+    columns, table_facts, examples, corrections, bindings, definitions = [], [], [], [], [], []
     views, jobs = [], []
     lookups: dict[str, list[str | None]] = {}
     for spec, snap in pairs:
@@ -83,16 +96,13 @@ def merge_snapshots(pairs: list[tuple[SourceSpec, Snapshot]]) -> FederatedSnapsh
                           for text, deps in tf.reads.items()},
             }))
         for e in snap.examples:
-            # Only one a person supplied. One enrichment wrote is merged as it always was: an index built before holds its
-            # question and SQL as they were, and shows only what matches them.
-            if (sql := _sql_named_in(cat, e) if e.source else e.sql) is None:
-                _say_left_out(snap.source_id, snap.version, cat, e.correction_id or f"the one asking {e.question!r}")
-                continue
-            examples.append(e.model_copy(update={
-                "sql": sql,
-                "object_id": qualify_object_id(cat, e.object_id),
-                "tables": [qualify_object_id(cat, t) for t in e.tables],
-            }))
+            # One enrichment wrote is merged as it always was: an index built before holds its question and SQL as they
+            # were, and shows only what matches them.
+            if (merged := _qualified(spec, snap, e, f"a certified one reading {', '.join(e.tables)}") if e.source else _owned(cat, e)) is not None:
+                examples.append(merged)
+        for c in snap.corrections:
+            if (merged := _qualified(spec, snap, c, c.correction_id)) is not None:
+                corrections.append(merged)
         for sb in snap.source_bindings:
             bindings.append(
                 sb.model_copy(update={"object_id": qualify_object_id(cat, sb.object_id)})
@@ -118,7 +128,7 @@ def merge_snapshots(pairs: list[tuple[SourceSpec, Snapshot]]) -> FederatedSnapsh
         version=_composite_version(pairs),
         source_id="federated",
         created_at=max((snap.created_at for _, snap in pairs), default="t"),
-        columns=columns, table_facts=table_facts, examples=examples,
+        columns=columns, table_facts=table_facts, examples=examples, corrections=corrections,
         source_bindings=bindings, definitions=definitions, views=views, jobs=jobs,
         registry={spec.catalog: spec.schema for spec, _ in pairs}, lookups=lookups,
     )

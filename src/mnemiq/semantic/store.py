@@ -92,11 +92,9 @@ def _card_rows(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, embedder: Emb
 
 
 def _by_table(snapshot: Snapshot) -> dict[str, list[Example]]:
-    """The snapshot's examples by the table each is indexed in, those with none left out."""
-    held: dict[str, list[Example]] = {}
-    for example in snapshot.examples:
-        held.setdefault("correction" if example.source == "correction" else "example", []).append(example)
-    return held
+    """The snapshot's examples and corrections by the table each is indexed in, a table with none left out."""
+    held = zip(_EXAMPLE_TABLES, (snapshot.examples, snapshot.corrections), strict=True)
+    return {table: examples for table, examples in held if examples}
 
 
 def _example_rows(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, embedder: Embedder

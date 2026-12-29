@@ -18,7 +18,7 @@ from mnemiq.feedback.corrections import (
     Correction, CorrectionsError, at_odds, changing, corrections_path, load_corrections, save_corrections,
 )
 from mnemiq.feedback.lay import (
-    Check, corrections_in, lay_certified, lay_corrections, left_out, unmarked_certified,
+    Check, lay_certified, lay_corrections, left_out, unmarked_certified,
 )
 
 _OFF = "The model is shown corrections only where `corrections_min_similarity` is set, and it is off unless you set it."
@@ -197,7 +197,7 @@ def _apply(settings, args) -> int:
                 if isinstance(exc, OSError):
                     raise CorrectionsError(f"nothing applied: {exc}") from exc
                 raise
-    print(f"{corrections_in(laid)} approved correction(s) laid in snapshot {laid.version}")
+    print(f"{len(laid.corrections)} approved correction(s) laid in snapshot {laid.version}")
     say_left_out(laid)
     print(_OFF)
     return built

@@ -610,7 +610,6 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
     from mnemiq.enrichment.pipeline import content_version, profile_outcome
     from mnemiq.feedback.commands import say_left_out, supplied
     from mnemiq.feedback.corrections import CorrectionsError, corrections_path, load_corrections
-    from mnemiq.feedback.lay import corrections_in
     from mnemiq.ontology.records import load_records, merge_records
 
     from mnemiq.adapters.scoped import TablesNotFound
@@ -899,8 +898,8 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
         + f") -> {settings.store_path}"
     )
     _say_pruned(settings, con, snap.source_id, pruned)
-    if n_corrections := corrections_in(snap):
-        print(f"{n_corrections} approved correction(s) laid")
+    if snap.corrections:
+        print(f"{len(snap.corrections)} approved correction(s) laid")
     say_left_out(snap)
     if failed:
         # Never report a silent partial success: a whole class of tables failing (e.g. a missing

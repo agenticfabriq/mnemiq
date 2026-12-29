@@ -92,10 +92,12 @@ def withhold(snapshot: Snapshot, keeps: Callable[[str], bool], *, harvested: boo
     facts = [facts for facts in snapshot.table_facts if keeps(facts.object_id)]
     examples = [example for example in snapshot.examples
                 if (read := reads(example)) and all(keeps(table) for table in read)]
+    corrections = [one for one in snapshot.corrections if (read := reads(one)) and all(keeps(table) for table in read)]
     if (all(new is old for new, old in zip(columns, snapshot.columns)) and len(facts) == len(snapshot.table_facts)
-            and len(examples) == len(snapshot.examples)):
+            and len(examples) == len(snapshot.examples) and len(corrections) == len(snapshot.corrections)):
         return snapshot
-    return snapshot.model_copy(update={"columns": columns, "table_facts": facts, "examples": examples})
+    return snapshot.model_copy(update={"columns": columns, "table_facts": facts, "examples": examples,
+                                       "corrections": corrections})
 
 
 def _withheld(column, *, harvested: bool, shown: bool, certified: bool):

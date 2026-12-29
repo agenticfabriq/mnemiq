@@ -15,6 +15,7 @@ import re
 import threading
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 
 import pytest
 
@@ -25,7 +26,7 @@ from mnemiq.agent.route import UnknownMode
 from mnemiq.authz.grants import DenyAll
 from mnemiq.cache.store import NullCache, TwoTierCache
 from mnemiq.config import Settings
-from mnemiq.contract.semantic import Example
+from mnemiq.contract.semantic import ApprovedCorrection, Example
 from mnemiq.llm.embeddings import LLMEmbedder
 from mnemiq.runtime import SnapshotMissing, build_runtime
 from mnemiq.semantic.retrieval import _retrieve_examples
@@ -479,26 +480,27 @@ EXAMPLE_QUESTION = "how many wide rows are there"
 EXAMPLE_LITERALS = {SOURCE_ID: "own-example-literal", "acme": "other-example-literal"}
 
 
-def _store_examples(settings: Settings, **whose) -> None:
+def _store_examples(settings: Settings, corrections: bool = False) -> None:
     """Index the store's snapshot as `mnemiq build` does, and store one example under each source id in
-    `EXAMPLE_LITERALS`, each reading `wide` and carrying its own literal; `whose` says who supplied them."""
+    `EXAMPLE_LITERALS`, each reading `wide` and carrying its own literal; with `corrections`, as approved corrections."""
     from mnemiq.enrichment.pipeline import content_version
     from mnemiq.store.snapshot_store import save_snapshot
 
     con = init_store(settings.store_path)
     snapshot = load_snapshot(con, current_version(con, SOURCE_ID))
     embedder = LLMEmbedder(settings)
-    examples = {source_id: Example(question=EXAMPLE_QUESTION, tables=["wide"], object_id="wide",
-                                   sql=f"SELECT COUNT(*) AS n FROM wide WHERE col_0 = '{literal}'", **whose)
+    made, held = (partial(ApprovedCorrection, correction_id="fb-1"), "corrections") if corrections else (Example, "examples")
+    examples = {source_id: made(question=EXAMPLE_QUESTION, tables=["wide"], object_id="wide",
+                                sql=f"SELECT COUNT(*) AS n FROM wide WHERE col_0 = '{literal}'")
                 for source_id, literal in EXAMPLE_LITERALS.items()}
     # The served snapshot holds its own source's example, as an enrich that harvested it would: an example is served
     # only when the served snapshot holds it (M392).
-    snapshot = snapshot.model_copy(update={"examples": [examples[SOURCE_ID]]})
+    snapshot = snapshot.model_copy(update={held: [examples[SOURCE_ID]]})
     snapshot = snapshot.model_copy(update={"version": content_version(snapshot)})
     save_snapshot(con, snapshot)
     build_index(con, snapshot, embedder)
     for source_id, example in examples.items():
-        build_example_index(con, snapshot.model_copy(update={"source_id": source_id, "examples": [example]}),
+        build_example_index(con, snapshot.model_copy(update={"source_id": source_id, held: [example]}),
                             embedder)
     con.close()
 
@@ -544,15 +546,12 @@ def test_direct_mode_serves_the_stores_examples(tmp_path, model):
     assert any("WORKED EXAMPLES" in prompt and EXAMPLE_LITERALS[SOURCE_ID] in prompt for prompt in prompts)
 
 
-CORRECTED = {"source": "correction", "correction_id": "fb-1"}
-
-
 def test_superset_mode_shows_no_correction_even_where_its_setting_got_in(tmp_path, model, fake, monkeypatch,
                                                                          no_direct_source):
     """The setting is refused there at boot. Were it not, a correction would still be kept from the prompt."""
     monkeypatch.setattr("mnemiq.profiles._refuse_corrections_in_superset_mode", lambda *args: None)
     settings = superset_deployment(tmp_path, model.url, fake.url).model_copy(update={"corrections_min_similarity": 0.5})
-    _store_examples(settings, **CORRECTED)
+    _store_examples(settings, corrections=True)
     answer = build_runtime(settings).ask(EXAMPLE_QUESTION, IDENTITY, delegation=DelegatedToken(TOKEN))
     assert not answer.deferred and not answer.failed, answer.answer
     prompts = [json.dumps(request) for request in model.requests]
@@ -564,7 +563,7 @@ def test_superset_mode_shows_no_correction_even_where_its_setting_got_in(tmp_pat
 def test_direct_mode_shows_a_correction_where_the_deployment_says_to_and_not_to_its_own_case(tmp_path, model, cut_off,
                                                                                              graded, shown):
     settings = deployment(tmp_path, model.url).model_copy(update={"corrections_min_similarity": cut_off})
-    _store_examples(settings, **CORRECTED)
+    _store_examples(settings, corrections=True)
     answer = build_runtime(settings).ask(EXAMPLE_QUESTION, IDENTITY, graded=graded)
     assert not answer.deferred and not answer.failed, answer.answer
     prompts = [json.dumps(request) for request in model.requests]

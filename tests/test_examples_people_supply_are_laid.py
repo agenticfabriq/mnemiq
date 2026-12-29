@@ -59,9 +59,9 @@ BY_CITY = "SELECT p.city, sum(c.amount) AS claimed FROM claim c JOIN person p ON
 def test_an_approved_correction_is_laid_as_the_check_read_it(acme):
     snapshot, check = acme
     laid = lay_corrections(snapshot, check, [TOTAL, _correction("fb-2", "Claimed by city?", BY_CITY)])
-    assert laid.examples[0] == WRITTEN_BY_ENRICHMENT, "enrichment's own stay"
-    total, by_city = laid.examples[1:]
-    assert (total.question, total.source, total.correction_id) == (TOTAL.question, "correction", "fb-1")
+    assert laid.examples == [WRITTEN_BY_ENRICHMENT], "enrichment's own stay, and a correction is not one of them"
+    total, by_city = laid.corrections
+    assert (total.question, total.correction_id) == (TOTAL.question, "fb-1")
     assert total.sql == "SELECT SUM(amount) FROM claim", "the plan, without the limit the engine puts on an answer"
     assert (total.tables, total.object_id) == (["claim"], "claim")
     assert sorted(by_city.tables) == ["claim", "person"] and by_city.object_id in by_city.tables
@@ -89,7 +89,7 @@ def test_nor_one_of_another_source(acme):
 def test_one_that_fails_the_check_is_left_out_and_says_why(acme, sql, why):
     snapshot, check = acme
     laid = lay_corrections(snapshot, check, [_correction("fb-9", "Why?", sql), TOTAL])
-    assert [example.correction_id for example in laid.examples] == [None, "fb-1"], "and the others are laid"
+    assert [one.correction_id for one in laid.corrections] == ["fb-1"], "and the others are laid"
     (what, said), = left_out(laid)
     assert what == "correction fb-9" and why in said and said
 
@@ -107,7 +107,7 @@ def test_two_approved_answers_to_one_question_are_neither_laid(acme):
     snapshot, check = acme
     other = _correction("fb-3", "how much was  claimed", "SELECT max(amount) FROM claim")
     laid = lay_corrections(snapshot, check, [TOTAL, other])
-    assert laid.examples == [WRITTEN_BY_ENRICHMENT]
+    assert laid.corrections == []
     assert [(what, "retire" in why) for what, why in left_out(laid)] == [("correction fb-1", True), ("correction fb-3", True)]
 
 
@@ -115,7 +115,7 @@ def test_a_certified_example_is_laid_with_the_tables_its_sql_reads(acme):
     snapshot, check = acme
     laid = lay_certified(snapshot, check, [_record("names", "Who claims?", "SELECT name FROM person", tables=("claim",))])
     one = laid.examples[-1]
-    assert (one.source, one.tables, one.object_id, one.correction_id) == ("certified", ["person"], "person", None)
+    assert (one.source, one.tables, one.object_id) == ("certified", ["person"], "person")
     assert [(ref.object_type, ref.object_id, ref.version_hash) for ref in laid.certified_refs] == [
         ("example", "names", "names-v1")]
     grants = GrantSet(frozenset({"claim"}))
@@ -132,9 +132,8 @@ def test_a_certified_example_that_fails_the_check_is_left_out_and_no_reference_n
 
 def test_a_record_does_not_say_whose_example_it_is(acme):
     snapshot, check = acme
-    claims_to_be = _record("total", "How much?", "SELECT sum(amount) FROM claim", source="correction", correction_id="fb-1")
-    one = lay_certified(snapshot, check, [claims_to_be]).examples[-1]
-    assert (one.source, one.correction_id) == ("certified", None)
+    says_nothing = _record("total", "How much?", "SELECT sum(amount) FROM claim", source=None)
+    assert lay_certified(snapshot, check, [says_nothing]).examples[-1].source == "certified"
 
 
 def test_certified_examples_laid_again_are_held_once_and_a_withdrawn_one_goes(acme):
@@ -149,16 +148,17 @@ def test_neither_laying_takes_out_what_the_other_laid(acme):
     snapshot, check = acme
     record = _record("cities", "Which cities?", "SELECT city FROM person")
     both = lay_corrections(lay_certified(snapshot, check, [record]), check, [TOTAL])
-    assert [example.source for example in both.examples] == [None, "certified", "correction"]
-    assert [example.source for example in lay_certified(both, check, [record]).examples] == [None, "correction", "certified"]
-    assert [example.source for example in lay_corrections(both, check, []).examples] == [None, "certified"]
+    assert [e.source for e in both.examples] == [None, "certified"] and [c.correction_id for c in both.corrections] == ["fb-1"]
+    assert lay_certified(both, check, [record]) == both
+    assert lay_certified(both, check, []).corrections == both.corrections
+    assert lay_corrections(both, check, []).examples == both.examples
 
 
 def test_a_question_a_certified_example_answers_is_not_a_corrections(acme):
     snapshot, check = acme
     certified = lay_certified(snapshot, check, [_record("total", "how much was claimed", "SELECT sum(amount) FROM claim")])
     laid = lay_corrections(certified, check, [TOTAL])
-    assert laid.examples == certified.examples
+    assert laid.corrections == [] and laid.examples == certified.examples
     (what, why), = left_out(laid)
     assert what == "correction fb-1" and "certified" in why
 
@@ -177,6 +177,7 @@ def test_a_snapshot_without_the_new_fields_keeps_its_version_and_the_format_says
     snapshot, _check = acme
     dumped = snapshot.model_dump(mode="json", by_alias=True)
     for example in dumped["examples"]:
-        del example["source"], example["correction_id"]
+        del example["source"]
+    del dumped["corrections"]
     assert content_version(type(snapshot).model_validate(dumped)) == snapshot.version
     assert tuple(int(part) for part in FORMAT_VERSION.split(".")) >= (1, 14, 0)

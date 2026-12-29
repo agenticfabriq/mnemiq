@@ -8,7 +8,7 @@ reopened at the friendliest point in the product.
 from __future__ import annotations
 
 from mnemiq.authz.grants import GrantSet
-from mnemiq.contract.semantic import CodedValue, Column, Example, Snapshot
+from mnemiq.contract.semantic import ApprovedCorrection, CodedValue, Column, Example, Snapshot
 from mnemiq.semantic.starters import compose_starters
 from mnemiq.sql.policy import AccessPolicy
 
@@ -132,10 +132,20 @@ def test_a_curated_example_naming_an_ungranted_table_is_dropped():
 def test_a_correction_is_never_offered():
     """It is somebody's own words, which can name a person, and a starter is scoped by the tables it reads alone."""
     of = {"sql": "SELECT 1 FROM film", "tables": ["film"], "object_id": "film"}
-    examples = [Example(question="What did Ada rent?", source="correction", correction_id="fb-1", **of),
-                Example(question="How many films?", source="certified", **of)]
-    out = compose_starters(snap([], examples), grants("film"), AccessPolicy(), limit=10)
-    assert out == ["How many films?"]
+    held = snap([], [Example(question="How many films?", source="certified", **of)]).model_copy(update={
+        "corrections": [ApprovedCorrection(question="What did Ada rent?", correction_id="fb-1", **of)]})
+    assert compose_starters(held, grants("film"), AccessPolicy(), limit=10) == ["How many films?"]
+
+
+def test_nor_by_an_engine_from_before_there_were_any():
+    """A server rolled back, or a replica not yet upgraded, reads the snapshot a newer one saved, and offers whatever its
+    `examples` hold. So no correction is ever there: it is in a field such a reader passes over."""
+    import json
+
+    of = {"sql": "SELECT 1 FROM film", "tables": ["film"], "object_id": "film"}
+    held = snap([]).model_copy(update={"corrections": [ApprovedCorrection(question="What did Ada rent?", correction_id="fb-1", **of)]})
+    saved = json.loads(held.model_dump_json(by_alias=True))
+    assert saved["examples"] == [] and "Ada" in json.dumps(saved.pop("corrections")) and "Ada" not in json.dumps(saved)
 
 
 def test_the_grouping_prefers_a_table_the_aggregate_did_not_already_use():

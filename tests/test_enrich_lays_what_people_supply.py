@@ -21,8 +21,8 @@ def _keep(settings, *corrections) -> None:
                       "at": "2026-12-28T00:00:00+00:00"}) for id_, question, sql, state in corrections])
 
 
-def _laid(settings) -> list[tuple[str | None, str | None, str]]:
-    return [(e.source, e.correction_id, e.question) for e in _latest(settings).examples]
+def _laid(settings) -> list[tuple[str, str]]:
+    return [(c.correction_id, c.question) for c in _latest(settings).corrections]
 
 
 def _certify(monkeypatch, *records) -> None:
@@ -39,7 +39,7 @@ def test_enrich_lays_the_approved_ones_and_names_what_it_leaves_out(shop, capsys
     _keep(whole, ("fb-1", *BY_REGION, "approved"), ("fb-2", "How many orders?", "SELECT count(*) FROM orders", "waiting"),
           ("fb-3", "By colour?", "SELECT colour FROM orders", "approved"))
     assert _cmd_enrich(whole) == 0
-    assert _laid(whole) == [("correction", "fb-1", BY_REGION[0])]
+    assert _laid(whole) == [("fb-1", BY_REGION[0])] and _latest(whole).examples == []
     said = capsys.readouterr()
     assert "1 approved correction(s) laid" in said.out
     assert "correction fb-3 is left out: it names a column the snapshot does not hold" in said.err
@@ -104,12 +104,12 @@ def test_add_lays_them_over_the_merged_tables_once(shop, capsys):  # noqa: F811
     first, second = settings(["orders"]), None
     _keep(first, ("fb-1", *BY_REGION, "approved"), ("fb-2", "How many orders?", "SELECT count(*) FROM orders", "approved"))
     assert _cmd_enrich(first) == 0
-    assert [id_ for _source, id_, _q in _laid(first)] == ["fb-2"], "the join reads a table no run has seen"
+    assert [id_ for id_, _q in _laid(first)] == ["fb-2"], "the join reads a table no run has seen"
     assert "fb-1" in capsys.readouterr().err
     second = settings(["customers"])
     for _again in range(2):
         assert _cmd_enrich(second, add=True) == 0
-        assert [id_ for _source, id_, _q in _laid(second)] == ["fb-1", "fb-2"]
+        assert [id_ for id_, _q in _laid(second)] == ["fb-1", "fb-2"]
         assert "left out" not in capsys.readouterr().err
     held = load_corrections(corrections_path(second))
     save_corrections(corrections_path(second), [one.model_copy(update={"state": "retired"}) for one in held])
@@ -187,7 +187,8 @@ def test_the_phase_that_writes_examples_leaves_the_certified_ones(shop, monkeypa
     monkeypatch.setattr("mnemiq.enrichment.examples.LLMExampleGenerator", lambda client: FakeExampleGenerator(
         {"orders": [{"question": "Orders by status?", "sql": "SELECT status, count(*) AS n FROM orders GROUP BY status"}]}))
     assert _cmd_enrich(whole) == 0
-    assert _laid(whole) == [(None, None, "Orders by status?"), ("certified", None, "How many orders?")]
+    assert [(e.source, e.question) for e in _latest(whole).examples] == [
+        (None, "Orders by status?"), ("certified", "How many orders?")]
 
 
 def test_a_correction_cut_short_is_not_counted_as_enrichments_own_statement(shop, monkeypatch, capsys):  # noqa: F811

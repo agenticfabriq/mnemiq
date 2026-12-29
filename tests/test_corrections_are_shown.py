@@ -8,7 +8,7 @@ import pytest
 
 from mnemiq.authz.grants import GrantSet
 from mnemiq.config import Settings
-from mnemiq.contract import Column, Example, IdentityContext, Snapshot
+from mnemiq.contract import ApprovedCorrection, Column, Example, IdentityContext, Snapshot
 from mnemiq.generate.prompts import system_prompt, user_prompt, writer_user_prompt
 from mnemiq.llm.window import largest_prompts
 from mnemiq.semantic.retrieval import MAX_CORRECTIONS, retrieve
@@ -38,12 +38,14 @@ def _column(table, name, **fields):
 
 
 def _of(question, sql="SELECT sum(amount) FROM claim", tables=("claim",), source="correction", id_="fb-1"):
-    return Example(question=question, sql=sql, tables=list(tables), object_id=tables[0], source=source,
-                   correction_id=id_ if source == "correction" else None)
+    of = {"question": question, "sql": sql, "tables": list(tables), "object_id": tables[0]}
+    return ApprovedCorrection(correction_id=id_, **of) if source == "correction" else Example(source=source, **of)
 
 
-def _snapshot(*examples, version="v1"):
-    return Snapshot(version=version, source_id="acme", created_at="t", examples=list(examples), columns=[
+def _snapshot(*held, version="v1"):
+    corrections = [one for one in held if isinstance(one, ApprovedCorrection)]
+    return Snapshot(version=version, source_id="acme", created_at="t", corrections=corrections,
+                    examples=[one for one in held if one not in corrections], columns=[
         _column("claim", "amount"), _column("claim", "person_id"), _column("person", "person_id"),
         _column("person", "name", pii_level="pii")])
 
@@ -83,6 +85,13 @@ def test_the_nearest_five_are_shown():
     assert [e.question for e in _shown(snapshot, alike, 0.75, k=2).corrections] == ["Q0?", "Q1?", "Q2?", "Q3?", "Q4?"]
 
 
+def test_one_a_person_may_read_is_found_however_many_nearer_ones_they_may_not():
+    nearer = [_of(f"N{n}?", sql=f"SELECT name FROM person WHERE name = 'n{n}'", tables=("person",), id_=f"fb-n{n}") for n in range(40)]
+    alike = {one.question: 0.99 for one in nearer} | ALIKE
+    uncleared = GrantSet(frozenset({"claim", "person"}))
+    assert [c.question for c in _shown(_snapshot(*nearer, _of(CLOSE)), alike, 0.75, grants=uncleared).corrections] == [CLOSE]
+
+
 BY_NAME = _of(CLOSE, sql="SELECT sum(amount) FROM claim JOIN person USING (person_id) WHERE name = 'Ada Example'",
               tables=("claim", "person"))
 
@@ -100,6 +109,14 @@ def test_only_who_may_read_all_that_it_does_is_shown_one(grants, seen):
 
 def test_nor_who_is_kept_from_some_rows_of_a_table_it_reads():
     assert _shown(_snapshot(BY_NAME), ALIKE, 0.75, withheld=lambda table: table == "person").corrections == []
+
+
+def test_the_snapshot_a_request_is_shown_holds_none_that_reads_a_table_withheld_from_it():
+    from mnemiq.semantic.withheld import withhold
+
+    total = _of(CLOSE, id_="fb-2")
+    shown = withhold(_snapshot(BY_NAME, total), lambda table: table != "person", harvested=True, shown=True)
+    assert shown.corrections == [total]
 
 
 def test_one_the_served_snapshot_no_longer_holds_is_not_shown_from_the_index():
@@ -144,7 +161,7 @@ def test_corrections_are_indexed_apart_and_go_with_the_rest():
     clear_example_index(con, "acme")
     assert _indexed(con) == {"example": [], "correction": []}
     build_indexes(con, both, embedder)
-    build_indexes(con, both.model_copy(update={"source_id": "federated", "examples": []}), embedder, sole=True)
+    build_indexes(con, both.model_copy(update={"source_id": "federated", "examples": [], "corrections": []}), embedder, sole=True)
     assert _indexed(con) == {"example": [], "correction": []}, "a federated index stands in for its members'"
 
 
@@ -184,16 +201,16 @@ def test_the_judge_is_not_shown_them():
 # -- a question being graded ------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("case_id,question,left", [
-    ("fb-1", "Another wording?", ["fb-2", None]), ("bird-7", "what was  claimed in ALL", ["fb-2", None]),
-    (None, CLOSE, ["fb-2", None]), ("bird-7", ASKED, ["fb-1", "fb-2", None]),
+    ("fb-1", "Another wording?", ["fb-2"]), ("bird-7", "what was  claimed in ALL", ["fb-2"]),
+    (None, CLOSE, ["fb-2"]), ("bird-7", ASKED, ["fb-1", "fb-2"]),
 ], ids=["its own case's", "its own question's", "asked by no case", "another question's stays"])
 def test_the_correction_that_holds_its_answer_is_left_out(case_id, question, left):
     from mnemiq.semantic.retrieval import without_its_own_correction
 
-    # An example enrichment or a record supplied is no one's answer to a case: the last asks a corrected question and stays.
+    # An example enrichment or a record supplied is no one's answer to a case: this one asks a corrected question and stays.
     snapshot = _snapshot(_of(CLOSE), _of(FAR, id_="fb-2"), _of(CLOSE, source="certified"))
     kept = without_its_own_correction(snapshot, case_id, question)
-    assert [e.correction_id for e in kept.examples] == left
+    assert [c.correction_id for c in kept.corrections] == left and kept.examples == snapshot.examples
     assert kept.version == snapshot.version
 
 

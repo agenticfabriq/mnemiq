@@ -34,7 +34,7 @@ logger = logging.getLogger(__name__)
 #   union          views: in the merge, as per_table with discovery done only if both runs' was; then discovered again
 #                  over the union by the caller (`union_views`), since a run discovers views only within its subset
 #   examples       a kept example survives only if it reads no table the run enriched again; a person's own are then laid
-#                  again over the merge by the caller (`feedback.lay`)
+#                  again over the merge by the caller (`feedback.lay`), the corrections with them
 #   jobs           a per-table job (`profile:*`, `facts:<t>`) goes with its table; source-level jobs are the run's,
 #                  except the partitions and view-discovery jobs, which keep the weaker of the two runs', and the
 #                  `superset:oracle` job, kept only where both runs carry it for one Oracle service and schema
@@ -61,6 +61,7 @@ MERGE_FIELDS: dict[str, str] = {
     "compatibility_profiles": "run",
     "table_facts": "per_table",
     "examples": "examples",
+    "corrections": "run",
     "certified_refs": "run",
     "version_scheme": "version",
     "value_index_digest": "version",

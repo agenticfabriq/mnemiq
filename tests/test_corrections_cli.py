@@ -462,7 +462,7 @@ def test_apply_puts_the_approved_ones_in_the_latest_snapshot_and_its_index(acme,
     code, said = run("corrections", "apply")
     assert code == 0 and "1 approved correction" in said
     after = _saved(acme)
-    assert [(e.source, e.correction_id, e.question) for e in after.examples] == [("correction", mine, TOTAL[0])]
+    assert [(c.correction_id, c.question) for c in after.corrections] == [(mine, TOTAL[0])] and after.examples == []
     assert after.version != before.version and after.columns == before.columns
     assert after.value_index_digest == before.value_index_digest, "the values it was saved with are still its own"
     con = _store(acme)
@@ -481,7 +481,7 @@ def test_apply_twice_is_applying_once_and_a_retired_one_leaves(acme, run, embedd
     run("corrections", "retire", mine)
     code, said = run("corrections", "apply")
     assert code == 0 and "0 approved correction" in said
-    assert _saved(acme).examples == [] and _saved(acme).version == before.version
+    assert _saved(acme).corrections == [] and _saved(acme).version == before.version
 
 
 def test_apply_says_what_no_longer_passes_and_leaves_it_out(acme, run, embedder):
@@ -492,7 +492,7 @@ def test_apply_says_what_no_longer_passes_and_leaves_it_out(acme, run, embedder)
     con.executescript("ALTER TABLE claim RENAME COLUMN amount TO gross;")
     con.close()
     code, said = run("corrections", "apply")
-    assert code == 0 and f"correction {mine} is left out" in said and _saved(acme).examples == []
+    assert code == 0 and f"correction {mine} is left out" in said and _saved(acme).corrections == []
     assert _held(acme)[0].state == "approved", "a renamed column is a reason to mend it, not to lose it"
 
 
@@ -503,7 +503,7 @@ def laid(acme, run, embedder):
     run("corrections", "approve", _held(acme)[0].id)
     run("corrections", "apply")
     held = _saved(acme)
-    assert held.examples
+    assert held.corrections
     return held
 
 
@@ -549,7 +549,7 @@ def test_a_correction_whose_table_is_gone_is_left_out_all_the_same(acme, run, la
     con.executescript("DROP TABLE claim;")
     con.close()
     code, said = run("corrections", "apply")
-    assert code == 0 and "is left out" in said and _saved(acme).examples == [], "the source answers for its other table"
+    assert code == 0 and "is left out" in said and _saved(acme).corrections == [], "the source answers for its other table"
 
 
 def test_a_source_whose_tables_are_all_gone_is_sent_to_enrich(acme, run, laid):
@@ -646,7 +646,7 @@ def test_what_fails_after_the_two_are_saved_is_said_to_be_left_to_build(acme, ru
     monkeypatch.setattr("mnemiq.store.control.publish_version", unreachable)
     code, said = run("corrections", "apply")
     saved = _saved(acme)
-    assert code == 1 and [e.source for e in saved.examples] == ["correction"]
+    assert code == 1 and [c.correction_id for c in saved.corrections] == [_held(acme)[0].id]
     assert f"snapshot {saved.version} is saved with its index" in said and "run `mnemiq build`" in said
     assert "nothing applied" not in said and "control-user" not in said
 
@@ -692,7 +692,7 @@ def test_apply_lays_the_file_as_it_is_once_the_sql_has_run(acme, run, embedder, 
     run("corrections", "approve", mine)
     meanwhile(lambda: main(["corrections", "retire", mine]))
     code, said = run("corrections", "apply")
-    assert code == 1 and "changed" in said and _saved(acme).examples == []
+    assert code == 1 and "changed" in said and _saved(acme).corrections == []
 
 
 def test_nor_over_a_snapshot_saved_meanwhile(acme, run, embedder, meanwhile):
@@ -704,7 +704,7 @@ def test_nor_over_a_snapshot_saved_meanwhile(acme, run, embedder, meanwhile):
     meanwhile(enriched_again)
     code, said = run("corrections", "apply")
     assert code == 1 and "newer snapshot" in said
-    assert _saved(acme).ontology_version == "later" and _saved(acme).examples == []
+    assert _saved(acme).ontology_version == "later" and _saved(acme).corrections == []
 
 
 def test_nor_over_one_that_says_the_same_and_was_made_since(acme, run, embedder, meanwhile):
@@ -714,7 +714,7 @@ def test_nor_over_one_that_says_the_same_and_was_made_since(acme, run, embedder,
     meanwhile(lambda: _save(acme, _saved(acme).model_copy(update={"created_at": "2027-01-01T00:00:00+00:00"})))
     code, said = run("corrections", "apply")
     assert code == 1 and "newer snapshot" in said
-    assert _saved(acme).created_at == "2027-01-01T00:00:00+00:00" and _saved(acme).examples == []
+    assert _saved(acme).created_at == "2027-01-01T00:00:00+00:00" and _saved(acme).corrections == []
 
 
 def test_a_snapshot_made_before_certified_examples_were_marked_is_sent_to_enrich(acme, run, embedder):
@@ -746,7 +746,7 @@ def test_a_correction_that_failed_for_a_moment_is_asked_again(acme, run, laid, m
 
     monkeypatch.setattr(check, "run", once)
     code, said = run("corrections", "apply")
-    assert code == 0 and "left out" not in said and _saved(acme).examples == laid.examples and len(ran) == 3
+    assert code == 0 and "left out" not in said and _saved(acme).corrections == laid.corrections and len(ran) == 3
 
 
 def test_what_is_left_out_is_said_without_what_the_sql_or_the_data_holds(acme, run, embedder):

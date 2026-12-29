@@ -1,7 +1,7 @@
 import pytest
 
 from mnemiq.config import SourceSpec
-from mnemiq.contract import Column, Example, Snapshot, TableFacts
+from mnemiq.contract import ApprovedCorrection, Column, Example, Snapshot, TableFacts
 from mnemiq.semantic.federation import FederatedSnapshot, merge_snapshots, qualify_object_id
 
 
@@ -52,13 +52,15 @@ def test_an_example_names_its_tables_as_a_federations_sql_must(sql, named):
     from mnemiq.sql.verdict import Approved
 
     of = {"question": "q", "tables": ["person", "visit"], "object_id": "person"}
-    snapshot = _snap("a", "v1", "person").model_copy(update={"examples": [
-        Example(sql=sql, source="certified", **of), Example(sql=sql, source="correction", correction_id="fb-1", **of)]})
+    snapshot = _snap("a", "v1", "person").model_copy(update={
+        "examples": [Example(sql=sql, source="certified", **of)],
+        "corrections": [ApprovedCorrection(sql=sql, correction_id="fb-1", **of)]})
     fed = merge_snapshots([
         (SourceSpec(id="a", kind="postgres", target="d", catalog="pg", schema="public"), snapshot),
         (SourceSpec(id="b", kind="sqlite", target="f", catalog="ops", schema="main"), _snap("b", "v9", "orders"))])
-    mine = [e for e in fed.examples if e.object_id == "pg.person"]
-    assert [(e.sql, e.source, e.correction_id) for e in mine] == [(named, "certified", None), (named, "correction", "fb-1")]
+    assert [(e.sql, e.source) for e in fed.examples if e.object_id == "pg.person"] == [(named, "certified")]
+    (mine,) = fed.corrections
+    assert (mine.sql, mine.correction_id, mine.object_id, mine.tables) == (named, "fb-1", "pg.person", ["pg.person", "pg.visit"])
     visible = {"pg.person": {"id"}, "pg.visit": {"id"}}
     assert not isinstance(decide(sql, visible, registry=fed.registry), Approved), "the control"
     assert isinstance(decide(named, visible, registry=fed.registry), Approved)
@@ -73,10 +75,12 @@ def test_an_example_enrichment_wrote_is_merged_as_it_was():
 
 def test_an_example_whose_tables_cannot_be_named_so_is_left_out_and_said_once(caplog):
     of = {"sql": "SELECT FROM WHERE (", "tables": ["person"], "object_id": "person"}
-    snapshot = _snap("a", "left-out", "person").model_copy(update={"examples": [
-        Example(question="Who?", source="certified", **of), Example(question="q", source="correction", correction_id="fb-1", **of)]})
+    snapshot = _snap("a", "left-out", "person").model_copy(update={
+        "examples": [Example(question="Who?", source="certified", **of)],
+        "corrections": [ApprovedCorrection(question="q", correction_id="fb-1", **of)]})
     pairs = [(SourceSpec(id="a", kind="postgres", target="d", catalog="pg", schema="public"), snapshot)]
     for _check_for_a_newer_snapshot in range(3):
         fed = merge_snapshots(pairs)
-        assert fed.examples == [] and fed.columns
-    assert [("Who?" in line, "fb-1" in line) for line in caplog.messages] == [(True, False), (False, True)]
+        assert fed.examples == fed.corrections == [] and fed.columns
+    assert [("certified one reading person" in line, "fb-1" in line) for line in caplog.messages] == [(True, False), (False, True)]
+    assert "Who?" not in caplog.text, "a question can name a person"

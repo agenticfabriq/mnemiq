@@ -265,6 +265,9 @@ def _retrieve_examples(con, embedding, allowed: set[str], k: int = 5, *,
         # The held examples are matched in the query, before the cut, so a withdrawn one never takes a held one's
         # place: on the pair, as two parallel lists, the position of each in the other's.
         pairs = sorted(held) if held is not None else []
+        # Of the corrections, which are few, every one: three times `k` nearer ones reading a column this identity does not
+        # read raw would leave none that it does. The examples keep the cut their ranking was measured with.
+        cut = k * 3 if at_least is None else max(k * 3, len(pairs))
         rows = con.execute(
             "SELECT question, sql, tables, object_id, "
             f"array_cosine_similarity(embedding, ?::FLOAT[{len(embedding)}]) AS s "
@@ -274,7 +277,7 @@ def _retrieve_examples(con, embedding, allowed: set[str], k: int = 5, *,
                if held is not None else "")
             + "ORDER BY s DESC, object_id, question, sql, tables LIMIT ?",
             [embedding, *allowed, sorted(allowed),
-             *([[{"q": q, "s": sql} for q, sql in pairs]] if held is not None else []), k * 3],
+             *([[{"q": q, "s": sql} for q, sql in pairs]] if held is not None else []), cut],
         ).fetchall()
     except Exception as exc:
         # The table exists but the query still failed. The case this branch is FOR is an
@@ -306,8 +309,9 @@ def examples_held(snapshot, *, corrections: bool) -> frozenset[tuple[str, str]] 
     """`snapshot`'s corrections, or its other examples, as the (question, SQL) an index is read by; None without one. Apart,
     though each has its own index: a correction since retired can be word for word an example still held, and the index of
     an earlier snapshot would then show it as one a person approves."""
-    return None if snapshot is None else frozenset((e.question, e.sql) for e in snapshot.examples
-                                                   if (e.source == "correction") is corrections)
+    if snapshot is None:
+        return None
+    return frozenset((e.question, e.sql) for e in (snapshot.corrections if corrections else snapshot.examples))
 
 
 def without_its_own_correction(snapshot, case_id: str | None, question: str):
@@ -315,9 +319,8 @@ def without_its_own_correction(snapshot, case_id: str | None, question: str):
     an id), or one of the same question, either of which holds the answer."""
     from mnemiq.feedback.corrections import same_question
 
-    kept = [e for e in snapshot.examples if e.source != "correction"
-            or e.correction_id != case_id and not same_question(e.question, question)]
-    return snapshot if len(kept) == len(snapshot.examples) else snapshot.model_copy(update={"examples": kept})
+    kept = [c for c in snapshot.corrections if c.correction_id != case_id and not same_question(c.question, question)]
+    return snapshot if len(kept) == len(snapshot.corrections) else snapshot.model_copy(update={"corrections": kept})
 
 
 def _reads_only_raw(sql: str, not_raw: frozenset[tuple[str, str]]) -> bool:

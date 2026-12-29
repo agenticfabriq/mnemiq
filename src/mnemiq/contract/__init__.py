@@ -2,6 +2,7 @@ from .schema import export_json_schema, write_schema
 from .seams import DeferralReason, HistoryTurn, IdentityContext, Trace
 from .semantic import (
     PII_LEVELS,
+    ApprovedCorrection,
     CodeScheme,
     Column,
     ColumnEstimate,
@@ -41,6 +42,7 @@ __all__ = [
     "CompatibilityProfile",
     "EvaluationCase",
     "Example",
+    "ApprovedCorrection",
     "Skill",
     "Job",
     "Snapshot",
