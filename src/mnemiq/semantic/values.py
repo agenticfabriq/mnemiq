@@ -257,10 +257,10 @@ def sensitive_columns(snapshot: Snapshot) -> list[tuple[str, str]]:
             if is_sensitive_name(column.name) or column.pii_levels() & SENSITIVE_PII]
 
 
-def save_with_values(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, rows) -> SavedValues:
+def save_with_values(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, rows, *, also=lambda: None) -> SavedValues:
     """Save `snapshot`, write `rows` as its generation, and prune the source to its current and previous generations, in
     one transaction (a column it classifies sensitive also leaves the federated copies): a run that stops part way leaves the store as it was, never a snapshot keyed by values the index
-    does not hold. Every path that saves an enriched snapshot with its values goes through here: `mnemiq enrich`, which
+    does not hold. `also` is called in that transaction, for what else is saved with them. Every path that saves an enriched snapshot with its values goes through here: `mnemiq enrich`, which
     `scripts/enrich_acme.py` runs."""
     from mnemiq.store.snapshot_store import save_snapshot
 
@@ -288,6 +288,7 @@ def save_with_values(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, rows) -
                                 "AND (origin_source IS NULL OR origin_object IS NULL) "
                                 "AND column_name = ? AND ends_with(object_id, '.' || ?)",
                                 [[name, object_id] for object_id, name in sensitive])
+        also()
         con.execute("COMMIT")
     except BaseException:
         con.execute("ROLLBACK")

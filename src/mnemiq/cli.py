@@ -554,8 +554,6 @@ def _lay_records_and_annotate(snap, certified_set, *, metrics, dictionary, diale
 
 
 def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = False, recorder=None) -> int:
-    import duckdb
-
     from mnemiq.adapters.resolve import SourceUnconfigured, UnknownSourceKind
     from mnemiq.enrichment.enricher import LLMEnricher
     from mnemiq.enrichment.examples import LLMExampleGenerator, enrich_examples
@@ -851,6 +849,15 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
     if cuts:
         cut = cuts[0].model_copy(update={"detail": "; ".join(c.detail for c in cuts if c.detail) or None})
         snap = snap.model_copy(update={"jobs": [*snap.jobs, cut]})
+    unsaved = None  # why it could not be saved, and how to save it later
+    try:
+        con, saved = saving.save_or_keep(settings, saving.Unsaved(
+            snapshot=snap, values=harvested, corrections=_corrections if lays_corrections else None, ontology=_onto))
+    except saving.NotSaved as exc:
+        unsaved = str(exc)
+    else:
+        snap = saved.snapshot
+        _say_saved(settings, con, saved)
     if _onto is not None and not superset:  # the suggestions are made from each column's values
         try:
             import json
@@ -869,20 +876,6 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
                 print(f"{len(suggestions)} binding suggestion(s) -> {path}")
         except Exception as exc:  # never fail an enrich run over an advisory artifact
             logger.warning("binding suggestions skipped: %s", exc)
-    run = saving.Unsaved(snapshot=snap, values=harvested, corrections=_corrections, ontology=_onto)
-    unsaved = None  # why it could not be saved, and how to save it later
-    try:
-        con = saving.open_when_free(settings)
-        saved = saving.save(con, settings, run)
-    except BaseException as exc:
-        unsaved = (f"the snapshot could not be saved: {exc}. It is kept: once the store can be opened, run\n  "
-                   + saving.how_to_finish(saving.keep(settings, run)))
-        if not isinstance(exc, (saving.StoreInUse, duckdb.Error, OSError)):  # stopped, or a fault of ours
-            print(unsaved, file=sys.stderr)
-            raise
-    else:
-        snap = saved.snapshot
-        _say_saved(settings, con, saved)
     _say_what_is_missing(snap)
     for extra in (union, union_for_views):
         if extra is not None and (extra_warning := time_limit_warning(extra, snap.source_id)):
@@ -926,6 +919,9 @@ def _say_saved(settings: Settings, con, saved) -> None:
     if snap.corrections:
         print(f"{len(snap.corrections)} approved correction(s) laid")
     say_left_out(snap)
+    if saved.not_laid:
+        print(f"WARNING: approved since this run read the corrections, so not laid: {', '.join(saved.not_laid)}. Run `mnemiq "
+              "corrections apply`", file=sys.stderr)
 
 
 def _say_what_is_missing(snap) -> None:

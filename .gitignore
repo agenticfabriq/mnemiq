@@ -6,6 +6,8 @@
 # Data / build artifacts
 *.duckdb
 *.duckdb.wal
+# A finished `mnemiq enrich` the store did not take: it holds values of the source.
+*.unsaved.json
 eval-reports/
 
 # Benchmark Parquet exports written by bird_to_parquet.py -- ~700 MB of derived data

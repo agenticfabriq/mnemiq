@@ -163,8 +163,9 @@ cached, so you pay it once per schema rather than per question.
 
 It saves at its end, and one process can have the store open at a time: a running server does. So
 you can enrich while the server answers, and `mnemiq enrich` says at the start that the store is in
-use. If it still is at the end, it waits ten minutes, then keeps the finished run in a file beside
-the store and prints the command that saves it, with no model called again:
+use. The finished run is put in a file beside the store, and saved from there: if the store is still
+in use after ten minutes, or you stop the command, the file stays, and this saves it with no model
+called again:
 
 ```
 uv run mnemiq enrich --finish demo/store.duckdb.x1y2z3.unsaved.json    # once the server is stopped

@@ -1,6 +1,7 @@
 """Saving what `mnemiq enrich` made. It is hours of model calls, saved at their end into a store one process may have open
-at a time, which a running server has for as long as it runs. So a run waits for the store, and one that cannot be saved is
-kept in a file `mnemiq enrich --finish` saves it from, with nothing read or asked again."""
+at a time, which a running server has for as long as it runs. So a finished run is in a file before anything else is done
+with it, waits for the store, and is saved from that file by `mnemiq enrich --finish`, with nothing read or asked again,
+where it could not be."""
 
 from __future__ import annotations
 
@@ -41,7 +42,8 @@ class Unsaved(BaseModel):
     format: Literal[1] = 1
     snapshot: Snapshot
     values: list[tuple[str, str, str]] | None  # as `harvest_values` gives them; None through Superset, which harvests none
-    corrections: list[Correction]  # those checked as the snapshot's were laid: one retired since is not saved with it
+    # Those checked as the snapshot's were laid: one retired since is not saved with it. None for a run that lays none.
+    corrections: list[Correction] | None
     ontology: OntologyRecords | None
 
 
@@ -50,6 +52,7 @@ class Saved(NamedTuple):
     values: int
     pruned: list
     concepts: int
+    not_laid: list[str]  # the corrections approved since the run read them
 
 
 def store_warning(settings) -> str | None:
@@ -72,8 +75,32 @@ def store_warning(settings) -> str | None:
     return None
 
 
-def open_when_free(settings):
-    """The store, open; waited for, `WAIT_S` at most, while another process has it."""
+def save_or_keep(settings, run: Unsaved):
+    """`run` saved: (the store, open, what was saved). Kept in a file before the store is waited for, so that nothing which
+    ends this process loses it, a signal included; the file is removed once it is saved. Raises `NotSaved`, saying how to
+    finish it, where the store does not take it."""
+    try:
+        kept = keep(settings, run)
+    except OSError as exc:
+        print(f"WARNING: the finished run could not be put in a file before it is saved: {exc}", file=sys.stderr)
+        kept = None
+    try:
+        con, saved = _opened_and_saved(settings, run, kept)
+    except BaseException as exc:
+        said = f"the snapshot could not be saved: {str(exc) or type(exc).__name__}. "
+        kept = kept or _kept_once_there_is_room(settings, run, said)
+        said += f"The run is kept: once the store can be opened, run\n  {how_to_finish(kept)}"
+        if isinstance(exc, (StoreInUse, duckdb.Error, OSError)):
+            raise NotSaved(said) from exc
+        print(said, file=sys.stderr)  # stopped, or a fault of ours
+        raise
+    if kept is not None:
+        _remove(kept)
+    return con, saved
+
+
+def open_when_free(settings, kept: str | None):
+    """The store, open; waited for, `WAIT_S` at most, while another process has it. The run is in the file `kept`."""
     from mnemiq.store.bootstrap import init_store
 
     until, said = time.monotonic() + WAIT_S, False
@@ -86,7 +113,8 @@ def open_when_free(settings):
             if time.monotonic() >= until:
                 raise StoreInUse(holder) from exc
             if not said:
-                print(f"{holder}: waiting up to {WAIT_S / 60:g} minutes for it", file=sys.stderr)
+                print(f"{holder}: waiting up to {WAIT_S / 60:g} minutes for it"
+                      + (f". The finished run is in {kept} meanwhile" if kept else ""), file=sys.stderr)
                 said = True
         time.sleep(EVERY_S)
 
@@ -99,7 +127,14 @@ def save(con, settings, run: Unsaved) -> Saved:
     from mnemiq.semantic.values import clear_value_index, ensure_value_index, keyed_by_values, save_with_values
     from mnemiq.store.snapshot_store import save_snapshot
 
-    with as_it_may_be_saved(settings, run.snapshot, checked=run.corrections) as snapshot:
+    concepts = 0
+
+    def index_concepts() -> None:  # so that ask-time reads the store and not the records file
+        nonlocal concepts
+        if run.ontology is not None:
+            concepts = build_ontology_index(run.ontology, snapshot, con)
+
+    with as_it_may_be_saved(settings, run.snapshot, checked=run.corrections or []) as snapshot:
         if run.values is None:
             ensure_value_index(con)  # a store from before value generations is migrated before the transaction below
             # One transaction: no snapshot saved beside values or examples a direct run left.
@@ -109,6 +144,7 @@ def save(con, settings, run: Unsaved) -> Saved:
                 clear_value_index(con, snapshot.source_id)  # none harvested, and none left from a direct run
                 # Nor any few-shot example a direct build left, whose SQL can carry the literals it read.
                 clear_example_index(con, snapshot.source_id)
+                index_concepts()
                 con.execute("COMMIT")
             except BaseException:
                 con.execute("ROLLBACK")
@@ -116,10 +152,9 @@ def save(con, settings, run: Unsaved) -> Saved:
             written, pruned = 0, []
         else:
             snapshot = keyed_by_values(snapshot, run.values)
-            written, pruned = save_with_values(con, snapshot, run.values)  # the rows the version was keyed by
-    # Persisted beside the value index, so ask-time reads the store and not the records file.
-    concepts = 0 if run.ontology is None else build_ontology_index(run.ontology, snapshot, con)
-    return Saved(snapshot, written, pruned, concepts)
+            # The rows the version was keyed by.
+            written, pruned = save_with_values(con, snapshot, run.values, also=index_concepts)
+    return Saved(snapshot, written, pruned, concepts, _approved_since(settings, run))
 
 
 def keep(settings, run: Unsaved) -> str:
@@ -150,20 +185,14 @@ def load(path: str) -> Unsaved:
 
 def finish(settings, path: str):
     """The run in the file at `path` saved, and the file removed: (the store, open, what was saved)."""
+    if settings.store_path == ":memory:":
+        raise NotSaved("the store is :memory:, which keeps nothing once this command ends: set MNEMIQ_STORE_PATH to a file")
     run = load(path)
     if why := not_this_deployments(settings, run):
         raise NotSaved(why)
-    con = open_when_free(settings)
-    try:
-        if newer := _made_since(con, run.snapshot):
-            raise NotSaved(f"the store holds a snapshot of {run.snapshot.source_id!r} made since, on {newer}, and this one is of "
-                           f"{run.snapshot.created_at}")
-        saved = save(con, settings, run)
-    except BaseException:
-        con.close()
-        raise
-    os.unlink(path)
-    return con, saved
+    done = _opened_and_saved(settings, run, path, unless=_made_since)
+    _remove(path)
+    return done
 
 
 def not_this_deployments(settings, run: Unsaved) -> str | None:
@@ -175,7 +204,64 @@ def not_this_deployments(settings, run: Unsaved) -> str | None:
 
     if (mine := source_spec(settings).id) != run.snapshot.source_id:
         return f"it is of source {run.snapshot.source_id!r}, and this deployment enriches {mine!r}"
+    if settings.superset_mode:
+        from mnemiq.runtime import superset_source_refusal
+
+        return superset_source_refusal(run.snapshot, settings)  # another Superset database or schema may have the same id
     return None
+
+
+def _opened_and_saved(settings, run: Unsaved, kept: str | None, unless=lambda con, snapshot: None):
+    con = open_when_free(settings, kept)
+    try:
+        if why := unless(con, run.snapshot):
+            raise NotSaved(why)
+        return con, save(con, settings, run)
+    except BaseException:
+        con.close()
+        raise
+
+
+def _kept_once_there_is_room(settings, run: Unsaved, said: str) -> str:
+    """The file `run` is in, tried for `WAIT_S`: a full disk takes neither the store's rows nor a file, and by now this
+    process alone has the run."""
+    until, asked = time.monotonic() + WAIT_S, False
+    while True:
+        try:
+            return keep(settings, run)
+        except OSError as exc:
+            if time.monotonic() >= until:
+                raise NotSaved(f"{said}Nor could it be kept in a file: {exc}. The run is lost") from exc
+            if not asked:
+                print(f"{said}Nor can it be kept in a file: {exc}. Make room for it: it is tried for {WAIT_S / 60:g} "
+                      "minutes, and stopping this command loses the run", file=sys.stderr)
+                asked = True
+        time.sleep(EVERY_S)
+
+
+def _remove(path: str) -> None:
+    """The file of a run that is saved by now, so a failure is a warning."""
+    try:
+        os.unlink(path)
+    except OSError as exc:
+        print(f"WARNING: the run is saved, and {path} could not be removed: {exc}. It holds values of the source: delete it",
+              file=sys.stderr)
+
+
+def _approved_since(settings, run: Unsaved) -> list[str]:
+    """The corrections approved since `run` read them: each is checked before it is laid, which only `corrections apply`
+    or another enrichment does. None where the file cannot be read, which is said as the snapshot's are."""
+    if run.corrections is None:
+        return []
+    from mnemiq.feedback.corrections import CorrectionsError, corrections_path, load_corrections
+
+    try:
+        now = load_corrections(corrections_path(settings))
+    except (OSError, CorrectionsError):
+        return []
+    read = {one.id for one in run.corrections if one.state == "approved"}
+    return [one.id for one in now
+            if one.state == "approved" and one.source_id == run.snapshot.source_id and one.id not in read]
 
 
 def _write(folder: str, name: str, held: str) -> str:
@@ -198,12 +284,17 @@ def _held_by(exc: Exception, path: str) -> str | None:
 
 
 def _made_since(con, snapshot: Snapshot) -> str | None:
-    """When the latest snapshot in the store of `snapshot`'s source was made, where that is after it was."""
+    """Why the store's latest snapshot of the source is not replaced with `snapshot`, or None: it was made since, or is this
+    very run, saved already, which `corrections apply` may have changed and leaves the time of."""
     from mnemiq.store.snapshot_store import current_version, load_snapshot
 
     version = current_version(con, snapshot.source_id)
-    latest = None if version is None else load_snapshot(con, version).created_at
-    try:
-        return latest if latest and datetime.fromisoformat(latest) > datetime.fromisoformat(snapshot.created_at) else None
-    except (TypeError, ValueError):  # one of them says no time that can be compared
+    if version is None:
         return None
+    latest = load_snapshot(con, version).created_at
+    try:
+        older = datetime.fromisoformat(latest) < datetime.fromisoformat(snapshot.created_at)
+    except (TypeError, ValueError):  # no time, or two that cannot be compared
+        older = False
+    return None if older else (f"the store holds a snapshot of {snapshot.source_id!r} made on {latest}, and this one, made on "
+                               f"{snapshot.created_at}, is not newer")
