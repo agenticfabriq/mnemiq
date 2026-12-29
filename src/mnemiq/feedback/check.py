@@ -4,6 +4,9 @@ is approved, and whenever a person asks (`mnemiq corrections list --check`).
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import sqlglot
@@ -100,6 +103,19 @@ def check_correction(sql: str, snapshot: Snapshot, adapter, *, values=None,
         gold = plan.sql(dialect=dialect)
     return Checked(sql=verdict.plan_sql, gold=gold, tables=tables,
                    personal=may_name_a_person(verdict.plan_sql, dialect, personal))
+
+
+@contextmanager
+def unquoted() -> Iterator[None]:
+    """Nothing is logged in the block. What a source says of a statement it refuses quotes the statement, and the engine
+    logs it for whoever asked; one laid by a run was asked by nobody, and the run's log is read by more than who may read
+    it. What came of each is said by its `Failed`."""
+    before = logging.root.manager.disable
+    logging.disable(logging.CRITICAL)
+    try:
+        yield
+    finally:
+        logging.disable(before)
 
 
 def source_answers(snapshot: Snapshot, adapter) -> bool:

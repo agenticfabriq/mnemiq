@@ -608,7 +608,7 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
     from mnemiq.enrichment.metrics_file import MetricsFileError, load_metrics_file
     from mnemiq.enrichment.grounding import ground_codes
     from mnemiq.enrichment.pipeline import content_version, profile_outcome
-    from mnemiq.feedback.commands import say_left_out, supplied
+    from mnemiq.feedback.commands import as_it_may_be_saved, say_left_out, supplied
     from mnemiq.feedback.corrections import CorrectionsError, corrections_path, load_corrections
     from mnemiq.ontology.records import load_records, merge_records
 
@@ -837,26 +837,27 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
     if cuts:
         cut = cuts[0].model_copy(update={"detail": "; ".join(c.detail for c in cuts if c.detail) or None})
         snap = snap.model_copy(update={"jobs": [*snap.jobs, cut]})
-    con = init_store(settings.store_path, local_only=settings.local_only)
-    if superset:
-        from mnemiq.semantic.values import ensure_value_index
+    with as_it_may_be_saved(settings, snap, checked=_corrections) as snap:
+        con = init_store(settings.store_path, local_only=settings.local_only)
+        if superset:
+            from mnemiq.semantic.values import ensure_value_index
 
-        ensure_value_index(con)  # a store from before value generations is migrated before the transaction below
-        # One transaction: no snapshot saved beside values or examples a direct run left.
-        con.execute("BEGIN TRANSACTION")
-        try:
-            save_snapshot(con, snap)
-            clear_value_index(con, snap.source_id)  # none harvested, and none left from a direct run
-            # Nor any few-shot example a direct build left, whose SQL can carry the literals it read.
-            clear_example_index(con, snap.source_id)
-            con.execute("COMMIT")
-        except BaseException:
-            con.execute("ROLLBACK")
-            raise
-        n_values, pruned = 0, []
-    else:
-        snap = keyed_by_values(snap, harvested)
-        n_values, pruned = save_with_values(con, snap, harvested)  # the rows the version was keyed by
+            ensure_value_index(con)  # a store from before value generations is migrated before the transaction below
+            # One transaction: no snapshot saved beside values or examples a direct run left.
+            con.execute("BEGIN TRANSACTION")
+            try:
+                save_snapshot(con, snap)
+                clear_value_index(con, snap.source_id)  # none harvested, and none left from a direct run
+                # Nor any few-shot example a direct build left, whose SQL can carry the literals it read.
+                clear_example_index(con, snap.source_id)
+                con.execute("COMMIT")
+            except BaseException:
+                con.execute("ROLLBACK")
+                raise
+            n_values, pruned = 0, []
+        else:
+            snap = keyed_by_values(snap, harvested)
+            n_values, pruned = save_with_values(con, snap, harvested)  # the rows the version was keyed by
     n_concepts = 0
     if _onto is not None:
         from mnemiq.semantic.ontology_index import build_ontology_index
@@ -973,30 +974,31 @@ def _cmd_build(settings: Settings) -> int:
     settings = settings.pin_sources()
     from mnemiq.store.bootstrap import init_store
 
-    return _build(settings, init_store(settings.store_path, local_only=settings.local_only))
+    versions = index_latest(settings, init_store(settings.store_path, local_only=settings.local_only))
+    if versions is None:
+        return 1
+    publish(settings, versions)
+    return 0
 
 
-def _build(settings: Settings, con, saving=None) -> int:
-    """The index of the deployment's latest snapshots in the store `con`, and their versions published. `saving` is a
-    snapshot the store does not hold yet, indexed as its source's latest and saved with the index, or not at all."""
+def index_latest(settings: Settings, con, *, saving=None, turn=None) -> list[tuple[str, str]] | None:
+    """The index of the deployment's latest snapshots made in the store `con`, and the (source, version) of each for
+    `publish`; None, and said, where there is none. `saving` is a snapshot the store does not hold yet, indexed as its
+    source's latest and saved with the index or not at all, in its `turn` (`build_indexes`)."""
+    from functools import partial
+
     from mnemiq.llm.embeddings import LLMEmbedder
     from mnemiq.semantic.store import build_indexes
-    from mnemiq.store.snapshot_store import current_version, load_snapshot
+    from mnemiq.store.snapshot_store import current_version, load_snapshot, save_snapshot
 
     embedder = LLMEmbedder(settings)
     if len(settings.source_specs()) > 1:
         from mnemiq.store.federated_build import build_federated
 
-        n, n_ex = build_federated(settings, con, embedder, saving)
+        n, n_ex = build_federated(settings, con, embedder, saving, turn)
         print(f"indexed {n} cards, {n_ex} examples (federated) -> {settings.store_path}")
-        if settings.control_dsn:
-            from mnemiq.store.control import publish_version
-
-            for spec in settings.source_specs():
-                v = current_version(con, spec.id)
-                if v is not None:
-                    publish_version(settings.control_dsn, spec.id, v)
-        return 0
+        return [(spec.id, version) for spec in settings.source_specs()
+                if (version := current_version(con, spec.id)) is not None]
     # The spec's id, for the reason spelled out in `load_current_snapshot`: `enrich` keys the
     # snapshot by it, and settings.source_id is not reconciled with a manifest's.
     from mnemiq.adapters.resolve import source_spec
@@ -1005,15 +1007,20 @@ def _build(settings: Settings, con, saving=None) -> int:
     version = current_version(con, sid) if saving is None else saving.version
     if version is None:
         print(f"no snapshot for {sid!r} -- run `mnemiq enrich` first", file=sys.stderr)
-        return 1
+        return None
     snap = load_snapshot(con, version) if saving is None else saving
-    n, n_ex = build_indexes(con, snap, embedder, saving=saving)
+    n, n_ex = build_indexes(con, snap, embedder, also=None if saving is None else partial(save_snapshot, con, saving), turn=turn)
     print(f"indexed {n} cards, {n_ex} examples -> {settings.store_path}")
+    return [(sid, version)]
+
+
+def publish(settings: Settings, versions: list[tuple[str, str]]) -> None:
+    """Tells the control database, where there is one, which snapshot of each source its replicas are to serve."""
     if settings.control_dsn:
         from mnemiq.store.control import publish_version
 
-        publish_version(settings.control_dsn, sid, version)
-    return 0
+        for source_id, version in versions:
+            publish_version(settings.control_dsn, source_id, version)
 
 
 def _cmd_refresh(settings: Settings) -> int:

@@ -39,6 +39,24 @@ def lay_corrections(snapshot: Snapshot, check: Check, corrections: Iterable[Corr
                       corrections=[one for _id, one in found if not isinstance(one, str)])
 
 
+def still_approved(snapshot: Snapshot, before: Iterable[Correction], now: Iterable[Correction]) -> Snapshot:
+    """`snapshot`, laid from the corrections `before`, without any the file as it is `now` does not hold approved with the
+    question and SQL that were checked. One changed since has a job saying so; one retired since was meant to go. Nothing
+    is run, so one approved since is not laid."""
+    def answers(corrections: Iterable[Correction]) -> dict[str, tuple[str, str]]:
+        return {one.id: (one.question, one.sql) for one in corrections if one.state == "approved"}
+
+    was, is_ = answers(before), answers(now)
+    gone = [one.correction_id for one in snapshot.corrections if is_.get(one.correction_id) != was[one.correction_id]]
+    if not gone:
+        return snapshot
+    changed = [_refusal(snapshot, _CORRECTION_REFUSED, id_, "it was changed while it was checked: run `mnemiq corrections "
+                        "apply`") for id_ in gone if id_ in is_]
+    left = snapshot.model_copy(update={"corrections": [c for c in snapshot.corrections if c.correction_id not in gone],
+                                       "jobs": [*snapshot.jobs, *changed]})
+    return left.model_copy(update={"version": content_version(left)})
+
+
 def lay_certified(snapshot: Snapshot, check: Check, records: Iterable[CertifiedRecord]) -> Snapshot:
     """`snapshot` holding the certified `example` records among `records` that pass `check`, in place of any it held.
     The tables a record states are not believed: who may see its SQL is decided by what that reads."""
@@ -78,7 +96,10 @@ def _laid(question: str, checked: Checked | Failed) -> dict | str:
 
 
 def _versioned(snapshot: Snapshot, kind: str, found: list[tuple[str, Example | str]], **laid) -> Snapshot:
-    refused = [Job(id=f"{kind}:{id_}", source_id=snapshot.source_id, kind=kind, status="refused", detail=why,
-                   checkpoints=[id_]) for id_, why in found if isinstance(why, str)]
+    refused = [_refusal(snapshot, kind, id_, why) for id_, why in found if isinstance(why, str)]
     made = snapshot.model_copy(update={**laid, "jobs": [*(job for job in snapshot.jobs if job.kind != kind), *refused]})
     return made.model_copy(update={"version": content_version(made)})
+
+
+def _refusal(snapshot: Snapshot, kind: str, id_: str, why: str) -> Job:
+    return Job(id=f"{kind}:{id_}", source_id=snapshot.source_id, kind=kind, status="refused", detail=why, checkpoints=[id_])

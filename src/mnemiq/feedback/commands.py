@@ -6,19 +6,19 @@ from __future__ import annotations
 import os
 import sys
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime
 from functools import cache, partial
 from typing import NamedTuple
 
 from mnemiq.contract import Snapshot
 from mnemiq.feedback.capture import capture_fix, case_id
-from mnemiq.feedback.check import Checked, Failed, check_correction, source_answers
+from mnemiq.feedback.check import Checked, Failed, check_correction, source_answers, unquoted
 from mnemiq.feedback.corrections import (
-    Correction, CorrectionsError, at_odds, changing, corrections_path, load_corrections, save_corrections,
+    Correction, CorrectionsError, at_odds, changing, corrections_path, kept_as_it_is, load_corrections, save_corrections,
 )
 from mnemiq.feedback.lay import (
-    Check, lay_certified, lay_corrections, left_out, unmarked_certified,
+    Check, lay_certified, lay_corrections, left_out, still_approved, unmarked_certified,
 )
 
 _OFF = "The model is shown corrections only where `corrections_min_similarity` is set, and it is off unless you set it."
@@ -166,41 +166,72 @@ def _retire(settings, args) -> int:
 
 
 def _apply(settings, args) -> int:
-    from mnemiq.cli import _build
+    import duckdb
+
+    from mnemiq.cli import index_latest, publish
     from mnemiq.llm.embeddings import LLMEmbedder
     from mnemiq.store.snapshot_store import current_version, load_snapshot
 
     path = corrections_path(settings)
     held = load_corrections(path)
     source_id, snapshot, check, answers = _source(settings)
-    if unmarked_certified(snapshot):
-        raise CorrectionsError(f"nothing applied: snapshot {snapshot.version} is an earlier version's, and does not say which of "
-                               "its examples are certified: run `mnemiq enrich` first")
     try:
         LLMEmbedder(settings)  # asked before the source is: with nowhere to embed, its index could not be made
     except RuntimeError as exc:
         raise CorrectionsError(str(exc)) from exc
-    laid = lay_corrections(snapshot, partial(_settled, check=check, answers=answers), held)
-    with _changing(path) as now:  # and held until the snapshot is saved: one retired meanwhile would be laid
-        if now != held:
-            raise CorrectionsError(f"nothing applied: {path} was changed while its SQL was checked. Run it again")
-        with _store(settings) as con:
-            latest = current_version(con, source_id)
-            if latest is None or load_snapshot(con, latest) != snapshot:
-                raise CorrectionsError("nothing applied: a newer snapshot was saved while the SQL was checked. Run it again")
-            try:
-                built = _build(settings, con, laid)
-            except Exception as exc:
-                if current_version(con, source_id) == laid.version != latest:  # what follows the save: telling the replicas
-                    raise CorrectionsError(f"snapshot {laid.version} is saved with its index, and what follows was not done "
-                                           f"({type(exc).__name__}): run `mnemiq build`") from exc
-                if isinstance(exc, OSError):
-                    raise CorrectionsError(f"nothing applied: {exc}") from exc
-                raise
+    with unquoted():
+        laid = lay_corrections(snapshot, partial(_settled, check=check, answers=answers), held)
+    with _store(settings) as con:
+        latest = current_version(con, source_id)
+        if latest is None:
+            raise CorrectionsError(f"nothing applied: the store holds no snapshot of {source_id!r} any more: run `mnemiq enrich`")
+        if load_snapshot(con, latest) != snapshot:
+            raise CorrectionsError("nothing applied: a newer snapshot was saved while the SQL was checked. Run it again")
+        # Each source's, since the one index of a federation is made from them all.
+        earlier = [spec.id for spec in settings.source_specs() if (version := current_version(con, spec.id)) is not None
+                   and unmarked_certified(load_snapshot(con, version))]
+        if earlier:
+            raise CorrectionsError(f"nothing applied: the snapshot of {', '.join(earlier)} is an earlier version's, and does not "
+                                   "say which of its examples are certified: run `mnemiq enrich` first")
+        try:
+            versions = index_latest(settings, con, saving=laid, turn=_unchanged(path, held))
+        except (OSError, duckdb.Error) as exc:
+            raise CorrectionsError(f"nothing applied: {exc}") from exc
     print(f"{len(laid.corrections)} approved correction(s) laid in snapshot {laid.version}")
     say_left_out(laid)
+    try:
+        publish(settings, versions)  # the file and the store are free by now: this waits on another machine
+    except Exception as exc:
+        raise CorrectionsError(f"snapshot {laid.version} is saved with its index, and the replicas were not told of it "
+                               f"({type(exc).__name__}): run `mnemiq build`") from exc
     print(_OFF)
-    return built
+    return 0
+
+
+@contextmanager
+def _unchanged(path: str, held: list[Correction]) -> Iterator[None]:
+    """The corrections file, still as it was `held` and kept so until the block ends."""
+    with kept_as_it_is(path) as now:
+        if now != held:
+            raise CorrectionsError(f"nothing applied: {path} was changed since it was read. Run it again")
+        yield
+
+
+@contextmanager
+def as_it_may_be_saved(settings, snapshot: Snapshot, *, checked: list[Correction]) -> Iterator[Snapshot]:
+    """`snapshot`, as enrichment made it from the corrections it `checked`, without any retired or changed since, and the
+    file kept as it is until the block that saves it ends. With none where the file can be read no more: enrichment took
+    hours, and the corrections can be laid after it."""
+    if not snapshot.corrections:
+        yield snapshot
+        return
+    with ExitStack() as turn:
+        try:
+            now = turn.enter_context(kept_as_it_is(corrections_path(settings)))
+        except CorrectionsError as exc:
+            print(f"WARNING: no correction is laid: {exc}. Once it is mended, run `mnemiq corrections apply`", file=sys.stderr)
+            now = []
+        yield still_approved(snapshot, checked, now)
 
 
 def _settled(sql: str, *, check: Check, answers: Callable[[], bool]) -> Checked | Failed:
@@ -236,7 +267,8 @@ def supplied(settings, snapshot, adapter, *, records, corrections, harvested):
 
     recorded = getattr(adapter, "timed_out", [])
     cut = len(recorded)
-    laid = lay_corrections(lay_certified(snapshot, check, records), check, corrections)
+    with unquoted():
+        laid = lay_corrections(lay_certified(snapshot, check, records), check, corrections)
     del recorded[cut:]  # each says so itself (`left_out`), under the answer's time limit and not enrichment's
     return laid
 

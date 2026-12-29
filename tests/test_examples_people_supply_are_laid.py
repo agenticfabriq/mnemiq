@@ -12,7 +12,7 @@ from mnemiq.enrichment.certified import apply_certified
 from mnemiq.enrichment.pipeline import content_version, enrich_structural
 from mnemiq.feedback.check import check_correction
 from mnemiq.feedback.corrections import Correction
-from mnemiq.feedback.lay import lay_certified, lay_corrections, left_out
+from mnemiq.feedback.lay import lay_certified, lay_corrections, left_out, still_approved
 from mnemiq.semantic.starters import compose_starters
 from mnemiq.sql.policy import build_access_policy
 
@@ -181,3 +181,20 @@ def test_a_snapshot_without_the_new_fields_keeps_its_version_and_the_format_says
     del dumped["corrections"]
     assert content_version(type(snapshot).model_validate(dumped)) == snapshot.version
     assert tuple(int(part) for part in FORMAT_VERSION.split(".")) >= (1, 14, 0)
+
+
+def test_what_is_saved_holds_no_correction_retired_or_changed_since_it_was_checked(acme):
+    """Between the check and the save, however long that is. One approved since waits for the next laying."""
+    snapshot, check = acme
+    cities = _correction("fb-2", "Claimed by city?", BY_CITY)
+    before = [TOTAL, cities]
+    laid = lay_corrections(snapshot, check, before)
+    assert still_approved(laid, before, before) == laid
+    kept = still_approved(laid, before, [TOTAL.model_copy(update={"state": "retired"}), cities, _correction("fb-3", "New?", BY_CITY)])
+    assert [c.correction_id for c in kept.corrections] == ["fb-2"] and kept.version == content_version(kept) != laid.version
+    mended = cities.model_copy(update={"sql": BY_CITY + " ORDER BY 1"})
+    kept = still_approved(laid, before, [TOTAL, mended])
+    assert kept.corrections == laid.corrections[:1] and [what for what, _why in left_out(kept)] == ["correction fb-2"]
+    annotated = [TOTAL.model_copy(update={"note": "gross"}), cities]
+    assert still_approved(laid, before, annotated) == laid, "a note is not what was checked"
+    assert still_approved(laid, before, []).corrections == []

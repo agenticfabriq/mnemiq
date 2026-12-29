@@ -12,7 +12,7 @@ import os
 import stat
 from collections import Counter
 from collections.abc import Iterator
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from typing import Literal
 from uuid import uuid4
 
@@ -79,6 +79,17 @@ def changing(path: str) -> Iterator[list[Correction]]:
     """The corrections at `path`, held for one change: read once no other command is changing them, so what
     `save_corrections` then writes leaves out nothing saved meanwhile."""
     with one_at_a_time(path):
+        yield load_corrections(path)
+
+
+@contextmanager
+def kept_as_it_is(path: str) -> Iterator[list[Correction]]:
+    """The corrections at `path`, for one who reads them and changes nothing: no command changes them until this is done.
+    Where no lock can be made beside the file, as in a folder this account may only read, they are as read now: no
+    command of this account changes them there."""
+    with ExitStack() as turn:
+        with suppress(OSError):
+            turn.enter_context(one_at_a_time(path))
         yield load_corrections(path)
 
 

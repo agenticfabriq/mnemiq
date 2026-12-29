@@ -95,10 +95,10 @@ def merge_snapshots(pairs: list[tuple[SourceSpec, Snapshot]]) -> FederatedSnapsh
                 "reads": {text: [qualify_object_id(cat, dep) for dep in deps]
                           for text, deps in tf.reads.items()},
             }))
-        for e in snap.examples:
+        for n, e in enumerate(snap.examples, 1):
             # One enrichment wrote is merged as it always was: an index built before holds its question and SQL as they
             # were, and shows only what matches them.
-            if (merged := _qualified(spec, snap, e, f"a certified one reading {', '.join(e.tables)}") if e.source else _owned(cat, e)) is not None:
+            if (merged := _qualified(spec, snap, e, f"a certified one reading {', '.join(e.tables)} (example {n})") if e.source else _owned(cat, e)) is not None:
                 examples.append(merged)
         for c in snap.corrections:
             if (merged := _qualified(spec, snap, c, c.correction_id)) is not None:

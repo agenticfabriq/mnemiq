@@ -49,16 +49,19 @@ mnemiq corrections apply           # put the approved ones in the snapshot, and 
 
 Answers are written from the snapshot `mnemiq enrich` saves, so a correction is laid in it first, and shown second.
 
-1. **Lay them.** `mnemiq corrections apply` lays the approved ones in the latest snapshot and makes its index again, as
-   `mnemiq build` does. It calls no model but the embedder, which is sent each approved question, as it is sent any
-   question asked. `mnemiq enrich` lays them too, and `mnemiq build` then indexes them. Each is checked as it is laid,
-   and one that no longer passes is left out and named; it stays in the file for you to mend. The reason is given
-   without what the SQL or your data holds, and `mnemiq corrections list --check` gives it whole. A question a certified
-   example already answers is left to that.
+1. **Lay them.** `mnemiq corrections apply` lays the approved ones in the latest snapshot and makes its index again,
+   as `mnemiq build` does. It calls no model but the embedder. `mnemiq enrich` lays them too, and `mnemiq build` then
+   indexes them. Each is checked as it is laid, and one that no longer passes is left out and named; it stays in the
+   file for you to mend. The reason is given without what the SQL or your data holds, and `mnemiq corrections list
+   --check` gives it whole. A question a certified example already answers is left to that.
 
    `apply` changes the snapshot and its index together or not at all: where the source or the embedder does not answer,
    or somebody changes the file or the snapshot meanwhile, both stay as they were. Where the control database is what
    does not answer, both are saved and the replicas are not told: run `mnemiq build`.
+
+   **The embedder is sent the question of every approved correction as it is indexed, whether or not step 2 is taken.** So
+   leave out of a question what the embedder should not read, a person's name for one. `approve` asks for `--yes` by what
+   the SQL holds, not by what the question says.
 2. **Say how alike is close enough.** Set `corrections_min_similarity`, in a profile or as
    `MNEMIQ_CORRECTIONS_MIN_SIMILARITY`, to a number between 0 and 1: how alike a corrected question must be to the one
    asked. The number depends on the embedder, so try a few with your own questions, as a

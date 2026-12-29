@@ -219,3 +219,94 @@ def test_the_version_moves_only_with_what_is_laid(shop, monkeypatch, state, move
     _keep(whole, ("fb-1", "How many orders?", "SELECT count(*) FROM orders", state))
     assert _cmd_enrich(whole) == 0
     assert (_latest(whole).version != before) is moves
+
+
+@pytest.fixture
+def while_it_is_checked(monkeypatch):
+    """Has somebody act while enrichment checks a correction, which can take as long as its SQL does."""
+    from mnemiq.feedback import commands
+
+    def meanwhile(act):
+        real = commands.check_correction
+        monkeypatch.setattr(commands, "check_correction", lambda *args, **kwargs: act() or real(*args, **kwargs))
+
+    return meanwhile
+
+
+def test_one_retired_while_enrichment_checked_it_is_not_saved(shop, while_it_is_checked, capsys):  # noqa: F811
+    # It would come back: `mnemiq corrections apply`, run by whoever retired it, has gone by then.
+    _path, settings, _runs = shop
+    whole = settings(["orders", "customers"])
+    other = ("fb-2", "How many orders?", "SELECT count(*) FROM orders", "approved")
+    _keep(whole, ("fb-1", *BY_REGION, "approved"), other)
+    while_it_is_checked(lambda: _keep(whole, ("fb-1", *BY_REGION, "retired"), other))
+    assert _cmd_enrich(whole) == 0
+    assert _laid(whole) == [("fb-2", "How many orders?")]
+    assert "1 approved correction(s) laid" in capsys.readouterr().out
+
+
+def test_nor_is_any_where_the_file_can_no_longer_be_read(shop, while_it_is_checked, capsys):  # noqa: F811
+    _path, settings, _runs = shop
+    whole = settings(["orders", "customers"])
+    _keep(whole, ("fb-1", *BY_REGION, "approved"))
+
+    def broken():
+        with open(corrections_path(whole), "w") as fh:
+            fh.write("{")
+
+    while_it_is_checked(broken)
+    assert _cmd_enrich(whole) == 0, "hours of enrichment are not lost for it"
+    assert _laid(whole) == [] and "no correction is laid" in capsys.readouterr().err
+
+
+def test_a_file_this_account_may_only_read_is_laid_all_the_same(shop, tmp_path, capsys):  # noqa: F811
+    # A checkout or a mount MNEMIQ_CORRECTIONS_PATH names: no lock can be made beside it, and no command of this account
+    # changes it.
+    _path, settings, _runs = shop
+    folder = tmp_path / "read-only"
+    folder.mkdir()
+    whole = settings(["orders", "customers"]).model_copy(update={"corrections_path": str(folder / "corrections.json")})
+    _keep(whole, ("fb-1", *BY_REGION, "approved"))
+    folder.chmod(0o555)
+    try:
+        assert not (folder / "corrections.json.lock").exists(), "the control"
+        assert _cmd_enrich(whole) == 0
+    finally:
+        folder.chmod(0o755)
+    assert _laid(whole) == [("fb-1", BY_REGION[0])] and "no correction is laid" not in capsys.readouterr().err
+
+
+def test_one_whose_sql_was_mended_meanwhile_is_named(shop, while_it_is_checked, capsys):  # noqa: F811
+    _path, settings, _runs = shop
+    whole = settings(["orders", "customers"])
+    _keep(whole, ("fb-1", *BY_REGION, "approved"))
+    while_it_is_checked(lambda: _keep(whole, ("fb-1", BY_REGION[0], BY_REGION[1] + " ORDER BY 1", "approved")))
+    assert _cmd_enrich(whole) == 0
+    assert _laid(whole) == []
+    assert "correction fb-1 is left out: it was changed while it was checked" in capsys.readouterr().err
+
+
+def test_and_the_file_is_held_until_the_snapshot_is_saved(shop, monkeypatch):  # noqa: F811
+    import threading
+
+    from mnemiq.cli import main
+    from mnemiq.semantic import values
+
+    _path, settings, _runs = shop
+    whole = settings(["orders", "customers"])
+    _keep(whole, ("fb-1", *BY_REGION, "approved"))
+    for name, value in (("SOURCES_PATH", whole.sources_path), ("STORE_PATH", whole.store_path)):
+        monkeypatch.setenv(f"MNEMIQ_{name}", value)
+    other, seen, real = [], [], values.save_with_values
+
+    def saving(*args, **kwargs):
+        other.append(threading.Thread(target=main, args=(["corrections", "retire", "fb-1"],)))
+        other[0].start()
+        other[0].join(timeout=1.5)
+        seen.append(load_corrections(corrections_path(whole))[0].state)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(values, "save_with_values", saving)
+    assert _cmd_enrich(whole) == 0
+    other[0].join(timeout=60)
+    assert seen == ["approved"] and load_corrections(corrections_path(whole))[0].state == "retired"
