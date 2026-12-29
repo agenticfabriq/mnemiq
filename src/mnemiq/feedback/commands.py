@@ -175,7 +175,15 @@ def _apply(settings, args) -> int:
         LLMEmbedder(settings)  # the index is made again below: with nowhere to embed, nothing is changed
     except RuntimeError as exc:
         raise CorrectionsError(str(exc)) from exc
-    laid = lay_corrections(snapshot, check, held)
+
+    def answered(sql: str) -> Checked | Failed:
+        """Its check, or nothing is applied: left out for an outage, a correction laid before would be taken out."""
+        checked = check(sql)
+        if isinstance(checked, Failed) and checked.unanswered:
+            raise CorrectionsError(f"nothing applied: {checked.reason.rstrip('.')}. Run it again once the source answers")
+        return checked
+
+    laid = lay_corrections(snapshot, answered, held)
     if load_corrections(path) != held:
         raise CorrectionsError(f"nothing applied: {path} was changed while its SQL was checked. Run it again")
     with _store(settings) as con:
@@ -191,10 +199,10 @@ def _apply(settings, args) -> int:
 
 
 def supplied(settings, snapshot, adapter, *, records, corrections, harvested):
-    """`snapshot`, all but saved by `mnemiq enrich`, holding what people supplied as examples: the certified records and
-    the corrections approved here, each checked through `adapter` and against the values `harvested` gives, read only
-    where there is one to check. In Superset mode, which shows the model no example, none is: what is run there runs as
-    the service user."""
+    """`snapshot`, about to be saved or used by whoever made it, holding what people supplied as examples: the certified
+    ones among `records` and the approved ones among `corrections`, each checked through `adapter` and against the values
+    `harvested` gives, read only where there is one to check. In Superset mode, which shows the model no example, none
+    is: what is run there runs as the service user."""
     from mnemiq.duckdb_extensions import connect_duckdb
     from mnemiq.semantic.values import ValueIndex
 

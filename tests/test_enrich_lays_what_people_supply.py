@@ -154,6 +154,27 @@ def test_the_benchmarks_lay_a_certified_example_so_too(shop, monkeypatch, capsys
     assert "certified example open is left out" in capsys.readouterr().err
 
 
+def test_a_benchmark_uses_no_snapshot_cached_before_its_certified_examples_were_checked(shop, monkeypatch, tmp_path,  # noqa: F811
+                                                                                        capsys):
+    import hashlib
+
+    from mnemiq.config import Settings
+    from mnemiq.eval import bird_runner
+
+    path, _settings, _runs = shop
+    _certify(monkeypatch, ("open", "How many are open?", "SELECT count(*) AS n FROM orders WHERE status = 'Open'", "orders"))
+    cache = tmp_path / "cache"
+
+    def built():
+        return bird_runner.enrich_bird_db("", "shop", Settings(llm_model="m"), cache_dir=str(cache), semantic=False,
+                                          db_path_fn=lambda *_a: str(path))
+
+    assert built().examples == [] and "open is left out" in capsys.readouterr().err
+    assert built().examples == [] and "open is left out" in capsys.readouterr().err, "and said of a cached one too"
+    held, = cache.iterdir()
+    assert hashlib.sha256(b"v1").hexdigest()[:6] not in held.name, "the key of the records alone, as it was"
+
+
 def test_the_phase_that_writes_examples_leaves_the_certified_ones(shop, monkeypatch):  # noqa: F811
     from mnemiq.enrichment.examples import FakeExampleGenerator
 

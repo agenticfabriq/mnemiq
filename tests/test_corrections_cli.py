@@ -497,6 +497,41 @@ def test_apply_says_what_no_longer_passes_and_leaves_it_out(acme, run, embedder)
     assert _held(acme)[0].state == "approved", "a renamed column is a reason to mend it, not to lose it"
 
 
+@pytest.mark.parametrize("fault", ["down", "stopped"])
+def test_a_source_that_does_not_answer_takes_no_correction_out(acme, run, embedder, monkeypatch, fault):
+    from mnemiq.execute.runner import QueryCancelledError, SourceUnavailableError
+    from mnemiq.feedback import check
+
+    _feedback(run)
+    run("corrections", "approve", _held(acme)[0].id)
+    run("corrections", "apply")
+    laid = _saved(acme)
+    assert laid.examples
+
+    def unanswered(*_args, **_kwargs):
+        raise {"down": SourceUnavailableError, "stopped": QueryCancelledError}[fault]("The source did not answer.")
+
+    monkeypatch.setattr(check, "run", unanswered)
+    code, said = run("corrections", "apply")
+    assert code == 1 and "nothing applied: The source did not answer. Run it again" in said
+    assert _saved(acme) == laid
+
+
+def test_nor_one_that_cannot_be_asked_what_it_holds(acme, run, embedder, monkeypatch):
+    from mnemiq.feedback import check
+    from mnemiq.sql.verdict import Refusal, RefusalCode
+
+    _feedback(run)
+    run("corrections", "approve", _held(acme)[0].id)
+    run("corrections", "apply")
+    laid = _saved(acme)
+    refusal = Refusal(code=RefusalCode.SOURCE_UNAVAILABLE, message="The source could not be reached.")
+    monkeypatch.setattr(check, "decide_with_snapshot", lambda *_args, **_kwargs: refusal)
+    code, said = run("corrections", "apply")
+    assert code == 1 and "nothing applied: The source could not be reached. Run it again" in said
+    assert _saved(acme) == laid
+
+
 def test_apply_with_nowhere_to_embed_changes_nothing(acme, run, monkeypatch):
     for name in ("MNEMIQ_LLM_BASE_URL", "MNEMIQ_LLM_API_KEY", "MNEMIQ_EMBED_BASE_URL", "MNEMIQ_EMBED_API_KEY"):
         monkeypatch.delenv(name, raising=False)

@@ -51,8 +51,9 @@ Answers are written from the snapshot `mnemiq enrich` saves, so a correction is 
 
 1. **Lay them.** `mnemiq corrections apply` lays the approved ones in the latest snapshot and makes its index again, as
    `mnemiq build` does. It calls no model but the embedder. `mnemiq enrich` lays them too. Each is checked as it is laid,
-   and one that no longer passes is left out and named, with the reason; it stays in the file for you to mend. A question
-   a certified example already answers is left to that.
+   and one that no longer passes is left out and named, with the reason; it stays in the file for you to mend. Where
+   the source does not answer, `apply` changes nothing and says so. A question a certified example already answers is
+   left to that.
 2. **Say how alike is close enough.** Set `corrections_min_similarity`, in a profile or as
    `MNEMIQ_CORRECTIONS_MIN_SIMILARITY`, to a number between 0 and 1: how alike a corrected question must be to the one
    asked. The number depends on the embedder, so try a few with your own questions, as a

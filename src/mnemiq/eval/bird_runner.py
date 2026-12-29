@@ -432,7 +432,9 @@ def enrich_bird_db(
     )
     if cache_path and not refresh and os.path.isfile(cache_path):
         with open(cache_path) as fh:
-            return Snapshot.model_validate_json(fh.read())
+            cached = Snapshot.model_validate_json(fh.read())
+        say_left_out(cached)
+        return cached
 
     from mnemiq.enrichment.dictionary import load_dictionary
     from mnemiq.enrichment.grounding import apply_dictionary, ground_codes

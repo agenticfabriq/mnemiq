@@ -12,10 +12,12 @@ from sqlglot import exp
 from mnemiq.authz.grants import GrantSet, classified_levels
 from mnemiq.contract import Snapshot
 from mnemiq.enrichment.statistics import estimated_tables
-from mnemiq.execute.runner import DEFAULT_TIMEOUT_S, ExecutionError, run
+from mnemiq.execute.runner import (
+    DEFAULT_TIMEOUT_S, ExecutionError, QueryCancelledError, SourceUnavailableError, run,
+)
 from mnemiq.feedback.personal import may_name_a_person
 from mnemiq.generate.plan_query import decide_with_snapshot
-from mnemiq.sql.verdict import Approved
+from mnemiq.sql.verdict import Approved, RefusalCode
 
 
 @dataclass(frozen=True)
@@ -35,9 +37,11 @@ class Checked:
 
 @dataclass(frozen=True)
 class Failed:
-    """One that did not, and why, in words for the person who wrote it: no exception text of the source's."""
+    """One that did not, and why, in words for the person who wrote it: no exception text of the source's. `unanswered`
+    where it says nothing of the SQL: the source did not answer, or somebody stopped the statement."""
 
     reason: str
+    unanswered: bool = False
 
 
 def check_correction(sql: str, snapshot: Snapshot, adapter, *, values=None,
@@ -59,13 +63,14 @@ def check_correction(sql: str, snapshot: Snapshot, adapter, *, values=None,
         if missing := _not_in_the_snapshot(sql, everything.objects, dialect):
             return Failed(f"the latest snapshot holds no {' or '.join(missing)}: run `mnemiq enrich` if it is new, or "
                           "check its spelling")
-        return Failed(getattr(verdict, "message", None) or getattr(verdict, "reason", None) or "it was refused")
+        return Failed(getattr(verdict, "message", None) or getattr(verdict, "reason", None) or "it was refused",
+                      unanswered=getattr(verdict, "code", None) == RefusalCode.SOURCE_UNAVAILABLE)
     tables = list(verdict.tables)
     if not estimated_tables(snapshot) & set(tables):
         try:
             result = run(adapter, verdict.target_sql, timeout_s=timeout_s or DEFAULT_TIMEOUT_S)
         except ExecutionError as exc:
-            return Failed(exc.message)
+            return Failed(exc.message, unanswered=isinstance(exc, (SourceUnavailableError, QueryCancelledError)))
         if result.table.num_rows == 0:
             return Failed("it ran and returned no row, so nothing shows that it answers the question")
     read = {table.casefold() for table in tables}
