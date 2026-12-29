@@ -172,8 +172,8 @@ uv run mnemiq enrich --finish demo/store.duckdb.x1y2z3.unsaved.json    # once th
 uv run mnemiq build
 ```
 
-The file holds values from your source, as the store does. Only your account can read it, and it is
-removed once it is saved.
+Run it with the settings the run was made with. The file holds values from your source, as the store
+does. Only your account can read it, and it is removed once it is saved.
 
 Two more worth trying, because they show the parts that aren't the model:
 

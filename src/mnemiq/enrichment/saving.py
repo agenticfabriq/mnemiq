@@ -35,6 +35,10 @@ class NotSaved(ValueError):
     """Why nothing is saved, in a sentence for the operator."""
 
 
+class Superseded(NotSaved):
+    """The store holds a snapshot this run may not replace, so it will not be saved later either."""
+
+
 class Unsaved(BaseModel):
     """All a run writes to the store, as it is kept while it cannot be."""
 
@@ -210,7 +214,7 @@ def _saved_in_time(settings, run: Unsaved, finishing: str | None):
                 kept, no_room = keep(settings, run, kept)
             return *_opened_and_saved(settings, run, lasting=finishing is not None), kept
         except NotSaved as exc:  # by a rule, which no wait changes
-            raise NotSaved(f"{exc}. The run is " + (f"in {kept}" if kept else "in no file, and lost")) from exc
+            raise type(exc)(f"{exc}. The run is " + (f"in {kept}" if kept else "in no file, and lost")) from exc
         except (StoreInUse, duckdb.Error, OSError) as exc:
             in_use = isinstance(exc, StoreInUse)
             if time.monotonic() >= until or not (in_use or no_room):
@@ -232,7 +236,7 @@ def _opened_and_saved(settings, run: Unsaved, *, lasting: bool):
             raise NotSaved(f"the store {settings.store_path} is in memory and keeps nothing once this command ends: set "
                            "MNEMIQ_STORE_PATH to a file")
         if why := _made_since(con, run):
-            raise NotSaved(why)
+            raise Superseded(why)
         return con, save(con, settings, run)
     except BaseException:
         con.close()

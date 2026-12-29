@@ -849,18 +849,19 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
     if cuts:
         cut = cuts[0].model_copy(update={"detail": "; ".join(c.detail for c in cuts if c.detail) or None})
         snap = snap.model_copy(update={"jobs": [*snap.jobs, cut]})
-    unsaved = None  # why it could not be saved, and how to save it later
+    unsaved, superseded = None, False  # why it could not be saved, and how to save it later
     try:
         con, saved = saving.save_or_keep(settings, saving.Unsaved(
             snapshot=snap, values=harvested, corrections=_corrections if lays_corrections else None, ontology=_onto,
             added_to=None if kept is None else kept.created_at))
     except saving.NotSaved as exc:
-        unsaved = f"the snapshot could not be saved: {exc}"
+        unsaved, superseded = f"the snapshot could not be saved: {exc}", isinstance(exc, saving.Superseded)
     else:
         snap = saved.snapshot
         _say_saved(settings, con, saved)
         con.close()  # the suggestions read the source for a while, and a server or a build may want the store
-    if _onto is not None and not superset:  # the suggestions are made from each column's values
+    # The suggestions are made from each column's values. A newer snapshot has its own, in the same file.
+    if _onto is not None and not superset and not superseded:
         try:
             import json
             import os

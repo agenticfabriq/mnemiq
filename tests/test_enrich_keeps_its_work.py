@@ -508,6 +508,27 @@ def test_a_run_that_waited_does_not_replace_a_newer_one(deployment, capsys, monk
     assert f"is not newer. The run is in {kept}" in capsys.readouterr().err and _latest(settings).version == "the other's"
 
 
+def test_nor_are_its_binding_suggestions_left_in_place_of_the_newer_ones(deployment, monkeypatch, tmp_path):
+    settings, _runs = deployment
+    records = tmp_path / "records.json"
+    records.write_text(OntologyRecords().model_dump_json())
+    settings = settings.model_copy(update={"ontology_records_path": str(records)})
+    assert _cmd_enrich(settings) == 0
+    suggestions = os.path.join(os.path.dirname(settings.store_path), "binding-suggestions.json")
+    with open(suggestions, "w") as fh:
+        fh.write("the newer run's")
+    with held(settings):
+        assert _cmd_enrich(settings) == 1
+    with open(suggestions) as fh:
+        assert fh.read() != "the newer run's", "a run that is kept to be finished makes its own"
+    with open(suggestions, "w") as fh:
+        fh.write("the newer run's")
+    _meanwhile(monkeypatch, settings, {"created_at": "2999-01-01T00:00:00+00:00"})
+    assert _cmd_enrich(settings) == 1
+    with open(suggestions) as fh:
+        assert fh.read() == "the newer run's"
+
+
 @pytest.mark.parametrize("later", [False, True])
 def test_a_run_of_add_does_not_replace_what_another_added(deployment, capsys, monkeypatch, later):
     # Made before this one is, so newer than none, and holding a table this one's merge has not seen.
