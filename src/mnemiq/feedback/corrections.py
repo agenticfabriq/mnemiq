@@ -26,6 +26,10 @@ class CorrectionsError(ValueError):
     """The corrections file cannot be used as written. The message is a sentence for the operator."""
 
 
+class NoLock(OSError):
+    """There is no lock beside the corrections file, and this account may make none."""
+
+
 class Correction(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -89,11 +93,8 @@ def kept_as_it_is(path: str) -> Iterator[list[Correction]]:
     Where this account may make no lock beside the file and none is there, as in a checkout or a mount it may only read,
     they are as read now: every command that has ever changed the file left one."""
     with ExitStack() as turn:
-        try:
+        with suppress(NoLock):
             turn.enter_context(one_at_a_time(path))
-        except OSError as exc:
-            if exc.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
-                raise
         yield load_corrections(path)
 
 
@@ -120,11 +121,13 @@ def _lock_file(path: str, example: str) -> int:
     beside = f"{path}.lock"
     try:
         lock = os.open(beside, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o666)
-    except PermissionError as denied:
+    except OSError as denied:
+        if denied.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+            raise
         try:
             lock = os.open(beside, os.O_RDONLY | os.O_NOFOLLOW)
         except FileNotFoundError:
-            raise denied from None
+            raise NoLock(*denied.args) from denied
     held = os.fstat(lock)
     if not stat.S_ISREG(held.st_mode) or held.st_nlink != 1:
         os.close(lock)

@@ -974,11 +974,15 @@ def _cmd_build(settings: Settings) -> int:
     settings = settings.pin_sources()
     from mnemiq.store.bootstrap import init_store
 
-    versions = index_latest(settings, init_store(settings.store_path, local_only=settings.local_only))
-    if versions is None:
-        return 1
-    publish(settings, versions)
-    return 0
+    con = init_store(settings.store_path, local_only=settings.local_only)
+    try:
+        versions = index_latest(settings, con)
+        if versions is None:
+            return 1
+        publish(settings, versions)  # with the store still open, so nobody saves and publishes a newer one before this
+        return 0
+    finally:
+        con.close()
 
 
 def index_latest(settings: Settings, con, *, saving=None, turn=None) -> list[tuple[str, str]] | None:

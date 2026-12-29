@@ -653,8 +653,9 @@ def test_what_fails_after_the_two_are_saved_is_said_to_be_left_to_build(acme, ru
 
 
 def test_while_the_replicas_are_told_the_file_is_free_and_the_store_is_not(acme, run, embedder, monkeypatch):
-    # A control database can take its time, and whoever retires a correction does not wait for it. Whoever would save a
-    # newer snapshot does, as they do for `mnemiq build`: told of the two the other way round, the replicas would go back.
+    # A control database can take its time, and whoever retires a correction does not wait for it. Whoever would save a newer
+    # snapshot is refused until then, by `apply` and by `build`: told of the two the other way round, the replicas would go
+    # back.
     _feedback(run)
     mine = _held(acme)[0].id
     run("corrections", "approve", mine)
@@ -670,6 +671,9 @@ def test_while_the_replicas_are_told_the_file_is_free_and_the_store_is_not(acme,
     retired, applied = ran
     assert retired.returncode == 0 and _held(acme)[0].state == "retired", retired.stderr[-600:]
     assert applied.returncode == 1 and "another process has the store" in applied.stderr, applied.stderr[-600:]
+    ran.clear()
+    assert run("build")[0] == 0
+    assert ran[1].returncode == 1 and "another process has the store" in ran[1].stderr, ran[1].stderr[-600:]
 
 
 def test_a_store_replaced_meanwhile_is_a_sentence(acme, run, embedder, meanwhile):
@@ -730,6 +734,43 @@ def test_but_not_one_whose_lock_is_something_else(acme, run, laid):
     lock.hardlink_to(other)
     code, said = run("corrections", "apply")
     assert code == 1 and "nothing applied" in said and "not a lock" in said and _saved(acme) == laid
+
+
+def test_nor_one_whose_lock_is_there_and_may_not_be_read(acme, run, laid):
+    # Whoever changes the file takes it: read past it, the file could be changed before the snapshot is saved.
+    lock = acme / "kept" / "corrections.json.lock"
+    assert lock.exists(), "the control: every command that changed the file left one"
+    lock.chmod(0)
+    try:
+        code, said = run("corrections", "apply")
+    finally:
+        lock.chmod(0o600)
+    assert code == 1 and "nothing applied" in said and "corrections.json.lock" in said and _saved(acme) == laid
+
+
+@pytest.mark.parametrize("there", [True, False])
+def test_on_a_file_system_mounted_to_read_the_lock_is_taken_where_there_is_one(acme, run, laid, monkeypatch, there):
+    """Another machine changes the file through a mount it may write, and its lock is seen here."""
+    import errno
+
+    from mnemiq.feedback import corrections
+
+    lock = acme / "kept" / "corrections.json.lock"
+    if not there:
+        lock.unlink()
+    real, opened = corrections.os.open, []
+
+    def mounted(path, flags, *mode):
+        if str(path).endswith(".lock"):
+            if flags & corrections.os.O_CREAT:
+                raise OSError(errno.EROFS, "Read-only file system", str(path))
+            opened.append(real(path, flags, *mode))
+            return opened[-1]
+        return real(path, flags, *mode)
+
+    monkeypatch.setattr(corrections.os, "open", mounted)
+    assert run("corrections", "apply")[0] == 0
+    assert bool(opened) is there and _saved(acme).corrections == laid.corrections
 
 
 def test_nor_is_one_retired_while_the_index_was_embedded_laid(acme, run, monkeypatch):
