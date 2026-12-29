@@ -140,6 +140,7 @@ def enrich_examples(
                                 tables=verdict.tables, object_id=table))
             n += 1
 
-    enriched = snapshot.model_copy(update={"examples": kept}, deep=True)
+    supplied = [example for example in snapshot.examples if example.source]  # a person's own, never this phase's to replace
+    enriched = snapshot.model_copy(update={"examples": [*supplied, *kept]}, deep=True)
     enriched.version = content_version(enriched)
     return enriched

@@ -47,6 +47,19 @@ def test_enrich_examples_caps_per_table():
     assert len(out.examples) == 3
 
 
+def test_the_phase_replaces_its_own_examples_and_no_persons():
+    from mnemiq.contract import Example
+
+    def of(question, source):
+        return Example(question=question, sql="SELECT 1 FROM claim", tables=["claim"], object_id="claim", source=source)
+
+    held = _snapshot().model_copy(update={"examples": [
+        of("an earlier run's", None), of("a certified one", "certified"), of("a correction", "correction")]})
+    gen = FakeExampleGenerator({"claim": [{"question": "total amount?", "sql": "SELECT sum(amount) AS n FROM claim"}]})
+    out = enrich_examples(held, gen, _Adapter(), dialect="duckdb")
+    assert [e.question for e in out.examples] == ["a certified one", "a correction", "total amount?"]
+
+
 # -- the fan-out guard (M109) ---------------------------------------------------------------------
 # Examples are decider-screened and then shown to the model as verified patterns, so an inflated
 # example the guard would refuse at ask time must not survive enrichment with the guard on.

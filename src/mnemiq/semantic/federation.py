@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from functools import cache
 
 import sqlglot
 from sqlglot import exp
@@ -39,6 +40,12 @@ def _composite_version(pairs: list[tuple[SourceSpec, Snapshot]]) -> str:
     parts = sorted(f"{spec.catalog}:{snap.source_id}:{snap.version}" for spec, snap in pairs)
     digest = hashlib.sha256("|".join([_MERGE, *parts]).encode()).hexdigest()[:12]
     return f"fed-{digest}"
+
+
+@cache  # once in a process: a server merges its members again at every check for a newer snapshot
+def _say_left_out(source_id: str, _version: str, catalog: str, which: str) -> None:
+    logger.warning("an example of source %s is left out of the federation, its SQL not readable to name its tables after %s: "
+                   "%s", source_id, catalog, which)
 
 
 def _sql_named_in(catalog: str, example: Example) -> str | None:
@@ -82,8 +89,7 @@ def merge_snapshots(pairs: list[tuple[SourceSpec, Snapshot]]) -> FederatedSnapsh
             }))
         for e in snap.examples:
             if (sql := _sql_named_in(cat, e)) is None:
-                logger.warning("an example of source %s is left out of the federation: its SQL could not be read to name its "
-                               "tables after %s", snap.source_id, cat)
+                _say_left_out(snap.source_id, snap.version, cat, e.correction_id or f"the one asking {e.question!r}")
                 continue
             examples.append(e.model_copy(update={
                 "sql": sql,
