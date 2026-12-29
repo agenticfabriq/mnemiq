@@ -161,6 +161,19 @@ schema, so expect **roughly 30 seconds for the demo's four tables** and longer i
 your own. It prints nothing until each table completes — it is working, not hung. The result is
 cached, so you pay it once per schema rather than per question.
 
+It saves at its end, and one process can have the store open at a time: a running server does. So
+you can enrich while the server answers, and `mnemiq enrich` says at the start that the store is in
+use. If it still is at the end, it waits ten minutes, then keeps the finished run in a file beside
+the store and prints the command that saves it, with no model called again:
+
+```
+uv run mnemiq enrich --finish demo/store.duckdb.x1y2z3.unsaved.json    # once the server is stopped
+uv run mnemiq build
+```
+
+The file holds values from your source, as the store does. Only your account can read it, and it is
+removed once it is saved.
+
 Two more worth trying, because they show the parts that aren't the model:
 
 ```

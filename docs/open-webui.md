@@ -170,7 +170,7 @@ To answer from your own database instead:
 5. **Enrich and index,** with the model mnemiq will answer with. On a new `demo` volume, the `init` service does it
    on the first start; delete `python scripts/seed_demo.py && ` from its command so that it does not seed the demo
    too. It skips a volume it has already initialized, so after the demo has run, and after any change to the
-   definitions or the tables, stop `mnemiq` (only one process should have the store open), run
+   definitions or the tables, stop `mnemiq` (only one process can have the store open), run
    `docker compose -f examples/open-webui/compose.yaml run --rm --no-deps mnemiq sh -c "mnemiq enrich && mnemiq build"`,
    and bring it back with `docker compose -f examples/open-webui/compose.yaml up -d mnemiq`, which also applies the
    settings you changed. Enrichment asks the model about every table it describes, so a wide schema takes a while.
