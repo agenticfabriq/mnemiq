@@ -20,6 +20,9 @@ from mnemiq.generate.plan_query import decide_with_snapshot
 from mnemiq.sql.verdict import Approved, RefusalCode
 
 
+_ASKED_OF = 3  # tables, before a source is taken not to answer
+
+
 @dataclass(frozen=True)
 class Checked:
     """A correction that passed. `sql` is the plan the check approved and `tables` what that plan reads, which are what
@@ -84,6 +87,23 @@ def check_correction(sql: str, snapshot: Snapshot, adapter, *, values=None,
         gold = plan.sql(dialect=dialect)
     return Checked(sql=verdict.plan_sql, gold=gold, tables=tables,
                    personal=may_name_a_person(verdict.plan_sql, dialect, personal))
+
+
+def source_answers(snapshot: Snapshot, adapter) -> bool:
+    """Whether the source gives one row of any of the first tables it was enriched with, asked once a correction has
+    failed: an outage can read as SQL the source rejected, in words that differ by the source. True where every table was
+    profiled from the source's statistics, whose rows are not read."""
+    dialect = getattr(adapter, "dialect", "duckdb")
+    estimated = estimated_tables(snapshot)
+    tables = [one.source_object for one in snapshot.source_bindings if one.object_id not in estimated][:_ASKED_OF]
+    for table in tables:
+        plain = exp.select("1").from_(exp.Table(this=exp.to_identifier(table, quoted=True))).limit(1).sql(dialect=dialect)
+        try:
+            run(adapter, plain, timeout_s=DEFAULT_TIMEOUT_S)
+            return True
+        except ExecutionError:  # or the table is gone: the next one says
+            continue
+    return not tables
 
 
 def _not_in_the_snapshot(sql: str, held: frozenset[str], dialect: str) -> list[str]:

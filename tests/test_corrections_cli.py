@@ -497,34 +497,66 @@ def test_apply_says_what_no_longer_passes_and_leaves_it_out(acme, run, embedder)
     assert _held(acme)[0].state == "approved", "a renamed column is a reason to mend it, not to lose it"
 
 
-@pytest.mark.parametrize("fault", ["down", "stopped"])
-def test_a_source_that_does_not_answer_takes_no_correction_out(acme, run, embedder, monkeypatch, fault):
-    from mnemiq.execute.runner import QueryCancelledError, SourceUnavailableError
-    from mnemiq.feedback import check
-
+@pytest.fixture
+def laid(acme, run, embedder):
+    """A deployment whose snapshot holds one approved correction."""
     _feedback(run)
     run("corrections", "approve", _held(acme)[0].id)
     run("corrections", "apply")
-    laid = _saved(acme)
-    assert laid.examples
+    held = _saved(acme)
+    assert held.examples
+    return held
 
-    def unanswered(*_args, **_kwargs):
-        raise {"down": SourceUnavailableError, "stopped": QueryCancelledError}[fault]("The source did not answer.")
 
-    monkeypatch.setattr(check, "run", unanswered)
+@pytest.fixture
+def locked(acme):
+    """The source as another process holds it: SQLite answers no one else, and DuckDB says the statement was refused."""
+    held = subprocess.Popen([sys.executable, "-c", "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); "
+                             "c.execute('BEGIN EXCLUSIVE'); print('held', flush=True); sys.stdin.read()",
+                             str(acme / "acme.sqlite")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    assert held.stdout.readline() == "held\n"
+    yield
+    held.communicate("")
+
+
+def test_a_source_that_answers_nothing_takes_no_correction_out(acme, run, laid, locked):
     code, said = run("corrections", "apply")
-    assert code == 1 and "nothing applied: The source did not answer. Run it again" in said
+    assert code == 1 and "nothing applied: the source does not answer. Run it again" in said
     assert _saved(acme) == laid
 
 
-def test_nor_one_that_cannot_be_asked_what_it_holds(acme, run, embedder, monkeypatch):
+def test_nor_one_that_is_no_database(acme, run, laid):
+    (acme / "acme.sqlite").write_bytes(b"no database" * 1_000)
+    code, said = run("corrections", "apply")
+    assert code == 1 and "nothing applied: the source does not answer" in said
+    assert _saved(acme) == laid
+
+
+def test_nor_a_statement_somebody_stopped(acme, run, laid, monkeypatch):
+    from mnemiq.execute.runner import QueryCancelledError
+    from mnemiq.feedback import check
+
+    def stopped(*_args, **_kwargs):
+        raise QueryCancelledError("The query was cancelled.")
+
+    monkeypatch.setattr(check, "run", stopped)
+    code, said = run("corrections", "apply")
+    assert code == 1 and "nothing applied: The query was cancelled. Run it again" in said
+    assert _saved(acme) == laid
+
+
+def test_a_correction_whose_table_is_gone_is_left_out_all_the_same(acme, run, laid):
+    con = sqlite3.connect(acme / "acme.sqlite")
+    con.executescript("DROP TABLE claim;")
+    con.close()
+    code, said = run("corrections", "apply")
+    assert code == 0 and "is left out" in said and _saved(acme).examples == [], "the source answers for its other table"
+
+
+def test_nor_a_source_that_could_not_be_asked(acme, run, laid, monkeypatch):
     from mnemiq.feedback import check
     from mnemiq.sql.verdict import Refusal, RefusalCode
 
-    _feedback(run)
-    run("corrections", "approve", _held(acme)[0].id)
-    run("corrections", "apply")
-    laid = _saved(acme)
     refusal = Refusal(code=RefusalCode.SOURCE_UNAVAILABLE, message="The source could not be reached.")
     monkeypatch.setattr(check, "decide_with_snapshot", lambda *_args, **_kwargs: refusal)
     code, said = run("corrections", "apply")

@@ -13,7 +13,7 @@ from typing import NamedTuple
 
 from mnemiq.contract import Snapshot
 from mnemiq.feedback.capture import capture_fix, case_id
-from mnemiq.feedback.check import Checked, Failed, check_correction
+from mnemiq.feedback.check import Checked, Failed, check_correction, source_answers
 from mnemiq.feedback.corrections import (
     Correction, CorrectionsError, at_odds, changing, corrections_path, load_corrections, save_corrections,
 )
@@ -51,8 +51,8 @@ def _changing(path: str) -> Iterator[list[Correction]]:
 def _feedback(settings, args) -> int:
     by, path = _who(settings, args), corrections_path(settings)
     load_corrections(path)  # before the source is read: a file that cannot be used costs nothing
-    source_id, _snapshot, check = _source(settings)
-    checked = check(args.sql)
+    read = _source(settings)
+    source_id, checked = read.id, read.check(args.sql)
     if isinstance(checked, Failed):
         raise CorrectionsError(f"not saved: {checked.reason}")
     mine = Correction(id=case_id(args.question, args.sql, source_id), source_id=source_id, question=args.question,
@@ -87,8 +87,8 @@ def _list(settings, args) -> int:
     if not args.check:
         _print(held, lambda one: _odds(one, held) if one.state == "approved" else [])
         return 0
-    source_id, _snapshot, check = _source(settings)
-    _print(held, partial(_standing, held=held, source_id=source_id, check=check))
+    read = _source(settings)
+    _print(held, partial(_standing, held=held, source_id=read.id, check=read.check))
     return 0
 
 
@@ -128,11 +128,11 @@ def _approve(settings, args) -> int:
                                    "another way. Retire one of them")
         print(f"{mine.id} is already approved, by {mine.approved_by}")
         return 0
-    source_id, _snapshot, check = _source(settings)
-    if mine.source_id != source_id:
+    read = _source(settings)
+    if mine.source_id != read.id:
         raise CorrectionsError(f"not approved: {mine.id} is for source {mine.source_id}, and this deployment reads "
-                               f"{source_id}")
-    checked: Checked | Failed = check(mine.sql)
+                               f"{read.id}")
+    checked = read.check(mine.sql)
     if isinstance(checked, Failed):
         raise CorrectionsError(f"not approved: {checked.reason}")
     if checked.personal and not args.yes:
@@ -170,7 +170,7 @@ def _apply(settings, args) -> int:
 
     path = corrections_path(settings)
     held = load_corrections(path)
-    source_id, snapshot, check = _source(settings)
+    source_id, snapshot, check, answers = _source(settings)
     try:
         LLMEmbedder(settings)  # the index is made again below: with nowhere to embed, nothing is changed
     except RuntimeError as exc:
@@ -179,8 +179,9 @@ def _apply(settings, args) -> int:
     def answered(sql: str) -> Checked | Failed:
         """Its check, or nothing is applied: left out for an outage, a correction laid before would be taken out."""
         checked = check(sql)
-        if isinstance(checked, Failed) and checked.unanswered:
-            raise CorrectionsError(f"nothing applied: {checked.reason.rstrip('.')}. Run it again once the source answers")
+        if isinstance(checked, Failed) and (checked.unanswered or not answers()):
+            why = checked.reason.rstrip(".") if checked.unanswered else "the source does not answer"
+            raise CorrectionsError(f"nothing applied: {why}. Run it again once the source answers")
         return checked
 
     laid = lay_corrections(snapshot, answered, held)
@@ -236,12 +237,14 @@ def _who(settings, args) -> str:
 
 
 class _Source(NamedTuple):
-    """What a command reads: the source's id, its latest snapshot, and the check of a statement against that snapshot
-    and the values it was saved with, through the adapter `mnemiq enrich` reads the source by."""
+    """What a command reads: the source's id, its latest snapshot, the check of a statement against that snapshot and the
+    values it was saved with, and whether the source answers at all, each through the adapter `mnemiq enrich` reads the
+    source by."""
 
     id: str
     snapshot: Snapshot
     check: Check
+    answers: Callable[[], bool]
 
 
 def _source(settings) -> _Source:
@@ -268,7 +271,8 @@ def _source(settings) -> _Source:
         snapshot = load_snapshot(con, version)
         values = ValueIndex(con, source_id=snapshot.source_id).at(snapshot.value_index_digest).copied_to(
             connect_duckdb(local_only=settings.local_only))
-    return _Source(spec.id, snapshot, lambda sql: check_correction(sql, snapshot, adapter, values=values))
+    return _Source(spec.id, snapshot, lambda sql: check_correction(sql, snapshot, adapter, values=values),
+                   lambda: source_answers(snapshot, adapter))
 
 
 @contextmanager
