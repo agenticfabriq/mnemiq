@@ -5,6 +5,7 @@ is approved, and whenever a person asks (`mnemiq corrections list --check`).
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -105,17 +106,29 @@ def check_correction(sql: str, snapshot: Snapshot, adapter, *, values=None,
                    personal=may_name_a_person(verdict.plan_sql, dialect, personal))
 
 
+_LOCK = threading.Lock()
+_open, _before = 0, logging.NOTSET  # how many `unquoted` blocks are open, and what was disabled before the first
+
+
 @contextmanager
 def unquoted() -> Iterator[None]:
     """Nothing is logged in the block. What a source says of a statement it refuses quotes the statement, and the engine
     logs it for whoever asked; one laid by a run was asked by nobody, and the run's log is read by more than who may read
-    it. What came of each is said by its `Failed`."""
-    before = logging.root.manager.disable
-    logging.disable(logging.CRITICAL)
+    it. What came of each is said by its `Failed`. Blocks can overlap, as the benchmark builders' threads do: the log is off
+    while any is open, and as it was once none is."""
+    global _open, _before
+    with _LOCK:
+        if not _open:
+            _before = logging.root.manager.disable
+            logging.disable(logging.CRITICAL)
+        _open += 1
     try:
         yield
     finally:
-        logging.disable(before)
+        with _LOCK:
+            _open -= 1
+            if not _open:
+                logging.disable(_before)
 
 
 def source_answers(snapshot: Snapshot, adapter) -> bool:

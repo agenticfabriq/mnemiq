@@ -7,6 +7,7 @@ as waiting; a person approves or retires it with `mnemiq corrections`. Each says
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import stat
@@ -85,11 +86,14 @@ def changing(path: str) -> Iterator[list[Correction]]:
 @contextmanager
 def kept_as_it_is(path: str) -> Iterator[list[Correction]]:
     """The corrections at `path`, for one who reads them and changes nothing: no command changes them until this is done.
-    Where no lock can be made beside the file, as in a folder this account may only read, they are as read now: no
-    command of this account changes them there."""
+    Where this account may make no lock beside the file and none is there, as in a checkout or a mount it may only read,
+    they are as read now: every command that has ever changed the file left one."""
     with ExitStack() as turn:
-        with suppress(OSError):
+        try:
             turn.enter_context(one_at_a_time(path))
+        except OSError as exc:
+            if exc.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+                raise
         yield load_corrections(path)
 
 
@@ -116,8 +120,11 @@ def _lock_file(path: str, example: str) -> int:
     beside = f"{path}.lock"
     try:
         lock = os.open(beside, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o666)
-    except PermissionError:
-        lock = os.open(beside, os.O_RDONLY | os.O_NOFOLLOW)
+    except PermissionError as denied:
+        try:
+            lock = os.open(beside, os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            raise denied from None
     held = os.fstat(lock)
     if not stat.S_ISREG(held.st_mode) or held.st_nlink != 1:
         os.close(lock)

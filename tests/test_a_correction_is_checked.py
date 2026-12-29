@@ -249,3 +249,32 @@ def test_nor_is_its_row_asked_for_to_see_whether_the_source_answers(source):
     down = Reads(down=True)
     assert source_answers(profiled(*every), down) and down.sent == [], "with none it may read, the check's own word stands"
     assert not source_answers(profiled(), down) and down.sent
+
+
+def test_two_checks_at_once_quote_nothing_and_leave_the_log_on():
+    """The benchmark builders lay examples in threads: the one done first must not turn the other's log on, nor the one done
+    last leave it off."""
+    import logging
+
+    from mnemiq.feedback.check import unquoted
+
+    log = logging.getLogger("mnemiq.sql.prove")
+    first, second = unquoted(), unquoted()
+    first.__enter__()
+    second.__enter__()
+    first.__exit__(None, None, None)
+    assert not log.isEnabledFor(logging.CRITICAL), "the second is still checking"
+    second.__exit__(None, None, None)
+    assert log.isEnabledFor(logging.WARNING)
+
+
+def test_a_builder_with_nothing_to_check_leaves_the_log_alone(source, monkeypatch):
+    from types import SimpleNamespace
+
+    from mnemiq.feedback import commands
+
+    adapter, snapshot = source
+    monkeypatch.setattr(commands, "unquoted", lambda: pytest.fail("nothing was checked"))
+    settings = SimpleNamespace(superset_mode=False, local_only=False)
+    made = commands.supplied(settings, snapshot, adapter, records=[], corrections=[], harvested=list)
+    assert made.columns == snapshot.columns and made.examples == made.corrections == []

@@ -179,8 +179,7 @@ def _apply(settings, args) -> int:
         LLMEmbedder(settings)  # asked before the source is: with nowhere to embed, its index could not be made
     except RuntimeError as exc:
         raise CorrectionsError(str(exc)) from exc
-    with unquoted():
-        laid = lay_corrections(snapshot, partial(_settled, check=check, answers=answers), held)
+    laid = lay_corrections(snapshot, partial(_settled, check=check, answers=answers), held)
     with _store(settings) as con:
         latest = current_version(con, source_id)
         if latest is None:
@@ -197,20 +196,21 @@ def _apply(settings, args) -> int:
             versions = index_latest(settings, con, saving=laid, turn=_unchanged(path, held))
         except (OSError, duckdb.Error) as exc:
             raise CorrectionsError(f"nothing applied: {exc}") from exc
-    print(f"{len(laid.corrections)} approved correction(s) laid in snapshot {laid.version}")
-    say_left_out(laid)
-    try:
-        publish(settings, versions)  # the file and the store are free by now: this waits on another machine
-    except Exception as exc:
-        raise CorrectionsError(f"snapshot {laid.version} is saved with its index, and the replicas were not told of it "
-                               f"({type(exc).__name__}): run `mnemiq build`") from exc
+        print(f"{len(laid.corrections)} approved correction(s) laid in snapshot {laid.version}")
+        say_left_out(laid)
+        try:  # the file is free by now, and the store is not, as in `mnemiq build`: the replicas are told in the order saved
+            publish(settings, versions)
+        except Exception as exc:
+            raise CorrectionsError(f"snapshot {laid.version} is saved with its index, and the replicas were not told of it "
+                                   f"({type(exc).__name__}): run `mnemiq build`") from exc
     print(_OFF)
     return 0
 
 
 @contextmanager
 def _unchanged(path: str, held: list[Correction]) -> Iterator[None]:
-    """The corrections file, still as it was `held` and kept so until the block ends."""
+    """The corrections file, still as it was `held` and kept so until the block ends. An OSError of its lock is said by
+    the caller, as one of the store is."""
     with kept_as_it_is(path) as now:
         if now != held:
             raise CorrectionsError(f"nothing applied: {path} was changed since it was read. Run it again")
@@ -228,7 +228,7 @@ def as_it_may_be_saved(settings, snapshot: Snapshot, *, checked: list[Correction
     with ExitStack() as turn:
         try:
             now = turn.enter_context(kept_as_it_is(corrections_path(settings)))
-        except CorrectionsError as exc:
+        except (OSError, CorrectionsError) as exc:
             print(f"WARNING: no correction is laid: {exc}. Once it is mended, run `mnemiq corrections apply`", file=sys.stderr)
             now = []
         yield still_approved(snapshot, checked, now)
@@ -237,12 +237,14 @@ def as_it_may_be_saved(settings, snapshot: Snapshot, *, checked: list[Correction
 def _settled(sql: str, *, check: Check, answers: Callable[[], bool]) -> Checked | Failed:
     """What is true of `sql` rather than of the moment it was asked, or nothing is applied: one left out for an outage would
     take a good correction out of the snapshot."""
-    checked = check(sql)
+    with unquoted():
+        checked = check(sql)
     if isinstance(checked, Failed) and not checked.unanswered:
         if not answers():
             raise CorrectionsError("nothing applied: the source does not answer. Run it again once it does, or `mnemiq enrich` "
                                    "if its tables are gone")
-        checked = check(sql)  # it answers now, and may not have then
+        with unquoted():
+            checked = check(sql)  # it answers now, and may not have then
     if isinstance(checked, Failed) and checked.unanswered:
         raise CorrectionsError(f"nothing applied: {checked.reason.rstrip('.')}. Run it again once the source answers")
     return checked
@@ -263,12 +265,12 @@ def supplied(settings, snapshot, adapter, *, records, corrections, harvested):
     def check(sql: str) -> Checked | Failed:
         if settings.superset_mode:
             return Failed("Superset mode shows the model no example")
-        return check_correction(sql, snapshot, adapter, values=values())
+        with unquoted():
+            return check_correction(sql, snapshot, adapter, values=values())
 
     recorded = getattr(adapter, "timed_out", [])
     cut = len(recorded)
-    with unquoted():
-        laid = lay_corrections(lay_certified(snapshot, check, records), check, corrections)
+    laid = lay_corrections(lay_certified(snapshot, check, records), check, corrections)
     del recorded[cut:]  # each says so itself (`left_out`), under the answer's time limit and not enrichment's
     return laid
 

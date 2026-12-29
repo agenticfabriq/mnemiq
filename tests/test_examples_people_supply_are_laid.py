@@ -198,3 +198,9 @@ def test_what_is_saved_holds_no_correction_retired_or_changed_since_it_was_check
     annotated = [TOTAL.model_copy(update={"note": "gross"}), cities]
     assert still_approved(laid, before, annotated) == laid, "a note is not what was checked"
     assert still_approved(laid, before, []).corrections == []
+    elsewhere = still_approved(laid, before, [TOTAL.model_copy(update={"source_id": "other"}), cities])
+    assert [c.correction_id for c in elsewhere.corrections] == ["fb-2"]
+    rival = _correction("fb-4", "how much was  claimed", "SELECT max(amount) FROM claim")
+    kept = still_approved(laid, before, [TOTAL, cities, rival])
+    assert [c.correction_id for c in kept.corrections] == ["fb-2"], "two answers to one question are neither laid"
+    assert [(what, "fb-4" in why) for what, why in left_out(kept)] == [("correction fb-1", True)]

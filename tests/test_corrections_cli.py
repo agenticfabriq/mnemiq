@@ -652,18 +652,24 @@ def test_what_fails_after_the_two_are_saved_is_said_to_be_left_to_build(acme, ru
         assert "nothing applied" not in said and "control-user" not in said
 
 
-def test_the_file_and_the_store_are_free_while_the_replicas_are_told(acme, run, embedder, monkeypatch):
-    # A control database can take its time. Whoever wants to retire a correction, or enrich, does not wait for it.
+def test_while_the_replicas_are_told_the_file_is_free_and_the_store_is_not(acme, run, embedder, monkeypatch):
+    # A control database can take its time, and whoever retires a correction does not wait for it. Whoever would save a
+    # newer snapshot does, as they do for `mnemiq build`: told of the two the other way round, the replicas would go back.
     _feedback(run)
     mine = _held(acme)[0].id
     run("corrections", "approve", mine)
     monkeypatch.setenv("MNEMIQ_CONTROL_DSN", "postgresql://127.0.0.1:9/control")
-    monkeypatch.setattr("mnemiq.store.control.publish_version", lambda *_args: ran.append(subprocess.run(
-        [sys.executable, "-m", "mnemiq.cli", "corrections", "retire", mine], capture_output=True, text=True, timeout=60)))
     ran = []
+
+    def meanwhile(*_args):
+        for words in (["corrections", "retire", mine], ["corrections", "apply"]):
+            ran.append(subprocess.run([sys.executable, "-m", "mnemiq.cli", *words], capture_output=True, text=True, timeout=60))
+
+    monkeypatch.setattr("mnemiq.store.control.publish_version", meanwhile)
     assert run("corrections", "apply")[0] == 0
-    assert ran[0].returncode == 0, ran[0].stderr[-600:]
-    assert _held(acme)[0].state == "retired"
+    retired, applied = ran
+    assert retired.returncode == 0 and _held(acme)[0].state == "retired", retired.stderr[-600:]
+    assert applied.returncode == 1 and "another process has the store" in applied.stderr, applied.stderr[-600:]
 
 
 def test_a_store_replaced_meanwhile_is_a_sentence(acme, run, embedder, meanwhile):
@@ -714,6 +720,16 @@ def test_apply_reads_a_file_it_may_not_lock(acme, run, embedder, monkeypatch):
     finally:
         folder.chmod(0o755)
     assert code == 0 and "1 approved correction" in said, said
+
+
+def test_but_not_one_whose_lock_is_something_else(acme, run, laid):
+    # A lock that could be made and was not is no sign that nobody changes the file.
+    lock, other = acme / "kept" / "corrections.json.lock", acme / "kept" / "other.txt"
+    lock.unlink(missing_ok=True)
+    other.write_text("not a lock")
+    lock.hardlink_to(other)
+    code, said = run("corrections", "apply")
+    assert code == 1 and "nothing applied" in said and "not a lock" in said and _saved(acme) == laid
 
 
 def test_nor_is_one_retired_while_the_index_was_embedded_laid(acme, run, monkeypatch):
