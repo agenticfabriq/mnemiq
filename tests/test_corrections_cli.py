@@ -553,6 +553,15 @@ def test_a_correction_whose_table_is_gone_is_left_out_all_the_same(acme, run, la
     assert code == 0 and "is left out" in said and _saved(acme).examples == [], "the source answers for its other table"
 
 
+def test_a_source_whose_tables_are_all_gone_is_sent_to_enrich(acme, run, laid):
+    con = sqlite3.connect(acme / "acme.sqlite")
+    con.executescript("DROP TABLE claim; DROP TABLE person;")
+    con.close()
+    code, said = run("corrections", "apply")
+    assert code == 1 and "nothing applied" in said and "`mnemiq enrich` if its tables are gone" in said
+    assert _saved(acme) == laid
+
+
 def test_nor_a_source_that_could_not_be_asked(acme, run, laid, monkeypatch):
     from mnemiq.feedback import check
     from mnemiq.sql.verdict import Refusal, RefusalCode

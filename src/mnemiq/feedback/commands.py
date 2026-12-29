@@ -181,7 +181,8 @@ def _apply(settings, args) -> int:
         checked = check(sql)
         if isinstance(checked, Failed) and (checked.unanswered or not answers()):
             why = checked.reason.rstrip(".") if checked.unanswered else "the source does not answer"
-            raise CorrectionsError(f"nothing applied: {why}. Run it again once the source answers")
+            raise CorrectionsError(f"nothing applied: {why}. Run it again once the source answers, or `mnemiq enrich` if "
+                                   "its tables are gone")
         return checked
 
     laid = lay_corrections(snapshot, answered, held)

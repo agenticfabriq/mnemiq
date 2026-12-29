@@ -90,9 +90,9 @@ def check_correction(sql: str, snapshot: Snapshot, adapter, *, values=None,
 
 
 def source_answers(snapshot: Snapshot, adapter) -> bool:
-    """Whether the source gives one row of any of the first tables it was enriched with, asked once a correction has
-    failed: an outage can read as SQL the source rejected, in words that differ by the source. True where every table was
-    profiled from the source's statistics, whose rows are not read."""
+    """Whether the source answers a read of one row, rows there or not, of any of the first tables it was enriched with.
+    Asked once a correction has failed: an outage can read as SQL the source rejected, in words that differ by the
+    source. True where every table was profiled from the source's statistics, whose rows are not read."""
     dialect = getattr(adapter, "dialect", "duckdb")
     estimated = estimated_tables(snapshot)
     tables = [one.source_object for one in snapshot.source_bindings if one.object_id not in estimated][:_ASKED_OF]
