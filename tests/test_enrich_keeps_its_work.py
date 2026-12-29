@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
+from datetime import datetime, timedelta
 
 import duckdb
 import pytest
@@ -87,8 +88,8 @@ def test_with_the_store_free_nothing_is_said_and_nothing_kept(deployment, capsys
 def test_a_store_a_server_has_open_is_said_before_anything_is_read_and_the_run_goes_on(deployment, capsys, monkeypatch):
     settings, _runs = deployment
     with held(settings) as server:
-        real = saving.open_when_free
-        monkeypatch.setattr(saving, "open_when_free", lambda *args: server.release() and real(*args))
+        real = saving.open_store
+        monkeypatch.setattr(saving, "open_store", lambda settings: server.release() and real(settings))
         assert _cmd_enrich(settings) == 0
         first = capsys.readouterr().err.splitlines()[0]
     assert f"process {server.pid} has the store {settings.store_path} open" in first and "--finish" in first
@@ -138,7 +139,7 @@ def test_so_is_one_whose_save_fails_for_another_reason(deployment, capsys, monke
         assert _cmd_enrich(settings) == 1
     said = capsys.readouterr().err
     kept, = _kept(settings)
-    assert "No space left on device" in said and f"--finish {kept}" in said
+    assert "No space left on device" in said and f"--finish {kept}" in said and "waiting" not in said
     assert main(["enrich", "--finish", kept]) == 0 and _latest(settings).columns
 
 
@@ -150,13 +151,13 @@ def test_and_one_stopped_while_it_waits_or_by_a_fault_of_ours(deployment, capsys
         raise stop
 
     with monkeypatch.context() as waiting:
-        waiting.setattr(saving, "open_when_free", stopped)
+        waiting.setattr(saving, "open_store", stopped)
         with pytest.raises(stop):
             _cmd_enrich(settings)
     assert f"--finish {_kept(settings)[0]}" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("while_", ["mnemiq.enrichment.saving.open_when_free", "mnemiq.ontology.binder.suggest_bindings"])
+@pytest.mark.parametrize("while_", ["mnemiq.enrichment.saving.open_store", "mnemiq.ontology.binder.suggest_bindings"])
 def test_it_is_in_a_file_before_anything_can_stop_it(deployment, monkeypatch, while_, tmp_path):
     # A closed terminal or `docker stop` ends the process with nothing raised, so a file written on the way out is not one.
     settings, _runs = deployment
@@ -180,10 +181,26 @@ def test_it_is_in_a_file_before_anything_can_stop_it(deployment, monkeypatch, wh
 
 def test_a_stop_is_said_by_its_name(deployment, capsys, monkeypatch):
     settings, _runs = deployment
-    monkeypatch.setattr(saving, "open_when_free", lambda *_args: (_ for _ in ()).throw(KeyboardInterrupt()))
+    monkeypatch.setattr(saving, "open_store", lambda *_args: (_ for _ in ()).throw(KeyboardInterrupt()))
     with pytest.raises(KeyboardInterrupt):
         _cmd_enrich(settings)
     assert "could not be saved: KeyboardInterrupt." in capsys.readouterr().err
+
+
+def test_a_stop_during_the_wait_says_how_to_finish(deployment, capsys, monkeypatch):
+    settings, _runs = deployment
+    slept = []
+
+    def stopped(seconds):
+        slept.append(seconds)
+        if seconds:
+            raise KeyboardInterrupt
+
+    with held(settings):
+        monkeypatch.setattr(saving.time, "sleep", stopped)
+        with pytest.raises(KeyboardInterrupt):
+            _cmd_enrich(settings)
+    assert slept[-1] and capsys.readouterr().err.rstrip().endswith(f"--finish {_kept(settings)[0]}")
 
 
 def test_a_disk_with_no_room_for_either_is_waited_for(deployment, capsys, monkeypatch):
@@ -192,7 +209,7 @@ def test_a_disk_with_no_room_for_either_is_waited_for(deployment, capsys, monkey
 
     def full(*args):
         tried.append(args)
-        if len(tried) < 7:  # both folders before the save, both after it, and both again
+        if len(tried) < 7:  # both folders, three times over
             raise OSError("No space left on device")
         return real(*args)
 
@@ -202,8 +219,27 @@ def test_a_disk_with_no_room_for_either_is_waited_for(deployment, capsys, monkey
             duckdb.IOException("No space left on device")))
         assert _cmd_enrich(settings) == 1
     said = capsys.readouterr().err
-    assert said.count("Make room") == 1 and len(tried) == 7
+    assert said.count("make room") == 1 and len(tried) == 7
     assert main(["enrich", "--finish", _kept(settings)[0]]) == 0
+
+
+def test_room_made_while_a_server_still_has_the_store_is_used(deployment, capsys, monkeypatch, tmp_path):
+    settings, _runs = deployment
+    real, tried = saving._write, []
+
+    def full(folder, *args):
+        tried.append(folder)
+        if folder != str(tmp_path / "temporary") and len(tried) < 5:
+            raise OSError("No space left on device")
+        return real(folder, *args)
+
+    monkeypatch.setattr(saving, "_write", full)
+    with held(settings):
+        assert _cmd_enrich(settings) == 1
+    said = capsys.readouterr().err
+    kept, = _kept(settings)
+    assert "container" in said and f"The finished run is in {kept} meanwhile" in said and said.count("waiting") == 2
+    assert os.listdir(tmp_path / "temporary") == [] and said.rstrip().endswith(f"--finish {kept}")
 
 
 def test_and_one_that_never_has_any_is_said_to_be_lost(deployment, capsys, monkeypatch):
@@ -219,7 +255,7 @@ def test_the_snapshot_its_values_and_its_concepts_are_saved_together(deployment,
     settings, _runs = deployment
     assert _cmd_enrich(settings) == 0
     before = _held_by(settings)
-    con = saving.open_when_free(settings, None)
+    con = saving.open_store(settings)
     snapshot = _latest(settings)
     for values in ([("customers", "name", "someone")], None):
         run = saving.Unsaved(snapshot=snapshot.model_copy(update={"created_at": "2999-01-01T00:00:00+00:00", "version": "new"}),
@@ -248,7 +284,8 @@ def test_where_the_stores_folder_takes_no_file_it_is_kept_elsewhere(deployment, 
     with held(settings):
         assert _cmd_enrich(settings) == 1
     kept, = elsewhere.iterdir()
-    assert f"--finish {kept}" in capsys.readouterr().err
+    said = capsys.readouterr().err
+    assert f"--finish {kept}" in said and "a container loses" in said.splitlines()[-2], "in what is said last too"
     assert main(["enrich", "--finish", str(kept)]) == 0
 
 
@@ -314,6 +351,17 @@ def test_one_approved_since_is_named_with_what_lays_it(unsaved, capsys):
     assert "fb-2" in said and "mnemiq corrections apply" in said and not any(f"fb-{n}" in said for n in (1, 3, 4))
 
 
+def test_and_a_corrections_file_that_cannot_be_read_is_said_where_none_was_laid(deployment, capsys):
+    settings, _runs = deployment
+    with held(settings):
+        assert _cmd_enrich(settings) == 1
+    capsys.readouterr()
+    with open(corrections_path(settings), "w") as fh:
+        fh.write("{")
+    assert main(["enrich", "--finish", _kept(settings)[0]]) == 0
+    assert "approved since this run is not known" in capsys.readouterr().err
+
+
 def test_a_file_that_cannot_be_removed_is_said_and_the_run_is_saved(unsaved, capsys, monkeypatch):
     settings, kept = unsaved
     monkeypatch.setattr(saving.os, "unlink", lambda _path: (_ for _ in ()).throw(PermissionError("Permission denied")))
@@ -322,11 +370,12 @@ def test_a_file_that_cannot_be_removed_is_said_and_the_run_is_saved(unsaved, cap
     assert "nothing saved" not in said.err and kept in said.err and "snapshot" in said.out and _latest(settings).columns
 
 
-def test_a_store_in_memory_would_keep_nothing(unsaved, capsys, monkeypatch):
+@pytest.mark.parametrize("store", [":memory:", ":memory:review"])
+def test_a_store_in_memory_would_keep_nothing(unsaved, capsys, monkeypatch, store):
     settings, kept = unsaved
-    monkeypatch.setenv("MNEMIQ_STORE_PATH", ":memory:")
+    monkeypatch.setenv("MNEMIQ_STORE_PATH", store)
     assert main(["enrich", "--finish", kept]) == 1
-    assert ":memory:" in capsys.readouterr().err and _kept(settings) == [kept]
+    assert f"{store} is in memory" in capsys.readouterr().err and _kept(settings) == [kept]
 
 
 def test_a_store_still_in_use_leaves_the_file(unsaved, capsys):
@@ -337,8 +386,8 @@ def test_a_store_still_in_use_leaves_the_file(unsaved, capsys):
     assert str(server.pid) in said and "nothing saved" in said and _kept(settings) == [kept]
 
 
-@pytest.mark.parametrize("at", ["2999-01-01T00:00:00+00:00", None, "yesterday", "2020-01-01T00:00:00"], ids=[
-    "later", "this very run, a correction applied to it since", "no time", "a time of no zone"])
+@pytest.mark.parametrize("at", ["2999-01-01T00:00:00+00:00", None], ids=[
+    "later", "this very run, a correction applied to it since"])
 def test_a_snapshot_that_may_be_as_new_is_not_replaced(unsaved, capsys, at):
     settings, kept = unsaved
     run = saving.load(kept).snapshot
@@ -350,10 +399,11 @@ def test_a_snapshot_that_may_be_as_new_is_not_replaced(unsaved, capsys, at):
     assert _latest(settings).version == "there" and _kept(settings) == [kept]
 
 
-def test_an_older_one_is(unsaved):
+@pytest.mark.parametrize("at", ["2020-01-01T00:00:00+00:00", "yesterday"], ids=["older", "no time to compare"])
+def test_an_older_one_is(unsaved, at):
     settings, kept = unsaved
     con = init_store(settings.store_path)
-    save_snapshot(con, saving.load(kept).snapshot.model_copy(update={"created_at": "2020-01-01T00:00:00+00:00", "version": "there"}))
+    save_snapshot(con, saving.load(kept).snapshot.model_copy(update={"created_at": at, "version": "there"}))
     con.close()
     assert main(["enrich", "--finish", kept]) == 0 and _latest(settings).version != "there"
 
@@ -400,7 +450,7 @@ def test_a_run_through_superset_leaves_no_value_a_direct_one_did(deployment):
     settings, _runs = deployment
     assert _cmd_enrich(settings) == 0
     run = saving.Unsaved(snapshot=_latest(settings), values=None, corrections=[], ontology=None)
-    con = saving.open_when_free(settings, None)
+    con = saving.open_store(settings)
     saved = saving.save(con, settings, run)
     assert con.execute("SELECT count(*) FROM value_index WHERE source_id = 'shop'").fetchone() == (0,)
     assert saved.values == 0 and saved.snapshot.version == run.snapshot.version
@@ -415,18 +465,106 @@ def test_the_concepts_a_run_was_bound_to_are_saved_with_it(deployment):
     records = OntologyRecords.model_validate({"schemes": [{"id": "urn:s", "label": "S", "concepts": [
         {"id": "urn:s:a", "notation": "A", "pref_label": "Active"}]}]})
     run = saving.Unsaved(snapshot=snapshot, values=[], corrections=[], ontology=records)
-    kept = saving.keep(settings, run)
+    kept, _no_room = saving.keep(settings, run)
     assert saving.load(kept) == run
-    con = saving.open_when_free(settings, None)
+    con = saving.open_store(settings)
     assert saving.save(con, settings, saving.load(kept)).concepts == 1
     assert con.execute("SELECT notation, label FROM ontology_concept").fetchall() == [("A", "Active")]
     con.close()
 
 
-def test_waiting_ends(deployment):
-    settings, _runs = deployment
+def test_waiting_ends(unsaved):
+    settings, kept = unsaved
     with held(settings) as server:
         began = time.monotonic()
-        with pytest.raises(saving.StoreInUse, match=str(server.pid)):
-            saving.open_when_free(settings, None)
+        with pytest.raises(saving.NotSaved, match=str(server.pid)):
+            saving.finish(settings, kept)
         assert 0.9 <= time.monotonic() - began < 10
+
+
+# -- two runs at once -------------------------------------------------------------------------------------------------
+
+def _meanwhile(monkeypatch, settings, change):
+    """`change`, a snapshot's fields, saved over the store's latest one by another process, as a run is about to save."""
+    real = saving.open_store
+
+    def other_first(settings):
+        latest = _latest(settings)
+        con = init_store(settings.store_path)
+        save_snapshot(con, latest.model_copy(update={**change, "version": "the other's"}))
+        con.close()
+        monkeypatch.setattr(saving, "open_store", real)
+        return real(settings)
+
+    monkeypatch.setattr(saving, "open_store", other_first)
+
+
+def test_a_run_that_waited_does_not_replace_a_newer_one(deployment, capsys, monkeypatch):
+    settings, _runs = deployment
+    assert _cmd_enrich(settings) == 0
+    _meanwhile(monkeypatch, settings, {"created_at": "2999-01-01T00:00:00+00:00"})
+    assert _cmd_enrich(settings) == 1
+    kept, = _kept(settings)
+    assert f"is not newer. The run is in {kept}" in capsys.readouterr().err and _latest(settings).version == "the other's"
+
+
+@pytest.mark.parametrize("later", [False, True])
+def test_a_run_of_add_does_not_replace_what_another_added(deployment, capsys, monkeypatch, later):
+    # Made before this one is, so newer than none, and holding a table this one's merge has not seen.
+    settings, _runs = deployment
+    assert _cmd_enrich(settings) == 0
+    base = _latest(settings)
+    between = (datetime.fromisoformat(base.created_at) + timedelta(microseconds=1)).isoformat()
+    if later:
+        with monkeypatch.context() as stopped:
+            stopped.setattr(saving, "open_store", lambda _settings: (_ for _ in ()).throw(duckdb.IOException("fault")))
+            assert _cmd_enrich(settings, add=True) == 1
+        kept, = _kept(settings)
+        _meanwhile(monkeypatch, settings, {"created_at": between})
+        assert main(["enrich", "--finish", kept]) == 1
+    else:
+        _meanwhile(monkeypatch, settings, {"created_at": between})
+        assert _cmd_enrich(settings, add=True) == 1
+    assert "--add` again" in capsys.readouterr().err and _latest(settings).version == "the other's"
+    assert len(_kept(settings)) == 1
+
+
+@pytest.mark.parametrize("later", [False, True])
+def test_a_snapshot_this_engine_cannot_read_is_replaced(deployment, later):
+    # Another engine's, or a damaged one. To enrich again is how it is replaced.
+    settings, _runs = deployment
+    assert _cmd_enrich(settings) == 0
+    con = init_store(settings.store_path)
+    con.execute("UPDATE snapshot SET doc = '{}'")
+    con.close()
+    if later:
+        with held(settings):
+            assert _cmd_enrich(settings) == 1
+        assert main(["enrich", "--finish", _kept(settings)[0]]) == 0
+    else:
+        assert _cmd_enrich(settings) == 0
+    assert _latest(settings).columns
+
+
+def test_a_correction_applied_meanwhile_does_not_stop_one(deployment, monkeypatch):
+    # It leaves when the snapshot was made as it is.
+    settings, _runs = deployment
+    assert _cmd_enrich(settings) == 0
+    _meanwhile(monkeypatch, settings, {})
+    assert _cmd_enrich(settings, add=True) == 0 and _latest(settings).version != "the other's"
+
+
+def test_the_store_is_free_while_the_suggestions_are_made(deployment, monkeypatch, tmp_path):
+    settings, _runs = deployment
+    records = tmp_path / "records.json"
+    records.write_text(OntologyRecords().model_dump_json())
+    settings = settings.model_copy(update={"ontology_records_path": str(records)})
+    opened = []
+
+    def by_another_process(*_args):
+        opened.append(subprocess.run([sys.executable, "-c", HOLD, settings.store_path], input="", capture_output=True,
+                                     text=True).returncode)
+        return []
+
+    monkeypatch.setattr("mnemiq.ontology.binder.suggest_bindings", by_another_process)
+    assert _cmd_enrich(settings) == 0 and opened == [0]

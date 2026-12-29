@@ -852,12 +852,14 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
     unsaved = None  # why it could not be saved, and how to save it later
     try:
         con, saved = saving.save_or_keep(settings, saving.Unsaved(
-            snapshot=snap, values=harvested, corrections=_corrections if lays_corrections else None, ontology=_onto))
+            snapshot=snap, values=harvested, corrections=_corrections if lays_corrections else None, ontology=_onto,
+            added_to=None if kept is None else kept.created_at))
     except saving.NotSaved as exc:
-        unsaved = str(exc)
+        unsaved = f"the snapshot could not be saved: {exc}"
     else:
         snap = saved.snapshot
         _say_saved(settings, con, saved)
+        con.close()  # the suggestions read the source for a while, and a server or a build may want the store
     if _onto is not None and not superset:  # the suggestions are made from each column's values
         try:
             import json
@@ -890,14 +892,12 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
 
 def _finish_enrich(settings: Settings, path: str) -> int:
     """`mnemiq enrich --finish`: a run that could not be saved, saved from the file it was kept in."""
-    import duckdb
-
     from mnemiq.adapters.resolve import SourceUnconfigured
     from mnemiq.enrichment import saving
 
     try:
         con, saved = saving.finish(settings, path)
-    except (saving.StoreInUse, saving.NotSaved, SourceUnconfigured, duckdb.Error, OSError) as exc:
+    except (saving.NotSaved, SourceUnconfigured) as exc:
         print(f"nothing saved: {exc}", file=sys.stderr)
         return 1
     _say_saved(settings, con, saved)

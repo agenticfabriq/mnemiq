@@ -11,6 +11,7 @@ import shlex
 import sys
 import tempfile
 import time
+from contextlib import suppress
 from datetime import datetime
 from typing import Literal, NamedTuple
 
@@ -45,6 +46,7 @@ class Unsaved(BaseModel):
     # Those checked as the snapshot's were laid: one retired since is not saved with it. None for a run that lays none.
     corrections: list[Correction] | None
     ontology: OntologyRecords | None
+    added_to: str | None = None  # under --add, when the snapshot it was merged with was made
 
 
 class Saved(NamedTuple):
@@ -77,46 +79,24 @@ def store_warning(settings) -> str | None:
 
 def save_or_keep(settings, run: Unsaved):
     """`run` saved: (the store, open, what was saved). Kept in a file before the store is waited for, so that nothing which
-    ends this process loses it, a signal included; the file is removed once it is saved. Raises `NotSaved`, saying how to
-    finish it, where the store does not take it."""
-    try:
-        kept = keep(settings, run)
-    except OSError as exc:
-        print(f"WARNING: the finished run could not be put in a file before it is saved: {exc}", file=sys.stderr)
-        kept = None
-    try:
-        con, saved = _opened_and_saved(settings, run, kept)
-    except BaseException as exc:
-        said = f"the snapshot could not be saved: {str(exc) or type(exc).__name__}. "
-        kept = kept or _kept_once_there_is_room(settings, run, said)
-        said += f"The run is kept: once the store can be opened, run\n  {how_to_finish(kept)}"
-        if isinstance(exc, (StoreInUse, duckdb.Error, OSError)):
-            raise NotSaved(said) from exc
-        print(said, file=sys.stderr)  # stopped, or a fault of ours
-        raise
+    ends this process loses it, a signal included; the file is removed once it is saved. Raises `NotSaved`, saying why and
+    how to finish it, where the store does not take it."""
+    con, saved, kept = _saved_in_time(settings, run, None)
     if kept is not None:
         _remove(kept)
     return con, saved
 
 
-def open_when_free(settings, kept: str | None):
-    """The store, open; waited for, `WAIT_S` at most, while another process has it. The run is in the file `kept`."""
+def open_store(settings):
+    """The store, open. Raises `StoreInUse` where another process has it."""
     from mnemiq.store.bootstrap import init_store
 
-    until, said = time.monotonic() + WAIT_S, False
-    while True:
-        try:
-            return init_store(settings.store_path, local_only=settings.local_only)
-        except duckdb.IOException as exc:
-            if (holder := _held_by(exc, settings.store_path)) is None:
-                raise
-            if time.monotonic() >= until:
-                raise StoreInUse(holder) from exc
-            if not said:
-                print(f"{holder}: waiting up to {WAIT_S / 60:g} minutes for it"
-                      + (f". The finished run is in {kept} meanwhile" if kept else ""), file=sys.stderr)
-                said = True
-        time.sleep(EVERY_S)
+    try:
+        return init_store(settings.store_path, local_only=settings.local_only)
+    except duckdb.IOException as exc:
+        if (holder := _held_by(exc, settings.store_path)) is None:
+            raise
+        raise StoreInUse(holder) from exc
 
 
 def save(con, settings, run: Unsaved) -> Saved:
@@ -157,14 +137,22 @@ def save(con, settings, run: Unsaved) -> Saved:
     return Saved(snapshot, written, pruned, concepts, _approved_since(settings, run))
 
 
-def keep(settings, run: Unsaved) -> str:
-    """`run` in a file beside the store, or in the system's temporary folder where that takes none, and its path. Read by
-    this account alone: it holds values of the source, as the store does."""
-    path, held = settings.store_path, run.model_dump_json(by_alias=True)
+def keep(settings, run: Unsaved, spare: str | None = None) -> tuple[str | None, OSError | None]:
+    """The file `run` is in, and why it is not one beside the store, or None. Where that folder takes none it is in the
+    system's temporary folder, `spare` from an earlier try, or in no file at all. Read by this account alone: it holds
+    values of the source, as the store does."""
+    folder, name = os.path.split(settings.store_path)
+    held = run.model_dump_json(by_alias=True)
     try:
-        return _write(os.path.dirname(path) or ".", os.path.basename(path), held)
-    except OSError:
-        return _write(tempfile.gettempdir(), os.path.basename(path), held)
+        beside = _write(folder or ".", name, held)
+    except OSError as exc:
+        if spare is None:
+            with suppress(OSError):
+                spare = _write(tempfile.gettempdir(), name, held)
+        return spare, exc
+    if spare is not None:
+        _remove(spare)
+    return beside, None
 
 
 def how_to_finish(path: str) -> str:
@@ -185,14 +173,12 @@ def load(path: str) -> Unsaved:
 
 def finish(settings, path: str):
     """The run in the file at `path` saved, and the file removed: (the store, open, what was saved)."""
-    if settings.store_path == ":memory:":
-        raise NotSaved("the store is :memory:, which keeps nothing once this command ends: set MNEMIQ_STORE_PATH to a file")
     run = load(path)
     if why := not_this_deployments(settings, run):
         raise NotSaved(why)
-    done = _opened_and_saved(settings, run, path, unless=_made_since)
+    con, saved, _kept = _saved_in_time(settings, run, path)
     _remove(path)
-    return done
+    return con, saved
 
 
 def not_this_deployments(settings, run: Unsaved) -> str | None:
@@ -211,10 +197,41 @@ def not_this_deployments(settings, run: Unsaved) -> str | None:
     return None
 
 
-def _opened_and_saved(settings, run: Unsaved, kept: str | None, unless=lambda con, snapshot: None):
-    con = open_when_free(settings, kept)
+def _saved_in_time(settings, run: Unsaved, finishing: str | None):
+    """`run` saved, and the file it is in: `finishing`, or one made here. One wait, `WAIT_S` at most, for all that may be
+    missing: the store, while another process has it, and room for the file. A file that is beside the store outlasts this
+    process, so then only the store is waited for."""
+    until, said = time.monotonic() + WAIT_S, None
+    kept, no_room, pause = finishing, None, 0.0
+    while True:
+        try:
+            time.sleep(pause)  # here, since it is where a run is likeliest to be stopped
+            if kept is None or no_room is not None:
+                kept, no_room = keep(settings, run, kept)
+            return *_opened_and_saved(settings, run, lasting=finishing is not None), kept
+        except NotSaved as exc:  # by a rule, which no wait changes
+            raise NotSaved(f"{exc}. The run is " + (f"in {kept}" if kept else "in no file, and lost")) from exc
+        except (StoreInUse, duckdb.Error, OSError) as exc:
+            in_use = isinstance(exc, StoreInUse)
+            if time.monotonic() >= until or not (in_use or no_room):
+                raise NotSaved(_unsaved(exc, kept, no_room)) from exc
+            if said != (in_use, kept):
+                said = in_use, kept
+                print(f"{exc}: waiting up to {WAIT_S / 60:g} minutes. " + _where(kept, no_room), file=sys.stderr)
+        except BaseException as exc:  # stopped, or a fault of ours
+            print(f"the snapshot could not be saved: {_unsaved(exc, kept, no_room)}", file=sys.stderr)
+            raise
+        pause = EVERY_S
+
+
+def _opened_and_saved(settings, run: Unsaved, *, lasting: bool):
+    con = open_store(settings)
     try:
-        if why := unless(con, run.snapshot):
+        if lasting and con.execute("SELECT path FROM duckdb_databases() WHERE database_name = current_database()"
+                                   ).fetchone()[0] is None:
+            raise NotSaved(f"the store {settings.store_path} is in memory and keeps nothing once this command ends: set "
+                           "MNEMIQ_STORE_PATH to a file")
+        if why := _made_since(con, run):
             raise NotSaved(why)
         return con, save(con, settings, run)
     except BaseException:
@@ -222,42 +239,44 @@ def _opened_and_saved(settings, run: Unsaved, kept: str | None, unless=lambda co
         raise
 
 
-def _kept_once_there_is_room(settings, run: Unsaved, said: str) -> str:
-    """The file `run` is in, tried for `WAIT_S`: a full disk takes neither the store's rows nor a file, and by now this
-    process alone has the run."""
-    until, asked = time.monotonic() + WAIT_S, False
-    while True:
-        try:
-            return keep(settings, run)
-        except OSError as exc:
-            if time.monotonic() >= until:
-                raise NotSaved(f"{said}Nor could it be kept in a file: {exc}. The run is lost") from exc
-            if not asked:
-                print(f"{said}Nor can it be kept in a file: {exc}. Make room for it: it is tried for {WAIT_S / 60:g} "
-                      "minutes, and stopping this command loses the run", file=sys.stderr)
-                asked = True
-        time.sleep(EVERY_S)
+def _where(kept: str | None, no_room: OSError | None) -> str:
+    if no_room is None:
+        return f"The finished run is in {kept} meanwhile"
+    if kept is None:
+        return f"The finished run is in no file ({no_room}): make room beside the store, for stopping this command loses it"
+    return (f"There is no room beside the store for the finished run ({no_room}): make some, or copy it from {kept}, which a "
+            "container loses as it ends")
+
+
+def _unsaved(exc: BaseException, kept: str | None, no_room: OSError | None) -> str:
+    said = f"{str(exc) or type(exc).__name__}. "
+    if kept is None:
+        return f"{said}Nor is it in a file{f' ({no_room})' if no_room else ''}: the run is lost"
+    where = "" if no_room is None else " in the system's temporary folder, which a container loses as it ends"
+    return f"{said}The run is kept{where}: once the store can be opened, run\n  {how_to_finish(kept)}"
 
 
 def _remove(path: str) -> None:
-    """The file of a run that is saved by now, so a failure is a warning."""
+    """A file no longer needed, its run saved or in another, so a failure is a warning."""
     try:
         os.unlink(path)
     except OSError as exc:
-        print(f"WARNING: the run is saved, and {path} could not be removed: {exc}. It holds values of the source: delete it",
+        print(f"WARNING: {path} is no longer needed and could not be removed: {exc}. It holds values of the source: delete it",
               file=sys.stderr)
 
 
 def _approved_since(settings, run: Unsaved) -> list[str]:
     """The corrections approved since `run` read them: each is checked before it is laid, which only `corrections apply`
-    or another enrichment does. None where the file cannot be read, which is said as the snapshot's are."""
+    or another enrichment does."""
     if run.corrections is None:
         return []
     from mnemiq.feedback.corrections import CorrectionsError, corrections_path, load_corrections
 
     try:
         now = load_corrections(corrections_path(settings))
-    except (OSError, CorrectionsError):
+    except (OSError, CorrectionsError) as exc:
+        if not run.snapshot.corrections:  # else said as they were read again to be saved
+            print(f"WARNING: whether a correction was approved since this run is not known: {exc}", file=sys.stderr)
         return []
     read = {one.id for one in run.corrections if one.state == "approved"}
     return [one.id for one in now
@@ -283,18 +302,22 @@ def _held_by(exc: Exception, path: str) -> str | None:
     return f"{f'process {named[1]}' if named else 'another process'} has the store {path} open"
 
 
-def _made_since(con, snapshot: Snapshot) -> str | None:
-    """Why the store's latest snapshot of the source is not replaced with `snapshot`, or None: it was made since, or is this
-    very run, saved already, which `corrections apply` may have changed and leaves the time of."""
-    from mnemiq.store.snapshot_store import current_version, load_snapshot
+def _made_since(con, run: Unsaved) -> str | None:
+    """Why the store's latest snapshot of the source is not replaced with `run`'s, or None. One made since is not; nor the
+    one this very run saved already, which `corrections apply` may have changed, leaving when it was made. A run of --add
+    holds the other tables as they were in the snapshot it was merged with, so it replaces no other. A time that cannot be
+    read refuses nothing: the run would have nowhere to go."""
+    from mnemiq.store.snapshot_store import current_made_at
 
-    version = current_version(con, snapshot.source_id)
-    if version is None:
+    mine = run.snapshot
+    if (latest := current_made_at(con, mine.source_id)) is None:
         return None
-    latest = load_snapshot(con, version).created_at
+    there = f"the store holds a snapshot of {mine.source_id!r} made on {latest}"
     try:
-        older = datetime.fromisoformat(latest) < datetime.fromisoformat(snapshot.created_at)
-    except (TypeError, ValueError):  # no time, or two that cannot be compared
-        older = False
-    return None if older else (f"the store holds a snapshot of {snapshot.source_id!r} made on {latest}, and this one, made on "
-                               f"{snapshot.created_at}, is not newer")
+        if datetime.fromisoformat(latest) >= datetime.fromisoformat(mine.created_at):
+            return f"{there}, and this one, made on {mine.created_at}, is not newer"
+    except (TypeError, ValueError):
+        pass
+    if run.added_to is not None and run.added_to != latest:
+        return f"{there}, and this run added its tables to the one made on {run.added_to}: run `mnemiq enrich --add` again"
+    return None
