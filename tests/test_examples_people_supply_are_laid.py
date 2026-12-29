@@ -82,10 +82,11 @@ def test_nor_one_of_another_source(acme):
 
 @pytest.mark.parametrize("sql,why", [
     ("SELECT colour FROM claim", "a column the snapshot does not hold"), ("DELETE FROM claim", "not one SELECT"),
-    ("SELECT sum(amount) FROM nowhere", "a table the snapshot does not hold"),
+    ("SELECT sum(amount) FROM nowhere", "a table the snapshot does not hold, or not so spelled"),
+    ("SELECT sum(amount) FROM Claim", "a table the snapshot does not hold, or not so spelled"),
     ("SELECT amount FROM claim WHERE amount > 99", "no row"),
     ("SELECT 1 AS one", "reads no table"),
-], ids=["a column the source has no more", "a write", "a table it has not", "no row", "no table"])
+], ids=["a column the source has no more", "a write", "a table it has not", "a table spelled otherwise", "no row", "no table"])
 def test_one_that_fails_the_check_is_left_out_and_says_why(acme, sql, why):
     snapshot, check = acme
     laid = lay_corrections(snapshot, check, [_correction("fb-9", "Why?", sql), TOTAL])

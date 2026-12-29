@@ -3,9 +3,10 @@
 When mnemiq answers a question wrongly, or declines one it could have answered, someone who knows the data can write the
 SQL that answers it. `mnemiq feedback` keeps that SQL, once it passes the engine's own checks, for a person to approve.
 
-An approved correction can then be shown to the model when someone asks a closely related question. **That is off by
-default, and its effect has not been measured yet,** so this page recommends no setting for it. A correction is never an
-answer: the model reads it and writes its own SQL, which passes every check it does today.
+An approved correction can then be shown to the model when someone asks a closely related question. **That is off until
+you set how alike is close enough,** and [it has been measured](#what-it-did-when-measured) on one model and one
+embedder. A correction is never an answer: the model reads it and writes its own SQL, which passes every check it does
+today.
 
 ## Give a correction
 
@@ -64,8 +65,8 @@ Answers are written from the snapshot `mnemiq enrich` saves, so a correction is 
    the SQL holds, not by what the question says.
 2. **Say how alike is close enough.** Set `corrections_min_similarity`, in a profile or as
    `MNEMIQ_CORRECTIONS_MIN_SIMILARITY`, to a number between 0 and 1: how alike a corrected question must be to the one
-   asked. The number depends on the embedder, so try a few with your own questions, as a
-   [sweep](sweeps.md) does. A question a sweep grades is not shown its own correction.
+   asked. **With the bge-m3 embedder, try `0.75` first.** The number depends on the embedder: with another one, try a few
+   on your own questions, as a [sweep](sweeps.md) does. A question a sweep grades is not shown its own correction.
 3. **Load the snapshot,** as after any `mnemiq build`: a running server picks it up by itself where
    `MNEMIQ_CONTROL_DSN` is set, and after a restart where it is not.
 
@@ -75,6 +76,28 @@ filtered for them, or a column they do not read as it is, is not shown, neither 
 question is never offered as a starter question.
 
 Retiring a correction does not reach a snapshot it was laid in: run `mnemiq corrections apply` after it.
+
+## What it did when measured
+
+On 890 questions of the BIRD benchmark's development set, over 11 databases, with Qwen2.5-Coder-32B in `instant` mode
+and the bge-m3 embedder, three runs each. The corrections were the questions the model had not got right in an earlier
+run, with the benchmark's own SQL, and no question was shown its own. Of a hundred questions:
+
+| `corrections_min_similarity` | Right | Wrong | Declined or failed | Questions shown any |
+|---|---|---|---|---|
+| unset | 52.9 | 22.9 | 24.2 | 0 |
+| `0.75` | 58.2 | 21.0 | 20.7 | 31 |
+| `0.64` | 61.1 | 22.2 | 16.7 | 74 |
+
+- **At `0.75` it helped by the rule set before the run:** 5.3 more right (95% interval 3.6 to 7.1), and 1.9 fewer wrong
+  (0.4 to 3.4 fewer), where up to 3 more wrong would have been accepted.
+- **At `0.64` more answers were right than at `0.75`, and more were wrong.** The extra wrong ones were on the
+  questions that had no correction of their own, nearly all of which the model had got right before: there, `0.64` added
+  about 2 in a hundred, and `0.75` showed no rise. That split was looked at after the run, so take it as a hint.
+- **Your own data may differ.** The benchmark's questions were written by one group of people and resemble each other, and
+  each database held 10 to 64 corrections. By database, right answers ranged from 1 fewer in a hundred to 13 more.
+
+The run's records are not in this repository.
 
 ## The file
 

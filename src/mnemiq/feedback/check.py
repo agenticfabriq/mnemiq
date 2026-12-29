@@ -26,7 +26,7 @@ from mnemiq.sql.verdict import Approved, RefusalCode
 
 _ASKED_OF = 3  # tables, before a source is taken not to answer
 _BRIEF = {
-    **dict.fromkeys((RefusalCode.UNKNOWN_TABLE, RefusalCode.UNAUTHORIZED_TABLE), "it names a table the snapshot does not hold"),
+    **dict.fromkeys((RefusalCode.UNKNOWN_TABLE, RefusalCode.UNAUTHORIZED_TABLE), "it names a table the snapshot does not hold, or not so spelled"),
     **dict.fromkeys((RefusalCode.UNKNOWN_COLUMN, RefusalCode.UNAUTHORIZED_COLUMN), "it names a column the snapshot does not hold"),
     **dict.fromkeys((RefusalCode.PARSE_ERROR, RefusalCode.NOT_A_SINGLE_STATEMENT, RefusalCode.NOT_SELECT_ONLY),
                     "it is not one SELECT"),
