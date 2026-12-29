@@ -109,6 +109,13 @@ def test_one_the_served_snapshot_no_longer_holds_is_not_shown_from_the_index():
     assert [e.question for e in _shown(served, alike, 0.75, indexed=indexed).corrections] == [CLOSE]
 
 
+def test_nor_one_retired_that_an_example_still_held_repeats():
+    # Word for word: the older index would show it as one a person approves.
+    written = _of(CLOSE, source=None)
+    packet = _shown(_snapshot(written, version="v2"), ALIKE, 0.75, indexed=_snapshot(written, _of(CLOSE)))
+    assert packet.corrections == [] and [e.question for e in packet.examples] == [CLOSE]
+
+
 def test_a_store_indexed_before_there_were_corrections_shows_none(caplog):
     con, snapshot, embedder = init_store(":memory:"), _snapshot(_of(CLOSE)), Alike(ALIKE)
     build_indexes(con, snapshot, embedder)

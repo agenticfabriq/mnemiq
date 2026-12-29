@@ -64,8 +64,18 @@ def test_an_example_names_its_tables_as_a_federations_sql_must(sql, named):
     assert isinstance(decide(named, visible, registry=fed.registry), Approved)
 
 
-def test_an_example_whose_tables_cannot_be_named_so_is_left_out():
+def test_an_index_of_an_earlier_merge_is_another_versions():
+    """Built from the same snapshots before an example's SQL was named so, it holds pairs this merge does not serve: under
+    one version nothing would say so."""
+    import hashlib
+
+    pairs = [(SourceSpec(id="a", kind="postgres", target="d", catalog="pg", schema="public"), _snap("a", "v1", "person"))]
+    assert merge_snapshots(pairs).version != "fed-" + hashlib.sha256(b"pg:a:v1").hexdigest()[:12]
+
+
+def test_an_example_whose_tables_cannot_be_named_so_is_left_out_and_said(caplog):
     snapshot = _snap("a", "v1", "person").model_copy(update={"examples": [
         Example(question="q", sql="SELECT FROM WHERE (", tables=["person"], object_id="person")]})
     fed = merge_snapshots([(SourceSpec(id="a", kind="postgres", target="d", catalog="pg", schema="public"), snapshot)])
     assert fed.examples == [] and fed.columns
+    assert "source a" in caplog.text

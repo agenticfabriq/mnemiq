@@ -596,11 +596,18 @@ def retrieve(
     eligible = set(grants.objects) & set(scoped) if snapshot is not None else set(grants.objects)
     if withheld is not None:
         eligible = {table for table in eligible if not withheld(table)}
-    held = frozenset((e.question, e.sql) for e in snapshot.examples) if snapshot is not None else None
-    packet.examples = _retrieve_examples(con, embedding, eligible, k=k, not_raw=not_raw, held=held)
+
+    def held(*, corrections: bool) -> frozenset[tuple[str, str]] | None:
+        # Apart, though each has its own index: a correction since retired can be word for word an example still held, and
+        # the index of an earlier snapshot would then show it as one a person approves.
+        return None if snapshot is None else frozenset((e.question, e.sql) for e in snapshot.examples
+                                                       if (e.source == "correction") is corrections)
+
+    packet.examples = _retrieve_examples(con, embedding, eligible, k=k, not_raw=not_raw, held=held(corrections=False))
     if corrections_min_similarity is not None:
-        packet.corrections = _retrieve_examples(con, embedding, eligible, k=MAX_CORRECTIONS, not_raw=not_raw, held=held,
-                                                table="correction", at_least=corrections_min_similarity)
+        packet.corrections = _retrieve_examples(con, embedding, eligible, k=MAX_CORRECTIONS, not_raw=not_raw,
+                                                held=held(corrections=True), table="correction",
+                                                at_least=corrections_min_similarity)
     if ontology_index is not None and packet.cards:
         packet.concepts = _resolve_concepts(
             question, columns, {c.object_id for c in packet.cards}, ontology_index, grants
