@@ -569,6 +569,18 @@
       },
       "Example": {
         "properties": {
+          "correction_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Correction Id"
+          },
           "object_id": {
             "title": "Object Id",
             "type": "string"
@@ -576,6 +588,22 @@
           "question": {
             "title": "Question",
             "type": "string"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "correction",
+                  "certified"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source"
           },
           "sql": {
             "title": "Sql",
@@ -968,7 +996,7 @@
     "title": "CertifiedRecord",
     "type": "object"
   },
-  "format_version": "1.13.0",
+  "format_version": "1.14.0",
   "identity_context": {
     "properties": {
       "attributes": {
@@ -1754,6 +1782,18 @@
       },
       "Example": {
         "properties": {
+          "correction_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Correction Id"
+          },
           "object_id": {
             "title": "Object Id",
             "type": "string"
@@ -1761,6 +1801,22 @@
           "question": {
             "title": "Question",
             "type": "string"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "correction",
+                  "certified"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source"
           },
           "sql": {
             "title": "Sql",

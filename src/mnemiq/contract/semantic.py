@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field
 
 from .values import CodedValue, JoinKey, MeasureExpr
@@ -193,6 +195,11 @@ class Example(BaseModel):
     sql: str
     tables: list[str] = Field(default_factory=list)
     object_id: str
+    # Who supplied it: a person here, as a correction they approved, or a certified record. None for one enrichment
+    # wrote. Set as it is laid (`feedback.lay`), never taken from a record.
+    source: Literal["correction", "certified"] | None = None
+    # The id a correction has in the deployment's corrections file; None on every other.
+    correction_id: str | None = None
 
 
 class Relationship(BaseModel):

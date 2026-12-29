@@ -536,6 +536,7 @@ class Settings(BaseSettings):
     llm_context_window: int | None = Field(default=None, ge=1, description="the chat server's context window in tokens, for servers that do not report it (Ollama: your OLLAMA_CONTEXT_LENGTH or num_ctx); vLLM reports its own --max-model-len, and llama.cpp's server its slot's n_ctx, and this is then ignored")
     max_question_chars: int = Field(default=DEFAULT_MAX_QUESTION_CHARS, ge=1, description="the longest question, in characters, that mnemiq answers; every stage reads it whole, and a longer one is declined before retrieval, so no server is sent it (reason question_too_long), never cut (M147: a 500-character cut in the generator alone answered long questions as cut ones). The boot window check budgets this many tokens for the question, so lower it where the model's window is small")
     retrieval_k: int = Field(default=DEFAULT_RETRIEVAL_K, ge=1, description="schema cards retrieved into the generation packet")
+    corrections_min_similarity: float | None = Field(default=None, gt=0, le=1, description="show the SQL writer the approved corrections (`mnemiq corrections`) whose question is at least this alike to the one asked, 5 at most; unset shows none. The number belongs to the embedder that measures it, so it is chosen for one. Refused in Superset mode, which shows the model no example")
     definition_index_max_concepts: int = Field(default=500, ge=0,
         description="per-scheme concept cap for the enrich-time definition-grounding index")
     binding_suggestions_path: str | None = Field(default=None,
@@ -890,6 +891,11 @@ class Settings(BaseSettings):
         if isinstance(value, str) and not value.strip():
             return None
         return value
+
+    @field_validator("corrections_min_similarity", mode="before")
+    @classmethod
+    def _blank_similarity_is_unset(cls, value):  # as a sourced copy of `.env.example` sets it, for the reason above
+        return None if isinstance(value, str) and not value.strip() else value
 
     @field_validator("guard_fanout", mode="before")
     @classmethod

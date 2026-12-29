@@ -108,8 +108,9 @@ an upgrade, is refused at boot, and the refusal lists the starters this engine s
 - **What a starter never reaches.** The deployment settings that still change an answer, `verify_fail_closed` and
   `max_question_chars`, and every mode the starter holds no section for.
 - **What a starter never sets.** The model and its endpoint (`llm_model`, `llm_base_url`, `llm_context_window`,
-  `verify_model`, `verify_base_url`), either key variable, `roles`, or a parent of its own. Those belong to the
-  deployment and its file, so a starter that sets one is refused.
+  `verify_model`, `verify_base_url`), either key variable, `corrections_min_similarity`, which is chosen for the
+  deployment's embedder, `roles`, or a parent of its own. Those belong to the deployment and its file, so a starter
+  that sets one is refused.
 - **A starter's mode sections** merge setting by setting with the sections of the profiles above it, and with nothing
   below it: `MNEMIQ_MODE_SETTINGS` is refused beside a profiles file, so an env file's mode settings never meet a
   starter.

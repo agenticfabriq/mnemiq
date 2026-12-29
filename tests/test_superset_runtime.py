@@ -479,9 +479,9 @@ EXAMPLE_QUESTION = "how many wide rows are there"
 EXAMPLE_LITERALS = {SOURCE_ID: "own-example-literal", "acme": "other-example-literal"}
 
 
-def _store_examples(settings: Settings) -> None:
+def _store_examples(settings: Settings, **whose) -> None:
     """Index the store's snapshot as `mnemiq build` does, and store one example under each source id in
-    `EXAMPLE_LITERALS`, each reading `wide` and carrying its own literal."""
+    `EXAMPLE_LITERALS`, each reading `wide` and carrying its own literal; `whose` says who supplied them."""
     from mnemiq.enrichment.pipeline import content_version
     from mnemiq.store.snapshot_store import save_snapshot
 
@@ -489,7 +489,7 @@ def _store_examples(settings: Settings) -> None:
     snapshot = load_snapshot(con, current_version(con, SOURCE_ID))
     embedder = LLMEmbedder(settings)
     examples = {source_id: Example(question=EXAMPLE_QUESTION, tables=["wide"], object_id="wide",
-                                   sql=f"SELECT COUNT(*) AS n FROM wide WHERE col_0 = '{literal}'")
+                                   sql=f"SELECT COUNT(*) AS n FROM wide WHERE col_0 = '{literal}'", **whose)
                 for source_id, literal in EXAMPLE_LITERALS.items()}
     # The served snapshot holds its own source's example, as an enrich that harvested it would: an example is served
     # only when the served snapshot holds it (M392).
@@ -542,6 +542,34 @@ def test_direct_mode_serves_the_stores_examples(tmp_path, model):
     assert not answer.deferred and not answer.failed, answer.answer
     prompts = [json.dumps(request) for request in model.requests]
     assert any("WORKED EXAMPLES" in prompt and EXAMPLE_LITERALS[SOURCE_ID] in prompt for prompt in prompts)
+
+
+CORRECTED = {"source": "correction", "correction_id": "fb-1"}
+
+
+def test_superset_mode_shows_no_correction_even_where_its_setting_got_in(tmp_path, model, fake, monkeypatch,
+                                                                         no_direct_source):
+    """The setting is refused there at boot. Were it not, a correction would still be kept from the prompt."""
+    monkeypatch.setattr("mnemiq.profiles._refuse_corrections_in_superset_mode", lambda *args: None)
+    settings = superset_deployment(tmp_path, model.url, fake.url).model_copy(update={"corrections_min_similarity": 0.5})
+    _store_examples(settings, **CORRECTED)
+    answer = build_runtime(settings).ask(EXAMPLE_QUESTION, IDENTITY, delegation=DelegatedToken(TOKEN))
+    assert not answer.deferred and not answer.failed, answer.answer
+    prompts = [json.dumps(request) for request in model.requests]
+    assert prompts and not any(EXAMPLE_LITERALS[SOURCE_ID] in prompt for prompt in prompts)
+
+
+@pytest.mark.parametrize("cut_off,graded,shown", [(0.5, None, True), (None, None, False), (0.5, "fb-1", False)],
+                         ids=["asked", "asked where none is shown", "graded"])
+def test_direct_mode_shows_a_correction_where_the_deployment_says_to_and_not_to_its_own_case(tmp_path, model, cut_off,
+                                                                                             graded, shown):
+    settings = deployment(tmp_path, model.url).model_copy(update={"corrections_min_similarity": cut_off})
+    _store_examples(settings, **CORRECTED)
+    answer = build_runtime(settings).ask(EXAMPLE_QUESTION, IDENTITY, graded=graded)
+    assert not answer.deferred and not answer.failed, answer.answer
+    prompts = [json.dumps(request) for request in model.requests]
+    assert any("CORRECTIONS (" in prompt and EXAMPLE_LITERALS[SOURCE_ID] in prompt for prompt in prompts) is shown
+    assert not any("WORKED EXAMPLES" in prompt for prompt in prompts)
 
 
 # --- the agent's copy -------------------------------------------------------------------------------------------------

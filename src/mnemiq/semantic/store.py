@@ -6,7 +6,7 @@ from contextlib import contextmanager, suppress
 
 import duckdb
 
-from mnemiq.contract import Snapshot
+from mnemiq.contract import Example, Snapshot
 from mnemiq.llm.embeddings import Embedder
 from mnemiq.semantic.cards import build_cards
 from mnemiq.semantic.embedding_width import declared_width, refuse_if_mismatched
@@ -25,9 +25,14 @@ CREATE TABLE IF NOT EXISTS semantic_object (
 """
 
 
-def _example_ddl(dim: int) -> str:
+# Where a snapshot's examples are indexed: a correction apart from the rest, so that whatever reads the examples reads
+# none, and a deployment that shows no correction ranks the examples it always did.
+_EXAMPLE_TABLES = ("example", "correction")
+
+
+def _example_ddl(table: str, dim: int) -> str:
     return f"""
-CREATE TABLE IF NOT EXISTS example (
+CREATE TABLE IF NOT EXISTS {table} (
   question   TEXT,
   sql        TEXT,
   tables     TEXT,
@@ -55,13 +60,12 @@ def _one_transaction(con: duckdb.DuckDBPyConnection) -> Iterator[None]:
 
 def _clear_examples(con: duckdb.DuckDBPyConnection, source_id: str, *, sole: bool = False) -> None:
     """Remove `source_id`'s examples, and every other source's too where it is to be the `sole` one."""
-    try:
-        if sole:
-            con.execute("DELETE FROM example")
-        else:
-            con.execute("DELETE FROM example WHERE source_id = ?", [source_id])
-    except duckdb.CatalogException:
-        pass  # nothing built yet for any source -- nothing to clear
+    for table in _EXAMPLE_TABLES:
+        with suppress(duckdb.CatalogException):  # nothing built yet for any source -- nothing to clear
+            if sole:
+                con.execute(f"DELETE FROM {table}")
+            else:
+                con.execute(f"DELETE FROM {table} WHERE source_id = ?", [source_id])
 
 
 def _card_rows(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, embedder: Embedder) -> tuple[int, list[list]]:
@@ -87,15 +91,25 @@ def _card_rows(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, embedder: Emb
                  for c, v in zip(cards, vectors, strict=True)]
 
 
-def _example_rows(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, embedder: Embedder) -> tuple[int, list[list]]:
-    """The embedding width and a row for each of the snapshot's examples, its question embedded, as `_card_rows`."""
-    if not snapshot.examples:
-        return 0, []
-    dim = embedder.dim
-    refuse_if_mismatched(con, "example", dim)
-    vectors = embedder.embed([e.question for e in snapshot.examples])
-    return dim, [[e.question, e.sql, json.dumps(e.tables), e.object_id, snapshot.source_id, v]
-                 for e, v in zip(snapshot.examples, vectors, strict=True)]
+def _by_table(snapshot: Snapshot) -> dict[str, list[Example]]:
+    """The snapshot's examples by the table each is indexed in, those with none left out."""
+    held: dict[str, list[Example]] = {}
+    for example in snapshot.examples:
+        held.setdefault("correction" if example.source == "correction" else "example", []).append(example)
+    return held
+
+
+def _example_rows(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, embedder: Embedder
+                  ) -> tuple[int, dict[str, list[list]]]:
+    """The embedding width and, by the table it goes in, a row for each of the snapshot's examples, its question
+    embedded, as `_card_rows`."""
+    rows = {}
+    for table, examples in _by_table(snapshot).items():
+        refuse_if_mismatched(con, table, embedder.dim)
+        vectors = embedder.embed([e.question for e in examples])
+        rows[table] = [[e.question, e.sql, json.dumps(e.tables), e.object_id, snapshot.source_id, v]
+                       for e, v in zip(examples, vectors, strict=True)]
+    return embedder.dim if rows else 0, rows
 
 
 def _replace_cards(con: duckdb.DuckDBPyConnection, source_id: str, dim: int, rows: list[list], *, sole: bool = False) -> None:
@@ -122,15 +136,16 @@ def _replace_cards(con: duckdb.DuckDBPyConnection, source_id: str, dim: int, row
     con.execute("PRAGMA create_fts_index('semantic_object', 'object_id', 'card', overwrite=1)")
 
 
-def _replace_examples(con: duckdb.DuckDBPyConnection, source_id: str, dim: int, rows: list[list], *, sole: bool = False) -> None:
-    """`source_id`'s examples replaced by `rows`; run inside `_one_transaction`."""
+def _replace_examples(con: duckdb.DuckDBPyConnection, source_id: str, dim: int, rows: dict[str, list[list]], *,
+                      sole: bool = False) -> int:
+    """`source_id`'s examples replaced by `rows`, and how many those are; run inside `_one_transaction`."""
     _clear_examples(con, source_id, sole=sole)
-    if not rows:
-        return
-    con.execute(_example_ddl(dim))
-    con.executemany(
-        "INSERT INTO example (question, sql, tables, object_id, source_id, embedding) "
-        "VALUES (?, ?, ?, ?, ?, ?)", rows)
+    for table, held in rows.items():
+        if held:
+            con.execute(_example_ddl(table, dim))
+            con.executemany(f"INSERT INTO {table} (question, sql, tables, object_id, source_id, embedding) "
+                            "VALUES (?, ?, ?, ?, ?, ?)", held)
+    return sum(map(len, rows.values()))
 
 
 def build_index(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, embedder: Embedder) -> int:
@@ -168,8 +183,7 @@ def build_example_index(
     """
     dim, rows = _example_rows(con, snapshot, embedder)
     with _one_transaction(con):
-        _replace_examples(con, snapshot.source_id, dim, rows)
-    return len(rows)
+        return _replace_examples(con, snapshot.source_id, dim, rows)
 
 
 def build_indexes(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, embedder: Embedder, *,
@@ -178,14 +192,14 @@ def build_indexes(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, embedder: 
     on the examples leaves no new cards beside the last build's. With `sole`, every other source's rows go in the same
     transaction: a federated index stands in for its members' own, whose bare object ids would collide in the full-text
     index."""
-    if snapshot.examples:
-        refuse_if_mismatched(con, "example", embedder.dim)  # before every card is embedded, not after
+    for table in _by_table(snapshot):
+        refuse_if_mismatched(con, table, embedder.dim)  # before every card is embedded, not after
     card_dim, cards = _card_rows(con, snapshot, embedder)
     example_dim, examples = _example_rows(con, snapshot, embedder)
     with _one_transaction(con):
         _replace_cards(con, snapshot.source_id, card_dim, cards, sole=sole)
-        _replace_examples(con, snapshot.source_id, example_dim, examples, sole=sole)
-    return len(cards), len(examples)
+        n_examples = _replace_examples(con, snapshot.source_id, example_dim, examples, sole=sole)
+    return len(cards), n_examples
 
 
 def indexed_version(con: duckdb.DuckDBPyConnection, source_id: str) -> str | None:

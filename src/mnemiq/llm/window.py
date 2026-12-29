@@ -10,8 +10,9 @@ depend on the question: the `retrieval_k` granted tables that bring the most int
 rendered under that identity's access policy (denied columns gone, masked ones carrying their mask
 note), facts, and the definitions and certified measures bound to it -- with a definition shared by
 two of them counted with each, and a section they leave empty given one item from a granted table
-that fills it; the `retrieval_k` permitted worked examples that add the most once rendered; the
-longest strategy's system prompt. The question is an allowance, not text: MNEMIQ_MAX_QUESTION_CHARS
+that fills it; the `retrieval_k` permitted worked examples that add the most once rendered, and as many
+permitted corrections as a question is shown, where the deployment shows any; the longest strategy's
+system prompt. The question is an allowance, not text: MNEMIQ_MAX_QUESTION_CHARS
 tokens, because the agent declines a longer question (M147) and a byte-level tokenizer spends at most
 one token on an ASCII character.
 Left out, because they depend on the question: the code vocabulary for its columns, glossary terms
@@ -47,6 +48,7 @@ import json
 import threading
 import time
 from dataclasses import dataclass, replace
+from itertools import islice
 
 import httpx
 
@@ -189,9 +191,10 @@ def largest_prompts(con, snapshot, settings, dialect: str,
     from mnemiq.semantic.cards import build_cards
     from mnemiq.semantic.glossary import select_definitions
     from mnemiq.semantic.measures import (
-        certified_dimension_ids, certified_metric_ids, select_dimensions, select_metrics,
+        certified_dimension_ids, certified_metric_ids, read_raw, select_dimensions, select_metrics,
     )
     from mnemiq.semantic.retrieval import (
+        MAX_CORRECTIONS,
         ContextPacket,
         RetrievedCard,
         _attach_facts,
@@ -263,14 +266,17 @@ def largest_prompts(con, snapshot, settings, dialect: str,
         enrichment_version=None, withheld=withheld, certified_metrics=certified_metric_ids(snapshot),
         certified_dimensions=certified_dimension_ids(snapshot), **sections,
     )
-    examples = _largest_examples(con, k, {table for table in grants.objects
-                                          if withheld is None or not withheld(table)})
-    packet.examples = examples
+    allowed = {table for table in grants.objects if withheld is None or not withheld(table)}
+    not_raw = frozenset((c.object_id, c.name) for c in snapshot.columns if not read_raw(c, grants))
+    examples = _largest_examples(con, k, allowed, not_raw)
+    corrections = ([] if settings.corrections_min_similarity is None else
+                   _largest_examples(con, MAX_CORRECTIONS, allowed, not_raw, table="correction"))
+    packet.examples, packet.corrections = examples, corrections
     # The same tables as one retrieval can bring them: each shared definition once, nothing
     # borrowed for an empty section -- though still with the largest examples, the longest
     # strategy and a long question. Past the window, a question can fail.
     real = packet_for([card(c) for c in largest])
-    real.examples = examples
+    real.examples, real.corrections = examples, corrections
     system = max((system_prompt(dialect=dialect, strategy=s, **writer_style(settings))
                   for s in (None, *STRATEGIES)), key=len)
     # Laid out as the writer lays it out (M530); the ranking above compares two renderings of one layout, whose
@@ -280,27 +286,27 @@ def largest_prompts(con, snapshot, settings, dialect: str,
 
 
 @on_a_store_cursor
-def _largest_examples(con, k: int, allowed) -> list:
-    """The k examples that add the most once rendered -- `user_prompt` cuts a question to 300
+def _largest_examples(con, k: int, allowed, not_raw: frozenset[tuple[str, str]], table: str = "example") -> list:
+    """The k examples indexed in `table` that add the most once rendered -- `user_prompt` cuts a question to 300
     characters, so a long question with short SQL can add less than it looks. Every stored example
     is read and rendered twice on each check, which runs at boot and again on every ask that sees a
     snapshot swap: linear in the size of the example store."""
     from mnemiq.contract import Example
-    from mnemiq.semantic.retrieval import ContextPacket
+    from mnemiq.semantic.retrieval import ContextPacket, _reads_only_raw
 
     exists = con.execute(
-        "SELECT 1 FROM information_schema.tables WHERE table_name = 'example' "
-        "AND table_schema = current_schema() AND table_catalog = current_database()"
+        "SELECT 1 FROM information_schema.tables WHERE table_name = ? "
+        "AND table_schema = current_schema() AND table_catalog = current_database()", [table]
     ).fetchone()
     if exists is None:
         return []
     # Only examples retrieval would offer this identity: owned by a granted table AND touching only
     # granted tables (`_retrieve_examples` checks both; an example's owner can differ from the
-    # tables its SQL reads).
+    # tables its SQL reads), and reading no column it does not read raw.
     allowed = set(allowed)
     examples = [Example(question=q, sql=s, object_id=o)
                 for q, s, t, o in con.execute(
-                    "SELECT question, sql, tables, object_id FROM example").fetchall()
+                    f"SELECT question, sql, tables, object_id FROM {table}").fetchall()
                 if o in allowed and set(json.loads(t)) <= allowed]
     # Measures an example's rendering alone, for no request: nothing to withhold.
     empty = ContextPacket(question="", cards=[], grant_fingerprint="", enrichment_version=None, withheld=None)
@@ -309,7 +315,8 @@ def _largest_examples(con, k: int, allowed) -> list:
         once = len(user_prompt(replace(empty, examples=[example])))
         return len(user_prompt(replace(empty, examples=[example, example]))) - once
 
-    return sorted(examples, key=lambda e: (-adds(e), e.question, e.sql))[:k]
+    largest = sorted(examples, key=lambda e: (-adds(e), e.question, e.sql))
+    return list(islice((example for example in largest if _reads_only_raw(example.sql, not_raw)), k))
 
 
 def count_on_server(base_url: str, model: str, system: str, user: str,

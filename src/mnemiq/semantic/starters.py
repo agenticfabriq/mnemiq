@@ -67,8 +67,11 @@ def compose_starters(
     out: list[str] = []
 
     # The snapshot's own examples first: a question written for this source, by enrichment or a certified record, beats
-    # anything composed. Scoped by the tables it reads, not by its own name.
+    # anything composed. Scoped by the tables it reads, not by its own name. A correction's question is never offered: it is
+    # somebody's own words, which can name a person, and only its tables are checked here.
     for example in snapshot.examples:
+        if example.source == "correction":
+            continue
         question = (example.question or "").strip()
         reads = example.tables or ([example.object_id] if example.object_id else [])
         if question and reads and all(grants.allows(t) for t in reads):

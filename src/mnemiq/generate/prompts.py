@@ -258,10 +258,19 @@ def history_section(packet: ContextPacket) -> list[str]:
     return parts
 
 
+# After the certified meaning, and below it: a correction is one person's answer to one question.
+CORRECTIONS_HEADING = ("CORRECTIONS (queries a person here approved for closely related questions -- adapt, don't copy "
+                       "blindly; the definitions and measures above win where they differ):")
+
+
 def _context_parts(packet: ContextPacket) -> list[str]:
     """What the question is read against: the sections and the tables, each section led by a blank line."""
     cards = "\n\n".join(c.card for c in packet.cards) or "(no tables are available to you)"
     parts = meaning_sections(packet)
+    if packet.corrections:
+        parts += ["", CORRECTIONS_HEADING]
+        for ex in packet.corrections:
+            parts += [f"Q: {sanitize(ex.question, limit=300)}", f"SQL: {ex.sql}"]
     if packet.examples:
         parts += ["", "WORKED EXAMPLES (verified queries over these tables -- adapt, don't copy blindly):"]
         for ex in packet.examples:

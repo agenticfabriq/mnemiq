@@ -32,7 +32,7 @@ from mnemiq.observability.answer_log import engine_commit as read_engine_commit
 from mnemiq.profiles import (Profile, ProfileFileError, UnknownProfile, load_profiles, may_pick, offered_to, profile_version,
                              resolved_view)
 from mnemiq.progress import Emit, Stage, step
-from mnemiq.semantic.retrieval import retrieve
+from mnemiq.semantic.retrieval import retrieve, without_its_own_correction
 from mnemiq.semantic.ontology_index import OntologyIndex
 from mnemiq.sql.decide_write import decide_write
 from mnemiq.semantic.cards import build_cards
@@ -632,6 +632,7 @@ class Runtime:
             # (`values_scoped`, `served_values`) and it serves no example; and None with no snapshot loaded, which
             # leaves nothing to work the predicate out from.
             withheld=None if self._superset_mode or served is None else withheld_from(served, grants),
+            corrections_min_similarity=settings.corrections_min_similarity if settings else None,
         )
 
     def _reloaded(self) -> Snapshot | None:
@@ -683,8 +684,12 @@ class Runtime:
         profile: str | None = None,
         *,
         delegation: DelegatedToken | None = None,
+        graded: str | None = None,
     ) -> AgentAnswer:
         """Answer `question` for `identity`.
+
+        `graded` is the id of the eval case the question is, when the answer is to be graded: a correction kept from
+        that case, or of that question, holds the answer, and is not shown.
 
         In Superset mode every statement of this request runs through Superset as the person whose verified token
         `delegation` is, on an adapter built for this request alone, and what they may read is what Superset says when
@@ -738,13 +743,15 @@ class Runtime:
         # answer decide with.
         snapshot = self._served(grants, served)
         shown = self._served(grants, served, shown=True)
+        if graded is not None and shown is not None:
+            shown = without_its_own_correction(shown, graded, question)
         with step(emit, Stage.RETRIEVE, mode=name):
             packet = self._retrieve(question, identity, authz, grants, settings, name, picked, shown, served)
         if superset:
             # No few-shot example is served, whatever the store holds: an example's SQL can carry a literal read with
             # another credential, outside Superset's row rules, and the store keeps examples under any source id.
             # Enrichment through Superset writes none of its own.
-            packet.examples = []
+            packet.examples, packet.corrections = [], []
             # No row the client sent back is kept. The newest turn with SQL is decided again under these grants, with
             # the answering agent's own value index and fan-out setting, and run again through this request's adapter
             # within the answer statement's time limit, so "it" in a follow-up names rows this person may read now.

@@ -129,6 +129,15 @@ def test_a_curated_example_naming_an_ungranted_table_is_dropped():
 # --- the two starters should show two sides of the source ------------------------
 
 
+def test_a_correction_is_never_offered():
+    """It is somebody's own words, which can name a person, and a starter is scoped by the tables it reads alone."""
+    of = {"sql": "SELECT 1 FROM film", "tables": ["film"], "object_id": "film"}
+    examples = [Example(question="What did Ada rent?", source="correction", correction_id="fb-1", **of),
+                Example(question="How many films?", source="certified", **of)]
+    out = compose_starters(snap([], examples), grants("film"), AccessPolicy(), limit=10)
+    assert out == ["How many films?"]
+
+
 def test_the_grouping_prefers_a_table_the_aggregate_did_not_already_use():
     """Two questions about one table show the source once."""
     same = col("payment", "method", "code", rows=16049, codes=4)
