@@ -81,9 +81,11 @@ def test_nor_one_of_another_source(acme):
 
 
 @pytest.mark.parametrize("sql,why", [
-    ("SELECT colour FROM claim", "colour"), ("DELETE FROM claim", ""), ("SELECT amount FROM claim WHERE amount > 99", "no row"),
+    ("SELECT colour FROM claim", "a column the snapshot does not hold"), ("DELETE FROM claim", "not one SELECT"),
+    ("SELECT sum(amount) FROM nowhere", "a table the snapshot does not hold"),
+    ("SELECT amount FROM claim WHERE amount > 99", "no row"),
     ("SELECT 1 AS one", "reads no table"),
-], ids=["a column the source has no more", "a write", "no row", "no table"])
+], ids=["a column the source has no more", "a write", "a table it has not", "no row", "no table"])
 def test_one_that_fails_the_check_is_left_out_and_says_why(acme, sql, why):
     snapshot, check = acme
     laid = lay_corrections(snapshot, check, [_correction("fb-9", "Why?", sql), TOTAL])
@@ -125,7 +127,7 @@ def test_a_certified_example_that_fails_the_check_is_left_out_and_no_reference_n
     laid = lay_certified(snapshot, check, [_record("gone", "By colour?", "SELECT colour FROM claim")])
     assert laid.examples == [WRITTEN_BY_ENRICHMENT] and laid.certified_refs == []
     (what, why), = left_out(laid)
-    assert what == "certified example gone" and "colour" in why
+    assert what == "certified example gone" and "a column the snapshot does not hold" in why
 
 
 def test_a_record_does_not_say_whose_example_it_is(acme):

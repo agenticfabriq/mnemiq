@@ -21,6 +21,14 @@ from mnemiq.sql.verdict import Approved, RefusalCode
 
 
 _ASKED_OF = 3  # tables, before a source is taken not to answer
+_BRIEF = {
+    **dict.fromkeys((RefusalCode.UNKNOWN_TABLE, RefusalCode.UNAUTHORIZED_TABLE), "it names a table the snapshot does not hold"),
+    **dict.fromkeys((RefusalCode.UNKNOWN_COLUMN, RefusalCode.UNAUTHORIZED_COLUMN), "it names a column the snapshot does not hold"),
+    **dict.fromkeys((RefusalCode.PARSE_ERROR, RefusalCode.NOT_A_SINGLE_STATEMENT, RefusalCode.NOT_SELECT_ONLY),
+                    "it is not one SELECT"),
+    RefusalCode.VALUE_GROUNDING: "it filters on a value its column does not hold",
+    RefusalCode.FAN_OUT: "it totals rows a join has multiplied",
+}
 
 
 @dataclass(frozen=True)
@@ -45,6 +53,9 @@ class Failed:
 
     reason: str
     unanswered: bool = False
+    # The same with nothing in it of what the SQL or the data holds, for a snapshot and a run's log, which are read by
+    # more than who may read the correction. None where `reason` holds none.
+    brief: str | None = None
 
 
 def check_correction(sql: str, snapshot: Snapshot, adapter, *, values=None,
@@ -65,9 +76,11 @@ def check_correction(sql: str, snapshot: Snapshot, adapter, *, values=None,
     if not isinstance(verdict, Approved):
         if missing := _not_in_the_snapshot(sql, everything.objects, dialect):
             return Failed(f"the latest snapshot holds no {' or '.join(missing)}: run `mnemiq enrich` if it is new, or "
-                          "check its spelling")
+                          "check its spelling", brief=_BRIEF[RefusalCode.UNKNOWN_TABLE])
+        code = getattr(verdict, "code", None)
         return Failed(getattr(verdict, "message", None) or getattr(verdict, "reason", None) or "it was refused",
-                      unanswered=getattr(verdict, "code", None) == RefusalCode.SOURCE_UNAVAILABLE)
+                      unanswered=code == RefusalCode.SOURCE_UNAVAILABLE,
+                      brief=_BRIEF.get(code, "it does not pass a check a question's own SQL does"))
     tables = list(verdict.tables)
     if not estimated_tables(snapshot) & set(tables):
         try:

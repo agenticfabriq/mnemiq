@@ -187,11 +187,14 @@ def build_example_index(
 
 
 def build_indexes(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, embedder: Embedder, *,
-                  sole: bool = False) -> tuple[int, int]:
+                  sole: bool = False, saving: Snapshot | None = None) -> tuple[int, int]:
     """`build_index` and `build_example_index` as one build: (cards, examples), both replaced or neither, so a failure
     on the examples leaves no new cards beside the last build's. With `sole`, every other source's rows go in the same
     transaction: a federated index stands in for its members' own, whose bare object ids would collide in the full-text
-    index."""
+    index. `saving` is saved in it too, a snapshot not yet in the store that the index is made from: a failure leaves
+    neither."""
+    from mnemiq.store.snapshot_store import save_snapshot
+
     for table in _by_table(snapshot):
         refuse_if_mismatched(con, table, embedder.dim)  # before every card is embedded, not after
     card_dim, cards = _card_rows(con, snapshot, embedder)
@@ -199,6 +202,8 @@ def build_indexes(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, embedder: 
     with _one_transaction(con):
         _replace_cards(con, snapshot.source_id, card_dim, cards, sole=sole)
         n_examples = _replace_examples(con, snapshot.source_id, example_dim, examples, sole=sole)
+        if saving is not None:
+            save_snapshot(con, saving)
     return len(cards), n_examples
 
 

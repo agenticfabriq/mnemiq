@@ -972,17 +972,23 @@ def _cmd_build(settings: Settings) -> int:
     # The manifest read once, now, before the store is opened: refused before anything is written, and never read again
     # part way through a build, where an edit could change the sources between the indexes and publication.
     settings = settings.pin_sources()
+    from mnemiq.store.bootstrap import init_store
+
+    return _build(settings, init_store(settings.store_path, local_only=settings.local_only))
+
+
+def _build(settings: Settings, con, saving=None) -> int:
+    """The index of the deployment's latest snapshots in the store `con`, and their versions published. `saving` is a
+    snapshot the store does not hold yet, indexed as its source's latest and saved with the index, or not at all."""
     from mnemiq.llm.embeddings import LLMEmbedder
     from mnemiq.semantic.store import build_indexes
-    from mnemiq.store.bootstrap import init_store
     from mnemiq.store.snapshot_store import current_version, load_snapshot
 
-    con = init_store(settings.store_path, local_only=settings.local_only)
     embedder = LLMEmbedder(settings)
     if len(settings.source_specs()) > 1:
         from mnemiq.store.federated_build import build_federated
 
-        n, n_ex = build_federated(settings, con, embedder)
+        n, n_ex = build_federated(settings, con, embedder, saving)
         print(f"indexed {n} cards, {n_ex} examples (federated) -> {settings.store_path}")
         if settings.control_dsn:
             from mnemiq.store.control import publish_version
@@ -997,12 +1003,12 @@ def _cmd_build(settings: Settings) -> int:
     from mnemiq.adapters.resolve import source_spec
 
     sid = source_spec(settings).id
-    version = current_version(con, sid)
+    version = current_version(con, sid) if saving is None else saving.version
     if version is None:
         print(f"no snapshot for {sid!r} -- run `mnemiq enrich` first", file=sys.stderr)
         return 1
-    snap = load_snapshot(con, version)
-    n, n_ex = build_indexes(con, snap, embedder)
+    snap = load_snapshot(con, version) if saving is None else saving
+    n, n_ex = build_indexes(con, snap, embedder, saving=saving)
     print(f"indexed {n} cards, {n_ex} examples -> {settings.store_path}")
     if settings.control_dsn:
         from mnemiq.store.control import publish_version

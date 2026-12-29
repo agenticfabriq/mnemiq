@@ -31,14 +31,9 @@ class FederatedSnapshot(Snapshot):
     lookups: dict[str, list[str | None]] = {}
 
 
-# How the members are merged, in the version beside theirs: an index built from an earlier merge of the same snapshots is
-# then another version's, and is said to be. 2: an example's SQL names its tables after their catalog.
-_MERGE = "merge-2"
-
-
 def _composite_version(pairs: list[tuple[SourceSpec, Snapshot]]) -> str:
     parts = sorted(f"{spec.catalog}:{snap.source_id}:{snap.version}" for spec, snap in pairs)
-    digest = hashlib.sha256("|".join([_MERGE, *parts]).encode()).hexdigest()[:12]
+    digest = hashlib.sha256("|".join(parts).encode()).hexdigest()[:12]
     return f"fed-{digest}"
 
 
@@ -88,7 +83,9 @@ def merge_snapshots(pairs: list[tuple[SourceSpec, Snapshot]]) -> FederatedSnapsh
                           for text, deps in tf.reads.items()},
             }))
         for e in snap.examples:
-            if (sql := _sql_named_in(cat, e)) is None:
+            # Only one a person supplied. One enrichment wrote is merged as it always was: an index built before holds its
+            # question and SQL as they were, and shows only what matches them.
+            if (sql := _sql_named_in(cat, e) if e.source else e.sql) is None:
                 _say_left_out(snap.source_id, snap.version, cat, e.correction_id or f"the one asking {e.question!r}")
                 continue
             examples.append(e.model_copy(update={

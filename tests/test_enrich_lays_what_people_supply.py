@@ -42,7 +42,8 @@ def test_enrich_lays_the_approved_ones_and_names_what_it_leaves_out(shop, capsys
     assert _laid(whole) == [("correction", "fb-1", BY_REGION[0])]
     said = capsys.readouterr()
     assert "1 approved correction(s) laid" in said.out
-    assert "correction fb-3 is left out" in said.err and "colour" in said.err and "fb-2" not in said.err
+    assert "correction fb-3 is left out: it names a column the snapshot does not hold" in said.err
+    assert "fb-2" not in said.err and "colour" not in said.err
 
 
 def test_with_none_kept_enrich_says_nothing_of_them(shop, capsys):  # noqa: F811
@@ -57,7 +58,9 @@ def test_a_value_its_column_does_not_hold_is_found_as_a_question_finds_it(shop, 
     whole = settings(["orders"])
     _keep(whole, ("fb-1", "How many are open?", "SELECT count(*) AS n FROM orders WHERE status = 'Open'", "approved"))
     assert _cmd_enrich(whole) == 0
-    assert _laid(whole) == [] and "Open" in capsys.readouterr().err, "a count over no row is still a row"
+    said = capsys.readouterr().err
+    assert _laid(whole) == [] and "a value its column does not hold" in said, "a count over no row is still a row"
+    assert "Open" not in said and "Active" not in said, "nor does it say which, or what the column does hold"
 
 
 def test_a_file_that_cannot_be_read_costs_no_model_call(shop, capsys):  # noqa: F811

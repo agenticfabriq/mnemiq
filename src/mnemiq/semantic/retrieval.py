@@ -302,6 +302,14 @@ def _retrieve_examples(con, embedding, allowed: set[str], k: int = 5, *,
     return out
 
 
+def examples_held(snapshot, *, corrections: bool) -> frozenset[tuple[str, str]] | None:
+    """`snapshot`'s corrections, or its other examples, as the (question, SQL) an index is read by; None without one. Apart,
+    though each has its own index: a correction since retired can be word for word an example still held, and the index of
+    an earlier snapshot would then show it as one a person approves."""
+    return None if snapshot is None else frozenset((e.question, e.sql) for e in snapshot.examples
+                                                   if (e.source == "correction") is corrections)
+
+
 def without_its_own_correction(snapshot, case_id: str | None, question: str):
     """`snapshot` as a question being graded is shown it: without the correction its own eval case came with (they share
     an id), or one of the same question, either of which holds the answer."""
@@ -596,17 +604,11 @@ def retrieve(
     eligible = set(grants.objects) & set(scoped) if snapshot is not None else set(grants.objects)
     if withheld is not None:
         eligible = {table for table in eligible if not withheld(table)}
-
-    def held(*, corrections: bool) -> frozenset[tuple[str, str]] | None:
-        # Apart, though each has its own index: a correction since retired can be word for word an example still held, and
-        # the index of an earlier snapshot would then show it as one a person approves.
-        return None if snapshot is None else frozenset((e.question, e.sql) for e in snapshot.examples
-                                                       if (e.source == "correction") is corrections)
-
-    packet.examples = _retrieve_examples(con, embedding, eligible, k=k, not_raw=not_raw, held=held(corrections=False))
+    packet.examples = _retrieve_examples(con, embedding, eligible, k=k, not_raw=not_raw,
+                                         held=examples_held(snapshot, corrections=False))
     if corrections_min_similarity is not None:
         packet.corrections = _retrieve_examples(con, embedding, eligible, k=MAX_CORRECTIONS, not_raw=not_raw,
-                                                held=held(corrections=True), table="correction",
+                                                held=examples_held(snapshot, corrections=True), table="correction",
                                                 at_least=corrections_min_similarity)
     if ontology_index is not None and packet.cards:
         packet.concepts = _resolve_concepts(

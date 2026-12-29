@@ -63,9 +63,16 @@ def left_out(snapshot: Snapshot) -> list[tuple[str, str]]:
     return [(f"{named[job.kind]} {job.checkpoints[0]}", job.detail or "") for job in snapshot.jobs if job.kind in named]
 
 
+def unmarked_certified(snapshot: Snapshot) -> bool:
+    """Whether an engine from before examples said whose they are laid certified ones in `snapshot`: which are theirs
+    cannot be told, and the tables they state are not what the check read."""
+    return (any(ref.object_type == "example" for ref in snapshot.certified_refs)
+            and not any(example.source == CERTIFIED for example in snapshot.examples))
+
+
 def _example(question: str, checked: Checked | Failed, **whose) -> Example | str:
     if isinstance(checked, Failed):
-        return checked.reason
+        return checked.brief or checked.reason
     if not checked.tables:
         return "it reads no table, so nothing says who may see it"
     return Example(question=question, sql=checked.gold, tables=checked.tables, object_id=checked.tables[0], **whose)

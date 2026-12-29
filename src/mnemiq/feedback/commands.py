@@ -17,7 +17,9 @@ from mnemiq.feedback.check import Checked, Failed, check_correction, source_answ
 from mnemiq.feedback.corrections import (
     Correction, CorrectionsError, at_odds, changing, corrections_path, load_corrections, save_corrections,
 )
-from mnemiq.feedback.lay import Check, corrections_in, lay_certified, lay_corrections, left_out
+from mnemiq.feedback.lay import (
+    Check, corrections_in, lay_certified, lay_corrections, left_out, unmarked_certified,
+)
 
 _OFF = "The model is shown corrections only where `corrections_min_similarity` is set, and it is off unless you set it."
 
@@ -164,40 +166,46 @@ def _retire(settings, args) -> int:
 
 
 def _apply(settings, args) -> int:
-    from mnemiq.cli import _cmd_build
+    from mnemiq.cli import _build
     from mnemiq.llm.embeddings import LLMEmbedder
-    from mnemiq.store.snapshot_store import current_version, save_snapshot
+    from mnemiq.store.snapshot_store import current_version, load_snapshot
 
     path = corrections_path(settings)
     held = load_corrections(path)
     source_id, snapshot, check, answers = _source(settings)
+    if unmarked_certified(snapshot):
+        raise CorrectionsError(f"nothing applied: snapshot {snapshot.version} is an earlier version's, and does not say which of "
+                               "its examples are certified: run `mnemiq enrich` first")
     try:
-        LLMEmbedder(settings)  # the index is made again below: with nowhere to embed, nothing is changed
+        LLMEmbedder(settings)  # asked before the source is: with nowhere to embed, its index could not be made
     except RuntimeError as exc:
         raise CorrectionsError(str(exc)) from exc
-
-    def answered(sql: str) -> Checked | Failed:
-        """Its check, or nothing is applied: left out for an outage, a correction laid before would be taken out."""
-        checked = check(sql)
-        if isinstance(checked, Failed) and (checked.unanswered or not answers()):
-            why = checked.reason.rstrip(".") if checked.unanswered else "the source does not answer"
-            raise CorrectionsError(f"nothing applied: {why}. Run it again once the source answers, or `mnemiq enrich` if "
-                                   "its tables are gone")
-        return checked
-
-    laid = lay_corrections(snapshot, answered, held)
-    if load_corrections(path) != held:
-        raise CorrectionsError(f"nothing applied: {path} was changed while its SQL was checked. Run it again")
-    with _store(settings) as con:
-        if current_version(con, source_id) != snapshot.version:
-            raise CorrectionsError("nothing applied: a newer snapshot was saved while the SQL was checked. Run it again")
-        save_snapshot(con, laid)
+    laid = lay_corrections(snapshot, partial(_settled, check=check, answers=answers), held)
+    with _changing(path) as now:  # and held until the snapshot is saved: one retired meanwhile would be laid
+        if now != held:
+            raise CorrectionsError(f"nothing applied: {path} was changed while its SQL was checked. Run it again")
+        with _store(settings) as con:
+            if load_snapshot(con, current_version(con, source_id)) != snapshot:
+                raise CorrectionsError("nothing applied: a newer snapshot was saved while the SQL was checked. Run it again")
+            built = _build(settings, con, laid)
     print(f"{corrections_in(laid)} approved correction(s) laid in snapshot {laid.version}")
     say_left_out(laid)
-    print("Making its index, as `mnemiq build` does: if that fails, run `mnemiq build`")
-    built = _cmd_build(settings)
     print(_OFF)
     return built
+
+
+def _settled(sql: str, *, check: Check, answers: Callable[[], bool]) -> Checked | Failed:
+    """What is true of `sql` rather than of the moment it was asked, or nothing is applied: one left out for an outage would
+    take a good correction out of the snapshot."""
+    checked = check(sql)
+    if isinstance(checked, Failed) and not checked.unanswered:
+        if not answers():
+            raise CorrectionsError("nothing applied: the source does not answer. Run it again once it does, or `mnemiq enrich` "
+                                   "if its tables are gone")
+        checked = check(sql)  # it answers now, and may not have then
+    if isinstance(checked, Failed) and checked.unanswered:
+        raise CorrectionsError(f"nothing applied: {checked.reason.rstrip('.')}. Run it again once the source answers")
+    return checked
 
 
 def supplied(settings, snapshot, adapter, *, records, corrections, harvested):
@@ -225,8 +233,11 @@ def supplied(settings, snapshot, adapter, *, records, corrections, harvested):
 
 
 def say_left_out(snapshot: Snapshot) -> None:
-    for what, why in left_out(snapshot):
+    out = left_out(snapshot)
+    for what, why in out:
         print(f"WARNING: {what} is left out: {why}", file=sys.stderr)
+    if any(what.startswith("correction ") for what, _why in out):
+        print("`mnemiq corrections list --check` says more of each correction", file=sys.stderr)
 
 
 def _who(settings, args) -> str:

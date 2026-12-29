@@ -218,6 +218,21 @@ def test_the_longest_prompt_counts_the_five_that_add_the_most(cleared, longest):
     assert "CORRECTIONS" not in bound
 
 
+def test_the_longest_prompt_holds_no_correction_but_the_served_snapshots():
+    """The count sends the prompt to the endpoint. The store keeps every source's under one table, and its index can be an
+    earlier snapshot's: another source's correction, or one since retired, over a table of the same name is not sent."""
+    con, embedder = init_store(":memory:"), Alike({})
+    other = _snapshot(_of("Theirs?", sql="SELECT 'another source' FROM claim")).model_copy(update={"source_id": "other"})
+    build_indexes(con, other, embedder)
+    build_indexes(con, _snapshot(_of("Kept?"), _of("Retired?", sql="SELECT 'retired' FROM claim", id_="fb-2"),
+                                 _of("Theirs too?", sql="SELECT 'an example gone' FROM claim", source=None)), embedder)
+    grants = GrantSet(frozenset({"claim", "person"}), pii_clearance=frozenset({"pii"}))
+    for text in largest_prompts(con, _snapshot(_of("Kept?"), version="v2"), _settings(corrections_min_similarity=0.75),
+                                "duckdb", grants)[1:3]:
+        assert "Q: Kept?" in text
+        assert not [gone for gone in ("another source", "retired", "an example gone") if gone in text]
+
+
 # -- the setting ------------------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize("value", [0, -0.5, 1.5, "close"])

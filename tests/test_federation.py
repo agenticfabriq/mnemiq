@@ -53,30 +53,28 @@ def test_an_example_names_its_tables_as_a_federations_sql_must(sql, named):
 
     of = {"question": "q", "tables": ["person", "visit"], "object_id": "person"}
     snapshot = _snap("a", "v1", "person").model_copy(update={"examples": [
-        Example(sql=sql, **of), Example(sql=sql, source="correction", correction_id="fb-1", **of)]})
+        Example(sql=sql, source="certified", **of), Example(sql=sql, source="correction", correction_id="fb-1", **of)]})
     fed = merge_snapshots([
         (SourceSpec(id="a", kind="postgres", target="d", catalog="pg", schema="public"), snapshot),
         (SourceSpec(id="b", kind="sqlite", target="f", catalog="ops", schema="main"), _snap("b", "v9", "orders"))])
     mine = [e for e in fed.examples if e.object_id == "pg.person"]
-    assert [(e.sql, e.source, e.correction_id) for e in mine] == [(named, None, None), (named, "correction", "fb-1")]
+    assert [(e.sql, e.source, e.correction_id) for e in mine] == [(named, "certified", None), (named, "correction", "fb-1")]
     visible = {"pg.person": {"id"}, "pg.visit": {"id"}}
     assert not isinstance(decide(sql, visible, registry=fed.registry), Approved), "the control"
     assert isinstance(decide(named, visible, registry=fed.registry), Approved)
 
 
-def test_an_index_of_an_earlier_merge_is_another_versions():
-    """Built from the same snapshots before an example's SQL was named so, it holds pairs this merge does not serve: under
-    one version nothing would say so."""
-    import hashlib
-
-    pairs = [(SourceSpec(id="a", kind="postgres", target="d", catalog="pg", schema="public"), _snap("a", "v1", "person"))]
-    assert merge_snapshots(pairs).version != "fed-" + hashlib.sha256(b"pg:a:v1").hexdigest()[:12]
+def test_an_example_enrichment_wrote_is_merged_as_it_was():
+    """An index built before holds its question and SQL as they were, and one that does not match is not shown."""
+    fed = merge_snapshots([(SourceSpec(id="a", kind="postgres", target="d", catalog="pg", schema="public"),
+                            _snap("a", "v1", "person"))])
+    assert [(e.sql, e.tables) for e in fed.examples] == [("SELECT id FROM person", ["pg.person"])]
 
 
 def test_an_example_whose_tables_cannot_be_named_so_is_left_out_and_said_once(caplog):
     of = {"sql": "SELECT FROM WHERE (", "tables": ["person"], "object_id": "person"}
     snapshot = _snap("a", "left-out", "person").model_copy(update={"examples": [
-        Example(question="Who?", **of), Example(question="q", source="correction", correction_id="fb-1", **of)]})
+        Example(question="Who?", source="certified", **of), Example(question="q", source="correction", correction_id="fb-1", **of)]})
     pairs = [(SourceSpec(id="a", kind="postgres", target="d", catalog="pg", schema="public"), snapshot)]
     for _check_for_a_newer_snapshot in range(3):
         fed = merge_snapshots(pairs)

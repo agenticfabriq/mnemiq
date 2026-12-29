@@ -198,6 +198,7 @@ def largest_prompts(con, snapshot, settings, dialect: str,
         ContextPacket,
         RetrievedCard,
         _attach_facts,
+        examples_held,
         known_relationships,
     )
 
@@ -268,9 +269,10 @@ def largest_prompts(con, snapshot, settings, dialect: str,
     )
     allowed = {table for table in grants.objects if withheld is None or not withheld(table)}
     not_raw = frozenset((c.object_id, c.name) for c in snapshot.columns if not read_raw(c, grants))
-    examples = _largest_examples(con, k, allowed, not_raw)
+    examples = _largest_examples(con, k, allowed, not_raw, examples_held(snapshot, corrections=False))
     corrections = ([] if settings.corrections_min_similarity is None else
-                   _largest_examples(con, MAX_CORRECTIONS, allowed, not_raw, table="correction"))
+                   _largest_examples(con, MAX_CORRECTIONS, allowed, not_raw, examples_held(snapshot, corrections=True),
+                                     table="correction"))
     packet.examples, packet.corrections = examples, corrections
     # The same tables as one retrieval can bring them: each shared definition once, nothing
     # borrowed for an empty section -- though still with the largest examples, the longest
@@ -286,7 +288,8 @@ def largest_prompts(con, snapshot, settings, dialect: str,
 
 
 @on_a_store_cursor
-def _largest_examples(con, k: int, allowed, not_raw: frozenset[tuple[str, str]], table: str = "example") -> list:
+def _largest_examples(con, k: int, allowed, not_raw: frozenset[tuple[str, str]], held: frozenset[tuple[str, str]],
+                      table: str = "example") -> list:
     """The k examples indexed in `table` that add the most once rendered -- `user_prompt` cuts a question to 300
     characters, so a long question with short SQL can add less than it looks. Every stored example
     is read and rendered twice on each check, which runs at boot and again on every ask that sees a
@@ -300,14 +303,15 @@ def _largest_examples(con, k: int, allowed, not_raw: frozenset[tuple[str, str]],
     ).fetchone()
     if exists is None:
         return []
-    # Only examples retrieval would offer this identity: owned by a granted table AND touching only
+    # Only examples retrieval would offer this identity: the served snapshot's (the store holds every source's, and an
+    # earlier snapshot's until the next build), owned by a granted table AND touching only
     # granted tables (`_retrieve_examples` checks both; an example's owner can differ from the
     # tables its SQL reads), and reading no column it does not read raw.
     allowed = set(allowed)
     examples = [Example(question=q, sql=s, object_id=o)
                 for q, s, t, o in con.execute(
                     f"SELECT question, sql, tables, object_id FROM {table}").fetchall()
-                if o in allowed and set(json.loads(t)) <= allowed]
+                if (q, s) in held and o in allowed and set(json.loads(t)) <= allowed]
     # Measures an example's rendering alone, for no request: nothing to withhold.
     empty = ContextPacket(question="", cards=[], grant_fingerprint="", enrichment_version=None, withheld=None)
 

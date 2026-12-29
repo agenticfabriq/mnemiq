@@ -18,9 +18,11 @@ def build_federated_snapshot(
     con: duckdb.DuckDBPyConnection,
     pairs: list[tuple[SourceSpec, Snapshot]],
     embedder: Embedder,
+    saving: Snapshot | None = None,
 ) -> tuple[int, int]:
     """Merge N per-source snapshots into one qualified snapshot and index it once. Also re-key
-    value_index.object_id to the qualified form so value grounding still resolves."""
+    value_index.object_id to the qualified form so value grounding still resolves. `saving` is one of them that the store
+    does not hold yet, saved with the index (`build_indexes`)."""
     named = sorted({spec.id for spec, _snap in pairs} | {snap.source_id for _spec, snap in pairs})
     if "federated" in named:
         # Refused before anything changes: the merged store keeps its copies under that source, so a member of that
@@ -36,7 +38,7 @@ def build_federated_snapshot(
     fed = merge_snapshots(pairs)
     # The federated index is the only live one: every member's own rows go in the transaction that writes it, so a build
     # that fails, on the endpoint or on a width it refuses, leaves each member's as they were.
-    n, n_ex = build_indexes(con, fed, embedder, sole=True)
+    n, n_ex = build_indexes(con, fed, embedder, sole=True, saving=saving)
     _federate_value_index(con, pairs)
     return n, n_ex
 
@@ -155,11 +157,14 @@ def _copy_member(con, spec: SourceSpec, snap: Snapshot) -> None:
     )
 
 
-def build_federated(settings: Settings, con, embedder: Embedder) -> tuple[int, int]:
+def build_federated(settings: Settings, con, embedder: Embedder, saving: Snapshot | None = None) -> tuple[int, int]:
     pairs: list[tuple[SourceSpec, Snapshot]] = []
     for spec in settings.source_specs():
+        if saving is not None and spec.id == saving.source_id:
+            pairs.append((spec, saving))
+            continue
         version = current_version(con, spec.id)
         if version is None:
             raise RuntimeError(f"no snapshot for source {spec.id!r} -- run `mnemiq enrich` first")
         pairs.append((spec, load_snapshot(con, version)))
-    return build_federated_snapshot(con, pairs, embedder)
+    return build_federated_snapshot(con, pairs, embedder, saving)

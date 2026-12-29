@@ -50,10 +50,14 @@ mnemiq corrections apply           # put the approved ones in the snapshot, and 
 Answers are written from the snapshot `mnemiq enrich` saves, so a correction is laid in it first, and shown second.
 
 1. **Lay them.** `mnemiq corrections apply` lays the approved ones in the latest snapshot and makes its index again, as
-   `mnemiq build` does. It calls no model but the embedder. `mnemiq enrich` lays them too. Each is checked as it is laid,
-   and one that no longer passes is left out and named, with the reason; it stays in the file for you to mend. Where
-   the source does not answer, `apply` changes nothing and says so. A question a certified example already answers is
-   left to that.
+   `mnemiq build` does. It calls no model but the embedder, which is sent each approved question, as it is sent any
+   question asked. `mnemiq enrich` lays them too, and `mnemiq build` then indexes them. Each is checked as it is laid,
+   and one that no longer passes is left out and named; it stays in the file for you to mend. The reason is given
+   without what the SQL or your data holds, and `mnemiq corrections list --check` gives it whole. A question a certified
+   example already answers is left to that.
+
+   `apply` changes everything or nothing: where the source or the embedder does not answer, or somebody changes the file
+   or the snapshot meanwhile, the snapshot and its index stay as they were.
 2. **Say how alike is close enough.** Set `corrections_min_similarity`, in a profile or as
    `MNEMIQ_CORRECTIONS_MIN_SIMILARITY`, to a number between 0 and 1: how alike a corrected question must be to the one
    asked. The number depends on the embedder, so try a few with your own questions, as a
@@ -61,8 +65,8 @@ Answers are written from the snapshot `mnemiq enrich` saves, so a correction is 
 3. **Load the snapshot,** as after any `mnemiq build`: a running server picks it up by itself where
    `MNEMIQ_CONTROL_DSN` is set, and after a restart where it is not.
 
-The model is shown the closest 5 at most, under the certified definitions and measures, and told that those win where they
-differ. **A person's access decides which:** one whose SQL reads a table they are not granted, a table whose rows are
+The model is shown the closest 5 at most, under the certified definitions and measures, and told that those win where
+they differ. **A person's access decides which:** one whose SQL reads a table they are not granted, a table whose rows are
 filtered for them, or a column they do not read as it is, is not shown, neither its SQL nor its question. A correction's
 question is never offered as a starter question.
 

@@ -144,6 +144,8 @@ def merge_run(kept: Snapshot, run: Snapshot) -> tuple[Snapshot, list[str]]:
     """`run`, a run over some of the source's tables, merged into `kept`, the source's latest snapshot. Returns the
     merged snapshot and the tables whose profile failed in this run but which `kept` still holds: those keep their
     earlier entries and job, so the caller warns about them rather than reporting them excluded."""
+    from mnemiq.feedback.lay import unmarked_certified
+
     run_tables = {b.object_id for b in run.source_bindings}
     kept_tables = {b.object_id for b in kept.source_bindings}
     run_profiled = {j.id[len("profile:"):] for j in run.jobs if j.kind == "profile" and j.id.startswith("profile:")}
@@ -161,8 +163,7 @@ def merge_run(kept: Snapshot, run: Snapshot) -> tuple[Snapshot, list[str]]:
         return set(example.tables or [example.object_id])
 
     held = kept.examples
-    if any(ref.object_type == "example" for ref in kept.certified_refs) and not any(e.source == "certified" for e in held):
-        # An earlier engine laid its certified examples with no mark: which are theirs cannot be told, so none is kept.
+    if unmarked_certified(kept):  # so none that does not say whose it is, is kept
         held = [e for e in held if e.source]
     update["examples"] = [e for e in held if not reads(e) & run_tables] + list(run.examples)
 
