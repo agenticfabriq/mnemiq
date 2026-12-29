@@ -2,8 +2,12 @@ from __future__ import annotations
 
 import hashlib
 
+import sqlglot
+from sqlglot import exp
+from sqlglot.errors import SqlglotError
+
 from mnemiq.config import SourceSpec
-from mnemiq.contract import Snapshot
+from mnemiq.contract import Example, Snapshot
 from mnemiq.semantic.withheld import lookup_sources
 
 
@@ -27,6 +31,21 @@ def _composite_version(pairs: list[tuple[SourceSpec, Snapshot]]) -> str:
     parts = sorted(f"{spec.catalog}:{snap.source_id}:{snap.version}" for spec, snap in pairs)
     digest = hashlib.sha256("|".join(parts).encode()).hexdigest()[:12]
     return f"fed-{digest}"
+
+
+def _sql_named_in(catalog: str, example: Example) -> str | None:
+    """`example`'s SQL with each table it reads named as SQL here must name it, after its catalog: bare, the decider
+    refuses it, so shown so it would teach the writer SQL that does not run. None where it cannot be read to name them."""
+    from mnemiq.sql.scope import base_tables
+
+    try:
+        tree = sqlglot.parse_one(example.sql, read="duckdb")  # every source a federation holds is decided in it
+    except SqlglotError:
+        return None
+    for table in base_tables(tree, "duckdb"):
+        table.set("db", exp.to_identifier(catalog))
+        table.set("catalog", None)
+    return tree.sql(dialect="duckdb")
 
 
 def merge_snapshots(pairs: list[tuple[SourceSpec, Snapshot]]) -> FederatedSnapshot:
@@ -54,7 +73,10 @@ def merge_snapshots(pairs: list[tuple[SourceSpec, Snapshot]]) -> FederatedSnapsh
                           for text, deps in tf.reads.items()},
             }))
         for e in snap.examples:
+            if (sql := _sql_named_in(cat, e)) is None:
+                continue
             examples.append(e.model_copy(update={
+                "sql": sql,
                 "object_id": qualify_object_id(cat, e.object_id),
                 "tables": [qualify_object_id(cat, t) for t in e.tables],
             }))

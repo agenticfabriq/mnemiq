@@ -596,16 +596,11 @@ def retrieve(
     eligible = set(grants.objects) & set(scoped) if snapshot is not None else set(grants.objects)
     if withheld is not None:
         eligible = {table for table in eligible if not withheld(table)}
-
-    def held(*, corrections: bool) -> frozenset[tuple[str, str]] | None:
-        return None if snapshot is None else frozenset((e.question, e.sql) for e in snapshot.examples
-                                                       if (e.source == "correction") is corrections)
-
-    packet.examples = _retrieve_examples(con, embedding, eligible, k=k, not_raw=not_raw, held=held(corrections=False))
+    held = frozenset((e.question, e.sql) for e in snapshot.examples) if snapshot is not None else None
+    packet.examples = _retrieve_examples(con, embedding, eligible, k=k, not_raw=not_raw, held=held)
     if corrections_min_similarity is not None:
-        packet.corrections = _retrieve_examples(con, embedding, eligible, k=MAX_CORRECTIONS, not_raw=not_raw,
-                                                held=held(corrections=True), table="correction",
-                                                at_least=corrections_min_similarity)
+        packet.corrections = _retrieve_examples(con, embedding, eligible, k=MAX_CORRECTIONS, not_raw=not_raw, held=held,
+                                                table="correction", at_least=corrections_min_similarity)
     if ontology_index is not None and packet.cards:
         packet.concepts = _resolve_concepts(
             question, columns, {c.object_id for c in packet.cards}, ontology_index, grants

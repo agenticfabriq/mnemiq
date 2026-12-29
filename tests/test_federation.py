@@ -1,3 +1,5 @@
+import pytest
+
 from mnemiq.config import SourceSpec
 from mnemiq.contract import Column, Example, Snapshot, TableFacts
 from mnemiq.semantic.federation import FederatedSnapshot, merge_snapshots, qualify_object_id
@@ -33,3 +35,37 @@ def test_merge_qualifies_object_ids_and_carries_registry():
     assert ex["pg.person"].tables == ["pg.person"]  # example table refs qualified too
     assert fed.version.startswith("fed-")  # composite, deterministic
     assert merge_snapshots(pairs).version == fed.version  # stable across calls
+
+
+@pytest.mark.parametrize("sql,named", [
+    ("SELECT id FROM person", "SELECT id FROM pg.person"),
+    ("SELECT person.id FROM person JOIN visit AS v ON v.id = person.id",
+     "SELECT person.id FROM pg.person JOIN pg.visit AS v ON v.id = person.id"),
+    ("WITH visit AS (SELECT id FROM visit) SELECT id FROM visit", "WITH visit AS (SELECT id FROM pg.visit) SELECT id FROM visit"),
+    ("SELECT id FROM public.person", "SELECT id FROM pg.person"),
+    ("SELECT id FROM person WHERE id IN (SELECT id FROM visit)",
+     "SELECT id FROM pg.person WHERE id IN (SELECT id FROM pg.visit)"),
+], ids=["one table", "an alias and a table's own name", "a CTE named as the table it reads", "with its schema", "in a subquery"])
+def test_an_example_names_its_tables_as_a_federations_sql_must(sql, named):
+    """Bare, the decider refuses it there: shown so, an example teaches the writer SQL that does not run."""
+    from mnemiq.sql.decide import decide
+    from mnemiq.sql.verdict import Approved
+
+    of = {"question": "q", "tables": ["person", "visit"], "object_id": "person"}
+    snapshot = _snap("a", "v1", "person").model_copy(update={"examples": [
+        Example(sql=sql, **of), Example(sql=sql, source="correction", correction_id="fb-1", **of)]})
+    fed = merge_snapshots([
+        (SourceSpec(id="a", kind="postgres", target="d", catalog="pg", schema="public"), snapshot),
+        (SourceSpec(id="b", kind="sqlite", target="f", catalog="ops", schema="main"), _snap("b", "v9", "orders"))])
+    mine = [e for e in fed.examples if e.object_id == "pg.person"]
+    assert [(e.sql, e.source, e.correction_id) for e in mine] == [(named, None, None), (named, "correction", "fb-1")]
+    visible = {"pg.person": {"id"}, "pg.visit": {"id"}}
+    assert not isinstance(decide(sql, visible, registry=fed.registry), Approved), "the control"
+    assert isinstance(decide(named, visible, registry=fed.registry), Approved)
+
+
+def test_an_example_whose_tables_cannot_be_named_so_is_left_out():
+    snapshot = _snap("a", "v1", "person").model_copy(update={"examples": [
+        Example(question="q", sql="SELECT FROM WHERE (", tables=["person"], object_id="person")]})
+    fed = merge_snapshots([(SourceSpec(id="a", kind="postgres", target="d", catalog="pg", schema="public"), snapshot)])
+    assert fed.examples == [] and fed.columns
