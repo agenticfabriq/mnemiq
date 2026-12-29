@@ -109,7 +109,9 @@ def one_at_a_time(path: str, *, like: str | None = None, reading: bool = False) 
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
     except OSError as denied:
-        raise _no_lock(denied) from denied
+        if (refused := _no_lock(denied)) is denied:
+            raise
+        raise refused from denied
     lock = _lock_file(path, path if like is None or os.path.exists(path) else like)
     try:
         fcntl.flock(lock, fcntl.LOCK_SH if reading else fcntl.LOCK_EX)
@@ -120,7 +122,7 @@ def one_at_a_time(path: str, *, like: str | None = None, reading: bool = False) 
 
 def _no_lock(denied: OSError) -> OSError:
     """`denied` as `NoLock` where it says this account may not write there, and itself where it says anything else."""
-    return NoLock(*denied.args) if denied.errno in (errno.EACCES, errno.EPERM, errno.EROFS) else denied
+    return NoLock(denied.errno, denied.strerror, denied.filename) if denied.errno in (errno.EACCES, errno.EPERM, errno.EROFS) else denied
 
 
 def _lock_file(path: str, example: str) -> int:

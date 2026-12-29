@@ -243,3 +243,19 @@ def test_a_folder_that_is_not_there_and_may_not_be_made_holds_none(tmp_path):
             assert held == []
     finally:
         tmp_path.chmod(0o755)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes a folder whatever its mode")
+def test_a_writer_refused_is_told_where(tmp_path):
+    from mnemiq.feedback.corrections import changing
+
+    tmp_path.chmod(0o555)
+    try:
+        with pytest.raises(OSError, match="Permission denied.*missing"), changing(str(tmp_path / "missing" / "corrections.json")):
+            pass
+    finally:
+        tmp_path.chmod(0o755)
+    (tmp_path / "a-file").write_text("")
+    with pytest.raises(OSError) as no_folder, changing(str(tmp_path / "a-file" / "corrections.json")):
+        pass
+    assert no_folder.value.__cause__ is not no_folder.value
