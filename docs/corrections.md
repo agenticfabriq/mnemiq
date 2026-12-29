@@ -91,11 +91,13 @@ run, with the benchmark's own SQL, and no question was shown its own. Of a hundr
 
 - **At `0.75` it helped by the rule set before the run:** 5.3 more right (95% interval 3.6 to 7.1), and 1.9 fewer wrong
   (0.4 to 3.4 fewer), where up to 3 more wrong would have been accepted.
-- **At `0.64` it helped more, and not everywhere.** On the questions that had no correction of their own, nearly all of
-  which the model had got right before, about 3 fewer in a hundred were right and 2 more were wrong. At `0.75` neither
-  changed. That split was looked at after the run, so take it as a hint.
-- **Expect less of your own data.** The benchmark's questions were written by one group of people and resemble each other,
-  and each database held 10 to 65 corrections. The gain also differed by database, from 1 fewer right to 13 more.
+- **At `0.64` more answers were right than at `0.75`, and more were wrong.** The extra wrong ones were on questions the
+  model mostly got right without help: there, `0.64` added about 2 in a hundred, and `0.75` showed no rise. That split was
+  looked at after the run, so take it as a hint.
+- **Your own data may differ.** The benchmark's questions were written by one group of people and resemble each other, and
+  each database held 10 to 64 corrections. By database, right answers ranged from 1 fewer in a hundred to 13 more.
+
+The run's records are not in this repository.
 
 ## The file
 
