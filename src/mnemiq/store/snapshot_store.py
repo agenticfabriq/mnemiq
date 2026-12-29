@@ -53,6 +53,13 @@ def has_snapshot(con: duckdb.DuckDBPyConnection, version: str) -> bool:
     return row is not None
 
 
+def current_made_at(con: duckdb.DuckDBPyConnection, source_id: str) -> str | None:
+    """When the current snapshot of `source_id` was made, without reading its document, which may be another engine's."""
+    _ensure(con)
+    row = con.execute("SELECT created_at FROM snapshot WHERE source_id = ? ORDER BY seq DESC LIMIT 1", [source_id]).fetchone()
+    return row[0] if row else None
+
+
 def current_version(con: duckdb.DuckDBPyConnection, source_id: str) -> str | None:
     _ensure(con)
     row = con.execute(

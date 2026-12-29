@@ -367,17 +367,19 @@ def test_enrich_says_out_loud_what_fell_short():
 def test_the_enrich_command_prints_them():
     """Structural, because a full `_cmd_enrich` run needs an index, an embedder and a store: what
     it pins is that the command prints `semantic_warnings` to stderr, which is the half M112 said
-    was missing (the job existed and nobody was told)."""
+    was missing (the job existed and nobody was told), whether the run is saved at its end or later."""
     import ast
     import inspect
 
     from mnemiq import cli
 
-    tree = ast.parse(inspect.getsource(cli._cmd_enrich))
+    for command in (cli._cmd_enrich, cli._finish_enrich):
+        assert "_say_what_is_missing(" in inspect.getsource(command), command.__name__
+    tree = ast.parse(inspect.getsource(cli._say_what_is_missing))
     printed = [node for node in ast.walk(tree)
                if isinstance(node, ast.For) and isinstance(node.iter, ast.Call)
                and getattr(node.iter.func, "id", "") == "semantic_warnings"]
-    assert printed, "_cmd_enrich no longer prints semantic_warnings"
+    assert printed, "enrich no longer prints semantic_warnings"
     body = ast.unparse(printed[0])
     assert "sys.stderr" in body
 

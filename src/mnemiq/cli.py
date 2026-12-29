@@ -28,6 +28,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="enrich an Oracle source over this direct connection for a server in Superset mode, recording "
                         "the service and schema the connection reads, which that server checks before it serves the "
                         "snapshot (on PostgreSQL, Superset mode is enriched through Superset instead)")
+    e.add_argument("--finish", metavar="FILE", default=None,
+                   help="save a run that could not be saved, from the file it was kept in; nothing is read or asked again")
     sub.add_parser("build", help="index the current snapshot for retrieval")
     sub.add_parser(
         "refresh", help="re-crawl the source; re-enrich + publish if the catalog changed"
@@ -556,12 +558,10 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
     from mnemiq.enrichment.enricher import LLMEnricher
     from mnemiq.enrichment.examples import LLMExampleGenerator, enrich_examples
     from mnemiq.enrichment.facts import LLMFactsEnricher, enrich_table_facts
+    from mnemiq.enrichment import saving
     from mnemiq.enrichment.pipeline import enrich_structural
     from mnemiq.llm.client import LLMClient
-    from mnemiq.semantic.store import clear_example_index
-    from mnemiq.semantic.values import clear_value_index, harvest_values, keyed_by_values, save_with_values
-    from mnemiq.store.bootstrap import init_store
-    from mnemiq.store.snapshot_store import save_snapshot
+    from mnemiq.semantic.values import harvest_values
     from mnemiq.superset.settings import SupersetConfigError
 
     try:
@@ -587,6 +587,18 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
             print(f"source {spec.id!r}: the service and current schema of the Oracle session could not be read "
                   f"({exc}), so no snapshot for Superset mode was made", file=sys.stderr)
             return 1
+    try:  # now, and not only at the save: this costs nothing yet
+        in_use = saving.store_warning(settings)
+    except saving.NotSaved as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    if in_use is not None and add:
+        print(f"source {spec.id!r}: --add reads the earlier snapshot before it starts, and {in_use}: stop it, and run this "
+              "again", file=sys.stderr)
+        return 1
+    if in_use is not None:
+        print(f"WARNING: {in_use}, as a running server does. enrich goes on, and saves at its end if the store is free by "
+              "then; if not, it keeps what it made in a file for `mnemiq enrich --finish`", file=sys.stderr)
     kept = None
     if add:
         kept, refusal = _kept_for_add(settings, spec)
@@ -608,7 +620,7 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
     from mnemiq.enrichment.metrics_file import MetricsFileError, load_metrics_file
     from mnemiq.enrichment.grounding import ground_codes
     from mnemiq.enrichment.pipeline import content_version, profile_outcome
-    from mnemiq.feedback.commands import as_it_may_be_saved, say_left_out, supplied
+    from mnemiq.feedback.commands import supplied
     from mnemiq.feedback.corrections import CorrectionsError, corrections_path, load_corrections
     from mnemiq.ontology.records import load_records, merge_records
 
@@ -837,34 +849,19 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
     if cuts:
         cut = cuts[0].model_copy(update={"detail": "; ".join(c.detail for c in cuts if c.detail) or None})
         snap = snap.model_copy(update={"jobs": [*snap.jobs, cut]})
-    with as_it_may_be_saved(settings, snap, checked=_corrections) as snap:
-        con = init_store(settings.store_path, local_only=settings.local_only)
-        if superset:
-            from mnemiq.semantic.values import ensure_value_index
-
-            ensure_value_index(con)  # a store from before value generations is migrated before the transaction below
-            # One transaction: no snapshot saved beside values or examples a direct run left.
-            con.execute("BEGIN TRANSACTION")
-            try:
-                save_snapshot(con, snap)
-                clear_value_index(con, snap.source_id)  # none harvested, and none left from a direct run
-                # Nor any few-shot example a direct build left, whose SQL can carry the literals it read.
-                clear_example_index(con, snap.source_id)
-                con.execute("COMMIT")
-            except BaseException:
-                con.execute("ROLLBACK")
-                raise
-            n_values, pruned = 0, []
-        else:
-            snap = keyed_by_values(snap, harvested)
-            n_values, pruned = save_with_values(con, snap, harvested)  # the rows the version was keyed by
-    n_concepts = 0
-    if _onto is not None:
-        from mnemiq.semantic.ontology_index import build_ontology_index
-
-        # Persist alongside the value index so ask-time reads the store, not the records file.
-        n_concepts = build_ontology_index(_onto, snap, con)
-    if _onto is not None and not superset:  # the suggestions are made from each column's values
+    unsaved, superseded = None, False  # why it could not be saved, and how to save it later
+    try:
+        con, saved = saving.save_or_keep(settings, saving.Unsaved(
+            snapshot=snap, values=harvested, corrections=_corrections if lays_corrections else None, ontology=_onto,
+            added_to=None if kept is None else kept.created_at))
+    except saving.NotSaved as exc:
+        unsaved, superseded = f"the snapshot could not be saved: {exc}", isinstance(exc, saving.Superseded)
+    else:
+        snap = saved.snapshot
+        _say_saved(settings, con, saved)
+        con.close()  # the suggestions read the source for a while, and a server or a build may want the store
+    # The suggestions are made from each column's values. A newer snapshot has its own, in the same file.
+    if _onto is not None and not superset and not superseded:
         try:
             import json
             import os
@@ -882,6 +879,54 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
                 print(f"{len(suggestions)} binding suggestion(s) -> {path}")
         except Exception as exc:  # never fail an enrich run over an advisory artifact
             logger.warning("binding suggestions skipped: %s", exc)
+    _say_what_is_missing(snap)
+    for extra in (union, union_for_views):
+        if extra is not None and (extra_warning := time_limit_warning(extra, snap.source_id)):
+            print(extra_warning, file=sys.stderr)
+    if warning := time_limit_warning(adapter, snap.source_id):
+        print(warning, file=sys.stderr)
+    if unsaved is not None:
+        print(unsaved, file=sys.stderr)
+        return 1
+    return 0
+
+
+def _finish_enrich(settings: Settings, path: str) -> int:
+    """`mnemiq enrich --finish`: a run that could not be saved, saved from the file it was kept in."""
+    from mnemiq.adapters.resolve import SourceUnconfigured
+    from mnemiq.enrichment import saving
+
+    try:
+        con, saved = saving.finish(settings, path)
+    except (saving.NotSaved, SourceUnconfigured) as exc:
+        print(f"nothing saved: {exc}", file=sys.stderr)
+        return 1
+    _say_saved(settings, con, saved)
+    _say_what_is_missing(saved.snapshot)
+    return 0
+
+
+def _say_saved(settings: Settings, con, saved) -> None:
+    from mnemiq.feedback.commands import say_left_out
+
+    snap = saved.snapshot
+    print(
+        f"snapshot {snap.version} ({len(snap.source_bindings)} tables, "
+        f"{saved.values} indexed values"
+        + (f", {saved.concepts} indexed concepts" if saved.concepts else "")
+        + f") -> {settings.store_path}"
+    )
+    _say_pruned(settings, con, snap.source_id, saved.pruned)
+    if snap.corrections:
+        print(f"{len(snap.corrections)} approved correction(s) laid")
+    say_left_out(snap)
+    if saved.not_laid:
+        print(f"WARNING: approved since this run read the corrections, so not laid: {', '.join(saved.not_laid)}. Run `mnemiq "
+              "corrections apply`", file=sys.stderr)
+
+
+def _say_what_is_missing(snap) -> None:
+    """The warnings a snapshot's own record gives: what failed, and what the model did not answer for."""
     failed = [j.id.removeprefix("profile:") for j in snap.jobs
               if j.kind == "profile" and j.status == "failed"]
     # Columns that failed to MEASURE, which the table warning below cannot cover: their tables
@@ -892,16 +937,6 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
     unmeasured = [f"{j.id.removeprefix('profile:')} ({j.detail})" if j.detail
                   else j.id.removeprefix("profile:")
                   for j in snap.jobs if j.kind == "profile:column" and j.status == "failed"]
-    print(
-        f"snapshot {snap.version} ({len(snap.source_bindings)} tables, "
-        f"{n_values} indexed values"
-        + (f", {n_concepts} indexed concepts" if n_concepts else "")
-        + f") -> {settings.store_path}"
-    )
-    _say_pruned(settings, con, snap.source_id, pruned)
-    if snap.corrections:
-        print(f"{len(snap.corrections)} approved correction(s) laid")
-    say_left_out(snap)
     if failed:
         # Never report a silent partial success: a whole class of tables failing (e.g. a missing
         # driver dep for a column type) would otherwise look like a healthy run.
@@ -920,12 +955,6 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
 
     if warning := partition_warning(snap):
         print(warning, file=sys.stderr)
-    for extra in (union, union_for_views):
-        if extra is not None and (extra_warning := time_limit_warning(extra, snap.source_id)):
-            print(extra_warning, file=sys.stderr)
-    if warning := time_limit_warning(adapter, snap.source_id):
-        print(warning, file=sys.stderr)
-    return 0
 
 
 def _say_pruned(settings: Settings, con, source_id: str, pruned) -> None:
@@ -1265,7 +1294,10 @@ _UNPINNED = frozenset({
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.command == "enrich" and args.finish is not None and (args.add or args.for_superset):
+        parser.error("enrich --finish saves a run as it was made, and takes neither --add nor --for-superset")
     if args.command == "config":  # before from_env(): a template needs no valid config
         print(Settings.env_example(), end="")
         return 0
@@ -1311,6 +1343,8 @@ def main(argv: list[str] | None = None) -> int:
 
 def _run_command(args, settings: Settings) -> int:
     if args.command == "enrich":
+        if args.finish is not None:
+            return _finish_enrich(settings, args.finish)
         return _cmd_enrich(settings, add=args.add, for_superset=args.for_superset)
     if args.command == "build":
         return _cmd_build(settings)
