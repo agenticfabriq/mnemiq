@@ -216,3 +216,30 @@ def test_two_approved_answers_to_one_question_are_at_odds():
               _one("fb-6", state="approved", question="How many people?")]
     assert at_odds(mine, others) == ["fb-2"]
     assert at_odds(others[1], others) == [], "nor with itself, approved"
+
+
+def test_readers_do_not_wait_for_each_other_and_a_writer_waits_for_them(tmp_path):
+    import fcntl
+
+    from mnemiq.feedback.corrections import kept_as_it_is
+
+    path = str(tmp_path / "corrections.json")
+    save_corrections(path, [])
+    with kept_as_it_is(path) as one, kept_as_it_is(path) as other:
+        assert one == other == []
+        with open(f"{path}.lock") as lock, pytest.raises(BlockingIOError):
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with open(f"{path}.lock") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes a folder whatever its mode")
+def test_a_folder_that_is_not_there_and_may_not_be_made_holds_none(tmp_path):
+    from mnemiq.feedback.corrections import kept_as_it_is
+
+    tmp_path.chmod(0o555)
+    try:
+        with kept_as_it_is(str(tmp_path / "missing" / "corrections.json")) as held:
+            assert held == []
+    finally:
+        tmp_path.chmod(0o755)

@@ -94,24 +94,33 @@ def kept_as_it_is(path: str) -> Iterator[list[Correction]]:
     they are as read now: every command that has ever changed the file left one."""
     with ExitStack() as turn:
         with suppress(NoLock):
-            turn.enter_context(one_at_a_time(path))
+            turn.enter_context(one_at_a_time(path, reading=True))
         yield load_corrections(path)
 
 
 @contextmanager
-def one_at_a_time(path: str, *, like: str | None = None) -> Iterator[None]:
+def one_at_a_time(path: str, *, like: str | None = None, reading: bool = False) -> Iterator[None]:
     """A turn at the file at `path`, whichever way it is reached, for whoever may read it, or `like` where there is none
-    yet. The lock is a file beside it, freed as it closes."""
+    yet. The lock is a file beside it, freed as it closes. Those `reading` have their turn together: a shared lock, which
+    NFS gives on a file open to be read, as the lock is on a file system mounted so."""
     import fcntl  # POSIX, as the sweep's locks are
 
     path = os.path.realpath(path)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+    except OSError as denied:
+        raise _no_lock(denied) from denied
     lock = _lock_file(path, path if like is None or os.path.exists(path) else like)
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        fcntl.flock(lock, fcntl.LOCK_SH if reading else fcntl.LOCK_EX)
         yield
     finally:
         os.close(lock)
+
+
+def _no_lock(denied: OSError) -> OSError:
+    """`denied` as `NoLock` where it says this account may not write there, and itself where it says anything else."""
+    return NoLock(*denied.args) if denied.errno in (errno.EACCES, errno.EPERM, errno.EROFS) else denied
 
 
 def _lock_file(path: str, example: str) -> int:
@@ -122,12 +131,12 @@ def _lock_file(path: str, example: str) -> int:
     try:
         lock = os.open(beside, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o666)
     except OSError as denied:
-        if denied.errno not in (errno.EACCES, errno.EPERM, errno.EROFS):
+        if not isinstance(refused := _no_lock(denied), NoLock):
             raise
         try:
             lock = os.open(beside, os.O_RDONLY | os.O_NOFOLLOW)
         except FileNotFoundError:
-            raise NoLock(*denied.args) from denied
+            raise refused from denied
     held = os.fstat(lock)
     if not stat.S_ISREG(held.st_mode) or held.st_nlink != 1:
         os.close(lock)

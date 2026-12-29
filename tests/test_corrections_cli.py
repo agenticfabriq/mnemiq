@@ -1,6 +1,7 @@
 """`mnemiq feedback` and `mnemiq corrections`, run as a person runs them, over a source and the snapshot enrich saved."""
 
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -736,6 +737,7 @@ def test_but_not_one_whose_lock_is_something_else(acme, run, laid):
     assert code == 1 and "nothing applied" in said and "not a lock" in said and _saved(acme) == laid
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file whatever its mode")
 def test_nor_one_whose_lock_is_there_and_may_not_be_read(acme, run, laid):
     # Whoever changes the file takes it: read past it, the file could be changed before the snapshot is saved.
     lock = acme / "kept" / "corrections.json.lock"
@@ -750,10 +752,21 @@ def test_nor_one_whose_lock_is_there_and_may_not_be_read(acme, run, laid):
 
 @pytest.mark.parametrize("there", [True, False])
 def test_on_a_file_system_mounted_to_read_the_lock_is_taken_where_there_is_one(acme, run, laid, monkeypatch, there):
-    """Another machine changes the file through a mount it may write, and its lock is seen here."""
+    """Another machine changes the file through a mount it may write, and its lock is seen here. NFS gives an exclusive lock
+    only on a file open for writing, which none is here: a reader asks for a shared one."""
     import errno
+    import fcntl
 
     from mnemiq.feedback import corrections
+
+    whole = fcntl.flock
+
+    def on_nfs(lock, how):
+        if how & fcntl.LOCK_EX and lock in opened:
+            raise OSError(errno.EBADF, "Bad file descriptor")
+        return whole(lock, how)
+
+    monkeypatch.setattr(fcntl, "flock", on_nfs)
 
     lock = acme / "kept" / "corrections.json.lock"
     if not there:
