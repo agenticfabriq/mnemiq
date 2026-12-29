@@ -626,11 +626,37 @@ def test_nor_is_either_written_without_the_other(acme, run, embedder, monkeypatc
 
     with monkeypatch.context() as full:
         full.setattr(f"{module}.{writes}", fails)
-        assert run("corrections", "apply")[0] == 1
+        code, said = run("corrections", "apply")
+        assert code == 1 and "nothing applied: No space left on device" in said and "corrections file" not in said
     con = _store(acme)
     assert indexed_version(con, "acme-claims") == before.version
     con.close()
     assert _saved(acme) == before
+
+
+def test_what_fails_after_the_two_are_saved_is_said_to_be_left_to_build(acme, run, embedder, monkeypatch):
+    # The control database, say, which is told of the snapshot last. The snapshot and its index are there by then.
+    _feedback(run)
+    run("corrections", "approve", _held(acme)[0].id)
+    monkeypatch.setenv("MNEMIQ_CONTROL_DSN", "postgresql://127.0.0.1:9/control")
+
+    def unreachable(*_args):
+        raise ConnectionError("no route to 127.0.0.1 as control-user")
+
+    monkeypatch.setattr("mnemiq.store.control.publish_version", unreachable)
+    code, said = run("corrections", "apply")
+    saved = _saved(acme)
+    assert code == 1 and [e.source for e in saved.examples] == ["correction"]
+    assert f"snapshot {saved.version} is saved with its index" in said and "run `mnemiq build`" in said
+    assert "nothing applied" not in said and "control-user" not in said
+
+
+def test_a_store_replaced_meanwhile_is_a_sentence(acme, run, embedder, meanwhile):
+    _feedback(run)
+    run("corrections", "approve", _held(acme)[0].id)
+    meanwhile(lambda: (acme / "kept" / "store.duckdb").unlink())
+    code, said = run("corrections", "apply")
+    assert code == 1 and "nothing applied: a newer snapshot" in said and "Traceback" not in said
 
 
 @pytest.mark.parametrize("words", [("retire",), ("approve", "--yes")])

@@ -56,8 +56,9 @@ Answers are written from the snapshot `mnemiq enrich` saves, so a correction is 
    without what the SQL or your data holds, and `mnemiq corrections list --check` gives it whole. A question a certified
    example already answers is left to that.
 
-   `apply` changes everything or nothing: where the source or the embedder does not answer, or somebody changes the file
-   or the snapshot meanwhile, the snapshot and its index stay as they were.
+   `apply` changes the snapshot and its index together or not at all: where the source or the embedder does not answer,
+   or somebody changes the file or the snapshot meanwhile, both stay as they were. Where the control database is what
+   does not answer, both are saved and the replicas are not told: run `mnemiq build`.
 2. **Say how alike is close enough.** Set `corrections_min_similarity`, in a profile or as
    `MNEMIQ_CORRECTIONS_MIN_SIMILARITY`, to a number between 0 and 1: how alike a corrected question must be to the one
    asked. The number depends on the embedder, so try a few with your own questions, as a

@@ -80,7 +80,7 @@ def check_correction(sql: str, snapshot: Snapshot, adapter, *, values=None,
         code = getattr(verdict, "code", None)
         return Failed(getattr(verdict, "message", None) or getattr(verdict, "reason", None) or "it was refused",
                       unanswered=code == RefusalCode.SOURCE_UNAVAILABLE,
-                      brief=_BRIEF.get(code, "it does not pass a check a question's own SQL does"))
+                      brief=_BRIEF.get(code, f"it does not pass a check a question's own SQL does ({code})"))
     tables = list(verdict.tables)
     if not estimated_tables(snapshot) & set(tables):
         try:

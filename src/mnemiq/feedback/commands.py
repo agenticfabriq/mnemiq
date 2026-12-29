@@ -185,9 +185,18 @@ def _apply(settings, args) -> int:
         if now != held:
             raise CorrectionsError(f"nothing applied: {path} was changed while its SQL was checked. Run it again")
         with _store(settings) as con:
-            if load_snapshot(con, current_version(con, source_id)) != snapshot:
+            latest = current_version(con, source_id)
+            if latest is None or load_snapshot(con, latest) != snapshot:
                 raise CorrectionsError("nothing applied: a newer snapshot was saved while the SQL was checked. Run it again")
-            built = _build(settings, con, laid)
+            try:
+                built = _build(settings, con, laid)
+            except Exception as exc:
+                if current_version(con, source_id) == laid.version != latest:  # what follows the save: telling the replicas
+                    raise CorrectionsError(f"snapshot {laid.version} is saved with its index, and what follows was not done "
+                                           f"({type(exc).__name__}): run `mnemiq build`") from exc
+                if isinstance(exc, OSError):
+                    raise CorrectionsError(f"nothing applied: {exc}") from exc
+                raise
     print(f"{corrections_in(laid)} approved correction(s) laid in snapshot {laid.version}")
     say_left_out(laid)
     print(_OFF)
