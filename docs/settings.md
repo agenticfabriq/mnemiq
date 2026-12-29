@@ -89,8 +89,10 @@ context window may need fewer. The default of 24 was measured on the Spider 2.0-
 ([corrections.md](corrections.md)). Unset, the writer is shown none. Set to a number between 0 and 1, it is shown the
 approved corrections whose question is at least that alike to the one asked, the closest first and 5 at most, in a
 section of their own under the certified definitions and measures. How alike two questions are is the embedder's to say,
-so the number is chosen for the embedder the store was built with, and chosen again if that changes. It has not been
-measured yet, so no value is recommended: a correction for a question that only looks alike can mislead the writer.
+so the number is chosen for the embedder the store was built with, and chosen again if that changes. With bge-m3, try
+`0.75` first: with Qwen2.5-Coder-32B it brought 5.3 more right answers and 1.9 fewer wrong ones in a hundred
+([what it did when measured](corrections.md#what-it-did-when-measured)). A lower number shows more, and a correction for
+a question that only looks alike can mislead the writer.
 
 ### Reasoning before the SQL
 
