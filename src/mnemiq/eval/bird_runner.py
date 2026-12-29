@@ -9,6 +9,7 @@ import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
+from functools import partial
 
 from mnemiq.adapters.sqlite import SQLiteAdapter
 from mnemiq.config import Settings
@@ -22,6 +23,8 @@ from mnemiq.enrichment.semantic import enrich_semantic
 from mnemiq.eval.bird import bird_db_path
 from mnemiq.eval.engine import build_engine
 from mnemiq.eval.harness import CaseResult, Outcome, run_case
+from mnemiq.feedback.check import check_correction
+from mnemiq.feedback.lay import lay_certified
 from mnemiq.llm.client import LLMClient
 
 
@@ -460,6 +463,8 @@ def enrich_bird_db(
     if _dict:
         snapshot = apply_dictionary(snapshot, _dict)  # the operator's final override
         snapshot.version = content_version(snapshot)  # re-version: dict landed after enrich_semantic
+    # The certified examples, as `mnemiq enrich` lays them.
+    snapshot = lay_certified(snapshot, partial(check_correction, snapshot=snapshot, adapter=adapter), _certified_set.records)
 
     if cache_path:
         os.makedirs(cache_dir, exist_ok=True)

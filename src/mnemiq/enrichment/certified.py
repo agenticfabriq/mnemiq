@@ -46,14 +46,14 @@ if _MOST_SENSITIVE not in SENSITIVE_PII or _MOST_SENSITIVE not in PII_LEVELS:
         f"one the value-index gate treats as sensitive {sorted(SENSITIVE_PII)}"
     )
 
-# object_type -> Snapshot list attribute, for standalone (non-column) records
+# object_type -> Snapshot list attribute, for standalone (non-column) records. An `example` is not one of them: its SQL is
+# held to the check a question's own is before it is laid, by `feedback.lay.lay_certified`, once the snapshot is whole.
 _STANDALONE = {
     "definition": "definitions",
     "metric": "metrics",
     "dimension": "dimensions",
     "relationship": "relationships",
     "table_facts": "table_facts",
-    "example": "examples",
 }
 
 
@@ -1458,14 +1458,15 @@ def apply_certified(snapshot: Snapshot, records: list[CertifiedRecord]) -> Snaps
     # Verity's D131 reader with no producer. Keyed on (object_type, id) because the id alone does
     # not identify a record: `loss_ratio` is legitimately both a metric and a glossary definition,
     # which is the mistake D124 was. For a type whose payload carries an id, the id is the one the
-    # record is laid under (`_laid_id`), so a reference names what was laid.
+    # record is laid under (`_laid_id`), so a reference names what was laid. An `example` record's is added where it is
+    # laid (`feedback.lay.lay_certified`).
     refs = {
         (rec.envelope.object_type, _laid_id(rec)): CertifiedRef(
             object_type=rec.envelope.object_type,
             object_id=_laid_id(rec),
             version_hash=rec.envelope.version,
         )
-        for rec in records
+        for rec in records if rec.envelope.object_type != "example"
     }
     if refs or snapshot.certified_refs:
         existing = {(r.object_type, r.object_id): r for r in snapshot.certified_refs}

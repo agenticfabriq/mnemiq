@@ -32,7 +32,7 @@ def lay_corrections(snapshot: Snapshot, check: Check, corrections: Iterable[Corr
         if any(same_question(one.question, question) for question in certified):
             return "a certified example answers this question"
         if other := at_odds(one, held):
-            return f"{', '.join(other)} is approved too and answers this question another way: retire one of them"
+            return f"{', '.join(other)} is approved for this question too: retire one of them"
         return _example(one.question, check(one.sql), source=CORRECTION, correction_id=one.id)
 
     return _with(snapshot, others, CORRECTION, [(one.id, laid(one)) for one in mine])
@@ -42,10 +42,7 @@ def lay_certified(snapshot: Snapshot, check: Check, records: Iterable[CertifiedR
     """`snapshot` holding the certified `example` records among `records` that pass `check`, in place of any it held.
     The tables a record states are not believed: who may see its SQL is decided by what that reads."""
     given = {record.envelope.object_id: record for record in records if record.envelope.object_type == "example"}
-    stated = {(record.payload.question, record.payload.sql) for record in given.values()}
-    others = [example for example in snapshot.examples
-              # A copy an earlier engine laid has no mark to say whose it is.
-              if example.source != CERTIFIED and (example.source or (example.question, example.sql) not in stated)]
+    others = [example for example in snapshot.examples if example.source != CERTIFIED]
     laid = [(id_, _example(record.payload.question, check(record.payload.sql), source=CERTIFIED))
             for id_, record in given.items()]
     held = {id_ for id_, example in laid if isinstance(example, Example)}

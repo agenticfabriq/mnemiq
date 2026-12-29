@@ -33,7 +33,8 @@ logger = logging.getLogger(__name__)
 #                  `object_id`; a view need not be bound as a table)
 #   union          views: in the merge, as per_table with discovery done only if both runs' was; then discovered again
 #                  over the union by the caller (`union_views`), since a run discovers views only within its subset
-#   examples       a kept example survives only if it reads no table the run enriched again
+#   examples       a kept example survives only if it reads no table the run enriched again; a person's own are then laid
+#                  again over the merge by the caller (`feedback.lay`)
 #   jobs           a per-table job (`profile:*`, `facts:<t>`) goes with its table; source-level jobs are the run's,
 #                  except the partitions and view-discovery jobs, which keep the weaker of the two runs', and the
 #                  `superset:oracle` job, kept only where both runs carry it for one Oracle service and schema
@@ -159,7 +160,11 @@ def merge_run(kept: Snapshot, run: Snapshot) -> tuple[Snapshot, list[str]]:
     def reads(example) -> set[str]:
         return set(example.tables or [example.object_id])
 
-    update["examples"] = [e for e in kept.examples if not reads(e) & run_tables] + list(run.examples)
+    held = kept.examples
+    if any(ref.object_type == "example" for ref in kept.certified_refs) and not any(e.source == "certified" for e in held):
+        # An earlier engine laid its certified examples with no mark: which are theirs cannot be told, so none is kept.
+        held = [e for e in held if e.source]
+    update["examples"] = [e for e in held if not reads(e) & run_tables] + list(run.examples)
 
     jobs: list[Job] = []
     for job in kept.jobs:

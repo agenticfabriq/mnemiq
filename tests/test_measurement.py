@@ -18,7 +18,7 @@ from types import SimpleNamespace
 import pytest
 
 from mnemiq.config import Settings
-from mnemiq.contract import Column, EvaluationCase
+from mnemiq.contract import Column, EvaluationCase, Example
 from mnemiq.contract.records import CertifiedRecord, Provenance, RecordEnvelope
 from mnemiq.contract.semantic import Relationship, Snapshot
 from mnemiq.enrichment.certified import CertifiedSet
@@ -830,6 +830,18 @@ def test_an_unreadable_feed_is_refused(tmp_path):
                       unreadable=frozenset({WITHOUT}))
     with pytest.raises(MeasurementRefused, match="could not be read"):
         harness.run(tmp_path)
+
+
+@pytest.mark.parametrize("arm", [WITHOUT, WITH])
+def test_a_feed_that_certifies_an_example_is_refused(tmp_path, arm):
+    # Enrichment runs one against the source as it lays it. An arm is built with none, so one would measure as no effect.
+    example = CertifiedRecord(
+        envelope=RecordEnvelope(object_type="example", object_id="claims", version="1", source_system="verity"),
+        payload=Example(question="How many claims?", sql="SELECT count(*) FROM claim", tables=["claim"], object_id="claim"))
+    feeds = {WITHOUT: [], WITH: [_relationship("sha256:new")]}
+    feeds[arm] = [*feeds[arm], example]
+    with pytest.raises(MeasurementRefused, match="1 example.s., claims"):
+        Harness(feeds).run(tmp_path)
 
 
 def test_a_feed_url_is_recorded_and_refused_without_its_credentials(tmp_path):

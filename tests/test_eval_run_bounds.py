@@ -32,12 +32,13 @@ def test_the_engine_and_gold_share_one_server_bounded_adapter_and_the_profiling_
     monkeypatch.setattr(run, "DuckDBPostgresAdapter", Adapter)
     monkeypatch.setattr(run, "enrich_structural", lambda adapter, source: seen.setdefault("profile", adapter) and "snap")
     monkeypatch.setattr(grounding, "ground_codes", lambda adapter, snap, **kw: seen.setdefault("codes", adapter) and snap)
-    monkeypatch.setattr(certified, "fetch_certified_records", lambda settings: None)
+    monkeypatch.setattr(certified, "fetch_certified_records", lambda settings: SimpleNamespace(records=()))
     monkeypatch.setattr(certified, "require_certified", lambda records, settings: None)
     monkeypatch.setattr(certified, "apply_certified_set", lambda snap, records: (snap, set()))
     monkeypatch.setattr(run, "LLMClient", lambda settings: None)
     monkeypatch.setattr(run, "LLMEnricher", lambda client: None)
     monkeypatch.setattr(run, "enrich_semantic", lambda snap, enricher, protected: snap)
+    monkeypatch.setattr(run, "lay_certified", lambda snap, check, records: snap)
     client = SimpleNamespace(total_tokens=0, calls=0)
     def build_engine(snap, adapter, settings, index_adapter=None):
         seen["engine"], seen["index"] = adapter, index_adapter if index_adapter is not None else adapter

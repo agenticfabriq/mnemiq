@@ -8,6 +8,7 @@ import pytest
 from mnemiq.adapters.sqlite import SQLiteAdapter
 from mnemiq.authz.grants import GrantSet
 from mnemiq.contract import CertifiedRecord, Example, Provenance, RecordEnvelope
+from mnemiq.enrichment.certified import apply_certified
 from mnemiq.enrichment.pipeline import content_version, enrich_structural
 from mnemiq.feedback.check import check_correction
 from mnemiq.feedback.corrections import Correction
@@ -140,9 +141,6 @@ def test_certified_examples_laid_again_are_held_once_and_a_withdrawn_one_goes(ac
     once = lay_certified(snapshot, check, [record])
     assert lay_certified(once, check, [record]) == once
     assert lay_certified(once, check, []) == snapshot
-    # A copy an earlier engine laid has no mark to say whose it is.
-    before = snapshot.model_copy(update={"examples": [WRITTEN_BY_ENRICHMENT, record.payload]})
-    assert lay_certified(before, check, [record]).examples == once.examples
 
 
 def test_neither_laying_takes_out_what_the_other_laid(acme):
@@ -161,6 +159,14 @@ def test_a_question_a_certified_example_answers_is_not_a_corrections(acme):
     assert laid.examples == certified.examples
     (what, why), = left_out(laid)
     assert what == "correction fb-1" and "certified" in why
+
+
+def test_laying_the_records_alone_lays_no_example(acme):
+    """What is laid unchecked holds none: a builder that forgets the check shows no certified example, never one whose
+    tables are as somebody stated them."""
+    snapshot, _check = acme
+    laid = apply_certified(snapshot, [_record("names", "Who claims?", "SELECT name FROM person")])
+    assert laid.examples == [WRITTEN_BY_ENRICHMENT] and laid.certified_refs == []
 
 
 def test_a_snapshot_without_the_new_fields_keeps_its_version_and_the_format_says_they_exist(acme):

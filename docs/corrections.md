@@ -3,7 +3,9 @@
 When mnemiq answers a question wrongly, or declines one it could have answered, someone who knows the data can write the
 SQL that answers it. `mnemiq feedback` keeps that SQL, once it passes the engine's own checks, for a person to approve.
 
-**Corrections are kept, not used.** This version does not show them to the model, so no answer changes because of one.
+An approved correction can then be shown to the model when someone asks a closely related question. **That is off by
+default, and its effect has not been measured yet,** so this page recommends no setting for it. A correction is never an
+answer: the model reads it and writes its own SQL, which passes every check it does today.
 
 ## Give a correction
 
@@ -42,6 +44,27 @@ mnemiq corrections retire fb-1a2b3c4d5e6f
   `WHERE name = '...'` does, and its question with it. Approving one asks for `--yes`: read both first. mnemiq does not
   work out which value meets which column, so it asks about some that name nobody.
 
+## Show them to the model
+
+Answers are written from the snapshot `mnemiq enrich` saves, so a correction is laid in it first, and shown second.
+
+1. **Lay them.** `mnemiq enrich` lays the approved ones, and `mnemiq build` then makes the index. Each is checked as it is
+   laid, and one that no longer passes is left out and named, with the reason; it stays in the file for you to mend. A
+   question a certified example already answers is left to that.
+2. **Say how alike is close enough.** Set `corrections_min_similarity`, in a profile or as
+   `MNEMIQ_CORRECTIONS_MIN_SIMILARITY`, to a number between 0 and 1: how alike a corrected question must be to the one
+   asked. The number depends on the embedder, so try a few with your own questions, as a
+   [sweep](sweeps.md) does. A question a sweep grades is not shown its own correction.
+3. **Load the snapshot,** as after any `mnemiq build`: a running server picks it up by itself where
+   `MNEMIQ_CONTROL_DSN` is set, and after a restart where it is not.
+
+The model is shown the closest 5 at most, under the certified definitions and measures, and told that those win where they
+differ. **A person's access decides which:** one whose SQL reads a table they are not granted, a table whose rows are
+filtered for them, or a column they do not read as it is, is not shown, neither its SQL nor its question. A correction's
+question is never offered as a starter question.
+
+Retiring a correction does not reach a snapshot it was laid in: run `mnemiq enrich` and `mnemiq build` after it.
+
 ## The file
 
 Corrections are in one JSON file, `corrections.json` beside the store, or wherever `MNEMIQ_CORRECTIONS_PATH` says. It can
@@ -51,5 +74,5 @@ it where your data's readers are the only readers.
 A file mnemiq cannot read as written is refused whole, with the reason, and never written over. Two commands that
 change it at once take turns, by the empty `corrections.json.lock` beside it.
 
-In [Superset mode](superset.md) corrections are not kept: that mode shows the model no example, because a correction's
-SQL can hold a value read outside Superset's own row rules.
+In [Superset mode](superset.md) corrections are neither kept nor shown: that mode shows the model no example, because a
+correction's SQL can hold a value read outside Superset's own row rules.

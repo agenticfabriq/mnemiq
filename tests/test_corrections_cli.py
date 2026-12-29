@@ -67,13 +67,13 @@ def _feedback(run, question=TOTAL[0], sql=TOTAL[1], *more):
     return run("feedback", "--question", question, "--sql", sql, *more)
 
 
-def test_feedback_saves_a_correction_that_passes_as_waiting_and_says_it_is_not_shown(acme, run):
+def test_feedback_saves_a_correction_that_passes_as_waiting_and_says_when_it_is_shown(acme, run):
     code, said = _feedback(run, *TOTAL, "--note", "gross")
     assert code == 0
     one, = _held(acme)
     assert (one.question, one.sql) == TOTAL
     assert (one.state, one.by, one.note, one.source_id, one.approved_by) == ("waiting", "ada", "gross", "acme-claims", None)
-    assert one.id in said and "not shown to the model" in said
+    assert one.id in said and "off unless you set it" in said
     case, = load_cases(str(acme / "kept" / "eval-cases.json"))
     assert (case.id, case.question, case.db_id) == (one.id, TOTAL[0], "acme-claims")
     assert SQLiteAdapter(str(acme / "acme.sqlite")).execute(case.gold_sql) == [(60,)]
@@ -137,7 +137,7 @@ def test_a_correction_is_approved_by_name_and_retired(acme, run):
     _feedback(run)
     id_ = _held(acme)[0].id
     code, said = run("corrections", "approve", id_, "--by", "bo")
-    assert code == 0 and "not shown to the model" in said
+    assert code == 0 and "mnemiq enrich" in said and "off unless you set it" in said
     one, = _held(acme)
     assert (one.state, one.by, one.approved_by) == ("approved", "ada", "bo") and one.approved_at
     assert run("corrections", "approve", id_)[1].startswith(f"{id_} is already approved, by bo")

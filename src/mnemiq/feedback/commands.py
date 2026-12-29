@@ -1,5 +1,5 @@
 """`mnemiq feedback` and `mnemiq corrections`: a person's answer to a question the engine got wrong or declined, checked,
-kept, and approved or retired. Nothing here shows a correction to a model."""
+kept, approved or retired, and laid in the snapshot answers are written from."""
 
 from __future__ import annotations
 
@@ -8,15 +8,16 @@ import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
-from functools import partial
+from functools import cache, partial
 
 from mnemiq.feedback.capture import capture_fix, case_id
 from mnemiq.feedback.check import Checked, Failed, check_correction
 from mnemiq.feedback.corrections import (
     Correction, CorrectionsError, at_odds, changing, corrections_path, load_corrections, save_corrections,
 )
+from mnemiq.feedback.lay import lay_certified, lay_corrections
 
-_NOT_SHOWN = "It is not shown to the model: this version keeps corrections and does not serve them."
+_OFF = "The model is shown corrections only where `corrections_min_similarity` is set, and it is off unless you set it."
 
 
 def feedback(settings, args) -> int:
@@ -70,7 +71,7 @@ def _feedback(settings, args) -> int:
     if checked.personal:
         print("It reads a personal column and holds a written value, so it may name a person: approving it will ask for "
               "--yes")
-    print(f"To approve it: mnemiq corrections approve {mine.id}\n{_NOT_SHOWN}")
+    print(f"To approve it: mnemiq corrections approve {mine.id}\n{_OFF}")
     return 0
 
 
@@ -142,7 +143,8 @@ def _approve(settings, args) -> int:
             raise CorrectionsError(f"not approved: {', '.join(other)} is approved and answers this question another way. "
                                    f"Retire it first: mnemiq corrections retire {other[0]}")
         _replace(path, held, mine.model_copy(update={"state": "approved", "approved_by": by, "approved_at": _now()}))
-    print(f"approved {mine.id}, reading {', '.join(checked.tables)}\n{_NOT_SHOWN}")
+    print(f"approved {mine.id}, reading {', '.join(checked.tables)}\nTo lay it in the snapshot: mnemiq enrich, then mnemiq "
+          f"build\n{_OFF}")
     return 0
 
 
@@ -153,8 +155,32 @@ def _retire(settings, args) -> int:
         if mine.state != "retired":
             _replace(path, held, mine.model_copy(update={"state": "retired", "approved_by": None, "approved_at": None}))
     print(f"{mine.id} is already retired" if mine.state == "retired" else
-          f"retired {mine.id}\nIts eval case stays where `mnemiq feedback` put it: take it out if its SQL is wrong")
+          f"retired {mine.id}\nIf it was laid in the snapshot, it stays there until: mnemiq enrich, then mnemiq build\nIts eval "
+          "case stays where `mnemiq feedback` put it: take it out if its SQL is wrong")
     return 0
+
+
+def supplied(settings, snapshot, adapter, *, records, corrections, harvested):
+    """`snapshot`, all but saved by `mnemiq enrich`, holding what people supplied as examples: the certified records and
+    the corrections approved here, each checked through `adapter` and against the values just `harvested`. In Superset
+    mode, which shows the model no example, none is: what is run there runs as the service user."""
+    from mnemiq.duckdb_extensions import connect_duckdb
+    from mnemiq.semantic.values import ValueIndex
+
+    @cache
+    def values():
+        return ValueIndex(connect_duckdb(local_only=settings.local_only), source_id=snapshot.source_id).holding(harvested)
+
+    def check(sql: str) -> Checked | Failed:
+        if settings.superset_mode:
+            return Failed("Superset mode shows the model no example")
+        return check_correction(sql, snapshot, adapter, values=values())
+
+    recorded = getattr(adapter, "timed_out", [])
+    cut = len(recorded)
+    laid = lay_corrections(lay_certified(snapshot, check, records), check, corrections)
+    del recorded[cut:]  # each says so itself (`left_out`), under the answer's time limit and not enrichment's
+    return laid
 
 
 def _who(settings, args) -> str:

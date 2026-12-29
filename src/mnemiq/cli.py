@@ -58,8 +58,7 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--roles", default=None, help="comma-separated (defaults to MNEMIQ_ROLES)")
 
     f = sub.add_parser("feedback", help="keep the right SQL for a question the engine got wrong or declined, once it "
-                                        "passes the engine's checks, for a person to approve; nothing kept is shown to "
-                                        "the model")
+                                        "passes the engine's checks, for a person to approve")
     f.add_argument("--question", required=True, help="the question, as it was asked")
     f.add_argument("--sql", required=True, help="the SELECT that answers it; it is checked, then run")
     f.add_argument("--note", default=None, help="anything the person approving it should know")
@@ -607,6 +606,9 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
     from mnemiq.enrichment.metrics_file import MetricsFileError, load_metrics_file
     from mnemiq.enrichment.grounding import ground_codes
     from mnemiq.enrichment.pipeline import content_version, profile_outcome
+    from mnemiq.feedback.commands import supplied
+    from mnemiq.feedback.corrections import CorrectionsError, corrections_path, load_corrections
+    from mnemiq.feedback.lay import corrections_in, left_out
     from mnemiq.ontology.records import load_records, merge_records
 
     from mnemiq.adapters.scoped import TablesNotFound
@@ -676,6 +678,14 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
     try:  # read before any model call, so a file that cannot be read costs nothing
         _metrics = load_metrics_file(settings.metrics_path) if settings.metrics_path else None
     except MetricsFileError as exc:
+        print(f"enrich failed: {exc}", file=sys.stderr)
+        return 1
+    # Superset mode shows the model no example, so a run for it lays no correction.
+    lays_corrections = not (superset or for_superset)
+    try:  # read now for the reason the metrics file is, and again as they are laid
+        if lays_corrections:
+            load_corrections(corrections_path(settings))
+    except CorrectionsError as exc:
         print(f"enrich failed: {exc}", file=sys.stderr)
         return 1
     unapplied = unapplied_code_meanings(snap, _dict) if _dict else []
@@ -811,6 +821,14 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
     # snapshot's record too, and their digest is content (`keyed_by_values`), so a value replaced at the source moves the
     # version, as one kept in `coded_values` does. None read through Superset.
     harvested = None if superset else harvest_values(adapter, snap)
+    try:  # the file as it is by now: one retired while the model wrote must not come back
+        _corrections = load_corrections(corrections_path(settings)) if lays_corrections else []
+    except CorrectionsError as exc:
+        print(f"WARNING: no correction is laid: {exc}. Once it is mended, run `mnemiq enrich` again", file=sys.stderr)
+        _corrections = []
+    # Over the whole snapshot, --add's merge included: what is checked is what a question would be answered from.
+    snap = supplied(settings, snap, adapter, records=_certified_set.records, corrections=_corrections,
+                    harvested=harvested or [])
     # What the statement time limit cut before the save, on the snapshot, the value index's reads included.
     # Under --add the union's reads are cut by the same limit, and one job names both.
     cuts = [c for c in (time_limit_job(a, snap.source_id) for a in (adapter, union, union_for_views) if a is not None)
@@ -879,6 +897,10 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
         + f") -> {settings.store_path}"
     )
     _say_pruned(settings, con, snap.source_id, pruned)
+    if n_corrections := corrections_in(snap):
+        print(f"{n_corrections} approved correction(s) laid")
+    for what, why in left_out(snap):
+        print(f"WARNING: {what} is left out: {why}", file=sys.stderr)
     if failed:
         # Never report a silent partial success: a whole class of tables failing (e.g. a missing
         # driver dep for a column type) would otherwise look like a healthy run.
