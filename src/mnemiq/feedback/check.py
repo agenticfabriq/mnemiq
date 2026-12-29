@@ -1,0 +1,92 @@
+"""Whether a correction's SQL may be kept as the answer to its question: asked by one function when it is given, when it
+is approved, and whenever a person asks (`mnemiq corrections list --check`).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import sqlglot
+from sqlglot import exp
+
+from mnemiq.authz.grants import GrantSet, classified_levels
+from mnemiq.contract import Snapshot
+from mnemiq.enrichment.statistics import estimated_tables
+from mnemiq.execute.runner import DEFAULT_TIMEOUT_S, ExecutionError, run
+from mnemiq.feedback.personal import may_name_a_person
+from mnemiq.generate.plan_query import decide_with_snapshot
+from mnemiq.sql.verdict import Approved
+
+
+@dataclass(frozen=True)
+class Checked:
+    """A correction that passed. `sql` is the plan the check approved and `tables` what that plan reads, which are what
+    a person is told, never what they typed. `personal` says it names a personal column and holds a written value, so it
+    may name a person, and its question with it (`feedback.personal`).
+
+    `gold` is the plan with the row limit the person wrote, or none, where the plan has the engine's own: an eval has to
+    see that a result is longer than an answer may be (`eval.harness.run_case`)."""
+
+    sql: str
+    gold: str
+    tables: list[str]
+    personal: bool
+
+
+@dataclass(frozen=True)
+class Failed:
+    """One that did not, and why, in words for the person who wrote it: no exception text of the source's."""
+
+    reason: str
+
+
+def check_correction(sql: str, snapshot: Snapshot, adapter, *, values=None,
+                     timeout_s: float | None = None) -> Checked | Failed:
+    """`sql` held to every check a question's own SQL is, over the whole schema, then run for at least one row. The
+    person giving it is taken to read everything the snapshot holds.
+
+    `values`, the value index the snapshot was saved with, finds a value its column does not hold: such a statement runs,
+    and an aggregate over no row is still a row.
+
+    A statement reading a table profiled from the source's statistics is planned and not run: nothing after the profile
+    reads such a table's rows (`estimated_tables`)."""
+    dialect = getattr(adapter, "dialect", "duckdb")
+    classified = classified_levels(snapshot)
+    everything = GrantSet(frozenset(column.object_id for column in snapshot.columns), pii_clearance=classified)
+    verdict = decide_with_snapshot(sql, snapshot=snapshot, grants=everything, adapter=adapter, dialect=dialect,
+                                   target=dialect, values=values, guard_fanout=True)
+    if not isinstance(verdict, Approved):
+        if missing := _not_in_the_snapshot(sql, everything.objects, dialect):
+            return Failed(f"the latest snapshot holds no {' or '.join(missing)}: run `mnemiq enrich` if it is new, or "
+                          "check its spelling")
+        return Failed(getattr(verdict, "message", None) or getattr(verdict, "reason", None) or "it was refused")
+    tables = list(verdict.tables)
+    if not estimated_tables(snapshot) & set(tables):
+        try:
+            result = run(adapter, verdict.target_sql, timeout_s=timeout_s or DEFAULT_TIMEOUT_S)
+        except ExecutionError as exc:
+            return Failed(exc.message)
+        if result.table.num_rows == 0:
+            return Failed("it ran and returned no row, so nothing shows that it answers the question")
+    read = {table.casefold() for table in tables}
+    personal = {column.name.casefold() for column in snapshot.columns
+                if column.object_id.casefold() in read and column.pii_levels() & classified}
+    gold = verdict.plan_sql
+    if verdict.row_cap is not None:
+        written = next(one for one in sqlglot.parse(sql, read=dialect) if isinstance(one, exp.Query))
+        plan = sqlglot.parse_one(gold, read=dialect)
+        plan.set("limit", written.args.get("limit"))
+        gold = plan.sql(dialect=dialect)
+    return Checked(sql=verdict.plan_sql, gold=gold, tables=tables,
+                   personal=may_name_a_person(verdict.plan_sql, dialect, personal))
+
+
+def _not_in_the_snapshot(sql: str, held: frozenset[str], dialect: str) -> list[str]:
+    """The tables `sql` names that the snapshot does not hold, for a refusal whose own words tell the model it may not
+    read them: everything held may be read here."""
+    try:
+        tree = sqlglot.parse_one(sql, read=dialect)
+    except sqlglot.errors.SqlglotError:
+        return []
+    known = {name.casefold() for name in held} | {cte.alias.casefold() for cte in tree.find_all(exp.CTE)}
+    return sorted({table.name for table in tree.find_all(exp.Table) if table.name and table.name.casefold() not in known})

@@ -43,7 +43,9 @@ def test_the_engine_and_gold_share_one_server_bounded_adapter_and_the_profiling_
         seen["engine"], seen["index"] = adapter, index_adapter if index_adapter is not None else adapter
         return adapter, client
     monkeypatch.setattr(run, "build_engine", build_engine)
-    monkeypatch.setattr(run, "load_cases", lambda path: ["case"])
+    # One of no source, and one `mnemiq feedback` kept for the source this command reads.
+    monkeypatch.setattr(run, "load_cases", lambda path: [SimpleNamespace(id="fire-count", db_id=None),
+                                                         SimpleNamespace(id="fb-1", db_id="acme")])
 
     def run_case(case, engine, adapter, gold_adapter=None):
         seen["executes"], seen["gold"] = adapter, gold_adapter if gold_adapter is not None else adapter

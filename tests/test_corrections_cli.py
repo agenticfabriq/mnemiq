@@ -1,0 +1,422 @@
+"""`mnemiq feedback` and `mnemiq corrections`, run as a person runs them, over a source and the snapshot enrich saved."""
+
+import json
+import sqlite3
+import subprocess
+import sys
+
+import pytest
+
+from mnemiq.adapters.sqlite import SQLiteAdapter
+from mnemiq.cli import build_parser, main
+from mnemiq.enrichment.pipeline import content_version, enrich_structural
+from mnemiq.eval.golden import load_cases
+from mnemiq.feedback.corrections import Correction, load_corrections, save_corrections
+from mnemiq.store.bootstrap import init_store
+from mnemiq.store.snapshot_store import save_snapshot
+
+ACME = """
+CREATE TABLE person (person_id INTEGER PRIMARY KEY, name TEXT, city TEXT);
+CREATE TABLE claim (claim_id INTEGER PRIMARY KEY, person_id INTEGER REFERENCES person(person_id), amount INTEGER);
+INSERT INTO person VALUES (1, 'Ada Example', 'Paris'), (2, 'Bo Example', 'Lima');
+INSERT INTO claim VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30);
+"""
+TOTAL = ("How much was claimed?", "SELECT sum(amount) FROM claim")
+
+
+@pytest.fixture
+def acme(tmp_path, monkeypatch):
+    """A deployment reading one SQLite source, enriched; `run` gives what a command returned and printed."""
+    source, store = tmp_path / "acme.sqlite", tmp_path / "kept" / "store.duckdb"
+    store.parent.mkdir()
+    con = sqlite3.connect(source)
+    con.executescript(ACME)
+    con.commit()
+    con.close()
+    manifest = tmp_path / "sources.json"
+    manifest.write_text(json.dumps([{"id": "acme-claims", "kind": "sqlite", "target": str(source), "catalog": "acme",
+                                     "schema": "main"}]))
+    snapshot = enrich_structural(SQLiteAdapter(str(source)), "acme-claims")
+    snapshot = snapshot.model_copy(update={"columns": [
+        c.model_copy(update={"pii_level": "pii"}) if c.id == "person.name" else c for c in snapshot.columns]})
+    snapshot.version = content_version(snapshot)
+    con = init_store(str(store))
+    save_snapshot(con, snapshot)
+    con.close()
+    monkeypatch.chdir(tmp_path)
+    for name, value in {"MNEMIQ_SOURCES_PATH": manifest, "MNEMIQ_STORE_PATH": store, "MNEMIQ_PRINCIPAL": "ada"}.items():
+        monkeypatch.setenv(name, str(value))
+    return tmp_path
+
+
+@pytest.fixture
+def run(acme, capsys):
+    def command(*words: str) -> tuple[int, str]:
+        code = main(list(words))
+        printed = capsys.readouterr()
+        return code, printed.out + printed.err
+
+    return command
+
+
+def _held(acme):
+    return load_corrections(str(acme / "kept" / "corrections.json"))
+
+
+def _feedback(run, question=TOTAL[0], sql=TOTAL[1], *more):
+    return run("feedback", "--question", question, "--sql", sql, *more)
+
+
+def test_feedback_saves_a_correction_that_passes_as_waiting_and_says_it_is_not_shown(acme, run):
+    code, said = _feedback(run, *TOTAL, "--note", "gross")
+    assert code == 0
+    one, = _held(acme)
+    assert (one.question, one.sql) == TOTAL
+    assert (one.state, one.by, one.note, one.source_id, one.approved_by) == ("waiting", "ada", "gross", "acme-claims", None)
+    assert one.id in said and "not shown to the model" in said
+    case, = load_cases(str(acme / "kept" / "eval-cases.json"))
+    assert (case.id, case.question, case.db_id) == (one.id, TOTAL[0], "acme-claims")
+    assert SQLiteAdapter(str(acme / "acme.sqlite")).execute(case.gold_sql) == [(60,)]
+
+
+def test_the_eval_case_holds_the_sql_that_was_run_not_the_one_typed(acme, run, monkeypatch):
+    # A day compared with a time is read as the whole day, as in a question, and the eval runs its SQL as it is.
+    import duckdb
+
+    from mnemiq.adapters.duckdb import DuckDBAdapter
+
+    source, store = str(acme / "acme.duckdb"), str(acme / "kept" / "store.duckdb")
+    con = duckdb.connect(source)
+    con.execute("CREATE TABLE claim (id INTEGER, opened TIMESTAMP); INSERT INTO claim VALUES (1, '2025-03-04 14:00')")
+    con.close()
+    (acme / "sources.json").write_text(json.dumps([{"id": "acme-claims", "kind": "duckdb", "target": source,
+                                                    "catalog": "acme", "schema": "main"}]))
+    con = init_store(store)
+    save_snapshot(con, enrich_structural(DuckDBAdapter.duckdb(source), "acme-claims"))
+    con.close()
+    typed = "SELECT id FROM claim WHERE opened = '2025-03-04'"
+    assert _feedback(run, "What was opened on 4 March 2025?", typed)[0] == 0
+    case, = load_cases(str(acme / "kept" / "eval-cases.json"))
+    assert DuckDBAdapter.duckdb(source).execute(typed) == [], "the control"
+    assert DuckDBAdapter.duckdb(source).execute(case.gold_sql) == [(1,)]
+    assert _held(acme)[0].sql == typed and case.id == _held(acme)[0].id
+
+
+@pytest.mark.parametrize("limit,rows", [("", 1_503), (" LIMIT 1200", 1_200), (" LIMIT 7", 7)],
+                         ids=["none written", "one over the engine's", "one under it"])
+def test_nor_the_limit_the_engine_puts_on_every_answer(acme, run, limit, rows):
+    # An eval says it cannot grade an answer longer than that. Cut to it, the case would call a right answer wrong.
+    con = sqlite3.connect(acme / "acme.sqlite")
+    con.executemany("INSERT INTO claim VALUES (?, 1, 1)", [(n,) for n in range(10, 1_510)])
+    con.commit()
+    con.close()
+    assert _feedback(run, "Which claims are there?", f"SELECT claim_id FROM claim{limit}")[0] == 0
+    case, = load_cases(str(acme / "kept" / "eval-cases.json"))
+    assert len(SQLiteAdapter(str(acme / "acme.sqlite")).execute(case.gold_sql)) == rows
+
+
+def test_the_same_feedback_twice_adds_nothing(acme, run):
+    _feedback(run)
+    code, said = _feedback(run)
+    assert code == 0 and "already saved" in said
+    assert len(_held(acme)) == 1 and len(load_cases(str(acme / "kept" / "eval-cases.json"))) == 1
+
+
+def test_feedback_the_engine_refuses_is_not_saved_and_says_why(acme, run):
+    code, said = _feedback(run, "By colour?", "SELECT colour FROM claim")
+    assert code == 1 and "not saved" in said and "colour" in said
+    assert _held(acme) == [] and not (acme / "kept" / "eval-cases.json").exists()
+
+
+def test_the_eval_case_goes_where_it_is_sent(acme, run):
+    assert _feedback(run, *TOTAL, "--golden", str(acme / "evals" / "mine.json"))[0] == 0
+    assert len(load_cases(str(acme / "evals" / "mine.json"))) == 1
+
+
+def test_a_correction_is_approved_by_name_and_retired(acme, run):
+    _feedback(run)
+    id_ = _held(acme)[0].id
+    code, said = run("corrections", "approve", id_, "--by", "bo")
+    assert code == 0 and "not shown to the model" in said
+    one, = _held(acme)
+    assert (one.state, one.by, one.approved_by) == ("approved", "ada", "bo") and one.approved_at
+    assert run("corrections", "approve", id_)[1].startswith(f"{id_} is already approved, by bo")
+    assert run("corrections", "retire", id_)[0] == 0
+    assert (_held(acme)[0].state, _held(acme)[0].approved_by) == ("retired", None)
+
+
+def test_the_person_who_wrote_it_may_approve_it(acme, run):
+    _feedback(run)
+    assert run("corrections", "approve", _held(acme)[0].id)[0] == 0
+    assert (_held(acme)[0].by, _held(acme)[0].approved_by) == ("ada", "ada")
+
+
+@pytest.mark.parametrize("words", [("feedback", "--question", TOTAL[0], "--sql", TOTAL[1]), ("corrections", "approve", "fb-1")])
+def test_nobody_named_is_refused(acme, run, monkeypatch, words):
+    monkeypatch.delenv("MNEMIQ_PRINCIPAL")
+    code, said = run(*words)
+    assert code == 1 and "--by" in said
+    assert _held(acme) == []
+
+
+def test_a_second_answer_to_an_approved_question_waits_until_the_first_is_retired(acme, run):
+    _feedback(run)
+    first = _held(acme)[0].id
+    run("corrections", "approve", first)
+    code, said = _feedback(run, "how much was claimed", "SELECT sum(amount) FROM claim WHERE amount > 10")
+    assert code == 0 and first in said, "saved, and what it is at odds with is named"
+    second = _held(acme)[1].id
+    code, said = run("corrections", "approve", second)
+    assert code == 1 and first in said
+    run("corrections", "retire", first)
+    assert run("corrections", "approve", second)[0] == 0
+    assert [c.state for c in _held(acme)] == ["retired", "approved"]
+
+
+def test_one_that_names_a_persons_value_asks_to_be_read_first(acme, run):
+    code, said = _feedback(run, "How much did Ada claim?",
+                           "SELECT sum(amount) FROM claim JOIN person USING (person_id) WHERE name = 'Ada Example'")
+    assert code == 0 and "--yes" in said
+    id_ = _held(acme)[0].id
+    code, said = run("corrections", "approve", id_)
+    assert code == 1 and "--yes" in said and _held(acme)[0].state == "waiting"
+    assert run("corrections", "approve", id_, "--yes")[0] == 0
+
+
+def test_approving_checks_again(acme, run):
+    _feedback(run)
+    con = sqlite3.connect(acme / "acme.sqlite")
+    con.executescript("ALTER TABLE claim RENAME COLUMN amount TO gross;")
+    con.close()
+    code, said = run("corrections", "approve", _held(acme)[0].id)
+    assert code == 1 and "not approved" in said and _held(acme)[0].state == "waiting"
+
+
+@pytest.fixture
+def meanwhile(monkeypatch):
+    """Has someone else change the file while the SQL is checked, which can take as long as the SQL does."""
+    from mnemiq.feedback import commands
+
+    def during_the_check(change):
+        real = commands.check_correction
+
+        def check(*args, **kwargs):
+            monkeypatch.setattr(commands, "check_correction", real)
+            change()
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(commands, "check_correction", check)
+
+    return during_the_check
+
+
+def test_what_someone_else_saved_meanwhile_is_kept(acme, run, meanwhile):
+    meanwhile(lambda: main(["feedback", "--question", "How many people?", "--sql", "SELECT count(*) FROM person"]))
+    assert _feedback(run)[0] == 0
+    assert [c.question for c in _held(acme)] == ["How many people?", TOTAL[0]]
+
+
+def test_another_command_runs_while_the_sql_of_this_one_does(acme, run, meanwhile):
+    # A process of its own: DuckDB lets one process have the store open, and within one it would share it.
+    ran = []
+    other = [sys.executable, "-m", "mnemiq.cli", "feedback", "--question", "How many people?", "--sql",
+             "SELECT count(*) FROM person"]
+    meanwhile(lambda: ran.append(subprocess.run(other, capture_output=True, text=True, timeout=60)))
+    assert _feedback(run)[0] == 0
+    assert ran[0].returncode == 0, ran[0].stderr[-600:]
+    assert [c.question for c in _held(acme)] == ["How many people?", TOTAL[0]]
+    assert len(load_cases(str(acme / "kept" / "eval-cases.json"))) == 2
+
+
+def test_a_store_another_process_has_open_is_said(acme, run):
+    held = subprocess.Popen([sys.executable, "-c", "import duckdb, sys; c = duckdb.connect(sys.argv[1]); print('open', "
+                             "flush=True); sys.stdin.read()", str(acme / "kept" / "store.duckdb")],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        assert held.stdout.readline() == "open\n"
+        code, said = _feedback(run)
+    finally:
+        held.communicate("")
+    assert code == 1 and "store.duckdb" in said and "another" in said and "Traceback" not in said
+    assert _held(acme) == []
+
+
+def test_a_store_that_does_not_open_for_another_reason_says_which(acme, run, monkeypatch):
+    import duckdb
+
+    def unreachable(*_args, **_kwargs):
+        raise duckdb.IOException("Failed to download extension \"fts\" at URL \"http://extensions.example/blocks\"")
+
+    monkeypatch.setattr("mnemiq.store.bootstrap.init_store", unreachable)
+    code, said = _feedback(run)
+    assert code == 1 and "Failed to download extension" in said and "another process" not in said
+
+
+@pytest.mark.parametrize("words,kept", [
+    (("feedback", "--question", TOTAL[0], "--sql", TOTAL[1]), ["waiting", "waiting"]),
+    (("corrections", "approve", "fb-mine"), ["approved", "waiting"]),
+    (("corrections", "retire", "fb-mine"), ["retired", "waiting"]),
+], ids=["feedback", "approve", "retire"])
+def test_what_is_saved_until_the_moment_it_is_this_ones_turn_is_kept(acme, run, monkeypatch, words, kept):
+    import fcntl
+
+    path = str(acme / "kept" / "corrections.json")
+    mine = Correction(id="fb-mine", source_id="acme-claims", question="How many people?", sql="SELECT count(*) FROM person",
+                      by="ada", at="2026-12-28T16:00:00+00:00")
+    if words[0] == "corrections":
+        save_corrections(path, [mine])
+    real, waited = fcntl.flock, []
+
+    def turn(lock, how):
+        if not waited:
+            waited.append(True)
+            save_corrections(path, [*load_corrections(path), mine.model_copy(update={"id": "fb-other", "question": "Else?"})])
+        return real(lock, how)
+
+    monkeypatch.setattr(fcntl, "flock", turn)
+    assert run(*words)[0] == 0
+    assert waited and sorted(c.state for c in _held(acme)) == sorted(kept)
+    assert "fb-other" in {c.id for c in _held(acme)}
+
+
+def test_one_retired_meanwhile_is_not_approved(acme, run, meanwhile):
+    _feedback(run)
+    id_ = _held(acme)[0].id
+    meanwhile(lambda: main(["corrections", "retire", id_]))
+    code, said = run("corrections", "approve", id_)
+    assert code == 1 and "changed" in said and _held(acme)[0].state == "retired"
+
+
+def test_nor_beside_another_answer_approved_meanwhile(acme, run, meanwhile):
+    _feedback(run)
+    _feedback(run, TOTAL[0], "SELECT sum(amount) FROM claim WHERE amount > 0")
+    first, second = (c.id for c in _held(acme))
+    meanwhile(lambda: main(["corrections", "approve", first]))
+    code, said = run("corrections", "approve", second)
+    assert code == 1 and first in said
+    assert [c.state for c in _held(acme)] == ["approved", "waiting"]
+
+
+def test_a_file_that_cannot_be_written_is_said(acme, run, monkeypatch):
+    from mnemiq.feedback import corrections
+
+    def full(*_args):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(corrections.os, "replace", full)
+    code, said = _feedback(run)
+    assert code == 1 and "could not be changed" in said and "No space left on device" in said and "Traceback" not in said
+    assert not (acme / "kept" / "eval-cases.json").exists()
+
+
+def test_an_eval_file_that_cannot_be_read_is_left_as_it_is_and_the_correction_kept(acme, run):
+    golden = acme / "kept" / "eval-cases.json"
+    golden.write_text("{")
+    code, said = _feedback(run)
+    assert code == 1 and "is saved, and its eval case is not" in said
+    assert len(_held(acme)) == 1 and golden.read_text() == "{"
+
+
+def test_a_misspelled_value_is_refused_from_the_values_the_snapshot_was_saved_with(acme, run):
+    from mnemiq.semantic.values import harvest_values, keyed_by_values, save_with_values
+    from mnemiq.store.snapshot_store import current_version, load_snapshot
+
+    con = init_store(str(acme / "kept" / "store.duckdb"))
+    snapshot = load_snapshot(con, current_version(con, "acme-claims"))
+    rows = harvest_values(SQLiteAdapter(str(acme / "acme.sqlite")), snapshot)
+    save_with_values(con, keyed_by_values(snapshot, rows), rows)
+    con.close()
+    code, said = _feedback(run, "How many in Paris?", "SELECT count(*) FROM person WHERE city = 'Pariss'")
+    assert code == 1 and "city" in said and _held(acme) == []
+    assert _feedback(run, "How many in Paris?", "SELECT count(*) FROM person WHERE city = 'Paris'")[0] == 0
+
+
+def test_the_list_says_who_and_when_and_with_check_what_holds(acme, run):
+    assert "no corrections" in run("corrections", "list")[1]
+    _feedback(run)
+    _feedback(run, "How many people?", "SELECT count(*) FROM person", "--note", "all cities")
+    path = str(acme / "kept" / "corrections.json")
+    broken = _held(acme)[0].model_copy(update={"id": "fb-old", "sql": "SELECT colour FROM claim", "question": "By colour?"})
+    save_corrections(path, [*_held(acme), broken, broken.model_copy(update={"id": "fb-else", "source_id": "other"}),
+                            broken.model_copy(update={"id": "fb-gone", "state": "retired"})])
+    run("corrections", "approve", _held(acme)[0].id)
+    code, said = run("corrections", "list")
+    assert code == 0 and said.count("by ada") == 6 and "note: all cities" in said and "FAILS" not in said
+    code, said = run("corrections", "list", "--check")
+    assert code == 0 and said.count("passes, reading") == 2 and said.count("FAILS") == 1
+    assert "not checked: this deployment reads acme-claims" in said
+
+
+def test_two_approved_answers_a_merge_brought_together_are_listed_as_that(acme, run):
+    path = str(acme / "kept" / "corrections.json")
+    one = Correction(id="fb-a", source_id="acme-claims", question=TOTAL[0], sql=TOTAL[1], by="ada", state="approved",
+                     at="2026-12-28T16:00:00+00:00", approved_by="bo", approved_at="2026-12-28T17:00:00+00:00")
+    save_corrections(path, [one, one.model_copy(update={"id": "fb-b", "sql": "SELECT 1", "question": "how much was claimed"})])
+    code, said = run("corrections", "list")
+    assert code == 0 and said.count("AT ODDS") == 2
+    con = sqlite3.connect(acme / "acme.sqlite")
+    con.executescript("ALTER TABLE claim RENAME COLUMN amount TO gross;")
+    con.close()
+    code, said = run("corrections", "list", "--check")
+    assert code == 0 and said.count("AT ODDS") == 2 and said.count("FAILS") == 1, "both, and what else is said of one"
+    code, said = run("corrections", "approve", "fb-a")
+    assert code == 1 and "fb-b" in said
+
+
+def test_retiring_says_that_the_eval_case_stays(acme, run):
+    _feedback(run)
+    assert "eval case" in run("corrections", "retire", _held(acme)[0].id)[1]
+
+
+def test_one_kept_for_another_source_is_not_approved_here(acme, run):
+    _feedback(run)
+    path = str(acme / "kept" / "corrections.json")
+    save_corrections(path, [_held(acme)[0].model_copy(update={"source_id": "other"})])
+    code, said = run("corrections", "approve", _held(acme)[0].id)
+    assert code == 1 and "other" in said and "acme-claims" in said and _held(acme)[0].state == "waiting"
+
+
+def test_superset_mode_keeps_none(acme, run, monkeypatch):
+    from mnemiq.config import Settings
+
+    monkeypatch.setattr(Settings, "superset_mode", property(lambda self: True))
+    code, said = _feedback(run)
+    assert code == 1 and "Superset mode" in said
+    assert _held(acme) == [] and not (acme / "kept" / "eval-cases.json").exists()
+
+
+def test_a_file_that_cannot_be_used_is_said_and_left_alone(acme, run):
+    path = acme / "kept" / "corrections.json"
+    path.write_text("{")
+    for words in (("corrections", "list"), ("corrections", "retire", "fb-1"),
+                  ("feedback", "--question", TOTAL[0], "--sql", TOTAL[1])):
+        code, said = run(*words)
+        assert code == 1 and "cannot be read" in said
+    assert path.read_text() == "{" and not (acme / "kept" / "eval-cases.json").exists()
+
+
+def test_an_id_that_is_not_there_is_said(acme, run):
+    code, said = run("corrections", "retire", "fb-nothing")
+    assert code == 1 and "fb-nothing" in said and "corrections list" in said
+
+
+def test_a_source_not_yet_enriched_is_said(acme, run, monkeypatch):
+    monkeypatch.setenv("MNEMIQ_STORE_PATH", str(acme / "new" / "store.duckdb"))
+    (acme / "new").mkdir()
+    code, said = _feedback(run)
+    assert code == 1 and "mnemiq enrich" in said and not (acme / "new" / "corrections.json").exists()
+
+
+def test_the_options_that_are_gone_are_refused():
+    for option in ("--tables", "--examples"):
+        with pytest.raises(SystemExit):
+            build_parser().parse_args(["feedback", "--question", "q", "--sql", "s", option, "x"])
+
+
+def test_the_eval_command_refuses_a_case_of_a_source_it_does_not_read(acme, run, monkeypatch):
+    _feedback(run)
+    golden = str(acme / "kept" / "eval-cases.json")
+    monkeypatch.setenv("MNEMIQ_PG_DSN", "host=127.0.0.1 port=9 dbname=nowhere")
+    code, said = run("eval", "--golden", golden)
+    assert code == 1 and "acme-claims" in said and _held(acme)[0].id in said
+    assert "MNEMIQ_SOURCE_ID" in said and "mnemiq sweep" in said

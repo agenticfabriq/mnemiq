@@ -37,6 +37,15 @@ def run_acme(settings: Settings, golden: str = "evals/acme.json",
     if not settings.pg_dsn:
         print("set MNEMIQ_PG_DSN")
         return 1
+    cases = load_cases(golden)
+    # A case kept by `mnemiq feedback` says which source it is of. Asked of this one, it could be graded all the same.
+    # By the ids the deployment gives them: a DSN says none.
+    other = next((c for c in cases if c.db_id not in (None, settings.source_id)), None)
+    if other is not None:
+        print(f"{golden}: {other.id} is of source {other.db_id!r}, and this command reads MNEMIQ_PG_DSN as "
+              f"{settings.source_id!r}. If they are one database, set MNEMIQ_SOURCE_ID to {other.db_id!r}; if not, `mnemiq "
+              "sweep` runs a question file over any source")
+        return 1
     from mnemiq.enrichment.certified import (
         apply_certified_set, fetch_certified_records, require_certified)
     from mnemiq.enrichment.dictionary import load_dictionary
@@ -69,7 +78,7 @@ def run_acme(settings: Settings, golden: str = "evals/acme.json",
     serving = DuckDBPostgresAdapter(settings.pg_dsn, local_only=settings.local_only,
                                     statement_timeout_s=DEFAULT_TIMEOUT_S)
     ask, client = build_engine(snapshot, serving, settings, index_adapter=adapter)
-    results = [run_case(c, ask, serving) for c in load_cases(golden)]
+    results = [run_case(c, ask, serving) for c in cases]
     report = summarize(results, tokens=client.total_tokens, llm_calls=client.calls)
     print(report.render())
 
