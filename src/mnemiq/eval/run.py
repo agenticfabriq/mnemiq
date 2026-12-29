@@ -10,7 +10,9 @@ from mnemiq.eval.golden import load_cases
 from mnemiq.eval.harness import run_case
 from mnemiq.eval.report import summarize
 from mnemiq.execute.runner import DEFAULT_TIMEOUT_S
+from mnemiq.feedback.commands import say_left_out, supplied
 from mnemiq.llm.client import LLMClient
+from mnemiq.semantic.values import harvest_values
 
 
 # One spelling, read and written from the same constant. Two string literals is how a reader
@@ -68,7 +70,10 @@ def run_acme(settings: Settings, golden: str = "evals/acme.json",
     if _dict:
         _snap = apply_dictionary(_snap, _dict)
         _snap.version = content_version(_snap)
-    snapshot = _snap
+    # The certified examples, as `mnemiq enrich` lays them. The corrections are not laid: these cases can be their questions.
+    snapshot = supplied(settings, _snap, adapter, records=_certified_set.records, corrections=[],
+                        harvested=lambda: harvest_values(adapter, _snap))
+    say_left_out(snapshot)
     # Engine and gold queries are bounded on the server, as a served deployment's are (M152): DuckDB's
     # interrupt alone left the database running every query it gave up on. `run_case` already asks
     # both for DEFAULT_TIMEOUT_S's 30 s, so the bound enforces the limit it already sets.

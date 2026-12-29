@@ -70,7 +70,7 @@ def snapshot_objects(snapshot: Snapshot) -> frozenset[str]:
     names |= {view.object_id for view in snapshot.views}
     names |= {facts.object_id for facts in snapshot.table_facts}
     names |= {end for relationship in snapshot.relationships for end in (relationship.from_, relationship.to)}
-    names |= {table for example in snapshot.examples for table in reads(example)}
+    names |= {table for example in (*snapshot.examples, *snapshot.corrections) for table in reads(example)}
     return frozenset(name for name in names if name)
 
 

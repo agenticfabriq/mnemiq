@@ -33,7 +33,8 @@ logger = logging.getLogger(__name__)
 #                  `object_id`; a view need not be bound as a table)
 #   union          views: in the merge, as per_table with discovery done only if both runs' was; then discovered again
 #                  over the union by the caller (`union_views`), since a run discovers views only within its subset
-#   examples       a kept example survives only if it reads no table the run enriched again
+#   examples       a kept example survives only if it reads no table the run enriched again; a person's own are then laid
+#                  again over the merge by the caller (`feedback.lay`), the corrections with them
 #   jobs           a per-table job (`profile:*`, `facts:<t>`) goes with its table; source-level jobs are the run's,
 #                  except the partitions and view-discovery jobs, which keep the weaker of the two runs', and the
 #                  `superset:oracle` job, kept only where both runs carry it for one Oracle service and schema
@@ -60,6 +61,7 @@ MERGE_FIELDS: dict[str, str] = {
     "compatibility_profiles": "run",
     "table_facts": "per_table",
     "examples": "examples",
+    "corrections": "run",
     "certified_refs": "run",
     "version_scheme": "version",
     "value_index_digest": "version",
@@ -143,6 +145,8 @@ def merge_run(kept: Snapshot, run: Snapshot) -> tuple[Snapshot, list[str]]:
     """`run`, a run over some of the source's tables, merged into `kept`, the source's latest snapshot. Returns the
     merged snapshot and the tables whose profile failed in this run but which `kept` still holds: those keep their
     earlier entries and job, so the caller warns about them rather than reporting them excluded."""
+    from mnemiq.feedback.lay import unmarked_certified
+
     run_tables = {b.object_id for b in run.source_bindings}
     kept_tables = {b.object_id for b in kept.source_bindings}
     run_profiled = {j.id[len("profile:"):] for j in run.jobs if j.kind == "profile" and j.id.startswith("profile:")}
@@ -159,7 +163,10 @@ def merge_run(kept: Snapshot, run: Snapshot) -> tuple[Snapshot, list[str]]:
     def reads(example) -> set[str]:
         return set(example.tables or [example.object_id])
 
-    update["examples"] = [e for e in kept.examples if not reads(e) & run_tables] + list(run.examples)
+    held = kept.examples
+    if unmarked_certified(kept):  # so none that does not say whose it is, is kept
+        held = [e for e in held if e.source]
+    update["examples"] = [e for e in held if not reads(e) & run_tables] + list(run.examples)
 
     jobs: list[Job] = []
     for job in kept.jobs:

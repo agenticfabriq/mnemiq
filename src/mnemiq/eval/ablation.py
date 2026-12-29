@@ -381,13 +381,13 @@ def run_arm(name: str, settings: Settings, cases: Sequence[EvaluationCase]) -> A
     if mismatch:
         raise RuntimeError(f"{name}: source {settings.source_id!r} -- {mismatch}")
 
-    def engine(question: str):
-        return runtime.ask(question, IDENTITY)
+    def engine(case: EvaluationCase):
+        return lambda question: runtime.ask(question, IDENTITY, graded=case.id)
 
     # `run_case` is the grader the rest of this repo uses: it executes the gold SQL and the
     # engine's SQL and compares RESULT SETS. Reused rather than re-implemented so this experiment
     # is scored the same way every other mnemiq eval is.
-    outcome.results = [run_case(case, engine, runtime.adapter) for case in cases]
+    outcome.results = [run_case(case, engine(case), runtime.adapter) for case in cases]
     return outcome
 
 

@@ -45,7 +45,7 @@ PROFILE_SETTINGS = frozenset({
     "llm_base_url", "llm_model", "llm_seed", "llm_context_window", "llm_prompt_cut_check", "llm_window_check",
     "card_style", "guided_sql", "assertive_sql", "retrieval_k", "guard_undefined_terms", "guard_fanout",
     "answer_markdown", "verify_threshold", "verify_sanity", "verify_grounding", "verify_base_url", "verify_model", "metric_base_url", "metric_model",
-    "writer_temperature", "prompt_layout", "writer_reasoning", "writer_rules",
+    "writer_temperature", "prompt_layout", "writer_reasoning", "writer_rules", "corrections_min_similarity",
 })
 
 DEPLOYMENT_SETTINGS = frozenset({
@@ -77,6 +77,9 @@ DEPLOYMENT_SETTINGS = frozenset({
 ENDPOINT_SETTINGS: tuple[str, ...] = ("llm_model", "llm_base_url", "llm_context_window", "verify_model", "verify_base_url",
                                       "metric_model", "metric_base_url")
 
+# The profile settings that belong to the deployment's embedder, likewise: a starter is measured for a chat model's build.
+EMBEDDER_SETTINGS: tuple[str, ...] = ("corrections_min_similarity",)
+
 # The starters this engine ships: one TOML file per model build, inside the package, so an installed engine reads them
 # offline.
 STARTER_PACKAGE = "mnemiq.starter_profiles"
@@ -87,9 +90,9 @@ EVIDENCE_SUFFIX = ".evidence.json"
 # A build's screen evidence (`mnemiq.sweep.screen_evidence`), beside the starters and never one of them.
 SCREEN_SUFFIX = ".screen.json"
 
-# What a starter is refused for setting: a deployment's endpoint and keys, the roles its file grants, and a parent.
-_NOT_IN_A_STARTER = frozenset({*ENDPOINT_SETTINGS, "api_key_env", "verify_api_key_env", "metric_api_key_env", "roles",
-                               "extends", "starter"})
+# What a starter is refused for setting: a deployment's endpoint, keys and embedder, the roles its file grants, and a parent.
+_NOT_IN_A_STARTER = frozenset({*ENDPOINT_SETTINGS, *EMBEDDER_SETTINGS, "api_key_env", "verify_api_key_env",
+                               "metric_api_key_env", "roles", "extends", "starter"})
 
 # What one layer passes to the layers above it, besides its mode sections. Roles, the description and the parent keys
 # stay with the profile that names them, as does being the file's default.
@@ -294,7 +297,8 @@ def _starter_entry(name: str, folder: Path | None = None) -> _Entry:
     entry = read.profiles[read.default]
     if owned := sorted(entry.model_fields_set & _NOT_IN_A_STARTER):
         raise ProfileFileError(f"starter {name!r} sets {', '.join(owned)}, which a starter never sets: the model, its "
-                               "endpoints, the keys and the roles stay with the deployment, and a starter has no parent")
+                               "endpoints, the embedder, the keys and the roles stay with the deployment, and a starter has "
+                               "no parent")
     return entry
 
 
@@ -405,6 +409,16 @@ def _refuse_reasoning_under_guided_decoding(name: str, settings: Settings,
                                f"JSON: turn one of them off{where}")
 
 
+def _refuse_corrections_in_superset_mode(name: str, settings: Settings,
+                                         layers: list[tuple[str, _Entry]] | None = None) -> None:
+    """Superset mode shows the model no example, a correction included: set there, the cut-off would run nowhere and an
+    arm that set it would read as having no effect."""
+    if settings.superset_mode and settings.corrections_min_similarity is not None:
+        where = "" if layers is None else f" (the value comes from {_set_by('corrections_min_similarity', layers)})"
+        raise ProfileFileError(f"profile {name!r} sets corrections_min_similarity, and Superset mode shows the model no "
+                               f"correction: unset it{where}")
+
+
 def _checked(name: str, read: _File, base: Settings, starters: Path | None = None) -> Profile:
     entry = read.profiles[name]
     if not _NAME.fullmatch(name):
@@ -437,6 +451,7 @@ def _checked(name: str, read: _File, base: Settings, starters: Path | None = Non
                                "would send the chat key there: set metric_api_key_env")
     _refuse_an_unapplied_temperature(name, settings, layers)
     _refuse_reasoning_under_guided_decoding(name, settings, layers)
+    _refuse_corrections_in_superset_mode(name, settings, layers)
     try:
         modes_for(settings)
     except ValueError as exc:
@@ -456,6 +471,7 @@ def load_profiles(settings: Settings, *, starters: Path | None = None) -> tuple[
     if not settings.profiles_path:
         _refuse_an_unapplied_temperature("default", settings)
         _refuse_reasoning_under_guided_decoding("default", settings)
+        _refuse_corrections_in_superset_mode("default", settings)
         return {"default": Profile("default", None, settings)}, "default"
     if settings.mode_settings:
         raise ProfileFileError("MNEMIQ_PROFILES_PATH and MNEMIQ_MODE_SETTINGS are both set: "
@@ -545,6 +561,9 @@ def _prompt_texts(settings: Settings, dialect: str) -> dict[str, str]:
 
         texts["metric step system"] = metric_step.METRIC_STEP_PROMPT
         texts["metric step user"] = metric_step.user_text("q", Offer(metrics=()))
+    if settings.corrections_min_similarity is not None:  # likewise: a profile that shows none keeps its version
+        texts["writer user corrections"] = prompts.user_prompt(
+            dataclasses.replace(_sample_packet(), corrections=[_Sample(question="q", sql="s")]), "F")
     if settings.metrics_path:
         # Imported metrics reach the prompt only from a metrics file, under their own heading: hashed only here, so a
         # deployment with no file keeps its version.
@@ -571,7 +590,7 @@ def _no_credentials(name: str, value):
 # a version moves when what the profile runs moves (the shipped starter's evidence records its versions).
 # Profile fields added after profile versions were first recorded, each with its unset value, left out of the view at
 # that value, as the mode fields below are: a profile that does not set one keeps its version.
-_LATER_PROFILE_FIELDS = {"metric_base_url": None, "metric_model": None}
+_LATER_PROFILE_FIELDS = {"metric_base_url": None, "metric_model": None, "corrections_min_similarity": None}
 _LATER_MODE_FIELDS = {"empty_retries": 0, "retry_answered_empties": False, "repair_hints": False,
                       "short_vote": "decline", "metric_step": False}
 

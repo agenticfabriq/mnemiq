@@ -66,6 +66,8 @@ class ContextPacket:
     dimensions: list[Dimension] = field(default_factory=list)
     concepts: list[ResolvedConcept] = field(default_factory=list)
     examples: list[Example] = field(default_factory=list)  # Plan 08 seam; filled by retrieve()
+    # The approved corrections for closely related questions, none unless the deployment shows them. Never among `examples`.
+    corrections: list[Example] = field(default_factory=list)
     # Prior turns, already scoped to this identity's authorization boundary by the caller.
     history: list[HistoryTurn] = field(default_factory=list)
     # (sent, described) when `mnemiq.semantic.fit` withheld column descriptions to fit the window
@@ -222,15 +224,21 @@ def _say_index_is_another_version(indexed: str, served: str) -> None:
                    "database, a restart)", indexed, served, indexed)
 
 
+# The most corrections a question is shown, as many as the past corrections measured beside it.
+MAX_CORRECTIONS = 5
+
+
 def _retrieve_examples(con, embedding, allowed: set[str], k: int = 5, *,
                        not_raw: frozenset[tuple[str, str]],
-                       held: frozenset[tuple[str, str]] | None = None) -> list[Example]:
+                       held: frozenset[tuple[str, str]] | None = None,
+                       table: str = "example", at_least: float | None = None) -> list[Example]:
     """Top-k validated examples by QUESTION similarity to the asked question -- on-target
     few-shot, not per-table. Never surfaces an example touching a table outside the grants, nor
     one reading a column the identity does not read raw (`not_raw`, M144): its SQL would show the
     model that column's name and use, which the card withheld. With `held`, only the examples it
     names, as (question, SQL), are eligible: the served snapshot's, so one it withdrew is never
-    shown from an index built for another (M392)."""
+    shown from an index built for another (M392). `table` is where they are indexed (`semantic.store`), and with
+    `at_least`, one whose question is less alike than that is left out."""
     if not allowed or held is not None and not held:
         return []  # no eligible table or example: an empty answer, not a query `IN ()` would fail
     placeholders = ", ".join("?" for _ in allowed)
@@ -243,8 +251,8 @@ def _retrieve_examples(con, embedding, allowed: set[str], k: int = 5, *,
     # unremarkable state (examples were never built, or enrich_examples is off), so it is not
     # logged -- every one of retrieve()'s callers would otherwise warn on every call.
     table_exists = con.execute(
-        "SELECT 1 FROM information_schema.tables WHERE table_name = 'example' "
-        "AND table_schema = current_schema() AND table_catalog = current_database()"
+        "SELECT 1 FROM information_schema.tables WHERE table_name = ? "
+        "AND table_schema = current_schema() AND table_catalog = current_database()", [table]
     ).fetchone()
     if table_exists is None:
         return []
@@ -257,16 +265,19 @@ def _retrieve_examples(con, embedding, allowed: set[str], k: int = 5, *,
         # The held examples are matched in the query, before the cut, so a withdrawn one never takes a held one's
         # place: on the pair, as two parallel lists, the position of each in the other's.
         pairs = sorted(held) if held is not None else []
+        # Of the corrections, which are few, every one: three times `k` nearer ones reading a column this identity does not
+        # read raw would leave none that it does. The examples keep the cut their ranking was measured with.
+        cut = k * 3 if at_least is None else max(k * 3, len(pairs))
         rows = con.execute(
             "SELECT question, sql, tables, object_id, "
             f"array_cosine_similarity(embedding, ?::FLOAT[{len(embedding)}]) AS s "
-            f"FROM example WHERE object_id IN ({placeholders}) "
+            f"FROM {table} WHERE object_id IN ({placeholders}) "
             "AND list_has_all(?::VARCHAR[], from_json(tables, '[\"VARCHAR\"]')) "
             + ("AND list_contains(?::STRUCT(q VARCHAR, s VARCHAR)[], {'q': question, 's': sql}) "
                if held is not None else "")
             + "ORDER BY s DESC, object_id, question, sql, tables LIMIT ?",
             [embedding, *allowed, sorted(allowed),
-             *([[{"q": q, "s": sql} for q, sql in pairs]] if held is not None else []), k * 3],
+             *([[{"q": q, "s": sql} for q, sql in pairs]] if held is not None else []), cut],
         ).fetchall()
     except Exception as exc:
         # The table exists but the query still failed. The case this branch is FOR is an
@@ -282,7 +293,9 @@ def _retrieve_examples(con, embedding, allowed: set[str], k: int = 5, *,
         logger.warning("example retrieval failed; few-shot examples skipped: %s", exc)
         return []
     out: list[Example] = []
-    for question, sql, tables_json, object_id, _s in rows:
+    for question, sql, tables_json, object_id, alike in rows:
+        if at_least is not None and not alike >= at_least:  # nor one whose likeness is no number
+            continue
         tables = json.loads(tables_json)
         # An example must not reveal a forbidden table, nor a column this identity may not read.
         if set(tables) <= allowed and _reads_only_raw(sql, not_raw):
@@ -290,6 +303,24 @@ def _retrieve_examples(con, embedding, allowed: set[str], k: int = 5, *,
         if len(out) >= k:
             break
     return out
+
+
+def examples_held(snapshot, *, corrections: bool) -> frozenset[tuple[str, str]] | None:
+    """`snapshot`'s corrections, or its other examples, as the (question, SQL) an index is read by; None without one. Apart,
+    though each has its own index: a correction since retired can be word for word an example still held, and the index of
+    an earlier snapshot would then show it as one a person approves."""
+    if snapshot is None:
+        return None
+    return frozenset((e.question, e.sql) for e in (snapshot.corrections if corrections else snapshot.examples))
+
+
+def without_its_own_correction(snapshot, case_id: str | None, question: str):
+    """`snapshot` as a question being graded is shown it: without the correction its own eval case came with (they share
+    an id), or one of the same question, either of which holds the answer."""
+    from mnemiq.feedback.corrections import same_question
+
+    kept = [c for c in snapshot.corrections if c.correction_id != case_id and not same_question(c.question, question)]
+    return snapshot if len(kept) == len(snapshot.corrections) else snapshot.model_copy(update={"corrections": kept})
 
 
 def _reads_only_raw(sql: str, not_raw: frozenset[tuple[str, str]]) -> bool:
@@ -409,6 +440,7 @@ def retrieve(
     card_style: str = "cards",
     grants: GrantSet | None = None,
     dialect: str | None = None,
+    corrections_min_similarity: float | None = None,
     *,
     withheld: Callable[[str], bool] | None,
 ) -> ContextPacket:
@@ -436,6 +468,9 @@ def retrieve(
     retrieved, and they are left out before the examples are cut to `k`, so none takes the place of one that may be shown.
     The packet carries it on (`ContextPacket.withheld`), for the metric step's offer of values. Required: a caller says
     None itself, where no request's grants apply or, in Superset mode, where its own rule withholds instead.
+
+    `corrections_min_similarity`, the setting of that name, is how alike a correction's question must be to be shown; None
+    shows none.
 
     Every read of the store here runs on one store cursor of its own (`on_a_store_cursor`): requests retrieve from
     worker threads that share the store's connection.
@@ -572,8 +607,12 @@ def retrieve(
     eligible = set(grants.objects) & set(scoped) if snapshot is not None else set(grants.objects)
     if withheld is not None:
         eligible = {table for table in eligible if not withheld(table)}
-    held = frozenset((e.question, e.sql) for e in snapshot.examples) if snapshot is not None else None
-    packet.examples = _retrieve_examples(con, embedding, eligible, k=k, not_raw=not_raw, held=held)
+    packet.examples = _retrieve_examples(con, embedding, eligible, k=k, not_raw=not_raw,
+                                         held=examples_held(snapshot, corrections=False))
+    if corrections_min_similarity is not None:
+        packet.corrections = _retrieve_examples(con, embedding, eligible, k=MAX_CORRECTIONS, not_raw=not_raw,
+                                                held=examples_held(snapshot, corrections=True), table="correction",
+                                                at_least=corrections_min_similarity)
     if ontology_index is not None and packet.cards:
         packet.concepts = _resolve_concepts(
             question, columns, {c.object_id for c in packet.cards}, ontology_index, grants

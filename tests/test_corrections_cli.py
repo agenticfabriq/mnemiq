@@ -1,6 +1,7 @@
 """`mnemiq feedback` and `mnemiq corrections`, run as a person runs them, over a source and the snapshot enrich saved."""
 
 import json
+import os
 import sqlite3
 import subprocess
 import sys
@@ -12,6 +13,7 @@ from mnemiq.cli import build_parser, main
 from mnemiq.enrichment.pipeline import content_version, enrich_structural
 from mnemiq.eval.golden import load_cases
 from mnemiq.feedback.corrections import Correction, load_corrections, save_corrections
+from mnemiq.llm.embeddings import FakeEmbedder
 from mnemiq.store.bootstrap import init_store
 from mnemiq.store.snapshot_store import save_snapshot
 
@@ -67,13 +69,13 @@ def _feedback(run, question=TOTAL[0], sql=TOTAL[1], *more):
     return run("feedback", "--question", question, "--sql", sql, *more)
 
 
-def test_feedback_saves_a_correction_that_passes_as_waiting_and_says_it_is_not_shown(acme, run):
+def test_feedback_saves_a_correction_that_passes_as_waiting_and_says_when_it_is_shown(acme, run):
     code, said = _feedback(run, *TOTAL, "--note", "gross")
     assert code == 0
     one, = _held(acme)
     assert (one.question, one.sql) == TOTAL
     assert (one.state, one.by, one.note, one.source_id, one.approved_by) == ("waiting", "ada", "gross", "acme-claims", None)
-    assert one.id in said and "not shown to the model" in said
+    assert one.id in said and "off unless you set it" in said
     case, = load_cases(str(acme / "kept" / "eval-cases.json"))
     assert (case.id, case.question, case.db_id) == (one.id, TOTAL[0], "acme-claims")
     assert SQLiteAdapter(str(acme / "acme.sqlite")).execute(case.gold_sql) == [(60,)]
@@ -137,7 +139,7 @@ def test_a_correction_is_approved_by_name_and_retired(acme, run):
     _feedback(run)
     id_ = _held(acme)[0].id
     code, said = run("corrections", "approve", id_, "--by", "bo")
-    assert code == 0 and "not shown to the model" in said
+    assert code == 0 and "mnemiq corrections apply" in said and "off unless you set it" in said
     one, = _held(acme)
     assert (one.state, one.by, one.approved_by) == ("approved", "ada", "bo") and one.approved_at
     assert run("corrections", "approve", id_)[1].startswith(f"{id_} is already approved, by bo")
@@ -420,3 +422,582 @@ def test_the_eval_command_refuses_a_case_of_a_source_it_does_not_read(acme, run,
     code, said = run("eval", "--golden", golden)
     assert code == 1 and "acme-claims" in said and _held(acme)[0].id in said
     assert "MNEMIQ_SOURCE_ID" in said and "mnemiq sweep" in said
+
+
+# -- `mnemiq corrections apply` ---------------------------------------------------------------------------------------
+
+def _store(acme):
+    return init_store(str(acme / "kept" / "store.duckdb"))
+
+
+def _saved(acme):
+    from mnemiq.store.snapshot_store import current_version, load_snapshot
+
+    con = _store(acme)
+    try:
+        return load_snapshot(con, current_version(con, "acme-claims"))
+    finally:
+        con.close()
+
+
+def _save(acme, snapshot) -> None:
+    con = _store(acme)
+    save_snapshot(con, snapshot.model_copy(update={"version": content_version(snapshot)}))
+    con.close()
+
+
+@pytest.fixture
+def embedder(monkeypatch):
+    """The embedder `mnemiq build` indexes by, answering here: no other model is called."""
+    monkeypatch.setattr("mnemiq.llm.embeddings.LLMEmbedder", lambda settings: FakeEmbedder())
+
+
+def test_apply_puts_the_approved_ones_in_the_latest_snapshot_and_its_index(acme, run, embedder):
+    from mnemiq.semantic.store import indexed_version
+
+    before = _saved(acme)
+    _feedback(run)
+    _feedback(run, "How many people?", "SELECT count(*) FROM person")
+    mine = _held(acme)[0].id
+    run("corrections", "approve", mine)
+    code, said = run("corrections", "apply")
+    assert code == 0 and "1 approved correction" in said
+    after = _saved(acme)
+    assert [(c.correction_id, c.question) for c in after.corrections] == [(mine, TOTAL[0])] and after.examples == []
+    assert after.version != before.version and after.columns == before.columns
+    assert after.value_index_digest == before.value_index_digest, "the values it was saved with are still its own"
+    con = _store(acme)
+    assert indexed_version(con, "acme-claims") == after.version
+    con.close()
+
+
+def test_apply_twice_is_applying_once_and_a_retired_one_leaves(acme, run, embedder):
+    before = _saved(acme)
+    _feedback(run)
+    mine = _held(acme)[0].id
+    run("corrections", "approve", mine)
+    run("corrections", "apply")
+    once = _saved(acme)
+    assert run("corrections", "apply")[0] == 0 and _saved(acme) == once
+    run("corrections", "retire", mine)
+    code, said = run("corrections", "apply")
+    assert code == 0 and "0 approved correction" in said
+    assert _saved(acme).corrections == [] and _saved(acme).version == before.version
+
+
+def test_apply_says_what_no_longer_passes_and_leaves_it_out(acme, run, embedder):
+    _feedback(run)
+    mine = _held(acme)[0].id
+    run("corrections", "approve", mine)
+    con = sqlite3.connect(acme / "acme.sqlite")
+    con.executescript("ALTER TABLE claim RENAME COLUMN amount TO gross;")
+    con.close()
+    code, said = run("corrections", "apply")
+    assert code == 0 and f"correction {mine} is left out" in said and _saved(acme).corrections == []
+    assert _held(acme)[0].state == "approved", "a renamed column is a reason to mend it, not to lose it"
+
+
+@pytest.fixture
+def laid(acme, run, embedder):
+    """A deployment whose snapshot holds one approved correction."""
+    _feedback(run)
+    run("corrections", "approve", _held(acme)[0].id)
+    run("corrections", "apply")
+    held = _saved(acme)
+    assert held.corrections
+    return held
+
+
+@pytest.fixture
+def locked(acme):
+    """The source as another process holds it: SQLite answers no one else, and DuckDB says the statement was refused."""
+    held = subprocess.Popen([sys.executable, "-c", "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); "
+                             "c.execute('BEGIN EXCLUSIVE'); print('held', flush=True); sys.stdin.read()",
+                             str(acme / "acme.sqlite")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    assert held.stdout.readline() == "held\n"
+    yield
+    held.communicate("")
+
+
+def test_a_source_that_answers_nothing_takes_no_correction_out(acme, run, laid, locked):
+    code, said = run("corrections", "apply")
+    assert code == 1 and "nothing applied: the source does not answer. Run it again" in said
+    assert _saved(acme) == laid
+
+
+def test_nor_one_that_is_no_database(acme, run, laid):
+    (acme / "acme.sqlite").write_bytes(b"no database" * 1_000)
+    code, said = run("corrections", "apply")
+    assert code == 1 and "nothing applied: the source does not answer" in said
+    assert _saved(acme) == laid
+
+
+def test_nor_a_statement_somebody_stopped(acme, run, laid, monkeypatch):
+    from mnemiq.execute.runner import QueryCancelledError
+    from mnemiq.feedback import check
+
+    def stopped(*_args, **_kwargs):
+        raise QueryCancelledError("The query was cancelled.")
+
+    monkeypatch.setattr(check, "run", stopped)
+    code, said = run("corrections", "apply")
+    assert code == 1 and "nothing applied: The query was cancelled. Run it again" in said
+    assert _saved(acme) == laid
+
+
+def test_a_correction_whose_table_is_gone_is_left_out_all_the_same(acme, run, laid):
+    con = sqlite3.connect(acme / "acme.sqlite")
+    con.executescript("DROP TABLE claim;")
+    con.close()
+    code, said = run("corrections", "apply")
+    assert code == 0 and "is left out" in said and _saved(acme).corrections == [], "the source answers for its other table"
+
+
+def test_a_source_whose_tables_are_all_gone_is_sent_to_enrich(acme, run, laid):
+    con = sqlite3.connect(acme / "acme.sqlite")
+    con.executescript("DROP TABLE claim; DROP TABLE person;")
+    con.close()
+    code, said = run("corrections", "apply")
+    assert code == 1 and "nothing applied" in said and "`mnemiq enrich` if its tables are gone" in said
+    assert _saved(acme) == laid
+
+
+def test_nor_a_source_that_could_not_be_asked(acme, run, laid, monkeypatch):
+    from mnemiq.feedback import check
+    from mnemiq.sql.verdict import Refusal, RefusalCode
+
+    refusal = Refusal(code=RefusalCode.SOURCE_UNAVAILABLE, message="The source could not be reached.")
+    monkeypatch.setattr(check, "decide_with_snapshot", lambda *_args, **_kwargs: refusal)
+    code, said = run("corrections", "apply")
+    assert code == 1 and "nothing applied: The source could not be reached. Run it again" in said
+    assert _saved(acme) == laid
+
+
+def test_apply_with_nowhere_to_embed_changes_nothing(acme, run, monkeypatch):
+    for name in ("MNEMIQ_LLM_BASE_URL", "MNEMIQ_LLM_API_KEY", "MNEMIQ_EMBED_BASE_URL", "MNEMIQ_EMBED_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    before = _saved(acme)
+    _feedback(run)
+    run("corrections", "approve", _held(acme)[0].id)
+    code, said = run("corrections", "apply")
+    assert code == 1 and "embed" in said.lower() and "Traceback" not in said
+    assert _saved(acme) == before
+
+
+def test_an_embedder_that_is_down_leaves_the_snapshot_and_its_index(acme, run, monkeypatch):
+    # A snapshot saved beside the last one's index would be served by the next restart, of an `apply` that failed.
+    from mnemiq.semantic.store import indexed_version
+
+    class Down:
+        dim = 1536
+
+        def embed(self, texts):
+            raise RuntimeError("the endpoint is down")
+
+    _feedback(run)
+    run("corrections", "approve", _held(acme)[0].id)
+    with monkeypatch.context() as up:
+        up.setattr("mnemiq.llm.embeddings.LLMEmbedder", lambda settings: FakeEmbedder())
+        main(["build"])
+    before = _saved(acme)
+    monkeypatch.setattr("mnemiq.llm.embeddings.LLMEmbedder", lambda settings: Down())
+    with pytest.raises(RuntimeError, match="down"):
+        main(["corrections", "apply"])
+    con = _store(acme)
+    assert indexed_version(con, "acme-claims") == before.version
+    con.close()
+    assert _saved(acme) == before
+
+
+@pytest.mark.parametrize("module,writes", [("mnemiq.semantic.store", "_replace_examples"),
+                                           ("mnemiq.store.snapshot_store", "save_snapshot")], ids=["index", "snapshot"])
+def test_nor_is_either_written_without_the_other(acme, run, embedder, monkeypatch, module, writes):
+    import importlib
+
+    from mnemiq.semantic.store import indexed_version
+
+    main(["build"])
+    _feedback(run)
+    run("corrections", "approve", _held(acme)[0].id)
+    before, real = _saved(acme), getattr(importlib.import_module(module), writes)
+
+    def fails(*args, **kwargs):
+        real(*args, **kwargs)
+        raise OSError("No space left on device")
+
+    with monkeypatch.context() as full:
+        full.setattr(f"{module}.{writes}", fails)
+        code, said = run("corrections", "apply")
+        assert code == 1 and "nothing applied: No space left on device" in said and "corrections file" not in said
+    con = _store(acme)
+    assert indexed_version(con, "acme-claims") == before.version
+    con.close()
+    assert _saved(acme) == before
+
+
+def test_what_fails_after_the_two_are_saved_is_said_to_be_left_to_build(acme, run, embedder, monkeypatch):
+    # The control database, say, which is told of the snapshot last. The snapshot and its index are there by then.
+    _feedback(run)
+    run("corrections", "approve", _held(acme)[0].id)
+    monkeypatch.setenv("MNEMIQ_CONTROL_DSN", "postgresql://127.0.0.1:9/control")
+
+    def unreachable(*_args):
+        raise ConnectionError("no route to 127.0.0.1 as control-user")
+
+    monkeypatch.setattr("mnemiq.store.control.publish_version", unreachable)
+    for _again in range(2):  # nothing is new to save the second time, and the replicas have still not been told
+        code, said = run("corrections", "apply")
+        saved = _saved(acme)
+        assert code == 1 and [c.correction_id for c in saved.corrections] == [_held(acme)[0].id]
+        assert f"snapshot {saved.version} is saved with its index" in said and "run `mnemiq build`" in said
+        assert "nothing applied" not in said and "control-user" not in said
+
+
+def test_while_the_replicas_are_told_the_file_is_free_and_the_store_is_not(acme, run, embedder, monkeypatch):
+    # A control database can take its time, and whoever retires a correction does not wait for it. Whoever would save a newer
+    # snapshot is refused until then, by `apply` and by `build`: told of the two the other way round, the replicas would go
+    # back.
+    _feedback(run)
+    mine = _held(acme)[0].id
+    run("corrections", "approve", mine)
+    monkeypatch.setenv("MNEMIQ_CONTROL_DSN", "postgresql://127.0.0.1:9/control")
+    ran = []
+
+    def meanwhile(*_args):
+        for words in (["corrections", "retire", mine], ["corrections", "apply"]):
+            ran.append(subprocess.run([sys.executable, "-m", "mnemiq.cli", *words], capture_output=True, text=True, timeout=60))
+
+    monkeypatch.setattr("mnemiq.store.control.publish_version", meanwhile)
+    assert run("corrections", "apply")[0] == 0
+    retired, applied = ran
+    assert retired.returncode == 0 and _held(acme)[0].state == "retired", retired.stderr[-600:]
+    assert applied.returncode == 1 and "another process has the store" in applied.stderr, applied.stderr[-600:]
+    ran.clear()
+    assert run("build")[0] == 0
+    assert ran[1].returncode == 1 and "another process has the store" in ran[1].stderr, ran[1].stderr[-600:]
+
+
+def test_a_store_replaced_meanwhile_is_a_sentence(acme, run, embedder, meanwhile):
+    _feedback(run)
+    run("corrections", "approve", _held(acme)[0].id)
+    meanwhile(lambda: (acme / "kept" / "store.duckdb").unlink())
+    code, said = run("corrections", "apply")
+    assert code == 1 and "nothing applied: the store holds no snapshot" in said and "`mnemiq enrich`" in said
+
+
+@pytest.mark.parametrize("words", [("retire",), ("approve", "--yes")])
+def test_no_command_changes_the_file_between_its_last_reading_and_the_save(acme, run, embedder, monkeypatch, words):
+    # `apply` holds the file while the snapshot is written: whoever changes it waits, and `apply` run after sees it.
+    import threading
+
+    from mnemiq.semantic import store
+
+    _feedback(run)
+    mine = _held(acme)[0].id
+    if words[0] == "retire":
+        run("corrections", "approve", mine)
+    other, seen, real = [], [], store._replace_cards
+
+    def writing(*args, **kwargs):
+        other.append(threading.Thread(target=main, args=(["corrections", words[0], mine, *words[1:]],)))
+        other[0].start()
+        other[0].join(timeout=1.5)
+        seen.append(_held(acme)[0].state)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(store, "_replace_cards", writing)
+    before = _held(acme)[0].state
+    assert main(["corrections", "apply"]) == 0
+    other[0].join(timeout=60)
+    assert seen == [before]
+
+
+def test_apply_reads_a_file_it_may_not_lock(acme, run, embedder, monkeypatch):
+    folder = acme / "read-only"
+    folder.mkdir()
+    _feedback(run)
+    run("corrections", "approve", _held(acme)[0].id)
+    (folder / "corrections.json").write_bytes((acme / "kept" / "corrections.json").read_bytes())
+    monkeypatch.setenv("MNEMIQ_CORRECTIONS_PATH", str(folder / "corrections.json"))
+    folder.chmod(0o555)
+    try:
+        code, said = run("corrections", "apply")
+    finally:
+        folder.chmod(0o755)
+    assert code == 0 and "1 approved correction" in said, said
+
+
+def test_but_not_one_whose_lock_is_something_else(acme, run, laid):
+    # A lock that could be made and was not is no sign that nobody changes the file.
+    lock, other = acme / "kept" / "corrections.json.lock", acme / "kept" / "other.txt"
+    lock.unlink(missing_ok=True)
+    other.write_text("not a lock")
+    lock.hardlink_to(other)
+    code, said = run("corrections", "apply")
+    assert code == 1 and "nothing applied" in said and "not a lock" in said and _saved(acme) == laid
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a file whatever its mode")
+def test_nor_one_whose_lock_is_there_and_may_not_be_read(acme, run, laid):
+    # Whoever changes the file takes it: read past it, the file could be changed before the snapshot is saved.
+    lock = acme / "kept" / "corrections.json.lock"
+    assert lock.exists(), "the control: every command that changed the file left one"
+    lock.chmod(0)
+    try:
+        code, said = run("corrections", "apply")
+    finally:
+        lock.chmod(0o600)
+    assert code == 1 and "nothing applied" in said and "corrections.json.lock" in said and _saved(acme) == laid
+
+
+@pytest.mark.parametrize("there", [True, False])
+def test_on_a_file_system_mounted_to_read_the_lock_is_taken_where_there_is_one(acme, run, laid, monkeypatch, there):
+    """Another machine changes the file through a mount it may write, and its lock is seen here. NFS gives an exclusive lock
+    only on a file open for writing, which none is here: a reader asks for a shared one."""
+    import errno
+    import fcntl
+
+    from mnemiq.feedback import corrections
+
+    whole = fcntl.flock
+
+    def on_nfs(lock, how):
+        if how & fcntl.LOCK_EX and lock in opened:
+            raise OSError(errno.EBADF, "Bad file descriptor")
+        return whole(lock, how)
+
+    monkeypatch.setattr(fcntl, "flock", on_nfs)
+
+    lock = acme / "kept" / "corrections.json.lock"
+    if not there:
+        lock.unlink()
+    real, opened = corrections.os.open, []
+
+    def mounted(path, flags, *mode):
+        if str(path).endswith(".lock"):
+            if flags & corrections.os.O_CREAT:
+                raise OSError(errno.EROFS, "Read-only file system", str(path))
+            opened.append(real(path, flags, *mode))
+            return opened[-1]
+        return real(path, flags, *mode)
+
+    monkeypatch.setattr(corrections.os, "open", mounted)
+    assert run("corrections", "apply")[0] == 0
+    assert bool(opened) is there and _saved(acme).corrections == laid.corrections
+
+
+def test_nor_is_one_retired_while_the_index_was_embedded_laid(acme, run, monkeypatch):
+    _feedback(run)
+    mine = _held(acme)[0].id
+    run("corrections", "approve", mine)
+    before = _saved(acme)
+
+    class Slow(FakeEmbedder):
+        def embed(self, texts):
+            if _held(acme)[0].state == "approved":
+                main(["corrections", "retire", mine])  # neither waits for the other: the file is not held yet
+            return super().embed(texts)
+
+    monkeypatch.setattr("mnemiq.llm.embeddings.LLMEmbedder", lambda settings: Slow())
+    code, said = run("corrections", "apply")
+    assert code == 1 and "changed" in said and _saved(acme) == before
+
+
+def test_apply_lays_the_file_as_it_is_once_the_sql_has_run(acme, run, embedder, meanwhile):
+    _feedback(run)
+    mine = _held(acme)[0].id
+    run("corrections", "approve", mine)
+    meanwhile(lambda: main(["corrections", "retire", mine]))
+    code, said = run("corrections", "apply")
+    assert code == 1 and "changed" in said and _saved(acme).corrections == []
+
+
+def test_nor_over_a_snapshot_saved_meanwhile(acme, run, embedder, meanwhile):
+    def enriched_again():
+        _save(acme, _saved(acme).model_copy(update={"ontology_version": "later"}))
+
+    _feedback(run)
+    run("corrections", "approve", _held(acme)[0].id)
+    meanwhile(enriched_again)
+    code, said = run("corrections", "apply")
+    assert code == 1 and "newer snapshot" in said
+    assert _saved(acme).ontology_version == "later" and _saved(acme).corrections == []
+
+
+def test_nor_over_one_that_says_the_same_and_was_made_since(acme, run, embedder, meanwhile):
+    """Its version is of what it says: when it was made and which records it is from are not in it, and would be put back."""
+    _feedback(run)
+    run("corrections", "approve", _held(acme)[0].id)
+    meanwhile(lambda: _save(acme, _saved(acme).model_copy(update={"created_at": "2027-01-01T00:00:00+00:00"})))
+    code, said = run("corrections", "apply")
+    assert code == 1 and "newer snapshot" in said
+    assert _saved(acme).created_at == "2027-01-01T00:00:00+00:00" and _saved(acme).corrections == []
+
+
+def test_a_snapshot_made_before_certified_examples_were_marked_is_sent_to_enrich(acme, run, embedder):
+    from mnemiq.contract import Example
+    from mnemiq.contract.semantic import CertifiedRef
+
+    _feedback(run)
+    run("corrections", "approve", _held(acme)[0].id)
+    _save(acme, _saved(acme).model_copy(update={
+        "examples": [Example(question="Who?", sql="SELECT name FROM person", tables=["claim"], object_id="claim")],
+        "certified_refs": [CertifiedRef(object_type="example", object_id="who", version_hash="1")]}))
+    before = _saved(acme)
+    code, said = run("corrections", "apply")
+    assert code == 1 and "run `mnemiq enrich` first" in said and _saved(acme) == before
+
+
+def test_a_correction_that_failed_for_a_moment_is_asked_again(acme, run, laid, monkeypatch):
+    """The source answers by the time it is asked for one row, so the failure says nothing of the SQL until it is run again."""
+    from mnemiq.execute.runner import ExecutionError
+    from mnemiq.feedback import check
+
+    real, ran = check.run, []
+
+    def once(adapter, sql, **how):
+        ran.append(sql)
+        if len(ran) == 1:
+            raise ExecutionError("The source rejected this query.")
+        return real(adapter, sql, **how)
+
+    monkeypatch.setattr(check, "run", once)
+    code, said = run("corrections", "apply")
+    assert code == 0 and "left out" not in said and _saved(acme).corrections == laid.corrections and len(ran) == 3
+
+
+def test_what_is_left_out_is_said_without_what_the_sql_or_the_data_holds(acme, run, embedder):
+    """A run's log and the snapshot are read by more than who may read the correction. `list --check` says it whole."""
+    from mnemiq.semantic.values import harvest_values, keyed_by_values, save_with_values
+
+    con = _store(acme)
+    snapshot = _saved(acme)
+    rows = harvest_values(SQLiteAdapter(str(acme / "acme.sqlite")), snapshot)
+    save_with_values(con, keyed_by_values(snapshot, rows), rows)
+    con.close()
+    mine = Correction(id="fb-1", source_id="acme-claims", question="How many in Oslo?", state="approved", by="ada",
+                      sql="SELECT count(*) FROM person WHERE city = 'Osloo'", at="2026-12-28T16:00:00+00:00")
+    save_corrections(str(acme / "kept" / "corrections.json"), [mine])
+    code, said = run("corrections", "apply")
+    assert code == 0 and "fb-1 is left out: it filters on a value its column does not hold" in said
+    assert "`mnemiq corrections list --check` says more" in said
+    kept = _saved(acme).model_dump_json()
+    assert not [held for held in ("Osloo", "Paris", "Lima", "How many in") if held in said or held in kept]
+    assert "Osloo" in run("corrections", "list", "--check")[1]
+
+
+def test_nor_does_a_log_quote_it_in_the_sources_words(acme, run, laid, caplog):
+    """What a source says of a statement it refuses quotes the statement, and the engine logs it for whoever asked. Laying is
+    asked by a run, whose log is read by more than who may read the correction."""
+    mine = _held(acme)[0]
+    save_corrections(str(acme / "kept" / "corrections.json"), [mine.model_copy(update={
+        "sql": "SELECT sum(amount) FROM claim WHERE amount > 0 AND 'Ada Example' <> ''"})])
+    con = sqlite3.connect(acme / "acme.sqlite")
+    con.executescript("ALTER TABLE claim RENAME COLUMN amount TO gross;")
+    con.close()
+    caplog.clear()
+    code, said = run("corrections", "apply")
+    assert code == 0 and "is left out" in said and "Ada Example" not in caplog.text + said
+    run("corrections", "list", "--check")
+    assert "Ada Example" in caplog.text, "the control: whoever asks of it by name is told what the source said"
+
+
+def test_a_check_with_no_words_of_its_own_is_named_by_its_code(acme, run, laid):
+    mine = _held(acme)[0]
+    save_corrections(str(acme / "kept" / "corrections.json"), [mine.model_copy(update={
+        "sql": "SELECT x FROM (VALUES ('Ada Example')) AS t(x)"})])
+    code, said = run("corrections", "apply")
+    assert code == 0 and "it does not pass a check a question's own SQL does (unmodelled_source)" in said, said
+
+
+def test_apply_leaves_the_certified_examples(acme, run, embedder):
+    from mnemiq.contract import Example
+
+    certified = Example(question="How many people?", sql="SELECT COUNT(*) FROM person", tables=["person"],
+                        object_id="person", source="certified")
+    _save(acme, _saved(acme).model_copy(update={"examples": [certified]}))
+    assert run("corrections", "apply")[0] == 0
+    assert _saved(acme).examples == [certified]
+
+
+# -- a federation -----------------------------------------------------------------------------------------------------
+
+@pytest.fixture
+def federation(acme, run, embedder, monkeypatch):
+    """The deployment with a second source, built, and one approved correction of the first not yet laid; `held` gives all
+    that a build and `apply` write."""
+    from mnemiq.semantic.values import harvest_values, keyed_by_values, save_with_values
+
+    second = acme / "shops.sqlite"
+    con = sqlite3.connect(second)
+    con.executescript("CREATE TABLE shop (shop_id INTEGER PRIMARY KEY, city TEXT); INSERT INTO shop VALUES (1, 'Rome'), (2, 'Oslo');")
+    con.close()
+    manifest = json.loads((acme / "sources.json").read_text())
+    (acme / "sources.json").write_text(json.dumps([*manifest, {
+        "id": "shops", "kind": "sqlite", "target": str(second), "catalog": "shops", "schema": "main"}]))
+    monkeypatch.setenv("MNEMIQ_SOURCE_ID", "acme-claims")
+    con = _store(acme)
+    for path, snapshot in ((acme / "acme.sqlite", _saved(acme)), (second, enrich_structural(SQLiteAdapter(str(second)), "shops"))):
+        rows = harvest_values(SQLiteAdapter(str(path)), snapshot)
+        save_with_values(con, keyed_by_values(snapshot, rows), rows)
+    con.close()
+    main(["build"])
+    _feedback(run)
+    assert run("corrections", "approve", _held(acme)[0].id)[0] == 0
+
+    def held():
+        con = _store(acme)
+        try:
+            return (_saved(acme), sorted(con.execute("SELECT object_id, version FROM semantic_object").fetchall()),
+                    sorted(con.execute("SELECT object_id, column_name, value_text FROM value_index "
+                                       "WHERE source_id = 'federated'").fetchall()))
+        finally:
+            con.close()
+
+    return held
+
+
+def test_apply_in_a_federation_lays_it_and_makes_the_one_index(acme, run, federation):
+    _snapshot, cards, values = federation()
+    code, said = run("corrections", "apply")
+    assert code == 0 and "1 approved correction" in said, said
+    after = federation()
+    assert [c.question for c in after[0].corrections] == [TOTAL[0]] and after[2] == values and after[1] != cards
+    con = _store(acme)
+    assert con.execute("SELECT sql, tables, source_id FROM correction").fetchall() == [
+        ("SELECT SUM(amount) FROM acme.claim", '["acme.claim"]', "federated")]
+    con.close()
+
+
+def test_a_value_copy_that_fails_leaves_the_snapshot_the_index_and_the_values(run, federation, monkeypatch):
+    # The values another source's new enrichment wrote are copied last: a snapshot and index saved without them would mix.
+    from mnemiq.store import federated_build
+
+    before = federation()
+    real = federated_build._copy_member
+
+    def fails(*args):
+        real(*args)
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(federated_build, "_copy_member", fails)
+    code, said = run("corrections", "apply")
+    assert code == 1 and "nothing applied: No space left on device" in said
+    assert federation() == before
+
+
+def test_another_sources_unmarked_certified_examples_stop_it(acme, run, federation):
+    from mnemiq.contract import Example
+    from mnemiq.contract.semantic import CertifiedRef
+    from mnemiq.store.snapshot_store import current_version, load_snapshot
+
+    con = _store(acme)
+    shops = load_snapshot(con, current_version(con, "shops")).model_copy(update={
+        "examples": [Example(question="Where?", sql="SELECT city FROM shop", tables=["shop"], object_id="shop")],
+        "certified_refs": [CertifiedRef(object_type="example", object_id="where", version_hash="1")]})
+    save_snapshot(con, shops.model_copy(update={"version": content_version(shops)}))
+    con.close()
+    before = federation()
+    code, said = run("corrections", "apply")
+    assert code == 1 and "shops" in said and "run `mnemiq enrich` first" in said
+    assert federation() == before

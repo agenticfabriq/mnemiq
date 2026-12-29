@@ -414,6 +414,11 @@ def run_measurement(base: Settings, cases: Sequence[EvaluationCase], *, store_di
             # A feed that fails soft reads as empty: measured, the other arm's whole corpus would
             # count as the difference.
             raise MeasurementRefused(f"{name}: its records feed could not be read ({shown_url_setting(url)})")
+        if examples := sorted(record.envelope.object_id for record in certified.records
+                              if record.envelope.object_type == "example"):
+            raise MeasurementRefused(f"{name}: its feed certifies {len(examples)} example(s), {', '.join(examples)}, which "
+                                     "enrichment runs against the source as it lays them and an arm is built without: "
+                                     "measure a feed that holds none")
         snapshot = _built_as_enrichment_builds(name, recorder, certified)
         # The arm saved with the values `mnemiq enrich` would hold under its records, as enrichment saves them (M527).
         # The copied index holds the plain snapshot's: a column this arm's records mark personal would keep its values

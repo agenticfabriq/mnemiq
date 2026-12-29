@@ -10,7 +10,7 @@ import httpx
 import pytest
 
 from mnemiq.config import Settings
-from mnemiq.contract import Column, Definition, Snapshot, SourceBinding
+from mnemiq.contract import Column, Definition, Example, Snapshot, SourceBinding
 from mnemiq.generate.generator import GENERATOR_MAX_TOKENS
 from mnemiq.llm import window
 from mnemiq.llm.window import WindowReport, check_window, count_on_server, largest_prompt
@@ -71,6 +71,13 @@ class _Roles:
 _ALL = _Everything()
 
 
+def _holding(*examples: tuple[str, str], snapshot: Snapshot | None = None, owner: str = "wide") -> Snapshot:
+    """The snapshot with these (question, SQL) among its examples: only what the served one holds is ever sent."""
+    base = snapshot or _snapshot()
+    return base.model_copy(update={"examples": [
+        *base.examples, *(Example(question=q, sql=s, tables=[owner], object_id=owner) for q, s in examples)]})
+
+
 def _con_with_examples(examples: list[tuple[str, str]]) -> duckdb.DuckDBPyConnection:
     con = duckdb.connect()
     con.execute("CREATE TABLE example (question TEXT, sql TEXT, tables TEXT, object_id TEXT, "
@@ -82,9 +89,10 @@ def _con_with_examples(examples: list[tuple[str, str]]) -> duckdb.DuckDBPyConnec
 
 
 def test_the_largest_prompt_holds_the_k_widest_cards_and_what_rides_with_them():
-    con = _con_with_examples([("short?", "SELECT 1"), ("a much longer question?" * 5, "SELECT " + "x, " * 50),
-                              ("medium question?", "SELECT a, b")])
-    system, user, cards = largest_prompt(con, _snapshot(), _settings(), "duckdb")
+    held = [("short?", "SELECT 1"), ("a much longer question?" * 5, "SELECT " + "x, " * 50),
+            ("medium question?", "SELECT a, b")]
+    con = _con_with_examples(held)
+    system, user, cards = largest_prompt(con, _holding(*held), _settings(), "duckdb")
 
     assert cards == 2
     assert "wide" in user and "middle" in user
@@ -244,8 +252,8 @@ def test_examples_are_ranked_as_rendered_not_as_stored():
     2,000-character question with `SELECT 1` adds less than a short question with long SQL --
     ranked by stored length it won, and the longer example real retrieval can bring was left out."""
     long_sql = "SELECT " + ", ".join(f"col_{i}" for i in range(150)) + " FROM wide"
-    con = _con_with_examples([("q" * 2000, "SELECT 1"), ("short?", long_sql)])
-    _, user, _ = largest_prompt(con, _snapshot(), _settings(retrieval_k=1), "duckdb")
+    held = [("q" * 2000, "SELECT 1"), ("short?", long_sql)]
+    _, user, _ = largest_prompt(_con_with_examples(held), _holding(*held), _settings(retrieval_k=1), "duckdb")
     assert long_sql in user
 
 
@@ -317,6 +325,8 @@ def test_what_is_sent_is_only_what_that_role_is_shown():
     # Owned by an ungranted table though its SQL reads only granted ones: retrieval drops it too.
     con.execute("INSERT INTO example VALUES ('OWNED_ELSEWHERE?', 'SELECT 1 FROM wide', "
                 "'[\"wide\"]', 'narrow', 's')")
+    snap = _holding(("q?", "SELECT HIDDEN_EXAMPLE FROM narrow"), ("OWNED_ELSEWHERE?", "SELECT 1 FROM wide"),
+                    snapshot=snap, owner="narrow")
     report = window.worst_window(con, snap, _settings(), "duckdb", _Roles({"analyst": analyst}),
                                  http=httpx.Client(transport=httpx.MockTransport(handle)))
     assert report is not None and report.who == "role analyst" and sent

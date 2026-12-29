@@ -7,12 +7,13 @@ as waiting; a person approves or retires it with `mnemiq corrections`. Each says
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import stat
 from collections import Counter
 from collections.abc import Iterator
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from typing import Literal
 from uuid import uuid4
 
@@ -23,6 +24,10 @@ _VERSION = 1
 
 class CorrectionsError(ValueError):
     """The corrections file cannot be used as written. The message is a sentence for the operator."""
+
+
+class NoLock(OSError):
+    """There is no lock beside the corrections file, and this account may make none."""
 
 
 class Correction(BaseModel):
@@ -83,19 +88,41 @@ def changing(path: str) -> Iterator[list[Correction]]:
 
 
 @contextmanager
-def one_at_a_time(path: str, *, like: str | None = None) -> Iterator[None]:
+def kept_as_it_is(path: str) -> Iterator[list[Correction]]:
+    """The corrections at `path`, for one who reads them and changes nothing: no command changes them until this is done.
+    Where this account may make no lock beside the file and none is there, as in a checkout or a mount it may only read,
+    they are as read now: every command that has ever changed the file left one."""
+    with ExitStack() as turn:
+        with suppress(NoLock):
+            turn.enter_context(one_at_a_time(path, reading=True))
+        yield load_corrections(path)
+
+
+@contextmanager
+def one_at_a_time(path: str, *, like: str | None = None, reading: bool = False) -> Iterator[None]:
     """A turn at the file at `path`, whichever way it is reached, for whoever may read it, or `like` where there is none
-    yet. The lock is a file beside it, freed as it closes."""
+    yet. The lock is a file beside it, freed as it closes. Those `reading` have their turn together: a shared lock, which
+    NFS gives on a file open to be read, as the lock is on a file system mounted so."""
     import fcntl  # POSIX, as the sweep's locks are
 
     path = os.path.realpath(path)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+    except OSError as denied:
+        if (refused := _no_lock(denied)) is denied:
+            raise
+        raise refused from denied
     lock = _lock_file(path, path if like is None or os.path.exists(path) else like)
     try:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+        fcntl.flock(lock, fcntl.LOCK_SH if reading else fcntl.LOCK_EX)
         yield
     finally:
         os.close(lock)
+
+
+def _no_lock(denied: OSError) -> OSError:
+    """`denied` as `NoLock` where it says this account may not write there, and itself where it says anything else."""
+    return NoLock(denied.errno, denied.strerror, denied.filename) if denied.errno in (errno.EACCES, errno.EPERM, errno.EROFS) else denied
 
 
 def _lock_file(path: str, example: str) -> int:
@@ -105,8 +132,13 @@ def _lock_file(path: str, example: str) -> int:
     beside = f"{path}.lock"
     try:
         lock = os.open(beside, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o666)
-    except PermissionError:
-        lock = os.open(beside, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as denied:
+        if not isinstance(refused := _no_lock(denied), NoLock):
+            raise
+        try:
+            lock = os.open(beside, os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            raise refused from denied
     held = os.fstat(lock)
     if not stat.S_ISREG(held.st_mode) or held.st_nlink != 1:
         os.close(lock)

@@ -217,3 +217,64 @@ def test_a_table_profiled_from_its_statistics_is_not_read(source):
     assert isinstance(_check(source, empty, snapshot=estimated), Checked)
     assert isinstance(_check(source, "SELECT count(*) FROM person WHERE city = 'Oslo' HAVING count(*) > 5",
                              snapshot=estimated), Failed), "a table read in full still is"
+
+
+def test_nor_is_its_row_asked_for_to_see_whether_the_source_answers(source):
+    from mnemiq.feedback.check import source_answers
+
+    adapter, snapshot = source
+
+    class Reads:
+        """The source, and the statements sent to it; it answers none of them where it is `down`."""
+
+        def __init__(self, down=False):
+            self.sent, self.down = [], down
+
+        def __getattr__(self, name):
+            return getattr(adapter, name)
+
+        def execute_arrow(self, sql, **how):
+            self.sent.append(sql)
+            if self.down:
+                raise OSError("no such host")
+            return adapter.execute_arrow(sql, **how)
+
+    def profiled(*tables):
+        jobs = [Job(id=f"profile:{t}", source_id="acme", kind="profile", status="done", detail="estimated") for t in tables]
+        return snapshot.model_copy(update={"jobs": [j for j in snapshot.jobs if j.kind != "profile"] + jobs})
+
+    reads = Reads()
+    assert source_answers(profiled("claim"), reads) and len(reads.sent) == 1 and "person" in reads.sent[0]
+    every = {b.object_id for b in snapshot.source_bindings}
+    down = Reads(down=True)
+    assert source_answers(profiled(*every), down) and down.sent == [], "with none it may read, the check's own word stands"
+    assert not source_answers(profiled(), down) and down.sent
+
+
+def test_two_checks_at_once_quote_nothing_and_leave_the_log_on():
+    """The benchmark builders lay examples in threads: the one done first must not turn the other's log on, nor the one done
+    last leave it off."""
+    import logging
+
+    from mnemiq.feedback.check import unquoted
+
+    log = logging.getLogger("mnemiq.sql.prove")
+    first, second = unquoted(), unquoted()
+    first.__enter__()
+    second.__enter__()
+    first.__exit__(None, None, None)
+    assert not log.isEnabledFor(logging.CRITICAL), "the second is still checking"
+    second.__exit__(None, None, None)
+    assert log.isEnabledFor(logging.WARNING)
+
+
+def test_a_builder_with_nothing_to_check_leaves_the_log_alone(source, monkeypatch):
+    from types import SimpleNamespace
+
+    from mnemiq.feedback import commands
+
+    adapter, snapshot = source
+    monkeypatch.setattr(commands, "unquoted", lambda: pytest.fail("nothing was checked"))
+    settings = SimpleNamespace(superset_mode=False, local_only=False)
+    made = commands.supplied(settings, snapshot, adapter, records=[], corrections=[], harvested=list)
+    assert made.columns == snapshot.columns and made.examples == made.corrections == []

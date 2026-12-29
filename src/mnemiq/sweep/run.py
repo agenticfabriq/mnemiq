@@ -361,7 +361,7 @@ def _ask(runtime: Runtime, case: EvaluationCase, mode: str, arm: Arm, identity: 
     def engine(question: str) -> AgentAnswer:
         clock["asked"] = time.perf_counter()
         try:
-            answer = runtime.ask(question, identity, mode=mode, emit=emit, profile=arm.profile_id)
+            answer = runtime.ask(question, identity, mode=mode, emit=emit, profile=arm.profile_id, graded=case.id)
         except APIError as exc:  # the provider's own error, from a model call no client wraps: the embedder's
             raised.append(model_error_kind(exc))
             raise

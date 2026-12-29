@@ -1,10 +1,18 @@
 from __future__ import annotations
 
 import hashlib
+import logging
+from functools import cache
+
+import sqlglot
+from sqlglot import exp
+from sqlglot.errors import SqlglotError
 
 from mnemiq.config import SourceSpec
-from mnemiq.contract import Snapshot
+from mnemiq.contract import Example, Snapshot
 from mnemiq.semantic.withheld import lookup_sources
+
+logger = logging.getLogger(__name__)
 
 
 def qualify_object_id(catalog: str, object_id: str) -> str:
@@ -29,11 +37,45 @@ def _composite_version(pairs: list[tuple[SourceSpec, Snapshot]]) -> str:
     return f"fed-{digest}"
 
 
+@cache  # once in a process: a server merges its members again at every check for a newer snapshot
+def _say_left_out(source_id: str, _version: str, catalog: str, which: str) -> None:
+    logger.warning("an example of source %s is left out of the federation, its SQL not readable to name its tables after %s: "
+                   "%s", source_id, catalog, which)
+
+
+def _sql_named_in(catalog: str, example: Example) -> str | None:
+    """`example`'s SQL with each table it reads named as SQL here must name it, after its catalog: bare, the decider
+    refuses it, so shown so it would teach the writer SQL that does not run. None where it cannot be read to name them."""
+    from mnemiq.sql.scope import base_tables
+
+    try:
+        tree = sqlglot.parse_one(example.sql, read="duckdb")  # every source a federation holds is decided in it
+    except SqlglotError:
+        return None
+    for table in base_tables(tree, "duckdb"):
+        table.set("db", exp.to_identifier(catalog))
+        table.set("catalog", None)
+    return tree.sql(dialect="duckdb")
+
+
+def _owned(catalog: str, example: Example, **named) -> Example:
+    return example.model_copy(update={"object_id": qualify_object_id(catalog, example.object_id),
+                                      "tables": [qualify_object_id(catalog, t) for t in example.tables], **named})
+
+
+def _qualified(spec: SourceSpec, snap: Snapshot, example: Example, which: str) -> Example | None:
+    """`example`, one a person supplied, as the federation holds it; None, and said, where its SQL cannot be named so."""
+    if (sql := _sql_named_in(spec.catalog, example)) is None:
+        _say_left_out(snap.source_id, snap.version, spec.catalog, which)
+        return None
+    return _owned(spec.catalog, example, sql=sql)
+
+
 def merge_snapshots(pairs: list[tuple[SourceSpec, Snapshot]]) -> FederatedSnapshot:
     """Union N per-source snapshots into one qualified FederatedSnapshot. object_ids (and the
     table refs inside examples) are prefixed with each source's catalog so nothing collides in
     a single shared index."""
-    columns, table_facts, examples, bindings, definitions = [], [], [], [], []
+    columns, table_facts, examples, corrections, bindings, definitions = [], [], [], [], [], []
     views, jobs = [], []
     lookups: dict[str, list[str | None]] = {}
     for spec, snap in pairs:
@@ -53,11 +95,14 @@ def merge_snapshots(pairs: list[tuple[SourceSpec, Snapshot]]) -> FederatedSnapsh
                 "reads": {text: [qualify_object_id(cat, dep) for dep in deps]
                           for text, deps in tf.reads.items()},
             }))
-        for e in snap.examples:
-            examples.append(e.model_copy(update={
-                "object_id": qualify_object_id(cat, e.object_id),
-                "tables": [qualify_object_id(cat, t) for t in e.tables],
-            }))
+        for n, e in enumerate(snap.examples, 1):
+            # One enrichment wrote is merged as it always was: an index built before holds its question and SQL as they
+            # were, and shows only what matches them.
+            if (merged := _qualified(spec, snap, e, f"a certified one reading {', '.join(e.tables)} (example {n})") if e.source else _owned(cat, e)) is not None:
+                examples.append(merged)
+        for c in snap.corrections:
+            if (merged := _qualified(spec, snap, c, c.correction_id)) is not None:
+                corrections.append(merged)
         for sb in snap.source_bindings:
             bindings.append(
                 sb.model_copy(update={"object_id": qualify_object_id(cat, sb.object_id)})
@@ -83,7 +128,7 @@ def merge_snapshots(pairs: list[tuple[SourceSpec, Snapshot]]) -> FederatedSnapsh
         version=_composite_version(pairs),
         source_id="federated",
         created_at=max((snap.created_at for _, snap in pairs), default="t"),
-        columns=columns, table_facts=table_facts, examples=examples,
+        columns=columns, table_facts=table_facts, examples=examples, corrections=corrections,
         source_bindings=bindings, definitions=definitions, views=views, jobs=jobs,
         registry={spec.catalog: spec.schema for spec, _ in pairs}, lookups=lookups,
     )

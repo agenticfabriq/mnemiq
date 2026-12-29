@@ -12,8 +12,8 @@ from mnemiq.settings_reference import reference_text, rows, section, techniques,
 
 def test_techniques_are_the_reference_sections_in_order():
     names = list(techniques(reference_text()))
-    assert names[:3] == ["Schema form", "Schema retrieval", "Reasoning before the SQL"]
-    assert names[-1] == "The answer's form" and len(names) == 14
+    assert names[:4] == ["Schema form", "Schema retrieval", "Approved corrections", "Reasoning before the SQL"]
+    assert names[-1] == "The answer's form" and len(names) == 15
 
 
 def test_a_techniques_prose_runs_to_the_next_heading():

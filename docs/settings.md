@@ -83,6 +83,15 @@ How many schema cards go into the writer's prompt, picked by how close they are 
 raises the chance that the right table is in front of the writer and makes the prompt longer, so a model with a small
 context window may need fewer. The default of 24 was measured on the Spider 2.0-lite benchmark.
 
+### Approved corrections
+
+`corrections_min_similarity`. People can keep the right SQL for a question mnemiq got wrong, and approve it
+([corrections.md](corrections.md)). Unset, the writer is shown none. Set to a number between 0 and 1, it is shown the
+approved corrections whose question is at least that alike to the one asked, the closest first and 5 at most, in a
+section of their own under the certified definitions and measures. How alike two questions are is the embedder's to say,
+so the number is chosen for the embedder the store was built with, and chosen again if that changes. It has not been
+measured yet, so no value is recommended: a correction for a question that only looks alike can mislead the writer.
+
 ### Reasoning before the SQL
 
 `writer_reasoning`. With `none`, the writer replies with its JSON answer alone. With `before_sql`, it is asked to think
@@ -233,6 +242,7 @@ values a first sweep might try for a setting, spelled as a sweep config spells t
 | `llm_window_check` | `true` | plain parameter | - | At boot, warns when the longest prompt this store can produce, plus the reply, would not fit the server's window. A warning, never a refusal. |
 | `card_style` | `"cards"` | Schema form | `"ddl"`, `"bare"` | `cards`, `ddl` or `bare`: what the writer is shown about each table. |
 | `retrieval_k` | `24` | Schema retrieval | `16`, `36` | How many schema cards go into the writer's prompt. |
+| `corrections_min_similarity` | unset | Approved corrections | - | How alike a corrected question must be to the one asked for its correction to be shown to the writer. Unset: none is. Refused in Superset mode. |
 | `writer_reasoning` | `"none"` | Reasoning before the SQL | `"before_sql"` | `none`, or `before_sql` to let the writer reason before its JSON answer. |
 | `writer_rules` | `"full"` | A plain prompt | `"none"` | `full` carries the engine's rule text in the writer's prompt; `none` leaves it out. |
 | `prompt_layout` | `"question_first"` | Prompt layout | `"question_last"` | `question_first` or `question_last`: where the question sits in the writer's prompt. |

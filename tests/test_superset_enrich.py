@@ -489,6 +489,27 @@ def test_examples_left_by_a_direct_build_are_cleared(tmp_path, model, fake, key_
     assert con.execute("SELECT source_id, count(*) FROM example GROUP BY source_id").fetchall() == [("acme", 1)]
 
 
+def test_no_example_a_person_supplied_is_run_or_laid(tmp_path, model, fake, key_file, monkeypatch, capsys):
+    """Superset mode shows the model no example, so neither a certified one nor a correction is worth running as the service
+    user, who reads what no one asking may. A certified one is named; the corrections file is not read."""
+    from mnemiq.contract import CertifiedRecord, Example, RecordEnvelope
+    from mnemiq.enrichment.certified import CertifiedSet
+    from mnemiq.feedback.corrections import corrections_path
+
+    record = CertifiedRecord(
+        envelope=RecordEnvelope(object_type="example", object_id="south", version="1", source_system="records"),
+        payload=Example(question="Claims in the south?", sql="SELECT count(*) FROM claim WHERE region = 'Southmere'",
+                        tables=["claim"], object_id="claim"))
+    monkeypatch.setattr("mnemiq.enrichment.certified.fetch_certified_records", lambda settings: CertifiedSet([record]))
+    settings = _settings(tmp_path, model, fake)
+    with open(corrections_path(settings), "w") as fh:
+        fh.write("{")
+    assert _cmd_enrich(settings) == 0
+    assert _saved(settings).examples == []
+    assert "certified example south is left out: Superset mode shows the model no example" in capsys.readouterr().err
+    assert not [statement for statement in _statements(fake) if "Southmere" in str(statement)]
+
+
 def test_superset_mode_serves_no_value_index(tmp_path, model, fake, no_direct_source):
     """Superset mode harvests no values, so it serves none, whatever the store holds: here, values a direct
     enrichment left under another source id, which the index reads with no regard to source. Every agent of every

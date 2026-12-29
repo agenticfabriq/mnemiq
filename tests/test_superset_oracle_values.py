@@ -1215,6 +1215,7 @@ FIELD_READERS = {
     },
     "examples": {
         "enrichment/accumulate.py", "semantic/federation.py", "semantic/store.py",
+        "enrichment/examples.py", "feedback/lay.py",  # offline: a snapshot being made, and what was laid in it
         "generate/prompts.py",  # a packet's, which Superset mode empties and direct mode retrieves from tables shown
         "semantic/starters.py", "semantic/withheld.py", "superset/harvested.py",  # the request's snapshot
         "semantic/retrieval.py",  # the request's snapshot, scoped: the examples it may serve, none it was stripped of

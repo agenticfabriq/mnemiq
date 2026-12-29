@@ -5,7 +5,7 @@ batches, which no single run sees, are re-derived over the union (`union_relatio
 import pytest
 
 from mnemiq.contract import Column, Snapshot, SourceBinding
-from mnemiq.contract.semantic import Example, Job, Quality, TableFacts, ViewDefinition
+from mnemiq.contract.semantic import CertifiedRef, Example, Job, Quality, TableFacts, ViewDefinition
 from mnemiq.enrichment.accumulate import MERGE_FIELDS, merge_run
 from mnemiq.sql.fanout_check import PARTITIONS_JOB
 
@@ -64,6 +64,18 @@ def test_re_adding_a_table_replaces_every_per_table_entry():
     assert not [j for j in merged.jobs if j.id == "profile:a.id"], "the kept column job of a re-added table went"
     assert not merged.views and not merged.qualities, "a re-added table takes the run's views and qualities (none)"
     assert _described(merged, "c") == "kept-c"
+
+
+@pytest.mark.parametrize("marked,kept_too", [(False, []), (True, ["c?", "certified?"])])
+def test_a_certified_example_an_earlier_engine_did_not_mark_is_not_kept(marked, kept_too):
+    # Its tables are as somebody stated them, and it could be of a record since withdrawn. Which of the kept ones it is
+    # cannot be told, so none that says no source is kept.
+    of = {"sql": "SELECT 1 FROM c", "tables": ["c"], "object_id": "c"}
+    kept = _snap({"a": "x", "c": "x"}, examples=[
+        Example(question="c?", **of), Example(question="certified?", source="certified" if marked else None, **of)])
+    kept = kept.model_copy(update={"certified_refs": [CertifiedRef(object_type="example", object_id="q", version_hash="1")]})
+    merged, _failed = merge_run(kept, _snap({"a": "y"}))
+    assert [e.question for e in merged.examples] == kept_too
 
 
 def test_an_example_reading_a_re_added_table_is_dropped_even_when_it_belongs_to_another():

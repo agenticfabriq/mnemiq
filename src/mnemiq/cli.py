@@ -58,8 +58,7 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--roles", default=None, help="comma-separated (defaults to MNEMIQ_ROLES)")
 
     f = sub.add_parser("feedback", help="keep the right SQL for a question the engine got wrong or declined, once it "
-                                        "passes the engine's checks, for a person to approve; nothing kept is shown to "
-                                        "the model")
+                                        "passes the engine's checks, for a person to approve")
     f.add_argument("--question", required=True, help="the question, as it was asked")
     f.add_argument("--sql", required=True, help="the SELECT that answers it; it is checked, then run")
     f.add_argument("--note", default=None, help="anything the person approving it should know")
@@ -67,7 +66,7 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument("--golden", default=None, help="the file its eval case is added to, a question file for "
                                                   "`mnemiq sweep` (default: eval-cases.json beside the corrections)")
 
-    k = sub.add_parser("corrections", help="list, approve or retire what `mnemiq feedback` kept")
+    k = sub.add_parser("corrections", help="list, approve, retire or apply what `mnemiq feedback` kept")
     ks = k.add_subparsers(dest="corrections_command", required=True)
     kl = ks.add_parser("list", help="every correction: its state, who gave and who approved it")
     kl.add_argument("--check", action="store_true", help="also check each against the source again")
@@ -75,6 +74,8 @@ def build_parser() -> argparse.ArgumentParser:
     ka.add_argument("--yes", action="store_true", help="approve one that may name a person: it reads a personal "
                                                              "column and holds a written value")
     kr = ks.add_parser("retire", help="take a correction back; it stays in the file, retired")
+    ks.add_parser("apply", help="lay the approved corrections in the latest snapshot, take out what is no longer approved, "
+                                "and make its index; calls no model but the embedder")
     for one in (ka, kr):
         one.add_argument("id", help="the correction's id, as `mnemiq corrections list` gives it")
     ka.add_argument("--by", default=None, help="who is approving it (defaults to MNEMIQ_PRINCIPAL)")
@@ -607,6 +608,8 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
     from mnemiq.enrichment.metrics_file import MetricsFileError, load_metrics_file
     from mnemiq.enrichment.grounding import ground_codes
     from mnemiq.enrichment.pipeline import content_version, profile_outcome
+    from mnemiq.feedback.commands import as_it_may_be_saved, say_left_out, supplied
+    from mnemiq.feedback.corrections import CorrectionsError, corrections_path, load_corrections
     from mnemiq.ontology.records import load_records, merge_records
 
     from mnemiq.adapters.scoped import TablesNotFound
@@ -676,6 +679,14 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
     try:  # read before any model call, so a file that cannot be read costs nothing
         _metrics = load_metrics_file(settings.metrics_path) if settings.metrics_path else None
     except MetricsFileError as exc:
+        print(f"enrich failed: {exc}", file=sys.stderr)
+        return 1
+    # Superset mode shows the model no example, so a run for it lays no correction.
+    lays_corrections = not (superset or for_superset)
+    try:  # read now for the reason the metrics file is, and again as they are laid
+        if lays_corrections:
+            load_corrections(corrections_path(settings))
+    except CorrectionsError as exc:
         print(f"enrich failed: {exc}", file=sys.stderr)
         return 1
     unapplied = unapplied_code_meanings(snap, _dict) if _dict else []
@@ -811,6 +822,14 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
     # snapshot's record too, and their digest is content (`keyed_by_values`), so a value replaced at the source moves the
     # version, as one kept in `coded_values` does. None read through Superset.
     harvested = None if superset else harvest_values(adapter, snap)
+    try:  # the file as it is by now: one retired while the model wrote must not come back
+        _corrections = load_corrections(corrections_path(settings)) if lays_corrections else []
+    except CorrectionsError as exc:
+        print(f"WARNING: no correction is laid: {exc}. Once it is mended, run `mnemiq corrections apply`", file=sys.stderr)
+        _corrections = []
+    # Over the whole snapshot, --add's merge included: what is checked is what a question would be answered from.
+    snap = supplied(settings, snap, adapter, records=_certified_set.records, corrections=_corrections,
+                    harvested=lambda: harvested or [])
     # What the statement time limit cut before the save, on the snapshot, the value index's reads included.
     # Under --add the union's reads are cut by the same limit, and one job names both.
     cuts = [c for c in (time_limit_job(a, snap.source_id) for a in (adapter, union, union_for_views) if a is not None)
@@ -818,26 +837,27 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
     if cuts:
         cut = cuts[0].model_copy(update={"detail": "; ".join(c.detail for c in cuts if c.detail) or None})
         snap = snap.model_copy(update={"jobs": [*snap.jobs, cut]})
-    con = init_store(settings.store_path, local_only=settings.local_only)
-    if superset:
-        from mnemiq.semantic.values import ensure_value_index
+    with as_it_may_be_saved(settings, snap, checked=_corrections) as snap:
+        con = init_store(settings.store_path, local_only=settings.local_only)
+        if superset:
+            from mnemiq.semantic.values import ensure_value_index
 
-        ensure_value_index(con)  # a store from before value generations is migrated before the transaction below
-        # One transaction: no snapshot saved beside values or examples a direct run left.
-        con.execute("BEGIN TRANSACTION")
-        try:
-            save_snapshot(con, snap)
-            clear_value_index(con, snap.source_id)  # none harvested, and none left from a direct run
-            # Nor any few-shot example a direct build left, whose SQL can carry the literals it read.
-            clear_example_index(con, snap.source_id)
-            con.execute("COMMIT")
-        except BaseException:
-            con.execute("ROLLBACK")
-            raise
-        n_values, pruned = 0, []
-    else:
-        snap = keyed_by_values(snap, harvested)
-        n_values, pruned = save_with_values(con, snap, harvested)  # the rows the version was keyed by
+            ensure_value_index(con)  # a store from before value generations is migrated before the transaction below
+            # One transaction: no snapshot saved beside values or examples a direct run left.
+            con.execute("BEGIN TRANSACTION")
+            try:
+                save_snapshot(con, snap)
+                clear_value_index(con, snap.source_id)  # none harvested, and none left from a direct run
+                # Nor any few-shot example a direct build left, whose SQL can carry the literals it read.
+                clear_example_index(con, snap.source_id)
+                con.execute("COMMIT")
+            except BaseException:
+                con.execute("ROLLBACK")
+                raise
+            n_values, pruned = 0, []
+        else:
+            snap = keyed_by_values(snap, harvested)
+            n_values, pruned = save_with_values(con, snap, harvested)  # the rows the version was keyed by
     n_concepts = 0
     if _onto is not None:
         from mnemiq.semantic.ontology_index import build_ontology_index
@@ -879,6 +899,9 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
         + f") -> {settings.store_path}"
     )
     _say_pruned(settings, con, snap.source_id, pruned)
+    if snap.corrections:
+        print(f"{len(snap.corrections)} approved correction(s) laid")
+    say_left_out(snap)
     if failed:
         # Never report a silent partial success: a whole class of tables failing (e.g. a missing
         # driver dep for a column type) would otherwise look like a healthy run.
@@ -949,43 +972,59 @@ def _cmd_build(settings: Settings) -> int:
     # The manifest read once, now, before the store is opened: refused before anything is written, and never read again
     # part way through a build, where an edit could change the sources between the indexes and publication.
     settings = settings.pin_sources()
-    from mnemiq.llm.embeddings import LLMEmbedder
-    from mnemiq.semantic.store import build_indexes
     from mnemiq.store.bootstrap import init_store
-    from mnemiq.store.snapshot_store import current_version, load_snapshot
 
     con = init_store(settings.store_path, local_only=settings.local_only)
+    try:
+        versions = index_latest(settings, con)
+        if versions is None:
+            return 1
+        publish(settings, versions)  # with the store still open, so nobody saves and publishes a newer one before this
+        return 0
+    finally:
+        con.close()
+
+
+def index_latest(settings: Settings, con, *, saving=None, turn=None) -> list[tuple[str, str]] | None:
+    """The index of the deployment's latest snapshots made in the store `con`, and the (source, version) of each for
+    `publish`; None, and said, where there is none. `saving` is a snapshot the store does not hold yet, indexed as its
+    source's latest and saved with the index or not at all, in its `turn` (`build_indexes`)."""
+    from functools import partial
+
+    from mnemiq.llm.embeddings import LLMEmbedder
+    from mnemiq.semantic.store import build_indexes
+    from mnemiq.store.snapshot_store import current_version, load_snapshot, save_snapshot
+
     embedder = LLMEmbedder(settings)
     if len(settings.source_specs()) > 1:
         from mnemiq.store.federated_build import build_federated
 
-        n, n_ex = build_federated(settings, con, embedder)
+        n, n_ex = build_federated(settings, con, embedder, saving, turn)
         print(f"indexed {n} cards, {n_ex} examples (federated) -> {settings.store_path}")
-        if settings.control_dsn:
-            from mnemiq.store.control import publish_version
-
-            for spec in settings.source_specs():
-                v = current_version(con, spec.id)
-                if v is not None:
-                    publish_version(settings.control_dsn, spec.id, v)
-        return 0
+        return [(spec.id, version) for spec in settings.source_specs()
+                if (version := current_version(con, spec.id)) is not None]
     # The spec's id, for the reason spelled out in `load_current_snapshot`: `enrich` keys the
     # snapshot by it, and settings.source_id is not reconciled with a manifest's.
     from mnemiq.adapters.resolve import source_spec
 
     sid = source_spec(settings).id
-    version = current_version(con, sid)
+    version = current_version(con, sid) if saving is None else saving.version
     if version is None:
         print(f"no snapshot for {sid!r} -- run `mnemiq enrich` first", file=sys.stderr)
-        return 1
-    snap = load_snapshot(con, version)
-    n, n_ex = build_indexes(con, snap, embedder)
+        return None
+    snap = load_snapshot(con, version) if saving is None else saving
+    n, n_ex = build_indexes(con, snap, embedder, also=None if saving is None else partial(save_snapshot, con, saving), turn=turn)
     print(f"indexed {n} cards, {n_ex} examples -> {settings.store_path}")
+    return [(sid, version)]
+
+
+def publish(settings: Settings, versions: list[tuple[str, str]]) -> None:
+    """Tells the control database, where there is one, which snapshot of each source its replicas are to serve."""
     if settings.control_dsn:
         from mnemiq.store.control import publish_version
 
-        publish_version(settings.control_dsn, sid, version)
-    return 0
+        for source_id, version in versions:
+            publish_version(settings.control_dsn, source_id, version)
 
 
 def _cmd_refresh(settings: Settings) -> int:

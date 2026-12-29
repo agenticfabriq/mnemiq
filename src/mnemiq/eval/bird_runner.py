@@ -22,7 +22,9 @@ from mnemiq.enrichment.semantic import enrich_semantic
 from mnemiq.eval.bird import bird_db_path
 from mnemiq.eval.engine import build_engine
 from mnemiq.eval.harness import CaseResult, Outcome, run_case
+from mnemiq.feedback.commands import say_left_out, supplied
 from mnemiq.llm.client import LLMClient
+from mnemiq.semantic.values import harvest_values
 
 
 def _append_result(path: str, result: CaseResult) -> None:
@@ -415,8 +417,11 @@ def enrich_bird_db(
     _certified_set = fetch_certified_records(settings)
     require_certified(_certified_set, settings)
     _certified = _certified_set.records
+    # A set that certifies an example is keyed by how one is laid too: a snapshot cached when it was laid as stated is not
+    # what these records make now.
+    _laid = ["examples-checked"] if any(r.envelope.object_type == "example" for r in _certified) else []
     _cert_digest = hashlib.sha256(
-        "".join(sorted(r.envelope.version for r in _certified)).encode()
+        "".join([*sorted(r.envelope.version for r in _certified), *_laid]).encode()
     ).hexdigest() if _certified else ""
 
     model_slug = (settings.llm_model or "default").replace("/", "_")
@@ -427,7 +432,9 @@ def enrich_bird_db(
     )
     if cache_path and not refresh and os.path.isfile(cache_path):
         with open(cache_path) as fh:
-            return Snapshot.model_validate_json(fh.read())
+            cached = Snapshot.model_validate_json(fh.read())
+        say_left_out(cached)
+        return cached
 
     from mnemiq.enrichment.dictionary import load_dictionary
     from mnemiq.enrichment.grounding import apply_dictionary, ground_codes
@@ -460,6 +467,11 @@ def enrich_bird_db(
     if _dict:
         snapshot = apply_dictionary(snapshot, _dict)  # the operator's final override
         snapshot.version = content_version(snapshot)  # re-version: dict landed after enrich_semantic
+    # The certified examples, as `mnemiq enrich` lays them.
+    whole = snapshot
+    snapshot = supplied(settings, whole, adapter, records=_certified, corrections=[],
+                        harvested=lambda: harvest_values(adapter, whole))
+    say_left_out(snapshot)
 
     if cache_path:
         os.makedirs(cache_dir, exist_ok=True)

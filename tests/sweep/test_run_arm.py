@@ -334,10 +334,10 @@ def test_a_probe_that_raises_leaves_the_held_questions_held_and_says_why(tmp_pat
     own_failures(stub, cfg, last)
     ask = Runtime.ask
 
-    def broken(self, question, identity, mode=None, emit=None, history=None, profile=None):
+    def broken(self, question, identity, mode=None, emit=None, history=None, profile=None, **more):
         if emit is None:   # the probe passes none; every graded question does
             raise RuntimeError("the probe broke reading postgresql://sweep:SECRETPW@db.example/library")
-        return ask(self, question, identity, mode=mode, emit=emit, history=history, profile=profile)
+        return ask(self, question, identity, mode=mode, emit=emit, history=history, profile=profile, **more)
 
     monkeypatch.setattr(Runtime, "ask", broken)
     # As a worker runs it: what it sends back is an endpoint stop with the probe's failure, not a worker that died.
@@ -351,6 +351,20 @@ def test_a_probe_that_raises_leaves_the_held_questions_held_and_says_why(tmp_pat
     rounds.meter, rounds.state, rounds.halt, rounds.secrets, rounds.dead, rounds.died = None, None, None, [], [], []
     rounds._ended(_Job(arm, 1, tuple(tuning(cfg)), folder), outcome, 1)
     assert rounds.dead == ["m"] and not rounds.died and outcome[1] in capsys.readouterr().out
+
+
+def test_every_graded_question_says_which_case_it_is(tmp_path, stub_model, monkeypatch):
+    # A correction kept from a case holds its answer, and the engine leaves it out by the case's id.
+    cfg, arm = one_arm(tmp_path, stub_model(gold=True))
+    ask, graded = Runtime.ask, []
+
+    def recording(self, question, identity, **how):
+        graded.append((question, how["graded"]))
+        return ask(self, question, identity, **how)
+
+    monkeypatch.setattr(Runtime, "ask", recording)
+    run_arm(cfg, arm, tuning(cfg), arm_folder(cfg, arm, 1))
+    assert sorted(graded) == sorted((case.question, case.id) for case in tuning(cfg))
 
 
 def test_a_statement_cancelled_under_load_is_an_error_not_wrong(tmp_path, stub_model, monkeypatch):
