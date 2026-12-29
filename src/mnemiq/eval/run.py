@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-from functools import partial
-
 from mnemiq.adapters.duckdb_postgres import DuckDBPostgresAdapter
 from mnemiq.config import Settings
 from mnemiq.enrichment.enricher import LLMEnricher
@@ -12,9 +10,9 @@ from mnemiq.eval.golden import load_cases
 from mnemiq.eval.harness import run_case
 from mnemiq.eval.report import summarize
 from mnemiq.execute.runner import DEFAULT_TIMEOUT_S
-from mnemiq.feedback.check import check_correction
-from mnemiq.feedback.lay import lay_certified
+from mnemiq.feedback.commands import say_left_out, supplied
 from mnemiq.llm.client import LLMClient
+from mnemiq.semantic.values import harvest_values
 
 
 # One spelling, read and written from the same constant. Two string literals is how a reader
@@ -73,7 +71,9 @@ def run_acme(settings: Settings, golden: str = "evals/acme.json",
         _snap = apply_dictionary(_snap, _dict)
         _snap.version = content_version(_snap)
     # The certified examples, as `mnemiq enrich` lays them. The corrections are not laid: these cases can be their questions.
-    snapshot = lay_certified(_snap, partial(check_correction, snapshot=_snap, adapter=adapter), _certified_set.records)
+    snapshot = supplied(settings, _snap, adapter, records=_certified_set.records, corrections=[],
+                        harvested=lambda: harvest_values(adapter, _snap))
+    say_left_out(snapshot)
     # Engine and gold queries are bounded on the server, as a served deployment's are (M152): DuckDB's
     # interrupt alone left the database running every query it gave up on. `run_case` already asks
     # both for DEFAULT_TIMEOUT_S's 30 s, so the bound enforces the limit it already sets.

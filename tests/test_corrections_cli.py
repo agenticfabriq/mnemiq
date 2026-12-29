@@ -137,7 +137,7 @@ def test_a_correction_is_approved_by_name_and_retired(acme, run):
     _feedback(run)
     id_ = _held(acme)[0].id
     code, said = run("corrections", "approve", id_, "--by", "bo")
-    assert code == 0 and "mnemiq enrich" in said and "off unless you set it" in said
+    assert code == 0 and "mnemiq corrections apply" in said and "off unless you set it" in said
     one, = _held(acme)
     assert (one.state, one.by, one.approved_by) == ("approved", "ada", "bo") and one.approved_at
     assert run("corrections", "approve", id_)[1].startswith(f"{id_} is already approved, by bo")
@@ -420,3 +420,135 @@ def test_the_eval_command_refuses_a_case_of_a_source_it_does_not_read(acme, run,
     code, said = run("eval", "--golden", golden)
     assert code == 1 and "acme-claims" in said and _held(acme)[0].id in said
     assert "MNEMIQ_SOURCE_ID" in said and "mnemiq sweep" in said
+
+
+# -- `mnemiq corrections apply` ---------------------------------------------------------------------------------------
+
+def _store(acme):
+    return init_store(str(acme / "kept" / "store.duckdb"))
+
+
+def _saved(acme):
+    from mnemiq.store.snapshot_store import current_version, load_snapshot
+
+    con = _store(acme)
+    try:
+        return load_snapshot(con, current_version(con, "acme-claims"))
+    finally:
+        con.close()
+
+
+def _save(acme, snapshot) -> None:
+    con = _store(acme)
+    save_snapshot(con, snapshot.model_copy(update={"version": content_version(snapshot)}))
+    con.close()
+
+
+@pytest.fixture
+def embedder(monkeypatch):
+    """The embedder `mnemiq build` indexes by, answering here: no other model is called."""
+    from mnemiq.llm.embeddings import FakeEmbedder
+
+    monkeypatch.setattr("mnemiq.llm.embeddings.LLMEmbedder", lambda settings: FakeEmbedder())
+
+
+def test_apply_puts_the_approved_ones_in_the_latest_snapshot_and_its_index(acme, run, embedder):
+    from mnemiq.semantic.store import indexed_version
+
+    before = _saved(acme)
+    _feedback(run)
+    _feedback(run, "How many people?", "SELECT count(*) FROM person")
+    mine = _held(acme)[0].id
+    run("corrections", "approve", mine)
+    code, said = run("corrections", "apply")
+    assert code == 0 and "1 approved correction" in said
+    after = _saved(acme)
+    assert [(e.source, e.correction_id, e.question) for e in after.examples] == [("correction", mine, TOTAL[0])]
+    assert after.version != before.version and after.columns == before.columns
+    assert after.value_index_digest == before.value_index_digest, "the values it was saved with are still its own"
+    con = _store(acme)
+    assert indexed_version(con, "acme-claims") == after.version
+    con.close()
+
+
+def test_apply_twice_is_applying_once_and_a_retired_one_leaves(acme, run, embedder):
+    before = _saved(acme)
+    _feedback(run)
+    mine = _held(acme)[0].id
+    run("corrections", "approve", mine)
+    run("corrections", "apply")
+    once = _saved(acme)
+    assert run("corrections", "apply")[0] == 0 and _saved(acme) == once
+    run("corrections", "retire", mine)
+    code, said = run("corrections", "apply")
+    assert code == 0 and "0 approved correction" in said
+    assert _saved(acme).examples == [] and _saved(acme).version == before.version
+
+
+def test_apply_says_what_no_longer_passes_and_leaves_it_out(acme, run, embedder):
+    _feedback(run)
+    mine = _held(acme)[0].id
+    run("corrections", "approve", mine)
+    con = sqlite3.connect(acme / "acme.sqlite")
+    con.executescript("ALTER TABLE claim RENAME COLUMN amount TO gross;")
+    con.close()
+    code, said = run("corrections", "apply")
+    assert code == 0 and f"correction {mine} is left out" in said and _saved(acme).examples == []
+    assert _held(acme)[0].state == "approved", "a renamed column is a reason to mend it, not to lose it"
+
+
+def test_apply_with_nowhere_to_embed_changes_nothing(acme, run, monkeypatch):
+    for name in ("MNEMIQ_LLM_BASE_URL", "MNEMIQ_LLM_API_KEY", "MNEMIQ_EMBED_BASE_URL", "MNEMIQ_EMBED_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    before = _saved(acme)
+    _feedback(run)
+    run("corrections", "approve", _held(acme)[0].id)
+    code, said = run("corrections", "apply")
+    assert code == 1 and "embed" in said.lower() and "Traceback" not in said
+    assert _saved(acme) == before
+
+
+def test_an_index_that_fails_is_said_and_build_makes_it(acme, run, monkeypatch):
+    class Down:
+        dim = 8
+
+        def embed(self, texts):
+            raise RuntimeError("the endpoint is down")
+
+    monkeypatch.setattr("mnemiq.llm.embeddings.LLMEmbedder", lambda settings: Down())
+    _feedback(run)
+    run("corrections", "approve", _held(acme)[0].id)
+    with pytest.raises(RuntimeError, match="down"):
+        main(["corrections", "apply"])
+    assert [e.source for e in _saved(acme).examples] == ["correction"]
+
+
+def test_apply_lays_the_file_as_it_is_once_the_sql_has_run(acme, run, embedder, meanwhile):
+    _feedback(run)
+    mine = _held(acme)[0].id
+    run("corrections", "approve", mine)
+    meanwhile(lambda: main(["corrections", "retire", mine]))
+    code, said = run("corrections", "apply")
+    assert code == 1 and "changed" in said and _saved(acme).examples == []
+
+
+def test_nor_over_a_snapshot_saved_meanwhile(acme, run, embedder, meanwhile):
+    def enriched_again():
+        _save(acme, _saved(acme).model_copy(update={"ontology_version": "later"}))
+
+    _feedback(run)
+    run("corrections", "approve", _held(acme)[0].id)
+    meanwhile(enriched_again)
+    code, said = run("corrections", "apply")
+    assert code == 1 and "newer snapshot" in said
+    assert _saved(acme).ontology_version == "later" and _saved(acme).examples == []
+
+
+def test_apply_leaves_the_certified_examples(acme, run, embedder):
+    from mnemiq.contract import Example
+
+    certified = Example(question="How many people?", sql="SELECT COUNT(*) FROM person", tables=["person"],
+                        object_id="person", source="certified")
+    _save(acme, _saved(acme).model_copy(update={"examples": [certified]}))
+    assert run("corrections", "apply")[0] == 0
+    assert _saved(acme).examples == [certified]

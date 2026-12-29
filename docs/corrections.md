@@ -34,6 +34,7 @@ mnemiq corrections list            # every correction: its state, who gave it, w
 mnemiq corrections list --check    # and whether each still passes against the source
 mnemiq corrections approve fb-1a2b3c4d5e6f --by bo
 mnemiq corrections retire fb-1a2b3c4d5e6f
+mnemiq corrections apply           # put the approved ones in the snapshot, and take out the rest
 ```
 
 - Approving checks the SQL again, since the schema may have moved on. The person who gave a correction may approve it;
@@ -48,9 +49,10 @@ mnemiq corrections retire fb-1a2b3c4d5e6f
 
 Answers are written from the snapshot `mnemiq enrich` saves, so a correction is laid in it first, and shown second.
 
-1. **Lay them.** `mnemiq enrich` lays the approved ones, and `mnemiq build` then makes the index. Each is checked as it is
-   laid, and one that no longer passes is left out and named, with the reason; it stays in the file for you to mend. A
-   question a certified example already answers is left to that.
+1. **Lay them.** `mnemiq corrections apply` lays the approved ones in the latest snapshot and makes its index again, as
+   `mnemiq build` does. It calls no model but the embedder. `mnemiq enrich` lays them too. Each is checked as it is laid,
+   and one that no longer passes is left out and named, with the reason; it stays in the file for you to mend. A question
+   a certified example already answers is left to that.
 2. **Say how alike is close enough.** Set `corrections_min_similarity`, in a profile or as
    `MNEMIQ_CORRECTIONS_MIN_SIMILARITY`, to a number between 0 and 1: how alike a corrected question must be to the one
    asked. The number depends on the embedder, so try a few with your own questions, as a
@@ -63,7 +65,7 @@ differ. **A person's access decides which:** one whose SQL reads a table they ar
 filtered for them, or a column they do not read as it is, is not shown, neither its SQL nor its question. A correction's
 question is never offered as a starter question.
 
-Retiring a correction does not reach a snapshot it was laid in: run `mnemiq enrich` and `mnemiq build` after it.
+Retiring a correction does not reach a snapshot it was laid in: run `mnemiq corrections apply` after it.
 
 ## The file
 

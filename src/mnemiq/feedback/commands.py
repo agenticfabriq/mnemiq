@@ -9,13 +9,15 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
 from functools import cache, partial
+from typing import NamedTuple
 
+from mnemiq.contract import Snapshot
 from mnemiq.feedback.capture import capture_fix, case_id
 from mnemiq.feedback.check import Checked, Failed, check_correction
 from mnemiq.feedback.corrections import (
     Correction, CorrectionsError, at_odds, changing, corrections_path, load_corrections, save_corrections,
 )
-from mnemiq.feedback.lay import lay_certified, lay_corrections
+from mnemiq.feedback.lay import Check, corrections_in, lay_certified, lay_corrections, left_out
 
 _OFF = "The model is shown corrections only where `corrections_min_similarity` is set, and it is off unless you set it."
 
@@ -25,7 +27,8 @@ def feedback(settings, args) -> int:
 
 
 def corrections(settings, args) -> int:
-    return _said({"list": _list, "approve": _approve, "retire": _retire}[args.corrections_command], settings, args)
+    return _said({"list": _list, "approve": _approve, "retire": _retire, "apply": _apply}[args.corrections_command],
+                 settings, args)
 
 
 def _said(command, settings, args) -> int:
@@ -48,7 +51,7 @@ def _changing(path: str) -> Iterator[list[Correction]]:
 def _feedback(settings, args) -> int:
     by, path = _who(settings, args), corrections_path(settings)
     load_corrections(path)  # before the source is read: a file that cannot be used costs nothing
-    source_id, check = _source(settings)
+    source_id, _snapshot, check = _source(settings)
     checked = check(args.sql)
     if isinstance(checked, Failed):
         raise CorrectionsError(f"not saved: {checked.reason}")
@@ -84,7 +87,7 @@ def _list(settings, args) -> int:
     if not args.check:
         _print(held, lambda one: _odds(one, held) if one.state == "approved" else [])
         return 0
-    source_id, check = _source(settings)
+    source_id, _snapshot, check = _source(settings)
     _print(held, partial(_standing, held=held, source_id=source_id, check=check))
     return 0
 
@@ -125,7 +128,7 @@ def _approve(settings, args) -> int:
                                    "another way. Retire one of them")
         print(f"{mine.id} is already approved, by {mine.approved_by}")
         return 0
-    source_id, check = _source(settings)
+    source_id, _snapshot, check = _source(settings)
     if mine.source_id != source_id:
         raise CorrectionsError(f"not approved: {mine.id} is for source {mine.source_id}, and this deployment reads "
                                f"{source_id}")
@@ -143,8 +146,8 @@ def _approve(settings, args) -> int:
             raise CorrectionsError(f"not approved: {', '.join(other)} is approved and answers this question another way. "
                                    f"Retire it first: mnemiq corrections retire {other[0]}")
         _replace(path, held, mine.model_copy(update={"state": "approved", "approved_by": by, "approved_at": _now()}))
-    print(f"approved {mine.id}, reading {', '.join(checked.tables)}\nTo lay it in the snapshot: mnemiq enrich, then mnemiq "
-          f"build\n{_OFF}")
+    print(f"approved {mine.id}, reading {', '.join(checked.tables)}\nTo lay it in the snapshot: mnemiq corrections apply "
+          f"(`mnemiq enrich` does too)\n{_OFF}")
     return 0
 
 
@@ -155,21 +158,49 @@ def _retire(settings, args) -> int:
         if mine.state != "retired":
             _replace(path, held, mine.model_copy(update={"state": "retired", "approved_by": None, "approved_at": None}))
     print(f"{mine.id} is already retired" if mine.state == "retired" else
-          f"retired {mine.id}\nIf it was laid in the snapshot, it stays there until: mnemiq enrich, then mnemiq build\nIts eval "
-          "case stays where `mnemiq feedback` put it: take it out if its SQL is wrong")
+          f"retired {mine.id}\nIf it was laid in the snapshot, it stays there until: mnemiq corrections apply\nIts eval case "
+          "stays where `mnemiq feedback` put it: take it out if its SQL is wrong")
     return 0
+
+
+def _apply(settings, args) -> int:
+    from mnemiq.cli import _cmd_build
+    from mnemiq.llm.embeddings import LLMEmbedder
+    from mnemiq.store.snapshot_store import current_version, save_snapshot
+
+    path = corrections_path(settings)
+    held = load_corrections(path)
+    source_id, snapshot, check = _source(settings)
+    try:
+        LLMEmbedder(settings)  # the index is made again below: with nowhere to embed, nothing is changed
+    except RuntimeError as exc:
+        raise CorrectionsError(str(exc)) from exc
+    laid = lay_corrections(snapshot, check, held)
+    if load_corrections(path) != held:
+        raise CorrectionsError(f"nothing applied: {path} was changed while its SQL was checked. Run it again")
+    with _store(settings) as con:
+        if current_version(con, source_id) != snapshot.version:
+            raise CorrectionsError("nothing applied: a newer snapshot was saved while the SQL was checked. Run it again")
+        save_snapshot(con, laid)
+    print(f"{corrections_in(laid)} approved correction(s) laid in snapshot {laid.version}")
+    say_left_out(laid)
+    print("Making its index, as `mnemiq build` does: if that fails, run `mnemiq build`")
+    built = _cmd_build(settings)
+    print(_OFF)
+    return built
 
 
 def supplied(settings, snapshot, adapter, *, records, corrections, harvested):
     """`snapshot`, all but saved by `mnemiq enrich`, holding what people supplied as examples: the certified records and
-    the corrections approved here, each checked through `adapter` and against the values just `harvested`. In Superset
-    mode, which shows the model no example, none is: what is run there runs as the service user."""
+    the corrections approved here, each checked through `adapter` and against the values `harvested` gives, read only
+    where there is one to check. In Superset mode, which shows the model no example, none is: what is run there runs as
+    the service user."""
     from mnemiq.duckdb_extensions import connect_duckdb
     from mnemiq.semantic.values import ValueIndex
 
     @cache
     def values():
-        return ValueIndex(connect_duckdb(local_only=settings.local_only), source_id=snapshot.source_id).holding(harvested)
+        return ValueIndex(connect_duckdb(local_only=settings.local_only), source_id=snapshot.source_id).holding(harvested())
 
     def check(sql: str) -> Checked | Failed:
         if settings.superset_mode:
@@ -183,6 +214,11 @@ def supplied(settings, snapshot, adapter, *, records, corrections, harvested):
     return laid
 
 
+def say_left_out(snapshot: Snapshot) -> None:
+    for what, why in left_out(snapshot):
+        print(f"WARNING: {what} is left out: {why}", file=sys.stderr)
+
+
 def _who(settings, args) -> str:
     by = (args.by or settings.principal or "").strip()
     if not by:
@@ -191,17 +227,22 @@ def _who(settings, args) -> str:
     return by
 
 
-def _source(settings) -> tuple[str, Callable[[str], Checked | Failed]]:
-    """The id of the source this deployment reads, and the check of a statement against it: over its latest snapshot and
-    the values that was saved with, through the adapter `mnemiq enrich` reads it by. The store is closed by then: one
-    process has it open at a time, and an `enrich` may want it while a person's SQL runs."""
-    import duckdb
+class _Source(NamedTuple):
+    """What a command reads: the source's id, its latest snapshot, and the check of a statement against that snapshot
+    and the values it was saved with, through the adapter `mnemiq enrich` reads the source by."""
 
+    id: str
+    snapshot: Snapshot
+    check: Check
+
+
+def _source(settings) -> _Source:
+    """The store is closed by the time this returns: one process has it open at a time, and an `enrich` may want it while
+    a person's SQL runs."""
     from mnemiq.adapters.resolve import SourceUnconfigured, UnknownSourceKind
     from mnemiq.cli import _enrichment_source
     from mnemiq.duckdb_extensions import connect_duckdb
     from mnemiq.semantic.values import ValueIndex
-    from mnemiq.store.bootstrap import init_store
     from mnemiq.store.snapshot_store import current_version, load_snapshot
 
     if settings.superset_mode:
@@ -211,6 +252,24 @@ def _source(settings) -> tuple[str, Callable[[str], Checked | Failed]]:
         spec, adapter = _enrichment_source(settings)
     except (SourceUnconfigured, UnknownSourceKind) as exc:
         raise CorrectionsError(str(exc)) from exc
+    with _store(settings) as con:
+        version = current_version(con, spec.id)
+        if version is None:
+            raise CorrectionsError(f"no snapshot for {spec.id!r}: run `mnemiq enrich` first, so the correction can be "
+                                   "checked")
+        snapshot = load_snapshot(con, version)
+        values = ValueIndex(con, source_id=snapshot.source_id).at(snapshot.value_index_digest).copied_to(
+            connect_duckdb(local_only=settings.local_only))
+    return _Source(spec.id, snapshot, lambda sql: check_correction(sql, snapshot, adapter, values=values))
+
+
+@contextmanager
+def _store(settings):
+    """The deployment's store, open for as long as the block runs."""
+    import duckdb
+
+    from mnemiq.store.bootstrap import init_store
+
     try:
         con = init_store(settings.store_path, local_only=settings.local_only)
     except duckdb.IOException as exc:
@@ -219,16 +278,9 @@ def _source(settings) -> tuple[str, Callable[[str], Checked | Failed]]:
                                    "`enrich`, `build` or server using it has ended") from exc
         raise CorrectionsError(f"the store {settings.store_path} could not be opened: {exc}") from exc
     try:
-        version = current_version(con, spec.id)
-        if version is None:
-            raise CorrectionsError(f"no snapshot for {spec.id!r}: run `mnemiq enrich` first, so the correction can be "
-                                   "checked")
-        snapshot = load_snapshot(con, version)
-        values = ValueIndex(con, source_id=snapshot.source_id).at(snapshot.value_index_digest).copied_to(
-            connect_duckdb(local_only=settings.local_only))
+        yield con
     finally:
         con.close()
-    return spec.id, lambda sql: check_correction(sql, snapshot, adapter, values=values)
 
 
 def _find(held: list[Correction], id_: str, path: str) -> Correction:

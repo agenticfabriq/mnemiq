@@ -66,7 +66,7 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument("--golden", default=None, help="the file its eval case is added to, a question file for "
                                                   "`mnemiq sweep` (default: eval-cases.json beside the corrections)")
 
-    k = sub.add_parser("corrections", help="list, approve or retire what `mnemiq feedback` kept")
+    k = sub.add_parser("corrections", help="list, approve, retire or apply what `mnemiq feedback` kept")
     ks = k.add_subparsers(dest="corrections_command", required=True)
     kl = ks.add_parser("list", help="every correction: its state, who gave and who approved it")
     kl.add_argument("--check", action="store_true", help="also check each against the source again")
@@ -74,6 +74,8 @@ def build_parser() -> argparse.ArgumentParser:
     ka.add_argument("--yes", action="store_true", help="approve one that may name a person: it reads a personal "
                                                              "column and holds a written value")
     kr = ks.add_parser("retire", help="take a correction back; it stays in the file, retired")
+    ks.add_parser("apply", help="lay the approved corrections in the latest snapshot, take out what is no longer approved, "
+                                "and make its index; calls no model but the embedder")
     for one in (ka, kr):
         one.add_argument("id", help="the correction's id, as `mnemiq corrections list` gives it")
     ka.add_argument("--by", default=None, help="who is approving it (defaults to MNEMIQ_PRINCIPAL)")
@@ -606,9 +608,9 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
     from mnemiq.enrichment.metrics_file import MetricsFileError, load_metrics_file
     from mnemiq.enrichment.grounding import ground_codes
     from mnemiq.enrichment.pipeline import content_version, profile_outcome
-    from mnemiq.feedback.commands import supplied
+    from mnemiq.feedback.commands import say_left_out, supplied
     from mnemiq.feedback.corrections import CorrectionsError, corrections_path, load_corrections
-    from mnemiq.feedback.lay import corrections_in, left_out
+    from mnemiq.feedback.lay import corrections_in
     from mnemiq.ontology.records import load_records, merge_records
 
     from mnemiq.adapters.scoped import TablesNotFound
@@ -824,11 +826,11 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
     try:  # the file as it is by now: one retired while the model wrote must not come back
         _corrections = load_corrections(corrections_path(settings)) if lays_corrections else []
     except CorrectionsError as exc:
-        print(f"WARNING: no correction is laid: {exc}. Once it is mended, run `mnemiq enrich` again", file=sys.stderr)
+        print(f"WARNING: no correction is laid: {exc}. Once it is mended, run `mnemiq corrections apply`", file=sys.stderr)
         _corrections = []
     # Over the whole snapshot, --add's merge included: what is checked is what a question would be answered from.
     snap = supplied(settings, snap, adapter, records=_certified_set.records, corrections=_corrections,
-                    harvested=harvested or [])
+                    harvested=lambda: harvested or [])
     # What the statement time limit cut before the save, on the snapshot, the value index's reads included.
     # Under --add the union's reads are cut by the same limit, and one job names both.
     cuts = [c for c in (time_limit_job(a, snap.source_id) for a in (adapter, union, union_for_views) if a is not None)
@@ -899,8 +901,7 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
     _say_pruned(settings, con, snap.source_id, pruned)
     if n_corrections := corrections_in(snap):
         print(f"{n_corrections} approved correction(s) laid")
-    for what, why in left_out(snap):
-        print(f"WARNING: {what} is left out: {why}", file=sys.stderr)
+    say_left_out(snap)
     if failed:
         # Never report a silent partial success: a whole class of tables failing (e.g. a missing
         # driver dep for a column type) would otherwise look like a healthy run.

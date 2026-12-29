@@ -126,14 +126,15 @@ def test_a_certified_example_is_laid_by_what_its_sql_reads(shop, monkeypatch, ca
         assert "certified example colours is left out" in capsys.readouterr().err
 
 
-def test_the_benchmarks_lay_a_certified_example_so_too(shop, monkeypatch):  # noqa: F811
+def test_the_benchmarks_lay_a_certified_example_so_too(shop, monkeypatch, capsys):  # noqa: F811
     from mnemiq.config import Settings
     from mnemiq.eval import bird_runner, run
 
     path, _settings, _runs = shop
     _certify(monkeypatch, ("regions", "Which regions?", "SELECT region FROM customers", "orders"),
-             ("colours", "By colour?", "SELECT colour FROM orders", "orders"))
+             ("open", "How many are open?", "SELECT count(*) AS n FROM orders WHERE status = 'Open'", "orders"))
     bird = bird_runner.enrich_bird_db("", "shop", Settings(llm_model="m"), semantic=False, db_path_fn=lambda *_a: str(path))
+    assert "certified example open is left out" in capsys.readouterr().err
 
     class Built(Exception):
         """Stops the run once its snapshot is made: the rest needs a model."""
@@ -149,7 +150,8 @@ def test_the_benchmarks_lay_a_certified_example_so_too(shop, monkeypatch):  # no
         run.run_acme(Settings(pg_dsn="postgresql://127.0.0.1:9/acme", source_id="acme"))
     for snapshot in (bird, *stopped.value.args):
         assert [(e.source, e.tables) for e in snapshot.examples] == [("certified", ["customers"])]
-        assert [what for what, _why in left_out(snapshot)] == ["certified example colours"]
+        assert [what for what, _why in left_out(snapshot)] == ["certified example open"], "by the values, as enrich finds it"
+    assert "certified example open is left out" in capsys.readouterr().err
 
 
 def test_the_phase_that_writes_examples_leaves_the_certified_ones(shop, monkeypatch):  # noqa: F811

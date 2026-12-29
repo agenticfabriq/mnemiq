@@ -38,7 +38,8 @@ def test_the_engine_and_gold_share_one_server_bounded_adapter_and_the_profiling_
     monkeypatch.setattr(run, "LLMClient", lambda settings: None)
     monkeypatch.setattr(run, "LLMEnricher", lambda client: None)
     monkeypatch.setattr(run, "enrich_semantic", lambda snap, enricher, protected: snap)
-    monkeypatch.setattr(run, "lay_certified", lambda snap, check, records: snap)
+    monkeypatch.setattr(run, "supplied", lambda settings, snap, adapter, **what: snap)
+    monkeypatch.setattr(run, "say_left_out", lambda snap: None)
     client = SimpleNamespace(total_tokens=0, calls=0)
     def build_engine(snap, adapter, settings, index_adapter=None):
         seen["engine"], seen["index"] = adapter, index_adapter if index_adapter is not None else adapter
