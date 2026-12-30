@@ -11,6 +11,8 @@ import json
 import logging
 import os
 import re
+import string
+from dataclasses import replace
 
 from mnemiq.config import SamePlace, Settings, SourceSpec
 from mnemiq.contract.semantic import Place
@@ -23,6 +25,7 @@ _URL = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]+:")  # a scheme of two letters or mo
 # libpq reads a URI's user up to its first `@` or `/`, so one left unescaped in a password leaves the rest of it in a part kept
 # here; and it takes a whole connection string written as a database's name for that name.
 _MAY_HOLD_A_PASSWORD = re.compile(r"[@=]|://")
+_ASCII_CASE = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 _SAYS_WHERE = re.compile(r"[/(:]")  # an Oracle connect string that is no alias of a `tnsnames.ora`
 
 
@@ -39,36 +42,63 @@ def place_of(spec: SourceSpec, settings: Settings, database: str | None = None) 
     return read(spec.kind, spec.target, schema, database=database, config_dir=settings.oracle_config_dir)
 
 
-def databases(adapter, specs: list[SourceSpec]) -> dict[str, str]:
-    """What the database behind each source of `specs` calls itself, asked through `adapter`. One that has no such name, or
-    did not say, is left out: it is then told by its address alone."""
+def by_dsn(spec: SourceSpec, settings: Settings) -> SourceSpec:
+    """`spec` as a script reads it that connects by MNEMIQ_PG_DSN, in `public`, whatever the entry says. What the entry says
+    under `same_as` is of the entry's own database, so it goes with the DSN only where that leads there."""
+    read_as = replace(spec, kind="postgres", target=settings.pg_dsn or "", schema="public")
+    return replace(read_as, same_as=()) if differences(place_of(spec, settings), place_of(read_as, settings)) else read_as
+
+
+def connected(adapter, specs: list[SourceSpec], settings: Settings) -> dict[str, Place]:
+    """Where `adapter` reached each source of `specs`, and what the database there calls itself. Read once it is connected and
+    kept: a link or an alias can lead elsewhere afterwards, and the connection stays where it is."""
     found = {}
-    if (ask := getattr(adapter, "database_name", None)) is None:  # one built by hand, as an evaluation's
-        return found
     for spec in specs:
-        try:
-            name = ask(spec.catalog)
-        except Exception as exc:  # noqa: BLE001 -- its class alone: a driver's words can quote the connection string
-            logger.warning("source %r did not say which database it is (%s), so it is told by its address alone", spec.id,
-                           type(exc).__name__)
-            continue
-        if name:
-            found[spec.id] = name
+        here = place_of(spec, settings, _asked(adapter, spec))
+        if "path" in (here.address or {}):
+            here = here.model_copy(update={"address": {"path": _where(here)[0]}})
+        found[spec.id] = here
     return found
+
+
+def _asked(adapter, spec: SourceSpec) -> str | None:
+    """What the database behind `spec` calls itself, asked through `adapter`. None where it has no such name or did not say:
+    it is then told by its address alone."""
+    if (ask := getattr(adapter, "database_name", None)) is None:  # one built by hand, as an evaluation's
+        return None
+    try:
+        return ask(spec.catalog) or None
+    except Exception as exc:  # noqa: BLE001 -- its class alone: a driver's words can quote the connection string
+        logger.warning("source %r did not say which database it is (%s), so it is told by its address alone", spec.id,
+                       type(exc).__name__)
+        return None
 
 
 def made_from(spec: SourceSpec, settings: Settings, adapter) -> list[Place]:
     """What a snapshot made through `adapter` records: the source's place, and, for a DuckDB copy of an Oracle source, that of
     the source it is a copy of, since the store made on the copy is served there."""
-    found = [place_of(spec, settings, databases(adapter, [spec]).get(spec.id))]
+    found = [place_of(spec, settings, _asked(adapter, spec))]
     if spec.kind == "duckdb" and (copied := adapter.copied_from()) is not None:
         target, owner, database = copied
         # An alias led where the `tnsnames.ora` of the machine that made the copy says, and this may be another.
-        found.append(read("oracle", target if _SAYS_WHERE.search(target) else "", owner, database=database))
-        if found[-1].address is None and not database:
-            logger.warning("source %r is a copy that records neither the address nor the name of the database it was made from, so a "
-                           "store made on it is not checked against the Oracle source it is served on: make the copy again", spec.id)
+        says_where = _SAYS_WHERE.search(target) is not None
+        found.append(origin := read("oracle", target if says_where else "", owner, database=database))
+        if origin.address is None and (says_where or not database):
+            logger.warning("source %r is a copy of an Oracle source, and %s. So a store made on it is told from another database's by "
+                           "%s alone: %s", spec.id,
+                           "its address could not be read here" if says_where else "it records neither that one's address nor its name",
+                           "the schema and the pluggable database's name" if database else "the schema",
+                           "install mnemiq[oracle], which reads it, and enrich again" if says_where else "make the copy again")
     return found
+
+
+def another_copy(kept: list[Place], here: list[Place]) -> bool:
+    """Whether a DuckDB file is a copy of another source than the file a snapshot made from `kept` was made on: its path tells the
+    file, and not what was copied into it since."""
+    if not kept or here[0].kind != "duckdb":
+        return False
+    its, mine = ([one for one in places if one.kind == "oracle"] for places in (kept, here))
+    return bool(its) != bool(mine) or any(differences(*pair) for pair in zip(its, mine, strict=False))
 
 
 def differences(here: Place, there: Place) -> list[str]:
@@ -77,7 +107,7 @@ def differences(here: Place, there: Place) -> list[str]:
     if here.kind != there.kind:
         return ["kind"]
     found = []
-    if here.source_schema and there.source_schema and here.source_schema.casefold() != there.source_schema.casefold():
+    if here.source_schema and there.source_schema and _fold(here.source_schema) != _fold(there.source_schema):
         found.append("schema")
     if here.address is not None and there.address is not None and _where(here) != _where(there):
         found.append("path" if "path" in there.address else "address")
@@ -86,13 +116,14 @@ def differences(here: Place, there: Place) -> list[str]:
     return found
 
 
-def elsewhere(settings: Settings, spec: SourceSpec, places: list[Place], database: str | None = None) -> str | None:
-    """Why a snapshot made from `places` is not used on the source `spec` names, whose database calls itself `database` where it
-    was asked; or None. One that says no place is from before snapshots did, and is used as it was. Superset mode holds a
-    snapshot to its own record of the Superset database (`runtime.superset_source_refusal`)."""
+def elsewhere(settings: Settings, spec: SourceSpec, places: list[Place], here: Place | None = None) -> str | None:
+    """Why a snapshot made from `places` is not used on the source `spec` names, or None. `here` is where that was reached
+    (`connected`); without it, nothing has connected, and what is written is compared. A snapshot that says no place is from
+    before snapshots did, and is used as it was. Superset mode holds one to its own record of the Superset database
+    (`runtime.superset_source_refusal`)."""
     if settings.superset_mode or not places:
         return None
-    here = place_of(spec, settings, database)
+    here = here or place_of(spec, settings)
     if any(not differences(here, there) for there in places):
         return None
     if any(_same(item, here, there, settings.oracle_config_dir) for there in places for item in spec.same_as):
@@ -137,12 +168,22 @@ def _oracle_address(target: str, config_dir: str | None) -> dict[str, str] | Non
 
         params = oracledb.ConnectParams(**({"config_dir": config_dir} if config_dir else {}))
         params.parse_connect_string(target)
-        read_as = {"host": params.host, "port": params.port, "service": params.service_name, "sid": params.sid}
     except Exception:  # noqa: BLE001 -- its message can quote the string, and is not kept
         return None
-    found = {key: ",".join(map(str, value if isinstance(value, (list, tuple)) else [value]))
-             for key, value in read_as.items() if value}
-    return found if "host" in found else None
+
+    def listed(value) -> list[str]:  # one for each address or description, None where that gives none
+        return [str(one) for one in (value if isinstance(value, (list, tuple)) else [value]) if one]
+
+    leads_to = {(key, _fold(one)): one for key, given in (("service", params.service_name), ("sid", params.sid)) for one in listed(given)}
+    if not params.host or len(leads_to) > 1:  # descriptions of several databases are no one place
+        return None
+    return {"host": ",".join(listed(params.host)), "port": ",".join(listed(params.port)),
+            **{key: one for (key, _folded), one in leads_to.items()}}
+
+
+def _fold(name: str) -> str:
+    """Without regard to ASCII case, as DuckDB compares names: `casefold` also makes one of two schemas a database can hold."""
+    return name.translate(_ASCII_CASE)
 
 
 def _where(place: Place) -> tuple:
@@ -156,10 +197,10 @@ def _where(place: Place) -> tuple:
     def nth(given: list[str], n: int) -> str:
         return given[0] if len(given) == 1 else given[n] if n < len(given) else ""
 
-    each = {(host if (host := nth(hosts, n)).startswith("/") else host.casefold(), nth(addresses, n), nth(ports, n) or default)
+    each = {(host if (host := nth(hosts, n)).startswith("/") else _fold(host), nth(addresses, n), nth(ports, n) or default)
             for n in range(max(len(hosts), len(addresses)))}
     service = at.get("service", "")
-    return (frozenset(each), service if place.kind == "postgres" else service.casefold(), at.get("sid", "").casefold())
+    return (frozenset(each), service if place.kind == "postgres" else _fold(service), _fold(at.get("sid", "")))
 
 
 def _another_name(here: Place, there: Place) -> bool:
@@ -174,7 +215,7 @@ def _same_name(kind: str, one: str, other: str) -> bool:
     if kind != "oracle":
         return one == other
     # The container's name and the pluggable database's, or the second alone, which is all a copy records.
-    (container, _, name), (another, _, its) = one.casefold().rpartition("/"), other.casefold().rpartition("/")
+    (container, _, name), (another, _, its) = _fold(one).rpartition("/"), _fold(other).rpartition("/")
     return name == its and (not container or not another or container == another)
 
 
@@ -187,7 +228,7 @@ def _same(item: SamePlace, here: Place, there: Place, config_dir: str | None) ->
     database's, and not every database's that answers there: one known by another name has to be named too, by `database` or
     in the target."""
     kind, schema = item.kind or here.kind, item.schema or here.source_schema
-    if kind != there.kind or (schema or "").casefold() != (there.source_schema or "").casefold():
+    if kind != there.kind or _fold(schema or "") != _fold(there.source_schema or ""):
         return False
     named = None
     if item.target is None:
@@ -210,12 +251,13 @@ def _item(here: Place, there: Place) -> dict[str, str]:
     own = there.address is None or (here.kind == there.kind and here.address is not None and _written(here) == _written(there))
     if not own:
         found["target"] = _target(there)
-    if there.source_schema and (there.source_schema or "").casefold() != (here.source_schema or "").casefold():
+    if there.source_schema and _fold(there.source_schema) != _fold(here.source_schema or ""):
         found["schema"] = there.source_schema
-    # Unless it goes without saying: the database here says the same name, or the target printed holds it. Where the one here
-    # was not asked, as at a build, it may say another when a server asks.
-    told = not own and there.address.get("dbname") == there.database
-    if there.database and not told and (here.database is None or _another_name(here, there)):
+    # Unless it goes without saying: the target printed holds it, or holds none and the database here says the same. Where the
+    # one here was not asked, as at a build, it may say another when a server asks; and a target that holds another name, a
+    # pooler's, would excuse a database that calls itself that.
+    written = None if own else there.address.get("dbname")
+    if there.database and written != there.database and (written or here.database is None or _another_name(here, there)):
         found["database"] = there.database
     return found
 
@@ -228,7 +270,7 @@ def _target(place: Place) -> str:
     if place.kind == "postgres":
         from psycopg.conninfo import make_conninfo
 
-        return make_conninfo(**at) or "port=5432"  # the client's own defaults, which an entry cannot give as nothing
+        return make_conninfo(**{key: at[key] for key in SHOWN_KEYS if key in at}) or "port=5432"  # the client's own defaults, which an entry cannot give as nothing
     hosts, ports = at["host"].split(","), at.get("port", "").split(",")
     if "sid" not in at:
         hosts = [f"[{host}]" if ":" in host else host for host in hosts]  # as this form alone writes an IPv6 address

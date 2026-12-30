@@ -326,7 +326,7 @@ def _source(settings) -> _Source:
             raise CorrectionsError(f"no snapshot for {spec.id!r}: run `mnemiq enrich` first, so the correction can be "
                                    "checked")
         snapshot = load_snapshot(con, version)
-        if (why := place.elsewhere(settings, spec, snapshot.made_from, place.databases(adapter, [spec]).get(spec.id))) is not None:
+        if (why := place.elsewhere(settings, spec, snapshot.made_from, place.connected(adapter, [spec], settings)[spec.id])) is not None:
             raise CorrectionsError(why)
         values = ValueIndex(con, source_id=snapshot.source_id).at(snapshot.value_index_digest).copied_to(
             connect_duckdb(local_only=settings.local_only))

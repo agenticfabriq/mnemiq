@@ -61,7 +61,7 @@ def test_a_string_that_names_no_database_is_told_by_the_databases_own_name(world
     item = _item(str(refused.value))
     assert item == {"database": b_name}
     _point(world, a, same_as=[item])
-    assert build_runtime(world.settings()).databases == {"shop": pair[1][0]}
+    assert build_runtime(world.settings()).places["shop"].database == pair[1][0]
 
 
 def test_two_databases_of_one_server_are_told_apart_by_what_is_written(world, pair):  # noqa: F811
@@ -113,7 +113,7 @@ def test_each_source_of_a_federation_is_asked(world, pair, tmp_path, monkeypatch
         assert _cmd_enrich(world.settings()) == 0
     monkeypatch.delenv("MNEMIQ_SOURCE_ID")
     assert _cmd_build(world.settings()) == 0
-    assert build_runtime(world.settings()).databases == dict(zip("ab", names, strict=True))
+    assert {name: one.database for name, one in build_runtime(world.settings()).places.items()} == dict(zip("ab", names, strict=True))
     entries[1]["target"] = a
     (tmp_path / "sources.json").write_text(json.dumps(entries))
     with pytest.raises(SnapshotMissing, match="source 'b'"):
@@ -128,7 +128,7 @@ def test_a_service_whose_entry_now_leads_elsewhere(world, pair, tmp_path, monkey
     services.write_text(entry.format(**conninfo_to_dict(b), dbname=b_name))
     _point(world, "service=shop")
     world.made()
-    assert build_runtime(world.settings()).databases == {"shop": b_name}
+    assert build_runtime(world.settings()).places["shop"].database == b_name
     services.write_text(entry.format(**conninfo_to_dict(a), dbname=a_name))
     with pytest.raises(SnapshotMissing, match=b_name):
         build_runtime(world.settings())

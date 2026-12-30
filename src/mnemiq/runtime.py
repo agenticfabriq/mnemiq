@@ -269,9 +269,8 @@ class Runtime:
     # `source_id`), and read by a request only through `served_values`. None: built by hand, or direct mode, whose
     # agents hold their own.
     value_index: ValueIndex | None = None
-    # What each source's database called itself as this connected to it, by source id: a newer snapshot is held to it. None:
-    # built by hand, and not asked.
-    databases: dict[str, str] | None = None
+    # Where this reached each source as it connected, by source id: a newer snapshot is held to it. None: built by hand.
+    places: dict[str, Place] | None = None
 
     @property
     def _superset_mode(self) -> bool:
@@ -373,7 +372,7 @@ class Runtime:
                 return True
 
         served, served_versions = self._installed
-        if served is not None and (stray := _elsewhere(self.settings, versions, self.databases or {})):
+        if served is not None and (stray := _elsewhere(self.settings, versions, self.places or {})):
             return self._keep(stray, read_at, publish)
         moved = versions != served_versions
         before = _withheld(served_versions)
@@ -2028,18 +2027,18 @@ def _current_snapshot(settings: Settings, con) -> tuple[Snapshot, dict[str, str]
     return _vouched(settings, sid, snap, v, published, versions), versions
 
 
-def _elsewhere(settings: Settings, versions, databases: dict[str, str]) -> dict[str, str]:
+def _elsewhere(settings: Settings, versions, places: dict[str, Place]) -> dict[str, str]:
     """Each source whose snapshot, of those resolved as `versions`, was made from another database than its own, with why.
-    `databases` is what each source's database calls itself (`place.databases`)."""
+    `places` is where each source was reached (`place.connected`)."""
     made_from = getattr(versions, "made_from", {})  # none for versions resolved some other way
     if not any(made_from.values()):
         return {}
     return {spec.id: why for spec in settings.source_specs()
-            if (why := place.elsewhere(settings, spec, made_from.get(spec.id, []), databases.get(spec.id))) is not None}
+            if (why := place.elsewhere(settings, spec, made_from.get(spec.id, []), places.get(spec.id))) is not None}
 
 
-def _refuse_elsewhere(settings: Settings, versions, databases: dict[str, str]) -> None:
-    if stray := _elsewhere(settings, versions, databases):
+def _refuse_elsewhere(settings: Settings, versions, places: dict[str, Place]) -> None:
+    if stray := _elsewhere(settings, versions, places):
         raise SnapshotElsewhere("; and ".join(stray.values()))
 
 
@@ -2141,7 +2140,7 @@ def _build_runtime(settings: Settings, opened: list) -> Runtime:
     snapshot, loaded_versions = load_current_snapshot(settings, con)
     _refuse_elsewhere(settings, loaded_versions, {})  # by what is written, before anything connects
     _say_withheld(_withheld(loaded_versions), {})
-    databases: dict[str, str] = {}
+    places: dict[str, Place] = {}
     if superset:
         if (refusal := superset_source_refusal(snapshot, settings)) is not None:
             raise SnapshotMissing(refusal)
@@ -2156,9 +2155,9 @@ def _build_runtime(settings: Settings, opened: list) -> Runtime:
         adapter = source_adapter(settings, read_only=not settings.write_enabled)
         if callable(getattr(adapter, "close", None)):
             opened.append(adapter)
-        databases = place.databases(adapter, settings.source_specs())
-        _refuse_elsewhere(settings, loaded_versions, databases)
-        for source_id in sorted(sid for sid, places in getattr(loaded_versions, "made_from", {}).items() if not places):
+        places = place.connected(adapter, settings.source_specs(), settings)
+        _refuse_elsewhere(settings, loaded_versions, places)
+        for source_id in sorted(sid for sid, made in getattr(loaded_versions, "made_from", {}).items() if not made):
             logger.warning("The snapshot of source %r does not say which database it was made from, so whether it is this one is "
                            "not checked. `mnemiq enrich` makes one that says.", source_id)
 
@@ -2292,7 +2291,7 @@ def _build_runtime(settings: Settings, opened: list) -> Runtime:
         modes=default.modes,
         router=StaticRouter(default=default_mode, offered=offered),
         loaded_versions=loaded_versions,
-        databases=databases,
+        places=places,
         sink=sink,
         trace_sink=trace_sink,
         ontology=ontology,

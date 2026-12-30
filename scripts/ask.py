@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import sys
-from dataclasses import replace
 
 from mnemiq.adapters import place
 from mnemiq.adapters.duckdb_postgres import DuckDBPostgresAdapter
@@ -21,6 +20,7 @@ from mnemiq.semantic.retrieval import retrieve
 from mnemiq.semantic.withheld import withheld_from
 from mnemiq.store.bootstrap import init_store
 from mnemiq.store.snapshot_store import current_version, load_snapshot
+from mnemiq.superset.settings import SupersetConfigError, refuse_superset_mode
 
 
 class _AllowAll:
@@ -47,6 +47,11 @@ def main() -> int:
 
     question = sys.argv[1]
     settings = Settings.from_env()
+    try:
+        refuse_superset_mode(settings, "scripts/ask.py")
+    except SupersetConfigError as exc:
+        print(exc, file=sys.stderr)
+        return 1
     source_id = os.getenv("MNEMIQ_SOURCE_ID", "acme")
     store_path = os.getenv("MNEMIQ_STORE_PATH", "mnemiq.duckdb")
 
@@ -63,10 +68,9 @@ def main() -> int:
                                   statement_timeout_s=DEFAULT_TIMEOUT_S)
                if settings.pg_dsn else None)
     spec = source_spec(settings, source_id)
-    if adapter is not None:  # the deployment's source, at the DSN this connects by and in the schema the adapter reads
-        spec = replace(spec, kind="postgres", target=settings.pg_dsn, schema="public")
-    asked = place.databases(adapter, [spec]).get(spec.id)
-    if (why := place.elsewhere(settings, spec, snapshot.made_from, asked)) is not None:
+    if adapter is not None:
+        spec = place.by_dsn(spec, settings)
+    if (why := place.elsewhere(settings, spec, snapshot.made_from, place.connected(adapter, [spec], settings)[spec.id])) is not None:
         print(why, file=sys.stderr)
         return 1
 

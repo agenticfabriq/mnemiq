@@ -8,6 +8,9 @@ import json
 import logging
 import os
 import sqlite3
+import subprocess
+import sys
+from pathlib import Path
 
 import duckdb
 import pytest
@@ -162,6 +165,20 @@ def test_and_takes_the_next_one_of_its_own(world):
     runtime.reload_if_stale()
     assert "note" in {column.name for column in runtime.snapshot.columns}
     assert runtime.loaded_versions.unpublished == {}
+
+
+def test_and_is_held_to_the_file_it_opened_wherever_its_name_leads_now(world):
+    world.shared()
+    os.symlink(world.path / "a.sqlite", world.path / "link.sqlite")
+    world.point(world.path / "link.sqlite")
+    world.made()
+    runtime = build_runtime(world.settings())
+    own = runtime.snapshot.version
+    os.unlink(world.path / "link.sqlite")
+    os.symlink(world.path / "b.sqlite", world.path / "link.sqlite")
+    world.point(world.path / "b.sqlite")
+    world.made()
+    assert _total(runtime) is None and runtime.snapshot.version == own
 
 
 def test_and_goes_back_to_the_one_it_kept_with_its_metrics(world):
@@ -341,7 +358,7 @@ def test_the_store_made_on_a_copy_of_an_oracle_source_is_that_sources(world):
 
     def served_on(target, schema="app", name="FREE/PDB1"):
         spec, = manifest_specs([{"id": "shop", "kind": "oracle", "target": target, "catalog": "shop", "schema": schema}], "m")
-        return place.elsewhere(Settings(), spec, held, name)
+        return place.elsewhere(Settings(), spec, held, place.place_of(spec, Settings(), name))
 
     assert served_on("db:1521/SHOP") is None and served_on("DB/shop") is None, "no line needed where it was copied from"
     assert served_on("primary:1521/SHOP") and served_on("db:1521/SHOP", schema="other") and served_on("db:1521/SHOP", name="FREE/PDB2")
@@ -359,6 +376,29 @@ def test_a_copy_made_through_an_alias_does_not_say_where_that_led(world, monkeyp
     assert _cmd_enrich(world.settings()) == 0
     assert world.latest().made_from[1] == Place(kind="oracle", source_schema="APP", address=None, database="PDB1")
     assert place.read("oracle", "SHOP", "APP", config_dir=str(world.path)).address["host"] == "elsewhere", "as a source's own is"
+
+
+def test_a_copy_enriched_where_its_oracle_address_cannot_be_read_is_warned_of(world, caplog, monkeypatch):
+    monkeypatch.setitem(sys.modules, "oracledb", None)  # as where the driver is not installed
+    _copy(world.path / "copy.duckdb", COPIED)
+    world.point(world.path / "copy.duckdb", kind="duckdb")
+    assert _cmd_enrich(world.settings()) == 0
+    assert world.latest().made_from[1].address is None and "mnemiq[oracle]" in caplog.text
+
+
+@pytest.mark.parametrize("origin", [("other:1521/SHOP", *COPIED[1:]), None], ids=["another source's", "no copy"])
+def test_nothing_is_added_from_another_copy_at_the_same_path(world, capsys, origin):
+    path = world.path / "copy.duckdb"
+    _copy(path, COPIED)
+    world.point(path, kind="duckdb")
+    world.made()
+    world.point(path, kind="duckdb", tables=["orders"])
+    assert _cmd_enrich(world.settings(), add=True) == 0, "the same copy, as before"
+    before, asked = world.latest().version, world.model.calls
+    path.unlink()
+    _copy(path, *([origin] if origin else []))
+    assert _cmd_enrich(world.settings(), add=True) == 1
+    assert "copy" in capsys.readouterr().err and world.latest().version == before and world.model.calls == asked
 
 
 @pytest.mark.parametrize("rows,columns,kinds", [
@@ -414,7 +454,7 @@ def test_an_oracle_database_says_its_container_and_itself():
 
     adapter = OracleAdapter.over(Connection(), __import__("oracledb"), schema="app")
     spec, = manifest_specs([{"id": "shop", "kind": "oracle", "target": "db/SHOP", "catalog": "shop", "schema": "APP"}], "m")
-    assert place.databases(adapter, [spec]) == {"shop": "FREE/PDB1"}
+    assert place.connected(adapter, [spec], Settings())["shop"].database == "FREE/PDB1"
     assert "CDB_NAME" in sent[-1] and "CON_NAME" in sent[-1]
 
 
@@ -424,7 +464,8 @@ def test_a_database_that_does_not_say_is_told_by_its_address(caplog):
             raise RuntimeError("host=db password=hunter2")
 
     spec, = manifest_specs([{"id": "shop", "kind": "sqlite", "target": "x.db", "catalog": "shop", "schema": "main"}], "m")
-    assert place.databases(Silent(), [spec]) == {} == place.databases(object(), [spec])
+    for adapter in (Silent(), object()):
+        assert place.connected(adapter, [spec], Settings())["shop"].database is None
     assert "RuntimeError" in caplog.text and "hunter2" not in caplog.text
 
 
@@ -434,7 +475,10 @@ def _at(kind, target, schema="s", **named) -> Place:
     return place.read(kind, target, schema, **named)
 
 
+LISTED = ("(DESCRIPTION_LIST=(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=a)(PORT=1521))(CONNECT_DATA=({})))"
+          "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=b)(PORT=1522))(CONNECT_DATA=({}))))")
 SAME = [
+    ("oracle", "a:1521,b:1522/PAY", LISTED.format("SERVICE_NAME=PAY", "SERVICE_NAME=PAY")),
     ("postgres", "host=db dbname=shop", "postgresql://ada:secret@DB:5432/shop?application_name=x"),
     ("postgres", "host=a,b port=1,2 dbname=shop", "host=b,a port=2,1 dbname=shop"),
     ("postgres", "host=a,b port=7 dbname=shop", "host=a,b port=7,7 dbname=shop"),
@@ -464,6 +508,7 @@ OTHER = [
     ("postgres", "user=ada", "host=db dbname=shop"),
     ("postgres", "host=db dbname=shop", "user=ada"),
     ("oracle", "db:1521/SHOP", "[::1]:1521/SHOP"),
+    ("oracle", "db:1521/SHOP", LISTED.format("SERVICE_NAME=PAY", "SERVICE_NAME=PAY")),
     ("oracle", "db:1521/SHOP", "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=::1)(PORT=1521))(CONNECT_DATA=(SID=X)))"),
 ]
 
@@ -515,6 +560,15 @@ def test_a_string_whose_parts_may_hold_a_password_is_not_read(target):
     assert _at("postgres", target).address is None
 
 
+def test_two_schemas_one_database_can_hold_are_two():
+    assert place.differences(_at("duckdb", "x", "stra\u00dfe"), _at("duckdb", "x", "strasse")) == ["schema"]
+
+
+def test_an_address_of_several_services_is_not_read():
+    assert _at("oracle", LISTED.format("SERVICE_NAME=A", "SERVICE_NAME=B")).address is None
+    assert _at("oracle", LISTED.format("SERVICE_NAME=A", "SID=A")).address is None
+
+
 def test_an_address_that_cannot_be_read_differs_from_none():
     assert _at("postgres", "host=db nonsense").address is None and _at("postgres", "").address is None
     assert _at("postgres", "user=ada").address == {}, "read, and it names none: the client's own defaults"
@@ -538,7 +592,7 @@ def test_no_credential_is_recorded(kind, target):
 def _refusal(entry: dict, there: Place, database=None):
     """What a door says of a snapshot made from `there`, the manifest holding `entry`."""
     spec, = manifest_specs([{"id": "shop", "catalog": "shop", "schema": "s", **entry}], "a manifest")
-    return place.elsewhere(Settings(), spec, [there], database)
+    return place.elsewhere(Settings(), spec, [there], place.place_of(spec, Settings(), database))
 
 
 @pytest.mark.parametrize("kind,target,there,name", [
@@ -581,6 +635,14 @@ def test_an_item_does_not_excuse_another_name_at_the_entrys_own_address():
     assert _refusal(entry, _at("postgres", "service=shop", database="old"), "new") is None
 
 
+def test_nor_does_the_name_a_pooler_gives_one():
+    # The old target's `dbname` is the pooler's word, and one day the name of another database there.
+    entry, there = {"kind": "postgres", "target": "host=new dbname=shop"}, _at("postgres", "host=old dbname=pooled", database="shop")
+    entry["same_as"] = [_item(_refusal(entry, there, "shop"))]
+    assert _refusal(entry, there, "shop") is None
+    assert _refusal(entry, there.model_copy(update={"database": "pooled"}), "shop") is not None
+
+
 def test_nor_does_one_that_repeats_the_entrys_own_target():
     entry = {"kind": "postgres", "target": "host=db dbname=shop", "same_as": [{"target": "host=db dbname=shop"}]}
     assert _refusal(entry, _at("postgres", "host=db dbname=shop", database="shop"), "restored") is not None
@@ -604,6 +666,33 @@ def test_nor_at_another_address():
 def test_a_refusal_shows_nothing_of_a_target_that_may_never_have_connected(target):
     said = _refusal({"kind": "postgres", "target": target}, _at("postgres", "host=old dbname=shop", "other"))
     assert "hunter2" not in said and "What differs: schema" in said and "host=old" in said
+
+
+def test_nor_of_a_record_that_holds_more_than_a_place():
+    there = Place(kind="postgres", source_schema="s", address={"host": "old", "password": "hunter2", "options": "hunter2"})
+    said = _refusal({"kind": "postgres", "target": "host=new"}, there)
+    assert "hunter2" not in said and "host=old" in said
+
+
+def test_an_entrys_other_places_are_not_those_of_another_dsn():
+    spec, = manifest_specs([{"id": "shop", "kind": "postgres", "target": "host=live dbname=shop", "catalog": "shop", "schema": "public",
+                             "same_as": [{"target": "host=replica dbname=shop"}]}], "m")
+    made = [_at("postgres", "host=replica dbname=shop", "public")]
+    for dsn, refused in (("host=staging dbname=shop", True), ("host=LIVE dbname=shop user=ada", False)):
+        settings = Settings(pg_dsn=dsn)
+        assert (place.elsewhere(settings, place.by_dsn(spec, settings), made) is not None) is refused
+
+
+@pytest.mark.parametrize("script", ["ask.py", "answer.py"])
+def test_a_script_that_connects_directly_does_not_run_in_superset_mode(tmp_path, script):
+    root = Path(__file__).resolve().parents[1]
+    ran = subprocess.run([sys.executable, str(root / "scripts" / script), "How many?"], capture_output=True, text=True, timeout=60,
+                         env={"PATH": os.environ["PATH"], "HOME": str(tmp_path), "PYTHONPATH": str(root / "src"),
+                              "MNEMIQ_STORE_PATH": str(tmp_path / "s.duckdb"), "MNEMIQ_PG_DSN": "host=nowhere.invalid",
+                              "MNEMIQ_SUPERSET_MCP_URL": "http://127.0.0.1:9/mcp", "MNEMIQ_SUPERSET_DATABASE_ID": "1",
+                              "MNEMIQ_SUPERSET_SCHEMA": "public"})
+    assert ran.returncode == 1 and "Superset mode" in ran.stderr and "Traceback" not in ran.stderr, ran.stderr
+    assert not (tmp_path / "s.duckdb").exists()
 
 
 def test_a_deployment_with_no_manifest_is_told_it_takes_one(monkeypatch):

@@ -607,10 +607,13 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
         kept, refusal = _kept_for_add(settings, spec)
         if refusal is None and kept is not None:
             refusal = (_add_for_superset_refusal(kept, spec, binding)
-                       or place.elsewhere(settings, spec, kept.made_from, here[0].database))
+                       or place.elsewhere(settings, spec, kept.made_from, here[0]))
             if refusal is None and here[0].database is None and any(p.database for p in kept.made_from if p.kind == spec.kind):
                 refusal = (f"source {spec.id!r}: the earlier snapshot says which database it was made from, and the one connected to "
                            "did not say which it is (the warning above says why): run this again")
+            if refusal is None and place.another_copy(kept.made_from, here):
+                refusal = (f"source {spec.id!r}: the file it names is not the copy of an Oracle source the earlier snapshot was made on: "
+                           "run without --add to enrich from scratch")
         if refusal:
             print(refusal, file=sys.stderr)
             return 1
@@ -1097,7 +1100,7 @@ def _cmd_refresh(settings: Settings) -> int:
 
     snapshot = load_snapshot(con, version)
     # Not enriched again for it: after no more than a renamed host, a refresh on a timer would describe it all anew.
-    if (why := place.elsewhere(settings, spec, snapshot.made_from, place.databases(adapter, [spec]).get(spec.id))) is not None:
+    if (why := place.elsewhere(settings, spec, snapshot.made_from, place.connected(adapter, [spec], settings)[spec.id])) is not None:
         print(why, file=sys.stderr)
         return 1
     try:
