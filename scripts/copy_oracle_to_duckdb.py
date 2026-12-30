@@ -55,14 +55,16 @@ from fnmatch import fnmatchcase
 import duckdb
 import pyarrow as pa
 
-from mnemiq.adapters.duckdb import COLUMNS, COPY_STATE_TABLE, KEYS_SCHEMA, KEYS_TABLE, RELATIONS
+from mnemiq.adapters.duckdb import (
+    COLUMNS, COPY_SOURCE_TABLE, COPY_STATE_TABLE, KEYS_SCHEMA, KEYS_TABLE, RELATIONS,
+)
 from mnemiq.config import ManifestError, Settings, SourceSpec
 from mnemiq.duckdb_extensions import connect_duckdb
 
 REFUSED = 2
 # What the copy records in the file, in mnemiq's own schema beside the declared keys (outside `main`, so no reader of the
 # source's tables sees them): the one source the file is a copy of, and each table copied whole from it.
-SOURCE_TABLE = "copy_source"
+SOURCE_TABLE = COPY_SOURCE_TABLE
 COMPLETED_TABLE = "copied_tables"
 # This file's rows of DuckDB's own catalogue. Its functions are named in full, since the copied tables stand in the file
 # under the names their source gives them (`COLUMNS` and `RELATIONS`, the relations the DuckDB adapter reads).

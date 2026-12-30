@@ -1580,6 +1580,15 @@ class OracleAdapter:
         )
         return [(r[0], r[1], "oracle") for r in rows if r[1]]
 
+    def database_name(self, catalog: str | None = None) -> str:
+        """What the database this session is in calls itself: its container's name and the pluggable database's. Not
+        `DB_NAME`, which inside a pluggable database is that one's name again, nor `DB_UNIQUE_NAME`, which a standby has of
+        its own though it is the same database."""
+        ((container, name),) = self.execute(
+            "SELECT SYS_CONTEXT('USERENV', 'CDB_NAME'), SYS_CONTEXT('USERENV', 'CON_NAME') FROM dual",
+            timeout_s=self._probe_timeout_ms / 1000 or None)
+        return f"{container}/{name}" if container else name
+
     # -- execution ---------------------------------------------------------------------------
 
     def execute(self, sql: str, timeout_s: float | None = None, *,

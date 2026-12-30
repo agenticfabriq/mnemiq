@@ -40,6 +40,7 @@ KEYS_SCHEMA = "mnemiq"
 KEYS_TABLE = "declared_keys"
 # The copy's progress, one row: `copying` from its first write, `complete` once its tables, comments and keys are all in.
 COPY_STATE_TABLE = "copy_state"
+COPY_SOURCE_TABLE = "copy_source"
 
 
 class ReservedSchema(ValueError):
@@ -75,6 +76,7 @@ def _quoted(name: str) -> str:
 
 # Every schema name a Postgres database stores. The configured schema is matched against them on
 # DuckDB's side, without regard to case, as `introspect` and `list_columns` match it.
+_PG_DATABASE = "SELECT pg_catalog.current_database()::pg_catalog.text"
 _PG_SCHEMAS = "SELECT nspname FROM pg_catalog.pg_namespace"
 
 # Views for a Postgres source, read through `postgres_query` as declared keys are: DuckDB's proxy
@@ -143,6 +145,11 @@ def _kind_of(relkind: str, inherited: bool, insert_trigger: bool) -> TableKind:
     if relkind == "f":
         return TableKind.FOREIGN
     return TableKind.INHERITANCE_PARENT if inherited else TableKind.ORDINARY
+
+
+def postgres_database_name(cursor, catalog: str) -> str:
+    """What the PostgreSQL database attached as `catalog` calls itself, asked of the server."""
+    return cursor.execute(f"SELECT * FROM {_postgres_query(catalog, _PG_DATABASE)}").fetchone()[0]
 
 
 def postgres_target_facts(cursor, catalog: str, schema: str, tables: Sequence[str]) -> dict[str, TargetFacts]:
@@ -1890,6 +1897,31 @@ class DuckDBAdapter:
             row = cur.execute(
                 f"SELECT state FROM {_quoted(found[0][0])}.{KEYS_SCHEMA}.{COPY_STATE_TABLE}").fetchone()
         return row[0] if row else None
+
+    def copied_from(self) -> tuple[str, str, str | None] | None:
+        """The Oracle source a DuckDB file made by `scripts/copy_oracle_to_duckdb.py` records it is a copy of: the target, the
+        owner of its tables, and the pluggable database that target reached. None for any other file or kind, and for a file
+        that records more than one."""
+        if self._attach_type != "DUCKDB":
+            return None
+        with self._catalogue_cursor() as cur:
+            columns = cur.execute(
+                f"SELECT database_name, column_name FROM {COLUMNS} WHERE {_IN_CATALOG} AND schema_name = ? AND table_name = ?",
+                [self._catalog, KEYS_SCHEMA, COPY_SOURCE_TABLE]).fetchall()
+        named = {name for _catalog, name in columns}
+        if not {"target", "owner"} <= named:
+            return None
+        with self._cursor() as cur:  # the source's own rows, read with it in use, as a statement reads them
+            rows = cur.execute(f"SELECT target, owner, {'con_name' if 'con_name' in named else 'NULL'} "
+                               f"FROM {_quoted(columns[0][0])}.{KEYS_SCHEMA}.{COPY_SOURCE_TABLE}").fetchall()
+        return tuple(rows[0]) if len(rows) == 1 else None
+
+    def database_name(self, catalog: str | None = None) -> str | None:
+        """What the PostgreSQL database this attaches calls itself, whatever its connection string says; None for a file."""
+        if self._attach_type != "POSTGRES":
+            return None
+        with self._cursor() as cur:
+            return postgres_database_name(cur, self._catalog)
 
     def _declared_keys_table(self) -> list[tuple[str, str, str, str, str]]:
         """A DuckDB file's declared keys, from the table `scripts/copy_oracle_to_duckdb.py` writes them to.

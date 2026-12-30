@@ -6,6 +6,7 @@ import argparse
 import logging
 import sys
 
+from mnemiq.adapters import place
 from mnemiq.agent.modes import MODES
 from mnemiq.config import ManifestError, Settings
 from mnemiq.contract.seams import disclosure_sentence
@@ -599,11 +600,20 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
     if in_use is not None:
         print(f"WARNING: {in_use}, as a running server does. enrich goes on, and saves at its end if the store is free by "
               "then; if not, it keeps what it made in a file for `mnemiq enrich --finish`", file=sys.stderr)
+    # Asked once: what the earlier snapshot is held to is what this one records.
+    here = [] if settings.superset_mode else place.made_from(spec, settings, adapter)
     kept = None
     if add:
         kept, refusal = _kept_for_add(settings, spec)
         if refusal is None and kept is not None:
-            refusal = _add_for_superset_refusal(kept, spec, binding)
+            refusal = (_add_for_superset_refusal(kept, spec, binding)
+                       or place.elsewhere(settings, spec, kept.made_from, here[0]))
+            if refusal is None and here[0].database is None and any(p.database for p in kept.made_from if p.kind == spec.kind):
+                refusal = (f"source {spec.id!r}: the earlier snapshot says which database it was made from, and the one connected to "
+                           "did not say which it is (the warning above says why): run this again")
+            if refusal is None and place.another_copy(kept.made_from, here):
+                refusal = (f"source {spec.id!r}: the file it names is not the copy of an Oracle source the earlier snapshot was made on: "
+                           "run without --add to enrich from scratch")
         if refusal:
             print(refusal, file=sys.stderr)
             return 1
@@ -663,6 +673,8 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
     except TablesNotFound as exc:  # a "tables" or "exact_tables" entry matching nothing: say which (M110)
         print(str(exc), file=sys.stderr)
         return 1
+    if not superset:  # which it reads through is `superset:source`'s to say
+        snap = snap.model_copy(update={"made_from": here})
     # Read what the profile jobs say BEFORE spending LLM calls on the result or saving it. M59,
     # as corrected: the statuses were already read and REPORTED by the WARNING at the tail of this
     # function, which pre-dates this check. What nobody did was ACT on them -- the run exited 0 and
@@ -802,6 +814,10 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
         )
 
         snap, kept_failed = merge_run(kept, snap)
+        if not snap.made_from:
+            print(f"WARNING: source {spec.id!r}: the earlier snapshot does not say which database it was made from, and the tables "
+                  "kept from it may be another's, so this one does not say either: a run without --add makes one that does",
+                  file=sys.stderr)
         for table in kept_failed:
             print(f"WARNING: source {spec.id!r}: {table} is kept from the earlier run: its profile failed in this one",
                   file=sys.stderr)
@@ -1024,6 +1040,13 @@ def index_latest(settings: Settings, con, *, saving=None, turn=None) -> list[tup
     from mnemiq.semantic.store import build_indexes
     from mnemiq.store.snapshot_store import current_version, load_snapshot, save_snapshot
 
+    for spec in settings.source_specs():  # by what is written: a build connects to no source
+        held = saving if saving is not None and saving.source_id == spec.id else None
+        if held is None and (version := current_version(con, spec.id)) is not None:
+            held = load_snapshot(con, version)
+        if held is not None and (why := place.elsewhere(settings, spec, held.made_from)) is not None:
+            print(why, file=sys.stderr)
+            return None
     embedder = LLMEmbedder(settings)
     if len(settings.source_specs()) > 1:
         from mnemiq.store.federated_build import build_federated
@@ -1076,6 +1099,10 @@ def _cmd_refresh(settings: Settings) -> int:
     from mnemiq.adapters.scoped import TablesNotFound
 
     snapshot = load_snapshot(con, version)
+    # Not enriched again for it: after no more than a renamed host, a refresh on a timer would describe it all anew.
+    if (why := place.elsewhere(settings, spec, snapshot.made_from, place.connected(adapter, [spec], settings)[spec.id])) is not None:
+        print(why, file=sys.stderr)
+        return 1
     try:
         diff = catalog_diff(adapter, snapshot)
     except TablesNotFound as exc:

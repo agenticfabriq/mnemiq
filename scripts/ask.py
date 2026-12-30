@@ -5,7 +5,9 @@ from __future__ import annotations
 import os
 import sys
 
+from mnemiq.adapters import place
 from mnemiq.adapters.duckdb_postgres import DuckDBPostgresAdapter
+from mnemiq.adapters.resolve import source_spec
 from mnemiq.authz.grants import DenyAll, FileAuthzProvider, GrantSet
 from mnemiq.config import Settings
 from mnemiq.contract import IdentityContext
@@ -18,6 +20,7 @@ from mnemiq.semantic.retrieval import retrieve
 from mnemiq.semantic.withheld import withheld_from
 from mnemiq.store.bootstrap import init_store
 from mnemiq.store.snapshot_store import current_version, load_snapshot
+from mnemiq.superset.settings import SupersetConfigError, refuse_superset_mode
 
 
 class _AllowAll:
@@ -44,6 +47,11 @@ def main() -> int:
 
     question = sys.argv[1]
     settings = Settings.from_env()
+    try:
+        refuse_superset_mode(settings, "scripts/ask.py")
+    except SupersetConfigError as exc:
+        print(exc, file=sys.stderr)
+        return 1
     source_id = os.getenv("MNEMIQ_SOURCE_ID", "acme")
     store_path = os.getenv("MNEMIQ_STORE_PATH", "mnemiq.duckdb")
 
@@ -56,6 +64,15 @@ def main() -> int:
         )
         return 1
     snapshot = load_snapshot(con, version)
+    adapter = (DuckDBPostgresAdapter(settings.pg_dsn, local_only=settings.local_only,
+                                  statement_timeout_s=DEFAULT_TIMEOUT_S)
+               if settings.pg_dsn else None)
+    spec = source_spec(settings, source_id)
+    if adapter is not None:
+        spec = place.by_dsn(spec, settings)
+    if (why := place.elsewhere(settings, spec, snapshot.made_from, place.connected(adapter, [spec], settings)[spec.id])) is not None:
+        print(why, file=sys.stderr)
+        return 1
 
     if settings.authz_path:
         authz = FileAuthzProvider(settings.authz_path)
@@ -102,9 +119,6 @@ def main() -> int:
                       withheld=withheld_from(snapshot, grants) if snapshot is not None else None)
     print(f"retrieved: {[c.object_id for c in packet.cards]}")
 
-    adapter = (DuckDBPostgresAdapter(settings.pg_dsn, local_only=settings.local_only,
-                                  statement_timeout_s=DEFAULT_TIMEOUT_S)
-               if settings.pg_dsn else None)
     outcome = plan_query(
         packet,
         snapshot,

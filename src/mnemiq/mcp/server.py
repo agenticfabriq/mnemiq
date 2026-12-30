@@ -23,7 +23,7 @@ from mnemiq.config import ManifestError, Settings
 from mnemiq.contract import IdentityContext
 from mnemiq.duckdb_extensions import ExtensionNotInstalled, ExtensionsNotReady
 from mnemiq.profiles import ProfileFileError, UnknownProfile
-from mnemiq.runtime import Runtime, SnapshotMissing
+from mnemiq.runtime import Runtime, SnapshotElsewhere, SnapshotMissing
 from mnemiq.server.route_path import route_path as _route_path
 from mnemiq.server.serialize import metric_uses, verified_state, write_payload
 from mnemiq.setup_failures import SETUP_FAILURES, RuntimeBuildFailed
@@ -154,6 +154,9 @@ def _client_message(exc: Exception, modes: list[str] | None = None) -> str:
                 "is missing.")
     if isinstance(exc, SnapshotMissing) and isinstance(exc.__cause__, ProfileFileError):
         return "This deployment's profile file cannot be run: the operator's server log says why."
+    if isinstance(exc, SnapshotElsewhere):
+        return ("This deployment's snapshot was made from another database than its source: the operator's server log says "
+                "which, and what to do.")
     if isinstance(exc, SnapshotMissing):
         return ("This deployment has no snapshot of its source yet: the operator runs "
                 "`mnemiq enrich` then `mnemiq build`.")

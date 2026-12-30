@@ -193,7 +193,8 @@ def _apply(settings, args) -> int:
             raise CorrectionsError(f"nothing applied: the snapshot of {', '.join(earlier)} is an earlier version's, and does not "
                                    "say which of its examples are certified: run `mnemiq enrich` first")
         try:
-            versions = index_latest(settings, con, saving=laid, turn=_unchanged(path, held))
+            if (versions := index_latest(settings, con, saving=laid, turn=_unchanged(path, held))) is None:
+                raise CorrectionsError("nothing applied")  # another source of the federation, which it said
         except (OSError, duckdb.Error) as exc:
             raise CorrectionsError(f"nothing applied: {exc}") from exc
         print(f"{len(laid.corrections)} approved correction(s) laid in snapshot {laid.version}")
@@ -305,6 +306,7 @@ class _Source(NamedTuple):
 def _source(settings) -> _Source:
     """The store is closed by the time this returns: one process has it open at a time, and an `enrich` may want it while
     a person's SQL runs."""
+    from mnemiq.adapters import place
     from mnemiq.adapters.resolve import SourceUnconfigured, UnknownSourceKind
     from mnemiq.cli import _enrichment_source
     from mnemiq.duckdb_extensions import connect_duckdb
@@ -324,6 +326,8 @@ def _source(settings) -> _Source:
             raise CorrectionsError(f"no snapshot for {spec.id!r}: run `mnemiq enrich` first, so the correction can be "
                                    "checked")
         snapshot = load_snapshot(con, version)
+        if (why := place.elsewhere(settings, spec, snapshot.made_from, place.connected(adapter, [spec], settings)[spec.id])) is not None:
+            raise CorrectionsError(why)
         values = ValueIndex(con, source_id=snapshot.source_id).at(snapshot.value_index_digest).copied_to(
             connect_duckdb(local_only=settings.local_only))
     return _Source(spec.id, snapshot, lambda sql: check_correction(sql, snapshot, adapter, values=values),
