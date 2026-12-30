@@ -343,8 +343,10 @@ _CHECK_COPY = re.compile(r'COPY \(SELECT (?P<columns>"\w+"(?:, "\w+")*) FROM \((
 _ASKED = re.compile(r"asked\(name\) AS \(VALUES (\(CAST\('(?:[^']|'')*' AS pg_catalog\.name\)\)"
                     r"(?:, \(CAST\('(?:[^']|'')*' AS pg_catalog\.name\)\))*)\)")
 _NAME = re.compile(r"CAST\('((?:[^']|'')*)' AS pg_catalog\.name\)")
-_FACTS = ('"schema_name", "table_name", "column_name", "uncast", "native_type", "of_an_array", "type_name", '
-          '"element_name", "owners_trusted", "cast_target", "cast_function"')
+_FACTS = ('"schema_name", "table_name", "column_name", "uncast", "native_type", "type_modifier", "type_oid", '
+          '"of_an_array", "type_name", "element_name", "owners_trusted", "cast_target", "cast_function"')
+_MADE_OF = '"made", "part_name", "part_type", "of_an_array", "type_name", "textual", "namespace"'
+_MADE_TYPE = re.compile(r", 0, CAST\((\d+) AS pg_catalog\.oid\)\)")
 _FUNCTION = re.compile(r"nt\.oid OPERATOR\(pg_catalog\.=\) CAST\((\d+) AS pg_catalog\.oid\)")
 _LEFT = re.compile(r"SET LOCAL statement_timeout = (\d+)")
 _IN_A_NEW_TRANSACTION = re.compile(rf"(?:{_BEGIN}; )?(?P<statement>.*)", re.DOTALL)
@@ -366,6 +368,9 @@ def _checks_own(statement: str) -> bool:
         arrays = _ASKED.findall(inner)
         asked = [name.replace("''", "'") for name in _NAME.findall(arrays[0])] if len(arrays) == 1 else []
         return bool(asked) and inner == pg_projection.column_facts_statement(asked)
+    if found["columns"] == _MADE_OF:
+        types = [int(oid) for oid in _MADE_TYPE.findall(inner)]
+        return bool(types) and inner == pg_projection.made_of_statement(types)
     functions = [int(oid) for oid in _FUNCTION.findall(inner)]
     return (found["columns"] == '"function_oid"' and bool(functions)
             and inner == pg_projection.untrusted_functions_statement(functions))
@@ -381,6 +386,10 @@ def test_the_record_check_takes_the_checks_own_catalogue_reads_and_nothing_like_
     statement = pg_projection.column_facts_statement(["tv", "it's"])
     assert _checks_own(sent(statement, facts))
     assert _checks_own(sent(pg_projection.untrusted_functions_statement([16400, 16401]), '"function_oid"'))
+    made = pg_projection.made_of_statement([16400, 16401])
+    assert _checks_own(sent(made, _MADE_OF))
+    for changed in (made.replace("pg_catalog.pg_enum", "public.pg_enum"), made + " LIMIT 1"):
+        assert not _checks_own(sent(changed, _MADE_OF)), changed
     for changed in (statement.replace("pg_catalog.pg_cast", "public.pg_cast"), statement + " WHERE vc = 'a'",
                     statement.replace("WITH RECURSIVE", "WITH RECURSIVE x AS (SELECT 1),")):
         assert not _checks_own(sent(changed, facts)), changed

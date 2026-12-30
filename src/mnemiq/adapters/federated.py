@@ -211,14 +211,16 @@ class FederatedAdapter:
         returns the call to the catalog, schema and empty search path it started with; the call's transaction keeps the
         connections it took. A federated statement names every table with its catalog and schema, so no `USE` binds a
         name in it differently, and a context function reads what it reads without the setup. A catalog this
-        federation does not attach is refused before anything is sent."""
+        federation does not attach is refused before anything is sent. The types of the table written are compared with
+        those DuckDB recorded in the PostgreSQL ones of `catalogs`, and no other source is asked of it."""
         taken = sorted(set(catalogs))
         unknown = [catalog for catalog in taken if catalog not in self.registry]
         if unknown:
             raise LookupError(f"the write names catalogs this federation does not attach: {', '.join(unknown)}")
         setup = tuple(f"USE {_identifier(catalog)}.{_identifier(self.registry[catalog])}" for catalog in taken)
         return execute_rows_bounded(self._con, sql, timeout_s, (*setup, OUTSIDE_THE_SOURCE) if setup else (),
-                                    admission=self._admission, before_send=before_send, checked=self._checked)
+                                    admission=self._admission, before_send=before_send, checked=self._checked,
+                                    targets=[catalog for catalog in taken if catalog in self._postgres])
 
     def execute_arrow(self, sql: str, timeout_s: float | None = None, *,
                       before_send: Callable[[], None] | None = None) -> pa.Table:

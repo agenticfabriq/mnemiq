@@ -28,7 +28,12 @@ text, the output function of a type it is made of (`_CONVERTED`). It is decided 
 statement from the live catalogue, rather than by which casts exist when it is read, since a cast needs no more than its
 types' owner to make. An enum, composite or listed built-in column, plainly named, whose record says otherwise is read
 only once DuckDB has read the source's catalogue again (`DuckDBAdapter`'s check), whoever owns it; one not plainly
-named, or holding no label or attribute, is decided as a column read through a cast; everything else is refused.
+named, or holding no label or attribute, is decided as a column read through a cast; everything else is refused. A
+column read through a cast whose record is not text (`recorded_as_text`) has the catalogue read again too.
+
+The record says otherwise too where the type kept its oid and changed: a numeric its digits (`numeric_reading`), an enum
+its labels, a composite its fields (`made_of_statement`, `made_reason`). DuckDB reads a value by its record alone, so by
+an old one it gives a numeric as another number and a composite's fields under each other's names, with no error.
 
 The statements here convert no value to another type through a cast PostgreSQL did not make with the cluster: they run
 before anything is decided, and a cast a role makes between two types PostgreSQL holds none for would run in them (an
@@ -41,10 +46,11 @@ Nothing here touches DuckDB: `mnemiq.adapters.duckdb` reads the plan and sends t
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import NamedTuple
 
-from mnemiq.adapters.pg_functions import made_later, untrusted_among
+from mnemiq.adapters.pg_functions import FIRST_NORMAL_OID, made_later, untrusted_among
 from mnemiq.adapters.pg_keys import EQ, GT, NE, oid_constant, quoted
 
 # The fixed oid of `array_subscript_handler`, the subscript handler of every array type PostgreSQL makes for a type (14
@@ -59,8 +65,9 @@ CAST_TARGETS = {"varchar": 1043, "varchar[]": 1015}
 _CAST_TARGET_OIDS = frozenset(CAST_TARGETS.values())
 
 # The built-in types DuckDB 1.5.4 reads with no cast, by oid (PostgreSQL's own, fixed), and how it records a column of
-# each (`duckdb_columns().data_type`; one ending in "(" a prefix): measured on PostgreSQL 16, its COPY sends such a
-# column as it is, `"c"`. Most other built-in types -- `name`, `inet`, `cidr`, `macaddr`, `money`, `bit`, `varbit`,
+# each (`duckdb_columns().data_type`): measured on PostgreSQL 16, its COPY sends such a column as it is, `"c"`. A numeric
+# column is recorded as `numeric_reading` says: the entry here is how a composite's field of one is, whatever its
+# digits. Most other built-in types -- `name`, `inet`, `cidr`, `macaddr`, `money`, `bit`, `varbit`,
 # `xml`, the range types, `tsvector`, the `reg` types among them -- it reads through a cast, to the type it records the
 # column as: VARCHAR, or VARCHAR[] for an array; a built-in type not listed is checked as one read through a cast. A
 # type is listed only where nothing a role can make changes what PostgreSQL runs for what DuckDB sends. Where DuckDB
@@ -72,16 +79,22 @@ _CAST_TARGET_OIDS = frozenset(CAST_TARGETS.values())
 # column it reads through a cast, and PostgreSQL holds no cast of its own from them to varchar or varchar[]: they are
 # left out, and a column of one is decided as a column read through a cast. A test pins the lists to DuckDB and to that
 # rule on a server (`test_duckdb_reads_with_no_cast_exactly_the_built_in_types_the_check_reads_as_they_are`).
-NATIVE_BUILTINS: dict[int, tuple[str, ...]] = {
-    16: ("BOOLEAN",), 21: ("SMALLINT",), 23: ("INTEGER",), 20: ("BIGINT",), 700: ("FLOAT",), 701: ("DOUBLE",),
-    1700: ("DOUBLE", "DECIMAL("), 25: ("VARCHAR",), 1043: ("VARCHAR",), 1042: ("VARCHAR",), 18: ("VARCHAR",),
-    17: ("BLOB",), 1082: ("DATE",), 1083: ("TIME",), 1266: ("TIME WITH TIME ZONE",), 1114: ("TIMESTAMP",),
-    1184: ("TIMESTAMP WITH TIME ZONE",), 1186: ("INTERVAL",), 2950: ("UUID",), 26: ("UINTEGER",),
-    600: ("STRUCT(x DOUBLE, y DOUBLE)",),
+NATIVE_BUILTINS: dict[int, str] = {
+    16: "BOOLEAN", 21: "SMALLINT", 23: "INTEGER", 20: "BIGINT", 700: "FLOAT", 701: "DOUBLE",
+    1700: "DOUBLE", 25: "VARCHAR", 1043: "VARCHAR", 1042: "VARCHAR", 18: "VARCHAR",
+    17: "BLOB", 1082: "DATE", 1083: "TIME", 1266: "TIME WITH TIME ZONE", 1114: "TIMESTAMP",
+    1184: "TIMESTAMP WITH TIME ZONE", 1186: "INTERVAL", 2950: "UUID", 26: "UINTEGER",
+    600: "STRUCT(x DOUBLE, y DOUBLE)",
 }
 # Those whose arrays DuckDB 1.5.4 reads with no cast too, by the same rule (measured as above): each recorded as its
 # element is, with a `[]` for each level.
-NATIVE_ARRAY_ELEMENTS = frozenset({16, 21, 23, 20, 700, 701, 1700, 1043, 17, 1082, 1083, 1114, 1184, 1186, 2950})
+NATIVE_ARRAY_ELEMENTS = frozenset({
+    16, 21, 23, 20, 700, 701, 1700, 1043, 17, 1082, 1083, 1114, 1184, 1186, 2950, 1266, 26, 600})
+NUMERIC = 1700
+# How DuckDB 1.5.4 records a field of a composite of each built-in type it reads there: those above, a numeric whatever
+# its digits, json, jsonb and the geometric types. (An array of one is a list of it, however many levels it has.)
+FIELD_READINGS = NATIVE_BUILTINS | {114: "VARCHAR", 3802: "VARCHAR"} | dict.fromkeys(
+    (601, 602, 603, 604, 628, 718), "DOUBLE[]")
 _NATIVE = "builtin:"  # how `column_facts_statement` marks a built-in column DuckDB may read with no cast
 
 # The roles this engine trusts as the owner of a type: each superuser that no role other than a superuser is a member
@@ -175,8 +188,8 @@ _CONV = (
 
 
 def _of_the_element(column: str) -> str:
-    """The `pg_type` column `column` of the element type where the column's type is an array (`el`), else of its type
-    (`t`), as SQL: the type the column's labels or attributes are those of."""
+    """The `pg_type` column `column` of the element type where a type `t` is an array (`el`), else of the type itself,
+    as SQL: the type a column's labels or attributes are those of."""
     return f"CASE WHEN el.oid IS NULL THEN t.{column} ELSE el.{column} END"
 
 
@@ -213,8 +226,8 @@ def column_facts_statement(tables: Sequence[str]) -> str:
         + ("" if not any("\n" in table for table in tables) else " UNION " + relation("pg_catalog.pg_class AS c")
            + f" AND pg_catalog.strpos(CAST(c.relname AS pg_catalog.text), pg_catalog.chr(10)) {GT} 0")
         + "), "
-        "cols(rel, num, typ, sch, tab, col) AS (SELECT att.attrelid, att.attnum, att.atttypid, rels.sch, rels.tab, "
-        "CAST(att.attname AS pg_catalog.text) FROM rels "
+        "cols(rel, num, typ, mod, sch, tab, col) AS (SELECT att.attrelid, att.attnum, att.atttypid, att.atttypmod, "
+        "rels.sch, rels.tab, CAST(att.attname AS pg_catalog.text) FROM rels "
         f"JOIN pg_catalog.pg_attribute AS att ON att.attrelid {EQ} rels.oid "
         f"WHERE att.attnum {GT} 0 AND NOT att.attisdropped), "
         f"{_REACHED}, {_CONVERTED}, "
@@ -241,6 +254,8 @@ def column_facts_statement(tables: Sequence[str]) -> str:
         # as the owner of its type and of text may make, PostgreSQL holding none of its own from an oid or a bigint.
         f"CASE WHEN {_oid_listed('t.oid', NATIVE_BUILTINS)} THEN CAST(t.oid AS bigint) "
         f"WHEN {_oid_listed('el.oid', NATIVE_ARRAY_ELEMENTS)} THEN CAST(el.oid AS bigint) END AS native_type, "
+        # What of its type can change under one oid: a numeric's digits, and what the type of this oid is made of.
+        f"cols.mod AS type_modifier, CAST({_of_the_element('oid')} AS bigint) AS type_oid, "
         "el.oid IS NOT NULL AS of_an_array, "
         # The names `plainly_named` reads: the type's, and an array's element's.
         "CAST(t.typname AS pg_catalog.text) AS type_name, CAST(el.typname AS pg_catalog.text) AS element_name, "
@@ -272,13 +287,18 @@ class ColumnFacts:
     column to one of the types the scanner casts to runs, with that type, as (the type's oid, the function's oid) -- a
     cast's, or, where PostgreSQL converts the column by its text in place of a cast, the output function of a type it
     is made of, listed for the conversion to varchar[] too where PostgreSQL would refuse that cast and run nothing
-    (`_CONV`)."""
+    (`_CONV`); `modifier`: its type modifier, which holds a numeric's digits; `made_as`: the oid of its type, or of
+    the type it is an array of, where that is an enum or a composite or a later object made it; `type_name`: its type's
+    name, by which DuckDB finds what it is made of."""
 
     found: bool
     uncast: str | None = None
     of_an_array: bool = False
     owners_trusted: bool = False
     cast_functions: frozenset[tuple[int, int]] = frozenset()
+    modifier: int = -1
+    made_as: int | None = None
+    type_name: str | None = None
 
 
 def plainly_named(type_name: str, element_name: str | None) -> bool:
@@ -296,42 +316,179 @@ def facts_from_rows(rows: Iterable[tuple]) -> dict[tuple[str, str, str], ColumnF
     """Each column `column_facts_statement`'s `rows` answer for, by (schema, table, column), a built-in type's mark made
     here of the oid the source gives as a number (`_NATIVE`), and no mark at all where the type is not named as
     `plainly_named` asks. A column they do not answer for is not in the source: `ColumnFacts(found=False)`."""
-    seen: dict[tuple[str, str, str], tuple] = {}
+    seen: dict[tuple[str, str, str], dict] = {}
     functions: dict[tuple[str, str, str], set[tuple[int, int]]] = {}
-    for (schema, table, column, uncast, native, of_an_array, type_name, element_name, owners_trusted, target,
-         function) in rows:
+    for (schema, table, column, uncast, native, modifier, type_oid, of_an_array, type_name, element_name,
+         owners_trusted, target, function) in rows:
         key = (schema, table, column)
         mark = f"{_NATIVE}{int(native)}" if native is not None and uncast is None else uncast
         if mark is not None and not plainly_named(type_name, element_name):
             mark = None
-        seen[key] = (mark, bool(of_an_array), bool(owners_trusted))
+        named = mark in ("enum", "composite") or type_oid >= FIRST_NORMAL_OID
+        seen[key] = dict(uncast=mark, of_an_array=bool(of_an_array), owners_trusted=bool(owners_trusted),
+                         modifier=modifier, made_as=type_oid if named else None, type_name=type_name)
         if function is not None:
             functions.setdefault(key, set()).add((int(target), int(function)))
-    return {key: ColumnFacts(True, *facts, cast_functions=frozenset(functions.get(key, ())))
+    return {key: ColumnFacts(found=True, cast_functions=frozenset(sorted(functions.get(key, ()))), **facts)
             for key, facts in seen.items()}
 
 
 # Why a column is not read (`refusal_reason`).
 READ = None
 STALE = "stale"  # DuckDB's record of the column is not the source's
+UNTOLD = "untold"  # DuckDB's record of it says of a field only that it is text (`made_reason`)
 UNTRUSTED_OWNER = "untrusted owner"
 UNTRUSTED_CAST = "untrusted cast"
+UNHELD_DIGITS = "digits DuckDB holds no decimal of"
+TOO_DEEP = "types within types past what is compared"
+DEEPEST = 100  # how many types within one another `made_reason` compares: it calls itself for each
 
 
-def reads_uncast(duckdb_type: str, uncast: str, of_an_array: bool) -> bool:
+def numeric_reading(modifier: int) -> str | None:
+    """How DuckDB 1.5.4 records a numeric of the type modifier `modifier`, by which it reads what PostgreSQL sends: a
+    DOUBLE for one of no digits or of a precision past 38, else a DECIMAL of its digits; None where it has no decimal
+    that holds them, a scale below 0, past 38, or past 18 where the precision is not, and where it writes some of their
+    values out as others. By the record it then makes, it reads a value as another number, or fails (measured on
+    PostgreSQL 16).
+
+    It writes a decimal out by the power of ten of its scale, cut to the unsigned integer it stores the decimal in: 16
+    bits to a precision of 4, 32 to one of 9. Cut to no more than a value the decimal holds, as for `numeric(4,12)` and
+    `numeric(9,14)`, it gives that value as another; cut to 0, as for `numeric(3,16)`, it is no power to write one by.
+    (Measured: every value of a precision to 4, and past it those about each power of ten and each multiple of the power
+    cut.)"""
+    precision, scale = (modifier - 4) >> 16, (modifier - 4) & 0x7FF  # 11 bits, in which a scale below 0 is past 1,000
+    if modifier < 0 or precision > 38:
+        return "DOUBLE"
+    if scale > (18 if precision <= 18 else 38):
+        return None
+    power = 10 ** scale % 2 ** (16 if precision <= 4 else 32 if precision <= 9 else 128)
+    return f"DECIMAL({precision},{scale})" if power >= 10 ** min(precision, scale) else None
+
+
+def reads_uncast(duckdb_type: str, uncast: str, of_an_array: bool, modifier: int = -1) -> bool:
     """Whether DuckDB's record of a column, its type as DuckDB writes it (`duckdb_columns().data_type`), is the reading
     DuckDB gives a column of the live type `uncast` (`enum`, `composite` or a built-in type of `NATIVE_BUILTINS`, or,
     where `of_an_array`, an array of one the facts mark so) without a cast: an ENUM, a STRUCT, the built-in type's own
-    reading, or a list of one, of as many levels as an array has."""
+    reading, a numeric's by its type modifier `modifier` (`numeric_reading`), or a list of one, of as many levels as an
+    array has."""
     levels = 0
     while duckdb_type.endswith("[]"):
         duckdb_type, levels = duckdb_type[:-2], levels + 1
     if uncast.startswith(_NATIVE):
-        readings = NATIVE_BUILTINS[int(uncast[len(_NATIVE):])]
-        reads = any(duckdb_type.startswith(r) if r.endswith("(") else duckdb_type == r for r in readings)
+        oid = int(uncast[len(_NATIVE):])
+        reads = duckdb_type == (numeric_reading(modifier) if oid == NUMERIC else NATIVE_BUILTINS[oid])
     else:
         reads = duckdb_type.startswith({"enum": "ENUM(", "composite": "STRUCT("}[uncast])
     return reads and (levels > 0) == of_an_array
+
+
+def recorded_as_text(duckdb_type: str, facts: ColumnFacts) -> bool:
+    """Whether DuckDB's record of a column is the one it makes of a type it does not know, which it has PostgreSQL cast:
+    text, or a list of it for an array. It knows some types this module does not list as read with no cast by their
+    names, whoever made them, and records a column of one as that: a geometric one, or a domain named as a type of its
+    own."""
+    return reads_uncast(duckdb_type, f"{_NATIVE}{CAST_TARGETS['varchar']}", facts.of_an_array)
+
+
+def made_of_statement(types: Iterable[int]) -> str:
+    """The statement reading what each enum and composite of `types` (oids) is made of, and each enum, composite and
+    domain met in them in turn: as `Part` holds it, a row for each label, each field and a domain's base type, with the
+    type's oid first and in the type's order."""
+    text = "CAST({} AS pg_catalog.text)".format
+    asked = ", ".join(f"({oid_constant(0)}, 0, {oid_constant(oid)})" for oid in sorted(set(types)))
+    return (
+        f"WITH RECURSIVE cols(rel, num, typ) AS (VALUES {asked}), {_CONVERTED} "
+        f"SELECT CAST(ty.oid AS bigint) AS made, f.name AS part_name, CAST({_of_the_element('oid')} AS bigint) AS "
+        f"part_type, el.oid IS NOT NULL AS of_an_array, {text('t.typname')} AS type_name, "
+        # The types of PostgreSQL's string category, xml and refcursor are sent as their text.
+        f"{_of_the_element('typcategory')} {EQ} 'S' OR {_oid_listed(_of_the_element('oid'), (142, 1790))} AS textual, "
+        "CAST(ty.typnamespace AS bigint) AS namespace "
+        f"FROM converted AS cv JOIN pg_catalog.pg_type AS ty ON ty.oid {EQ} cv.typ CROSS JOIN LATERAL ("
+        f"SELECT CAST(a.attnum AS real), {text('a.attname')}, a.atttypid FROM pg_catalog.pg_attribute AS a "
+        f"WHERE ty.typtype {EQ} 'c' AND a.attrelid {EQ} ty.typrelid AND a.attnum {GT} 0 AND NOT a.attisdropped "
+        f"UNION ALL SELECT en.enumsortorder, {text('en.enumlabel')}, CAST(NULL AS pg_catalog.oid) "
+        f"FROM pg_catalog.pg_enum AS en WHERE en.enumtypid {EQ} ty.oid "
+        f"UNION ALL SELECT CAST(0 AS real), {text('NULL')}, ty.typbasetype WHERE ty.typtype {EQ} 'd'"
+        f") AS f(num, name, typ) LEFT JOIN pg_catalog.pg_type AS t ON t.oid {EQ} f.typ "
+        f"LEFT JOIN pg_catalog.pg_type AS el ON el.oid {EQ} t.typelem AND {_true_array('t')} ORDER BY ty.oid, f.num")
+
+
+class Part(NamedTuple):
+    """What an enum, a composite or a domain is made of (`made_of_statement`): a label of the first by its `name`, a
+    field of the second by its name and its type, or the type the third is over, with no name. `typ` is the type's oid,
+    or its element's where it is an array (`of_an_array`); `type_name`: its name, by which DuckDB finds what it records
+    of it; `textual`: PostgreSQL sends a value of it as its text; `namespace`: the oid of the schema of the type it is a
+    part of: DuckDB reads the types of one schema after another's, and records text for one it has not found yet."""
+
+    name: str | None
+    typ: int | None
+    of_an_array: bool | None = False
+    type_name: str | None = None
+    textual: bool | None = False
+    namespace: int | None = None
+
+
+def made_reason(recorded, facts: ColumnFacts, made: Mapping[int, Sequence[Part]]) -> str | None:
+    """How DuckDB's record `recorded` (a `duckdb.sqltypes.DuckDBPyType`) of a column of an enum or a composite, or an
+    array of one, or of a column recorded as either, stands to the type as it is on the source (`made`, by oid): None
+    where it is the one DuckDB makes of it, or reads a value of it alike -- an enum's labels in their order, a
+    composite's fields in theirs, each field's type with it --; `UNTOLD` where it differs only in fields recorded as text
+    and nothing more, as DuckDB records one of a type it has not found or does not know, whoever made it, while the
+    names, the order and the number of the fields are the source's; `TOO_DEEP` where it agrees to `DEEPEST` types within
+    one another, an array and its element being one, and goes on; else `STALE`, as for a column recorded as text itself,
+    which DuckDB has PostgreSQL cast."""
+    while facts.of_an_array and recorded.id == "list":
+        recorded = recorded.child
+    return STALE if recorded.id == "varchar" else _part_reason(recorded, Part("", facts.made_as), made, {}, 1)
+
+
+def _part_reason(recorded, part: Part, made: Mapping[int, Sequence[Part]], known: dict, depth: int) -> str | None:
+    """`made_reason` of `part`, the type `depth` types down, by its record. `known` holds each record met of a part and
+    the answer given for it, so a type met at many places is compared at one. DuckDB compares two records it made of one
+    type at once; the text of a record is as long as its places are many."""
+    answers = known.setdefault(part[1:], [])
+    for record, reason in answers:
+        if record == recorded:
+            return reason
+    reason = TOO_DEEP if depth > DEEPEST else _compared(
+        recorded, part, made, lambda kind, each: _part_reason(kind, each, made, known, depth + 1))
+    answers.append((recorded, reason))
+    return reason
+
+
+def _compared(recorded, part: Part, made: Mapping[int, Sequence[Part]], within) -> str | None:
+    """`_part_reason` of `part`, each type `within` it compared by the function given."""
+    if part.of_an_array and recorded.id == "list":
+        recorded, part = recorded.child, part._replace(of_an_array=False)
+    if part.typ in FIELD_READINGS and not part.of_an_array:
+        return READ if str(recorded) == FIELD_READINGS[part.typ] else STALE
+    if recorded.id == "varchar":
+        return READ if part.textual and not part.of_an_array else UNTOLD
+    parts = () if part.of_an_array else made.get(part.typ, ())
+    names, an_enum = [each.name for each in parts], bool(parts) and parts[0].typ is None
+    if names == [None]:  # a domain, sent as the type it is over
+        return within(recorded, parts[0])
+    if recorded.id != ("enum" if an_enum else "struct"):
+        return STALE
+    if an_enum:
+        return READ if recorded.children[0][1] == names else STALE
+    if [name for name, _ in recorded.children] != names:
+        return STALE
+    fields = {within(kind, each) for (_, kind), each in zip(recorded.children, parts, strict=True)}
+    return next((reason for reason in (STALE, TOO_DEEP, UNTOLD) if reason in fields), READ)
+
+
+def all_made_of(typ: int | None, made: Mapping[int, Sequence[Part]]) -> tuple:
+    """All `made` says of the type `typ` and of every type met in it, each once however often it is met, as one value
+    to compare."""
+    met: dict[int, tuple[Part, ...]] = {}
+    ahead = [typ]
+    while ahead:
+        typ = ahead.pop()
+        if typ in made and typ not in met:
+            met[typ] = tuple(made[typ])
+            ahead += [part.typ for part in made[typ]]
+    return tuple(met.items())
 
 
 def functions_run(facts: ColumnFacts) -> frozenset[int]:
@@ -352,16 +509,20 @@ def _read_again_if_not_uncast(facts: ColumnFacts) -> bool:
 def refusal_reason(facts: ColumnFacts, duckdb_type: str, untrusted_functions: frozenset[int]) -> str | None:
     """None where the column may be read through DuckDB; else why not: `STALE` where DuckDB's record of it is not the
     source's for what is read -- the column gone, or an enum, a composite or a built-in type DuckDB reads with no cast
-    recorded as another reading, whoever owns it --, and `UNTRUSTED_OWNER` or `UNTRUSTED_CAST` where DuckDB may read it
-    through a cast PostgreSQL could resolve to code this engine does not trust. A column DuckDB reads with no cast, its
-    record agreeing, is read whoever owns its types: PostgreSQL resolves no cast for it; or, where DuckDB kept its
-    record from a type it cast and sends that cast still, none either, the column of the type cast to, or a cast of its
-    own, made by initdb, from the column's text type to varchar (`NATIVE_BUILTINS`). Any other column is decided by the
-    conversions to both types the scanner casts to (`functions_run`). `untrusted_functions` are those of the functions
-    they run this engine does not trust."""
+    recorded as another reading, a numeric's by other digits among them, whoever owns it --, `UNHELD_DIGITS` for a
+    numeric of digits DuckDB has no reading for (`numeric_reading`), whatever its record of it, and `UNTRUSTED_OWNER` or
+    `UNTRUSTED_CAST` where DuckDB may read it through a cast PostgreSQL could resolve to code this engine does not
+    trust. What a column of an enum or a composite, or one recorded as either, is made of is compared by `made_reason`.
+    A column DuckDB reads with no cast, its record agreeing, is read whoever owns its types: PostgreSQL resolves no cast
+    for it; or, where DuckDB kept its record from a type it cast and sends that cast still, none either, the column of
+    the type cast to, or a cast of its own, made by initdb, from the column's text type to varchar (`NATIVE_BUILTINS`).
+    Any other column is decided by the conversions to both types the scanner casts to (`functions_run`).
+    `untrusted_functions` are those of the functions they run this engine does not trust."""
     if not facts.found:
         return STALE
-    if facts.uncast is not None and reads_uncast(duckdb_type, facts.uncast, facts.of_an_array):
+    if facts.uncast == f"{_NATIVE}{NUMERIC}" and numeric_reading(facts.modifier) is None:
+        return UNHELD_DIGITS
+    if facts.uncast is not None and reads_uncast(duckdb_type, facts.uncast, facts.of_an_array, facts.modifier):
         return READ  # sent as it is, or through no cast or PostgreSQL's own: nothing of a role's
     if _read_again_if_not_uncast(facts):
         return STALE

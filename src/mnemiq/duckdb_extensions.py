@@ -83,12 +83,13 @@ def statement_cursor(con: duckdb.DuckDBPyConnection, setup: Sequence[str] = (), 
     `setup`, the statements that set that state on `con`, run on the cursor first, and a statement binds and runs on
     every call as it does on `con`.
 
-    With `transaction`, the call is one transaction, its setup included, committed when it ends; one a fault leaves open
-    is rolled back before the cursor closes, by a statement of its own, whose failure is left there: rolling back as it
-    closes, DuckDB ends the process where a source has ended the transaction's connection (DuckDB 1.5.4). A connection
-    with a pooled source attached (PostgreSQL) asks for it: the source's connection is the transaction's, so a call
-    takes one and holds it to the end, its setup and its statements on that one connection, and the calls running at
-    once bound the connections they hold. Without one, each statement runs alone, at no cost of its own."""
+    With `transaction`, the call is one transaction, its setup included, committed when it ends, unless the caller rolls
+    that one back after the setup and is set up in another (`admitted_cursor`). One a fault leaves open is rolled back
+    before the cursor closes, by a statement of its own, whose failure is left there: rolling back as it closes, DuckDB
+    ends the process where a source has ended the transaction's connection (DuckDB 1.5.4). A connection with a pooled
+    source attached (PostgreSQL) asks for it: the source's connection is the transaction's, so a call holds one at a
+    time, its statements all on the same one, and the calls running at once bound the connections they hold. Without
+    one, each statement runs alone, at no cost of its own."""
     cursor = con.cursor()
     ended = not transaction
     try:

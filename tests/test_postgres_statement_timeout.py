@@ -311,7 +311,7 @@ def test_the_servers_cancellation_reaches_the_model_as_a_timeout():
                                "statement due to statement timeout")
 
     adapter = DuckDBAdapter.__new__(DuckDBAdapter)
-    adapter._con = _Cancelling()
+    adapter._con, adapter._catalog = _Cancelling(), "src"
     with pytest.raises(ExecutionError) as caught:
         run(adapter, "SELECT 1", timeout_s=30)
     assert "timed out" in caught.value.repair_text

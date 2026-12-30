@@ -794,16 +794,28 @@ def test_a_write_from_many_threads_at_once_is_applied_once_or_refused(tmp_path):
 
 
 
-@needs_fifo
-def test_a_call_with_no_time_left_once_its_setup_is_done_is_answered_as_the_source_not_answering(tmp_path):
-    """A run given 0.3 s whose setup -- here held on a pipe -- outlasts its whole limit never runs its statement with no
-    time left, to be read as a query too slow to finish: it is answered as the source not answering."""
+@pytest.mark.parametrize("set_up_before", [True, False])
+def test_a_call_with_no_time_left_once_its_setup_is_done_is_answered_as_the_source_not_answering(set_up_before):
+    """A run given 0.3 s whose setup outlasts its whole limit never runs its statement with no time left, to be read as a
+    query too slow to finish: it is answered as the source not answering. The first call with a setup runs it twice, in a
+    transaction of its own each time (`admitted_cursor`)."""
     from mnemiq.execute.runner import SourceUnavailableError, run
 
-    source = _AdmittedSource()
-    with Held(tmp_path, lambda held: run(source.with_setup(held), LONG, timeout_s=0.3)) as setup:
-        time.sleep(0.6)
-    assert isinstance(setup.call.raised, SourceUnavailableError), setup.call.raised
+    setup, source = "SELECT 'set up'", _AdmittedSource()
+
+    class Slow(list):
+        def append(self, sql: str) -> None:
+            super().append(sql)
+            if sql == setup:
+                time.sleep(0.6)
+
+    source.with_setup(setup).con = _Statements(source.con)
+    if set_up_before:
+        source.execute_arrow("SELECT 1")
+    source.con.sent = Slow()
+    with pytest.raises(SourceUnavailableError):
+        run(source, LONG, timeout_s=0.3)
+    assert source.con.sent.count(setup) == (1 if set_up_before else 2) and LONG not in source.con.sent
 
 @pytest.mark.parametrize("fault", ["no slot in time", "setup refused", "scan refused"])
 def test_a_write_that_finds_no_connection_is_answered_by_whether_it_was_sent(fault):
@@ -1144,8 +1156,14 @@ def _sleeping(adapter, server: str, dsn: str, seconds: float) -> Call:
 
 
 def test_each_call_on_an_attached_postgres_is_one_transaction(postgres_claims):
+    """The first rolls its transaction back once it is set up, and is set up in another: DuckDB may have made the
+    source's record for the setup, and the call would then see the source as it was before its check
+    (`admitted_cursor`). So does mnemiq's first reading of DuckDB's catalogue, here the third call: its setup, which
+    ends outside the source's schema, is another."""
     sent = _calls_on(DuckDBAdapter.postgres(postgres_claims, statement_timeout_s=30), "postgres")
-    assert sent.count("BEGIN") == sent.count("COMMIT") == 3, sent
+    assert sent[:5] == ["BEGIN", "USE src.public", "ROLLBACK", "BEGIN", "USE src.public"], sent
+    assert sent.count("USE src.public") == 5 and sent.count("RESET search_path") == 2, sent
+    assert (sent.count("BEGIN"), sent.count("ROLLBACK"), sent.count("COMMIT")) == (5, 2, 3), sent
 
 
 def test_a_call_spends_one_time_limit_on_its_wait_and_its_run(postgres_server, postgres_claims):
