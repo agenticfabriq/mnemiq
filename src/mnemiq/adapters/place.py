@@ -20,6 +20,7 @@ from mnemiq.redact import SHOWN_KEYS
 
 logger = logging.getLogger(__name__)
 
+_FILES = ("sqlite", "duckdb")
 _DEFAULT_SCHEMA = {"postgres": "public", "sqlite": "main", "duckdb": "main"}
 _URL = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]+:")  # a scheme of two letters or more, which no drive is
 # libpq reads a URI's user up to its first `@` or `/`, so one left unescaped in a password leaves the rest of it in a part kept
@@ -44,9 +45,11 @@ def place_of(spec: SourceSpec, settings: Settings, database: str | None = None) 
 
 def by_dsn(spec: SourceSpec, settings: Settings) -> SourceSpec:
     """`spec` as a script reads it that connects by MNEMIQ_PG_DSN, in `public`, whatever the entry says. What the entry says
-    under `same_as` is of the entry's own database, so it goes with the DSN only where that leads there."""
+    under `same_as` is of the entry's own database, so it goes with the DSN only where both name one, and the same."""
     read_as = replace(spec, kind="postgres", target=settings.pg_dsn or "", schema="public")
-    return replace(read_as, same_as=()) if differences(place_of(spec, settings), place_of(read_as, settings)) else read_as
+    own, this = place_of(spec, settings), place_of(read_as, settings)
+    named = own.address is not None and this.address is not None and ("dbname" in this.address or "service" in this.address)
+    return read_as if named and not differences(own, this) and _written(own) == _written(this) else replace(read_as, same_as=())
 
 
 def connected(adapter, specs: list[SourceSpec], settings: Settings) -> dict[str, Place]:
@@ -107,10 +110,10 @@ def differences(here: Place, there: Place) -> list[str]:
     if here.kind != there.kind:
         return ["kind"]
     found = []
-    if here.source_schema and there.source_schema and _fold(here.source_schema) != _fold(there.source_schema):
+    if here.source_schema and there.source_schema and _schema(here.kind, here.source_schema) != _schema(there.kind, there.source_schema):
         found.append("schema")
     if here.address is not None and there.address is not None and _where(here) != _where(there):
-        found.append("path" if "path" in there.address else "address")
+        found.append("path" if there.kind in _FILES else "address")
     if _another_name(here, there):
         found.append("database")
     return found
@@ -171,14 +174,14 @@ def _oracle_address(target: str, config_dir: str | None) -> dict[str, str] | Non
     except Exception:  # noqa: BLE001 -- its message can quote the string, and is not kept
         return None
 
-    def listed(value) -> list[str]:  # one for each address or description, None where that gives none
-        return [str(one) for one in (value if isinstance(value, (list, tuple)) else [value]) if one]
+    def listed(value) -> list[str]:  # one for each address or description, empty where that gives none
+        return [str(one or "") for one in (value if isinstance(value, (list, tuple)) else [value])]
 
-    leads_to = {(key, _fold(one)): one for key, given in (("service", params.service_name), ("sid", params.sid)) for one in listed(given)}
-    if not params.host or len(leads_to) > 1:  # descriptions of several databases are no one place
-        return None
-    return {"host": ",".join(listed(params.host)), "port": ",".join(listed(params.port)),
-            **{key: one for (key, _folded), one in leads_to.items()}}
+    services, sids = listed(params.service_name), listed(params.sid)
+    if not params.host or any(len({_fold(one) for one in given}) > 1 for given in (services, sids)):
+        return None  # its descriptions lead to several databases, which is no one place
+    found = {"host": ",".join(listed(params.host)), "port": ",".join(listed(params.port)), "service": services[0], "sid": sids[0]}
+    return {key: value for key, value in found.items() if value}
 
 
 def _fold(name: str) -> str:
@@ -186,11 +189,16 @@ def _fold(name: str) -> str:
     return name.translate(_ASCII_CASE)
 
 
+def _schema(kind: str, name: str) -> str:
+    return name.upper() if kind == "oracle" else _fold(name)  # as `OracleAdapter` reads an owner's name
+
+
 def _where(place: Place) -> tuple:
     """Its address as two places are compared by it: several hosts are the set of them, each with its port."""
     at = place.address
-    if "path" in at:
-        return (at["path"] if _URL.match(at["path"]) else os.path.realpath(at["path"]),)
+    if place.kind in _FILES:
+        path = at.get("path", "")
+        return (path if _URL.match(path) else os.path.realpath(path),)
     hosts, addresses, ports = (at.get(key, "").split(",") for key in ("host", "hostaddr", "port"))
     default = "5432" if place.kind == "postgres" else ""
 
@@ -228,7 +236,7 @@ def _same(item: SamePlace, here: Place, there: Place, config_dir: str | None) ->
     database's, and not every database's that answers there: one known by another name has to be named too, by `database` or
     in the target."""
     kind, schema = item.kind or here.kind, item.schema or here.source_schema
-    if kind != there.kind or _fold(schema or "") != _fold(there.source_schema or ""):
+    if kind != there.kind or _schema(kind, schema or "") != _schema(kind, there.source_schema or ""):
         return False
     named = None
     if item.target is None:
@@ -251,13 +259,13 @@ def _item(here: Place, there: Place) -> dict[str, str]:
     own = there.address is None or (here.kind == there.kind and here.address is not None and _written(here) == _written(there))
     if not own:
         found["target"] = _target(there)
-    if there.source_schema and _fold(there.source_schema) != _fold(here.source_schema or ""):
+    if there.source_schema and _schema(there.kind, there.source_schema) != _schema(there.kind, here.source_schema or ""):
         found["schema"] = there.source_schema
-    # Unless it goes without saying: the target printed holds it, or holds none and the database here says the same. Where the
-    # one here was not asked, as at a build, it may say another when a server asks; and a target that holds another name, a
-    # pooler's, would excuse a database that calls itself that.
+    # Unless it goes without saying: neither the database here says another name nor the target printed, which can hold a
+    # pooler's. Where the one here was not asked, as at a build, and the target holds none, it may say another when a server asks.
     written = None if own else there.address.get("dbname")
-    if there.database and written != there.database and (written or here.database is None or _another_name(here, there)):
+    unlike = _another_name(here, there) or (written != there.database if written else here.database is None)
+    if there.database and unlike:
         found["database"] = there.database
     return found
 
@@ -265,13 +273,13 @@ def _item(here: Place, there: Place) -> dict[str, str]:
 def _target(place: Place) -> str:
     """A target that names `place`'s address, as a manifest's entry gives one."""
     at = place.address
-    if "path" in at:
-        return at["path"]
+    if place.kind in _FILES:
+        return at.get("path", "")
     if place.kind == "postgres":
         from psycopg.conninfo import make_conninfo
 
         return make_conninfo(**{key: at[key] for key in SHOWN_KEYS if key in at}) or "port=5432"  # the client's own defaults, which an entry cannot give as nothing
-    hosts, ports = at["host"].split(","), at.get("port", "").split(",")
+    hosts, ports = at.get("host", "").split(","), at.get("port", "").split(",")
     if "sid" not in at:
         hosts = [f"[{host}]" if ":" in host else host for host in hosts]  # as this form alone writes an IPv6 address
         return f"{','.join(f'{host}:{port}' for host, port in zip(hosts, ports, strict=False))}/{at.get('service', '')}"

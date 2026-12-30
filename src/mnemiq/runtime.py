@@ -372,7 +372,7 @@ class Runtime:
                 return True
 
         served, served_versions = self._installed
-        if served is not None and (stray := _elsewhere(self.settings, versions, self.places or {})):
+        if served is not None and (stray := _elsewhere(self.settings, versions, self.places or {}, serving=served_versions)):
             return self._keep(stray, read_at, publish)
         moved = versions != served_versions
         before = _withheld(served_versions)
@@ -2027,14 +2027,15 @@ def _current_snapshot(settings: Settings, con) -> tuple[Snapshot, dict[str, str]
     return _vouched(settings, sid, snap, v, published, versions), versions
 
 
-def _elsewhere(settings: Settings, versions, places: dict[str, Place]) -> dict[str, str]:
+def _elsewhere(settings: Settings, versions, places: dict[str, Place], serving: dict[str, str] | None = None) -> dict[str, str]:
     """Each source whose snapshot, of those resolved as `versions`, was made from another database than its own, with why.
-    `places` is where each source was reached (`place.connected`)."""
+    `places` is where each source was reached (`place.connected`). One of the version `serving` holds was held to that as it was
+    installed, and is not doubted for a link that leads elsewhere since: the connection does not."""
     made_from = getattr(versions, "made_from", {})  # none for versions resolved some other way
     if not any(made_from.values()):
         return {}
-    return {spec.id: why for spec in settings.source_specs()
-            if (why := place.elsewhere(settings, spec, made_from.get(spec.id, []), places.get(spec.id))) is not None}
+    return {spec.id: why for spec in settings.source_specs() if versions.get(spec.id) != (serving or {}).get(spec.id, "")
+            and (why := place.elsewhere(settings, spec, made_from.get(spec.id, []), places.get(spec.id))) is not None}
 
 
 def _refuse_elsewhere(settings: Settings, versions, places: dict[str, Place]) -> None:

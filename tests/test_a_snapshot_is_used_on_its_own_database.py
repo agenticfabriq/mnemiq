@@ -10,6 +10,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import duckdb
@@ -179,6 +180,18 @@ def test_and_is_held_to_the_file_it_opened_wherever_its_name_leads_now(world):
     world.point(world.path / "b.sqlite")
     world.made()
     assert _total(runtime) is None and runtime.snapshot.version == own
+
+
+def test_the_snapshot_it_already_serves_is_not_doubted(world):
+    world.shared()
+    os.symlink(world.path / "a.sqlite", world.path / "link.sqlite")
+    world.point(world.path / "link.sqlite")
+    world.made()
+    runtime = build_runtime(world.settings())
+    os.unlink(world.path / "link.sqlite")
+    os.symlink(world.path / "b.sqlite", world.path / "link.sqlite")
+    runtime.reload_if_stale()
+    assert runtime.loaded_versions.unpublished == {}, "nothing was published since, and the connection is where it was"
 
 
 def test_and_goes_back_to_the_one_it_kept_with_its_metrics(world):
@@ -564,7 +577,14 @@ def test_two_schemas_one_database_can_hold_are_two():
     assert place.differences(_at("duckdb", "x", "stra\u00dfe"), _at("duckdb", "x", "strasse")) == ["schema"]
 
 
+def test_an_oracle_schema_is_folded_as_oracle_stores_it():
+    # The copy script records the owner as the adapter reads it, in capitals; an entry says it as it was typed.
+    assert place.differences(_at("oracle", "db/S", "m\u00fcller"), _at("oracle", "db/S", "M\u00dcLLER")) == []
+
+
 def test_an_address_of_several_services_is_not_read():
+    listed = LISTED.format("SERVICE_NAME=A", "SERVICE_NAME=A").replace("(SERVICE_NAME=A)", "", 1)
+    assert _at("oracle", listed).address is None, "one names a service, and the other leaves it to the listener"
     assert _at("oracle", LISTED.format("SERVICE_NAME=A", "SERVICE_NAME=B")).address is None
     assert _at("oracle", LISTED.format("SERVICE_NAME=A", "SID=A")).address is None
 
@@ -641,6 +661,10 @@ def test_nor_does_the_name_a_pooler_gives_one():
     entry["same_as"] = [_item(_refusal(entry, there, "shop"))]
     assert _refusal(entry, there, "shop") is None
     assert _refusal(entry, there.model_copy(update={"database": "pooled"}), "shop") is not None
+    there = _at("postgres", "host=old dbname=archive", database="archive")
+    entry["same_as"] = [_item(_refusal({"kind": "postgres", "target": "host=new dbname=shop"}, there, "shop"))]
+    assert _refusal(entry, there, "shop") is None
+    assert _refusal(entry, there.model_copy(update={"database": "shop"}), "shop") is not None, "the line named the archive"
 
 
 def test_nor_does_one_that_repeats_the_entrys_own_target():
@@ -672,6 +696,8 @@ def test_nor_of_a_record_that_holds_more_than_a_place():
     there = Place(kind="postgres", source_schema="s", address={"host": "old", "password": "hunter2", "options": "hunter2"})
     said = _refusal({"kind": "postgres", "target": "host=new"}, there)
     assert "hunter2" not in said and "host=old" in said
+    there = there.model_copy(update={"address": {"path": "postgresql://ada:hunter2@old/shop"}})
+    assert "hunter2" not in _refusal({"kind": "postgres", "target": "host=new"}, there)
 
 
 def test_an_entrys_other_places_are_not_those_of_another_dsn():
@@ -681,6 +707,12 @@ def test_an_entrys_other_places_are_not_those_of_another_dsn():
     for dsn, refused in (("host=staging dbname=shop", True), ("host=LIVE dbname=shop user=ada", False)):
         settings = Settings(pg_dsn=dsn)
         assert (place.elsewhere(settings, place.by_dsn(spec, settings), made) is not None) is refused
+    service = replace(spec, target="service=shop")
+    for dsn, kept in (("service=shop", True), ("service=shop dbname=staging", False)):
+        assert bool(place.by_dsn(service, Settings(pg_dsn=dsn)).same_as) is kept, dsn
+    assert not place.by_dsn(replace(spec, target="host=live"), Settings(pg_dsn="host=live user=other")).same_as
+    for unread, dsn in (("nonsense", "host=live dbname=shop"), ("host=live dbname=shop", "nonsense"), ("nonsense", None)):
+        assert not place.by_dsn(replace(spec, target=unread), Settings(pg_dsn=dsn)).same_as
 
 
 @pytest.mark.parametrize("script", ["ask.py", "answer.py"])
