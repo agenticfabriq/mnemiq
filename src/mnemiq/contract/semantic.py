@@ -294,6 +294,19 @@ class CertifiedRef(BaseModel):
     version_hash: str
 
 
+class Place(BaseModel):
+    """A source's database, as far as one can be told from another: where it was reached, and what it calls itself. Never who
+    connected, nor how (`mnemiq.adapters.place`)."""
+
+    kind: str
+    source_schema: str | None = None
+    # A path, or host, port and the rest of what says where, as given. None where the connection string could not be read,
+    # and empty where it left them all out: the client's defaults.
+    address: dict[str, str] | None = None
+    # As the database itself says when asked: an Oracle one its container's name and its own. None where it was not.
+    database: str | None = None
+
+
 class Snapshot(BaseModel):
     version: str
     source_id: str
@@ -327,6 +340,10 @@ class Snapshot(BaseModel):
     # kept in `coded_values` does. None where none were harvested, and on a snapshot enriched before the field, whose
     # version stays as it was.
     value_index_digest: str | None = None
+    # The database this was made from, and for a copy the one it is a copy of. Content: what the snapshot says holds for that
+    # database alone, and the result cache is keyed by its version. Empty for one from before the field, whose version stays
+    # as it was, and for one that holds tables of an earlier run that did not say.
+    made_from: list[Place] = Field(default_factory=list)
     # PROVENANCE, not content: which certified versions supplied the meaning above. Deliberately
     # absent from `content_version`'s body, so two snapshots asserting the same meaning from
     # different record versions still share a cache entry (M24).

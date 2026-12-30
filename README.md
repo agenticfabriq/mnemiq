@@ -339,6 +339,27 @@ table in full, and `"profile": "statistics"` reads only the data dictionary, wit
 naming tables to read in full anyway. [Enriching a production
 database](docs/oracle-deployment.md#6-enriching-a-production-database) says what each gives up.
 
+**A snapshot is used only on the database it was made from.** `mnemiq enrich` records which one that
+was: its address, its schema and the name it gives itself, never a user, a password or an option. A
+server or a command that finds another database under the same source `id` stops and says what
+differs, since a check made against one does not hold for the other. Run `mnemiq enrich`, then
+`mnemiq build`, to describe the new one. If they are one database, reached by a new host name,
+through a read replica or from inside a container, say so in the source's entry. The message prints
+the line to paste:
+
+```json
+"same_as": [{"target": "host=db-old port=5432 dbname=shop"}]
+```
+
+An item takes a `target`, and a `kind` and a `schema` where they are not the entry's own. Without a
+`target` it means the entry's own address, and `database` names the database that used to answer
+there. A running server that is offered another database's snapshot keeps its own, and refuses
+writes until it is offered one of its database. A snapshot from an earlier version says nothing of
+where it was made, and is used as before until you enrich again. mnemiq cannot see a server or a
+file replaced by another at the same address, when the database there has the same name. A file's
+path is recorded as the entry writes it, so that a project folder can be moved: a relative path is
+taken for the same file in any folder that has one there.
+
 ### Deploying against Oracle
 
 The Oracle read plane refuses writes, but that refusal is partly a property of your **deployment**

@@ -389,7 +389,10 @@ It reads the source's `"tables"` (every table the schema owner holds when there 
    Run `mnemiq enrich`, then `mnemiq build`.
 3. **Copy the `store.duckdb` it writes into your Oracle deployment.** The Oracle source entry must
    keep the same `id` and `catalog`, and list the same tables under `"tables"`, so the store's
-   tables name the source it serves.
+   tables name the source it serves. The store records the address the copy was made from, and is
+   served there as it is. To serve it at another address of the same database, a primary whose
+   standby you copied, add that address to the entry:
+   `"same_as": [{"target": "standby.example.com:1521/ERP"}]`.
 
 **What the copy keeps.** Table and column comments (written as DuckDB comments, which enrich reads
 from the copy as it reads them from Oracle, under the same rules), and the foreign keys the schema

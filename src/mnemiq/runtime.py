@@ -18,11 +18,13 @@ from mnemiq.metrics.step import LLMMetricStep
 from mnemiq.agent.modes import DEFAULT_MODE, MODES, Mode, build_agent, card_styles, modes_for
 from mnemiq.agent.route import Router, StaticRouter, UnknownMode
 from mnemiq.assembly import build_components
+from mnemiq.adapters import place
 from mnemiq.adapters.base import NoConnectionInTime, SourceStoppedAnswering
 from mnemiq.authz.grants import UNAVAILABLE, AuthzProvider, DenyAll, FileAuthzProvider, GrantSet
 from mnemiq.cache.store import L1Cache, NullCache, TwoTierCache
 from mnemiq.config import DEFAULT_RETRIEVAL_K, Settings
 from mnemiq.contract import HistoryTurn, IdentityContext, Snapshot
+from mnemiq.contract.semantic import Place
 from mnemiq.execute.runner import DEFAULT_TIMEOUT_S
 from mnemiq.generate.prompts import cut_meaning
 from mnemiq.llm.client import LLMClient
@@ -104,6 +106,10 @@ _NO_DELEGATION = ("Superset mode answers each request as the person whose verifi
 
 class SnapshotMissing(RuntimeError):
     """No enriched snapshot in the store -- the source has not been indexed yet."""
+
+
+class SnapshotElsewhere(SnapshotMissing):
+    """The store's snapshot of a source was made from another database than the one connected to: none of this one."""
 
 
 # The watcher (`Runtime.start_watcher`): how often it polls the control database for the published snapshot, and how
@@ -263,6 +269,9 @@ class Runtime:
     # `source_id`), and read by a request only through `served_values`. None: built by hand, or direct mode, whose
     # agents hold their own.
     value_index: ValueIndex | None = None
+    # What each source's database called itself as this connected to it, by source id: a newer snapshot is held to it. None:
+    # built by hand, and not asked.
+    databases: dict[str, str] | None = None
 
     @property
     def _superset_mode(self) -> bool:
@@ -364,6 +373,8 @@ class Runtime:
                 return True
 
         served, served_versions = self._installed
+        if served is not None and (stray := _elsewhere(self.settings, versions, self.databases or {})):
+            return self._keep(stray, read_at, publish)
         moved = versions != served_versions
         before = _withheld(served_versions)
         if not moved and _withheld(versions) == before and _unpublished(versions) == _unpublished(served_versions):
@@ -428,6 +439,32 @@ class Runtime:
             _warn_policy_advisories(self.authz, snapshot)
             _warn_unjoined_lookups(snapshot)
         return snapshot, versions
+
+    def _keep(self, stray: dict[str, str], read_at: float, publish) -> tuple[Snapshot | None, dict[str, str]]:
+        """The snapshot installed, kept in place of one published for another database: each source in `stray`, with why. As on
+        a replica that does not hold the published snapshot, it is served without metrics, and no write is decided on it."""
+        served, served_versions = self._installed
+        if {source_id: _unpublished(served_versions).get(source_id) for source_id in stray} == stray:
+            publish(lambda: self._confirmed(read_at))
+            return served, served_versions
+        kept = ResolvedVersions(served_versions)
+        kept.made_from = getattr(served_versions, "made_from", {})
+        kept.unpublished = {**_unpublished(served_versions), **stray}
+        kept.withheld = {**_withheld(served_versions),
+                         **dict.fromkeys(stray, "the snapshot published for it was made from another database")}
+        served = served.model_copy(update={"metrics": []})
+
+        def install() -> None:
+            self._installed = (served, kept)
+            self.snapshot, self.loaded_versions = served, kept
+            self._confirmed(read_at)
+
+        if publish(install):
+            for why in stray.values():
+                logger.warning("The snapshot published is not served: %s\nThe one of the database this server is connected to stays, "
+                               "and no write is decided on it.", why)
+            _say_withheld(kept.withheld, _withheld(served_versions))
+        return served, kept
 
     def _confirmed(self, read_at: float) -> None:
         """The published snapshot is confirmed as of `read_at`, its decision made: a watcher's age bound counts from
@@ -1858,6 +1895,7 @@ class ResolvedVersions(dict):
         super().__init__(*args, **kwargs)
         self.withheld: dict[str, str] = {}
         self.unpublished: dict[str, str] = {}
+        self.made_from: dict[str, list[Place]] = {}  # which database each source's snapshot says it was made from
 
 
 def _unpublished(versions) -> dict[str, str]:
@@ -1967,7 +2005,9 @@ def _current_snapshot(settings: Settings, con) -> tuple[Snapshot, dict[str, str]
                     "`mnemiq build` first"
                 )
             versions[spec.id] = v
-            pairs.append((spec, _vouched(settings, spec.id, _load(con, v, spec.id), v, published, versions)))
+            snap = _load(con, v, spec.id)
+            versions.made_from[spec.id] = snap.made_from
+            pairs.append((spec, _vouched(settings, spec.id, snap, v, published, versions)))
         return merge_snapshots(pairs), versions
     # specs[0].id, not settings.source_id. Every multi-source branch above already keys on
     # spec.id; the single-source ones keyed on settings.source_id, which defaults to "acme" and is
@@ -1983,7 +2023,24 @@ def _current_snapshot(settings: Settings, con) -> tuple[Snapshot, dict[str, str]
             "run `mnemiq enrich` then `mnemiq build` first"
         )
     versions[sid] = v
-    return _vouched(settings, sid, _load(con, v, sid), v, published, versions), versions
+    snap = _load(con, v, sid)
+    versions.made_from[sid] = snap.made_from
+    return _vouched(settings, sid, snap, v, published, versions), versions
+
+
+def _elsewhere(settings: Settings, versions, databases: dict[str, str]) -> dict[str, str]:
+    """Each source whose snapshot, of those resolved as `versions`, was made from another database than its own, with why.
+    `databases` is what each source's database calls itself (`place.databases`)."""
+    made_from = getattr(versions, "made_from", {})  # none for versions resolved some other way
+    if not any(made_from.values()):
+        return {}
+    return {spec.id: why for spec in settings.source_specs()
+            if (why := place.elsewhere(settings, spec, made_from.get(spec.id, []), databases.get(spec.id))) is not None}
+
+
+def _refuse_elsewhere(settings: Settings, versions, databases: dict[str, str]) -> None:
+    if stray := _elsewhere(settings, versions, databases):
+        raise SnapshotElsewhere("; and ".join(stray.values()))
 
 
 def source_adapter(settings: Settings, *, read_only: bool):
@@ -2082,7 +2139,9 @@ def _build_runtime(settings: Settings, opened: list) -> Runtime:
     # as of `read_at`, which a watcher's age bound counts from, however long the boot after it takes.
     read_at = time.monotonic()
     snapshot, loaded_versions = load_current_snapshot(settings, con)
+    _refuse_elsewhere(settings, loaded_versions, {})  # by what is written, before anything connects
     _say_withheld(_withheld(loaded_versions), {})
+    databases: dict[str, str] = {}
     if superset:
         if (refusal := superset_source_refusal(snapshot, settings)) is not None:
             raise SnapshotMissing(refusal)
@@ -2097,6 +2156,11 @@ def _build_runtime(settings: Settings, opened: list) -> Runtime:
         adapter = source_adapter(settings, read_only=not settings.write_enabled)
         if callable(getattr(adapter, "close", None)):
             opened.append(adapter)
+        databases = place.databases(adapter, settings.source_specs())
+        _refuse_elsewhere(settings, loaded_versions, databases)
+        for source_id in sorted(sid for sid, places in getattr(loaded_versions, "made_from", {}).items() if not places):
+            logger.warning("The snapshot of source %r does not say which database it was made from, so whether it is this one is "
+                           "not checked. `mnemiq enrich` makes one that says.", source_id)
 
     # Live L2 (cross-replica) + observability sink when a control Postgres is configured;
     # L1-only + no-op sink otherwise (today, byte-for-byte). Superset mode keeps no result cache:
@@ -2228,6 +2292,7 @@ def _build_runtime(settings: Settings, opened: list) -> Runtime:
         modes=default.modes,
         router=StaticRouter(default=default_mode, offered=offered),
         loaded_versions=loaded_versions,
+        databases=databases,
         sink=sink,
         trace_sink=trace_sink,
         ontology=ontology,

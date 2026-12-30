@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import os
 import sys
+from dataclasses import replace
 
+from mnemiq.adapters import place
 from mnemiq.adapters.duckdb_postgres import DuckDBPostgresAdapter
+from mnemiq.adapters.resolve import source_spec
 from mnemiq.authz.grants import DenyAll, FileAuthzProvider, GrantSet
 from mnemiq.config import Settings
 from mnemiq.contract import IdentityContext
@@ -56,6 +59,15 @@ def main() -> int:
         )
         return 1
     snapshot = load_snapshot(con, version)
+    adapter = (DuckDBPostgresAdapter(settings.pg_dsn, local_only=settings.local_only,
+                                  statement_timeout_s=DEFAULT_TIMEOUT_S)
+               if settings.pg_dsn else None)
+    # The source of the deployment, at the DSN this connects by.
+    spec = replace(source_spec(settings, source_id), kind="postgres", target=settings.pg_dsn or "")
+    asked = place.databases(adapter, [spec]).get(spec.id)
+    if (why := place.elsewhere(settings, spec, snapshot.made_from, asked)) is not None:
+        print(why, file=sys.stderr)
+        return 1
 
     if settings.authz_path:
         authz = FileAuthzProvider(settings.authz_path)
@@ -102,9 +114,6 @@ def main() -> int:
                       withheld=withheld_from(snapshot, grants) if snapshot is not None else None)
     print(f"retrieved: {[c.object_id for c in packet.cards]}")
 
-    adapter = (DuckDBPostgresAdapter(settings.pg_dsn, local_only=settings.local_only,
-                                  statement_timeout_s=DEFAULT_TIMEOUT_S)
-               if settings.pg_dsn else None)
     outcome = plan_query(
         packet,
         snapshot,

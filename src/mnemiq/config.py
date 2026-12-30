@@ -240,6 +240,17 @@ class ManifestError(ValueError):
 
 
 @dataclass(frozen=True)
+class SamePlace:
+    """Another place that an entry's `same_as` says is the same database: what the entry gives where it says nothing, `target`
+    the entry's own address, and `database` what the database there calls itself (`mnemiq.adapters.place`)."""
+
+    target: str | None = field(default=None, repr=False)  # as a source's, which can carry a password
+    kind: str | None = None
+    schema: str | None = None
+    database: str | None = None
+
+
+@dataclass(frozen=True)
 class SourceSpec:
     id: str
     kind: str  # one of adapters.resolve.KINDS: "postgres" | "sqlite" | "duckdb" | "oracle"
@@ -257,6 +268,8 @@ class SourceSpec:
     profile: str = ""
     # Under "statistics", the tables still profiled exactly: names or shell patterns, as `tables`.
     exact_tables: tuple[str, ...] = ()
+    # The other places this source's database is, or was, reached at: a snapshot made at one of them is used here.
+    same_as: tuple[SamePlace, ...] = ()
 
     def __post_init__(self) -> None:
         # Reserved: a federated build keeps the merged copies of every member's values under this source id, so a
@@ -323,7 +336,8 @@ def _refuse_unattachable(catalogs: list[str]) -> None:
 # without a word, so a misspelled "profile" fell back to exact profiling, which on a production
 # database reads every table in full many times.
 MANIFEST_KEYS = frozenset({"id", "kind", "target", "catalog", "schema", "tables", "profile",
-                           "exact_tables"})
+                           "exact_tables", "same_as"})
+_SAME_AS_KEYS = ("target", "kind", "schema", "database")
 
 
 def _manifest_names(entry: dict, key: str, where: str) -> tuple[str, ...]:
@@ -365,6 +379,51 @@ def _manifest_profile(entry: dict, where: str) -> dict:
             f'{where}: "exact_tables" names the tables a source profiled from its '
             f'statistics still counts exactly; it needs "profile": "statistics"')
     return {"profile": profile, "exact_tables": _manifest_names(entry, "exact_tables", where)}
+
+
+def _manifest_same_as(entry: dict, where: str) -> tuple[SamePlace, ...]:
+    """A source's `same_as`. Refused by `where` the entry is and by what is wrong, never with a value it holds."""
+    if "same_as" not in entry:
+        return ()
+    given = entry["same_as"]
+    if not isinstance(given, list) or not given or not all(isinstance(item, dict) for item in given):
+        raise ManifestError(f'{where}: "same_as" must be a non-empty list of places, each an object')
+    for item in given:
+        if not item or set(item) - set(_SAME_AS_KEYS):
+            raise ManifestError(f'{where}: an item of "same_as" is empty or has an unknown key; it takes '
+                                + ", ".join(map(json.dumps, _SAME_AS_KEYS)))
+        if wrong := [key for key in _SAME_AS_KEYS if key in item and not (isinstance(item[key], str) and item[key].strip())]:
+            raise ManifestError(f'{where}: in "same_as", {", ".join(repr(key) for key in wrong)} must be text')
+        if item.get("kind", "sqlite") not in ("postgres", "sqlite", "duckdb", "oracle"):
+            raise ManifestError(f'{where}: in "same_as", "kind" is no kind of source')
+    return tuple(SamePlace(**item) for item in given)
+
+
+def manifest_specs(raw, path: str) -> list[SourceSpec]:
+    """The sources `raw`, the manifest read from `path`, names; or `ManifestError`, a sentence that repeats no value of it."""
+    required = ("id", "kind", "target", "catalog", "schema")
+    if not isinstance(raw, list) or not all(isinstance(d, dict) for d in raw):
+        raise ManifestError(f"the sources manifest {path} is not a list of source entries")
+    if not raw:
+        raise ManifestError(f"the sources manifest {path} names no source")
+    # An entry is named by its place, never by a value not yet known to be text: a misplaced object's
+    # contents would otherwise be printed, logged and shown.
+    for n, d in enumerate(raw, start=1):
+        if (lacking := [key for key in required if key not in d]):
+            raise ManifestError(f"entry {n} of the manifest {path} lacks "
+                                f"{', '.join(repr(k) for k in lacking)}: each entry takes "
+                                + ", ".join(repr(k) for k in required))
+        if (wrong := [key for key in ("id", "kind", "target") if not isinstance(d[key], str) or not d[key]]
+                + [key for key in ("catalog", "schema") if d[key] is not None and not isinstance(d[key], str)]):
+            raise ManifestError(f"entry {n} of the manifest {path}: "
+                                f"{', '.join(repr(k) for k in wrong)} must be text")
+    specs = []
+    for n, d in enumerate(raw, start=1):
+        where = f"entry {n} of the manifest {path} (source {d['id']!r})"
+        specs.append(SourceSpec(id=d["id"], kind=d["kind"], target=d["target"], catalog=d["catalog"],
+                                schema=d["schema"], tables=_manifest_tables(d, where),
+                                **_manifest_profile(d, where), same_as=_manifest_same_as(d, where)))
+    return refuse_ambiguous_sources(specs)
 
 
 class ModeSettings(BaseModel):
@@ -857,29 +916,7 @@ class Settings(BaseSettings):
             except (OSError, UnicodeDecodeError) as exc:  # its words, never its contents
                 raise ManifestError(f"the sources manifest {self.sources_path} cannot be read "
                                     f"({type(exc).__name__})") from None
-            required = ("id", "kind", "target", "catalog", "schema")
-            if not isinstance(raw, list) or not all(isinstance(d, dict) for d in raw):
-                raise ManifestError(f"the sources manifest {self.sources_path} is not a list of source entries")
-            if not raw:
-                raise ManifestError(f"the sources manifest {self.sources_path} names no source")
-            # An entry is named by its place, never by a value not yet known to be text: a misplaced object's
-            # contents would otherwise be printed, logged and shown.
-            for n, d in enumerate(raw, start=1):
-                if (lacking := [key for key in required if key not in d]):
-                    raise ManifestError(f"entry {n} of the manifest {self.sources_path} lacks "
-                                        f"{', '.join(repr(k) for k in lacking)}: each entry takes "
-                                        + ", ".join(repr(k) for k in required))
-                if (wrong := [key for key in ("id", "kind", "target") if not isinstance(d[key], str) or not d[key]]
-                        + [key for key in ("catalog", "schema") if d[key] is not None and not isinstance(d[key], str)]):
-                    raise ManifestError(f"entry {n} of the manifest {self.sources_path}: "
-                                        f"{', '.join(repr(k) for k in wrong)} must be text")
-            specs = []
-            for n, d in enumerate(raw, start=1):
-                where = f"entry {n} of the manifest {self.sources_path} (source {d['id']!r})"
-                specs.append(SourceSpec(id=d["id"], kind=d["kind"], target=d["target"], catalog=d["catalog"],
-                                        schema=d["schema"], tables=_manifest_tables(d, where),
-                                        **_manifest_profile(d, where)))
-            return refuse_ambiguous_sources(specs)
+            return manifest_specs(raw, self.sources_path)
         return [SourceSpec(id=self.source_id or "acme", kind="postgres",
                            target=self.pg_dsn or "", catalog="src", schema="public")]
 
