@@ -151,13 +151,25 @@ class _Con:
     """Records what the adapter executes; `limit` is the source's own statement_timeout in ms."""
 
     def __init__(self, limit):
-        self.sql, self.limit = [], limit
+        self.sql, self.given, self.limit = [], [], limit
 
     def execute(self, statement, *args):
         self.sql.append(statement)
+        self.given.append((statement, args[0] if args else None))
         return self
 
+    def close(self):
+        pass
+
+    def options(self) -> list[str]:
+        """The `options` each ATTACH of a Postgres source gives its connections, in the secret it names."""
+        made = {sql.split()[3]: given for sql, given in self.given if sql.startswith("CREATE TEMPORARY SECRET ")}
+        return [made[sql.rsplit(" ", 1)[1].rstrip(")")]["options"] for sql in self.sql
+                if sql.startswith("ATTACH ") and ", SECRET " in sql]
+
     def fetchone(self):
+        if "duckdb_secrets()" in self.sql[-1]:  # DuckDB keeps no unnamed secret on this machine
+            return None
         if "pg_experimental_filter_pushdown" in self.sql[-1]:  # read back as DuckDB answers once it is off
             return (False,)
         return (self.limit,)
@@ -174,24 +186,24 @@ def _attach(monkeypatch, dsn, limit, options="-c app.tenant_id=42"):
     monkeypatch.setattr(module, "load_extension", lambda *a, **kw: None)
     monkeypatch.setattr(module, "lock_configuration", lambda *a, **kw: None)
     DuckDBAdapter.postgres(dsn, statement_timeout_s=30)
-    return [s for s in con.sql if s.startswith(("ATTACH", "DETACH"))]
+    return [s for s in con.sql if s.startswith(("ATTACH", "DETACH"))], con.options()
 
 
 def test_attach_bounds_a_service_by_the_options_libpq_applied_for_it(monkeypatch):
     """The join: the service's options, as libpq applied them on a connection of its own (not the server's account of
     them, which hides a custom setting), reach the DSN with the search path, so the service is bounded as any DSN with
     options: the bound first, then its own options verbatim, the custom setting included, then the path."""
-    attaches = _attach(monkeypatch, "service=prod", "0")
+    attaches, options = _attach(monkeypatch, "service=prod", "0")
     assert len(attaches) == 3 and attaches[1] == "DETACH src", attaches
-    assert ("options=''-c statement_timeout=30000 -c app.tenant_id=42 "
-            "-c search_path=pg_catalog,\\\\ pg_temp,\\\\ public''") in attaches[2], attaches
+    assert options[-1] == ("-c statement_timeout=30000 -c app.tenant_id=42 "
+                           "-c search_path=pg_catalog,\\ pg_temp,\\ public"), options
 
 
 def test_a_service_bounded_by_its_own_options_raises_no_warning(monkeypatch, caplog):
     """The limit is read before the DSN is judged, so an operator who followed the warning --
     `-c statement_timeout=...` in the service -- stops seeing it."""
     with caplog.at_level(logging.WARNING, logger="mnemiq.adapters.duckdb"):
-        attaches = _attach(monkeypatch, "service=prod", "30000")
+        attaches, _ = _attach(monkeypatch, "service=prod", "30000")
     assert len(attaches) == 1, attaches
     assert not any("statement timeout" in r.getMessage() for r in caplog.records)
 

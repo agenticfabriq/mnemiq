@@ -137,6 +137,31 @@ def test_any_spelling_of_a_known_string_is_withheld_whole(dsn):
     assert PASSWORD not in withhold_connection_strings(literal, [dsn])
 
 
+_PLACE = "host=db.internal port=5433"
+_ONE = f"{_PLACE} user=svc password={PASSWORD}-one"
+_OTHER = f"{_PLACE} user=svc password={PASSWORD}-other dbname=claims"
+
+
+@pytest.mark.parametrize("text,strings,shown", [
+    (f'first "{_ONE}", then "{_OTHER}", then "{_ONE}"', [_ONE, _OTHER],
+     f'first "<{WITHHELD}: {_PLACE}>", then "<{WITHHELD}: {_PLACE} dbname=claims>", then "<{WITHHELD}: {_PLACE}>"'),
+    (f'"{_ONE} dbname=claims" and "{_ONE}"', [_ONE, f"{_ONE} dbname=claims"],
+     f'"<{WITHHELD}: {_PLACE} dbname=claims>" and "<{WITHHELD}: {_PLACE}>"'),
+    (f'"{_OTHER}" and "{_PLACE}"', [_PLACE, _OTHER], f'"<{WITHHELD}: {_PLACE} dbname=claims>" and "<{WITHHELD}: {_PLACE}>"'),
+    (f'"{_OTHER}" and "{_OTHER}"', [_PLACE, _OTHER], " and ".join([f'"<{WITHHELD}: {_PLACE} dbname=claims>"'] * 2)),
+    (f'"{_OTHER}"', ["dbname=claims", "port=5433", _OTHER], f'"<{WITHHELD}: {_PLACE} dbname=claims>"'),
+    (f'"{_OTHER}"', ["port=54", _OTHER], f'"<{WITHHELD}: {_PLACE} dbname=claims>"'),
+], ids=["two strings", "one within another", "the place of another", "the place of one held twice", "two parts of its place", "the start of a part"])
+def test_a_text_holding_several_strings_shows_the_place_of_each_once(text, strings, shown):
+    """The strings a door knows can hold one another, a source's place alone among them: whatever their order, each is
+    withheld whole, and its placeholder holds no other."""
+    from mnemiq.redact import withhold_connection_strings
+
+    for known in (strings, strings[::-1]):
+        withheld = withhold_connection_strings(text, known)
+        assert withheld == shown and not _carried([withheld], {"password": PASSWORD, "user": "svc"})
+
+
 def test_a_value_that_could_hold_more_than_a_name_is_not_shown():
     from mnemiq.redact import withhold_connection_strings
 
@@ -405,7 +430,7 @@ def test_an_attach_statement_that_cannot_be_parsed_shows_no_excerpt_of_it(monkey
         FederatedAdapter([spec, SourceSpec(id="local", kind="sqlite", target=_sqlite(tmp_path), catalog="loc",
                                            schema="main")])
     assert not _carried(_texts(raised.value), {"password": PASSWORD, "user field": "user=svc"})
-    assert str(raised.value).startswith('Parser Error: syntax error at or near "-"')
+    assert str(raised.value).startswith('Parser Error: syntax error at or near "-"') and "LINE 1" not in str(raised.value)
 
 
 def test_a_native_postgres_connect_refused_keeps_no_password_in_its_error():
@@ -591,7 +616,8 @@ def test_the_frames_below_the_door_keep_no_local_holding_the_string(path, monkey
     attempt, holder, driver_frames = {
         "native-refused": (lambda: native(refused), "pg.py:__init__", True),
         "native-unparseable": (lambda: native(unparseable), "pg.py:__init__", True),
-        "scanner-refused": (scanner_refused, "duckdb.py:attach_postgres", False),  # DuckDB raises from C++: no frame
+        # DuckDB raises from C++, with no frame of its own; the one below the door is mnemiq's, which made the ATTACH.
+        "scanner-refused": (scanner_refused, "duckdb.py:attach_postgres", True),
         # The connection reading the search path refused: raised from the frame that holds the string, below the door.
         "scanner-path-unread": (lambda: DuckDBAdapter.postgres(refused, statement_timeout_s=30.0),
                                 "duckdb.py:attach_postgres", True),
@@ -604,7 +630,9 @@ def test_the_frames_below_the_door_keep_no_local_holding_the_string(path, monkey
     with pytest.raises(Exception) as raised:
         attempt()
     below = _below_the_door(raised.value, holder)
-    assert bool(below) == driver_frames, [frame.f_code.co_name for frame in below]
+    names = [frame.f_code.co_name for frame in below]
+    assert bool(below) == driver_frames, names
+    assert path != "scanner-refused" or names == ["_attach_by_its_place"], names
     assert not _a_local_holds(below, PASSWORD), "a frame below the door keeps the string in a local"
 
 

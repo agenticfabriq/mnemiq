@@ -7,6 +7,7 @@ import os
 import re
 import threading
 import time
+import uuid
 import weakref
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
@@ -20,7 +21,7 @@ from mnemiq.adapters.base import (STRICTNESS, NoConnectionInTime, QueryCancelled
 from mnemiq.adapters.pg_keys import DECLARED_KEYS, EQ, pg_catalog_operator, schema_literal
 from mnemiq.duckdb_extensions import connect_duckdb, load_extension, lock_configuration, statement_cursor
 from mnemiq.execute.runner import StatementWithheld
-from mnemiq.redact import connection_strings_withheld, shown_as
+from mnemiq.redact import SHOWN_KEYS, connection_strings_withheld, shown_as
 from mnemiq.sql.quoting import identifier
 
 logger = logging.getLogger(__name__)
@@ -233,8 +234,9 @@ def attach_literal(target: str) -> str:
 
 def attached_connection_strings(con) -> list[str]:
     """The connection strings `con`'s Postgres catalogs were attached by, as DuckDB lists them: the very text the
-    scanner quotes when a connect fails (`Unable to connect to Postgres at "<it>"`), its password included. Read from
-    DuckDB when an error passes, so a call's door knows them without any caller passing them."""
+    scanner quotes when a connect fails (`Unable to connect to Postgres at "<it>"`): each source's host, port, database
+    and service (`_attach_by_its_place`). Read from DuckDB when an error passes, so a call's door knows them without any
+    caller passing them."""
     cursor = con.cursor()
     try:
         return [path for (path,) in cursor.execute(
@@ -246,10 +248,10 @@ def attached_connection_strings(con) -> list[str]:
 def source_faults(con, known: Sequence[str] = (), *, statement_excerpts: bool = False, clear_frames: bool = False):
     """The door the scanner's errors enter mnemiq by on `con`: what is raised inside leaves with every connection string
     `con` attached by, and each of `known`, withheld (`connection_strings_withheld`). A connect that fails -- the server
-    down, a password refused, its connections used up -- raises the scanner's `IOException` quoting the attach string,
-    password and all, from whichever statement needed a connection; through this door it names the source by host and
-    database instead. Every adapter call on `con` passes it (`admitted_cursor`), and so does every attach
-    (`attach_postgres`), which also clears the finished frames below it (`clear_frames`)."""
+    down, a password refused, its connections used up -- raises the scanner's `IOException` quoting the string of the
+    ATTACH, from whichever statement needed a connection; through this door it names the source by host and database in
+    mnemiq's words. Every adapter call on `con` passes it (`admitted_cursor`), and so does every attach
+    (`attach_postgres`), which also clears the finished frames below it (`clear_frames`): those held the string whole."""
     return connection_strings_withheld(known, attached=lambda: attached_connection_strings(con),
                                        statement_excerpts=statement_excerpts, clear_frames=clear_frames)
 
@@ -655,12 +657,91 @@ def _source_limits(con) -> dict[str, int | None]:
         return limits
 
 
+class UnnamedSecretAdds(UnparseableDSN):
+    """DuckDB keeps a secret for PostgreSQL on this machine that has no name and sets something the source's connection
+    string does not, or a secret in a file it cannot read (`refuse_an_unnamed_secret_that_adds`): a configuration error,
+    met by every door that meets `UnparseableDSN`. Its message names settings, or DuckDB's folder of secrets, and no
+    value."""
+
+
+def refuse_an_unnamed_secret_that_adds(con, dsn: str) -> None:
+    """Raise `UnnamedSecretAdds` where DuckDB keeps, on the machine mnemiq runs on, a secret for PostgreSQL that has no
+    name and sets something `dsn`, a source's connection string, does not. DuckDB gives that secret to
+    every PostgreSQL connection that names none, and mnemiq's name one of their own (`_attach_by_its_place`), so it is not
+    used: who keeps an `sslmode` there is told so, rather than connected to without it. One that sets only what `dsn`
+    names too would change nothing. Nor do its `options` count, which mnemiq sets for every source (`search_path_pinned`),
+    or its `connect_timeout` where `dsn` has the one mnemiq sets (`connect_bounded`). Asked before mnemiq connects to the
+    source at all, so that a refusal comes before the source is reached. A `servicefile=` DSN is not asked about:
+    `search_path_pinned` declines it.
+
+    The settings are read from DuckDB's listing of the secret, `key=value` pairs with a `;` between, by the names libpq
+    gives them. A value holding a `;` is split as well, which can add to the settings found and never hide one, so a
+    string is refused over a value and never passed over a setting; what is found and is no setting's name, a piece of a
+    value, is not shown.
+
+    DuckDB reads each file it keeps a secret in to answer, and one it cannot read fails the question: refused too, the
+    folder named and DuckDB's words given, which name the file for most faults and not for every one. An interrupt or
+    running out of memory leaves as it came, as in `withhold_filters`."""
+    from psycopg import pq
+
+    given = _as_libpq_reads(dsn)
+    if given is None:
+        return
+    folder = ""
+    try:
+        # The folder first: after an internal error of DuckDB's, one of what a bent file gives, it answers nothing more.
+        (named,) = con.execute("SELECT system.main.current_setting('secret_directory')").fetchone()
+        folder = f" ({named})"
+        kept = con.execute("SELECT secret_string FROM system.main.duckdb_secrets() "
+                           "WHERE name = '__default_postgres'").fetchone()
+    except (duckdb.InterruptException, duckdb.OutOfMemoryException):
+        raise
+    except duckdb.Error as exc:
+        raise UnnamedSecretAdds(
+            "DuckDB could not read a file it keeps a secret in on the machine mnemiq runs on. mnemiq needs none of them: "
+            f"move the file out of its folder{folder}, or make it one DuckDB can read. DuckDB's words: {exc}") from None
+    if kept is None:
+        return
+    adds = ({pair.split("=")[0] for pair in kept[0].split(";")}
+            - {"", "name", "type", "provider", "serializable", "scope", "options"} - set(given))
+    if adds:
+        settings = {"uri", *(option.keyword.decode() for option in pq.Conninfo.get_defaults())}
+        named = sorted(adds & settings) + (["one not shown here"] if adds - settings else [])
+        raise UnnamedSecretAdds(
+            "DuckDB keeps an unnamed secret for PostgreSQL on the machine mnemiq runs on, with settings the source's "
+            f"connection string does not name ({', '.join(named)}). mnemiq connects by the connection string alone and "
+            "does not attach the source without them: put in that string what the source needs of the secret, or drop the "
+            "secret in DuckDB (DROP PERSISTENT SECRET __default_postgres)")
+
+
+def _attach_by_its_place(con, dsn: str, catalog: str, clause: str, known: list[str]) -> None:
+    """ATTACH the source `dsn` names, by the settings of it that say where the source is (`redact.SHOWN_KEYS`), which
+    DuckDB lists the source by from then on and the scanner's errors quote. Every other setting goes to DuckDB as a secret
+    used once: made for this ATTACH alone, under a name of its own, each value a parameter and so in no statement's
+    text, and dropped whether or not the source was attached, since nothing on the connection needs it then: the scanner
+    keeps what it connects by, and makes each later connection from that. `known` is told the string the ATTACH holds."""
+    from psycopg.conninfo import make_conninfo
+
+    settings = _as_libpq_reads(dsn)
+    place = make_conninfo("", **{key: value for key, value in settings.items() if key in SHOWN_KEYS})
+    rest = {key: value for key, value in settings.items() if key not in SHOWN_KEYS}
+    known.append(place)
+    secret = f"mnemiq_{uuid.uuid4().hex}"
+    try:
+        con.execute(f"CREATE TEMPORARY SECRET {secret} (TYPE postgres{''.join(f', {key} ${key}' for key in rest)})", rest)
+        con.execute(f"ATTACH {attach_literal(place)} AS {catalog} {clause.removesuffix(')')}, SECRET {secret})")
+    finally:
+        con.execute(f"DROP SECRET IF EXISTS {secret}")  # it may be the CREATE that failed
+
+
 def attach_postgres(con, target: str, catalog: str, clause: str,
                     statement_timeout_s: float | None, pool_max: int) -> None:
     """ATTACH a Postgres source, its pool sized at `pool_max` (`bound_pool`), every connection searching `pg_catalog`
     first (`search_path_pinned`), sent no filter of a read (`withhold_filters`, first, before any connection is made),
-    given no table for DuckDB's secrets, and bounded server-side at `statement_timeout_s` unless the source already
-    bounds it tighter (M152). Every Postgres source either adapter attaches is attached here.
+    given no table for DuckDB's secrets, listed by DuckDB by its host, port, database and service alone
+    (`_attach_by_its_place`), and bounded server-side at `statement_timeout_s` unless the source already bounds it
+    tighter (M152). Every Postgres source either adapter attaches is attached here. One whose string leaves out a setting
+    DuckDB's own unnamed secret on this machine has is not (`refuse_an_unnamed_secret_that_adds`).
 
     Startup options override a role's `ALTER ROLE ... SET statement_timeout` -- measured: a role
     limited to 2 s read 30s once our option was on its connection -- so the bound is not applied
@@ -675,16 +756,17 @@ def attach_postgres(con, target: str, catalog: str, clause: str,
     limit was read, and ours whatever an operator's own sets where it could not be; none known, where no bound is asked
     for, or the limit was neither read nor replaced.
 
-    Through `source_faults`, with both strings it attaches by: a connect that fails here, or a statement DuckDB cannot
-    parse (whose excerpt is a window of the ATTACH, connection string and all), raises with the string withheld.
+    Through `source_faults`, with every string made of `target` here: a connect that fails, or a statement DuckDB cannot
+    parse (whose excerpt is a window of the ATTACH), raises with the string withheld.
     """
-    known = [target]  # and each bounded string, once made: each is what an ATTACH below can quote
+    known = [target]  # and each string made of it below, the one an ATTACH holds and can quote among them
     with source_faults(con, known, statement_excerpts=True, clear_frames=True):
         _as_libpq_reads(target)  # first: an unparseable DSN fails before any connection
         withhold_filters(con)  # and a database that would send a filter attaches nothing
         attached = connect_bounded(target, statement_timeout_s)  # every connection's connect bounded, from the first
         if attached != target:
             known.append(attached)
+        refuse_an_unnamed_secret_that_adds(con, attached)  # before mnemiq's first connection to the source
         # Every connection searches pg_catalog first, from the first one DuckDB opens (`search_path_pinned`).
         pinned = search_path_pinned(attached)
         if pinned != attached:
@@ -694,7 +776,7 @@ def attach_postgres(con, target: str, catalog: str, clause: str,
         # Without DuckDB's table of secrets: each source is connected to by its own connection string. Sent always, with no
         # fallback: a scanner that does not know the option fails the ATTACH, and the source is not attached without it.
         clause = f"{clause.removesuffix(')')}, SECRET_STORAGE_TABLE '')"
-        con.execute(f"ATTACH {attach_literal(attached)} AS {catalog} {clause}")
+        _attach_by_its_place(con, attached, catalog, clause, known)
         limits = _source_limits(con)
         limits[catalog] = None
         if not statement_timeout_s:
@@ -715,7 +797,7 @@ def attach_postgres(con, target: str, catalog: str, clause: str,
             return
         known.append(bounded)
         con.execute(f"DETACH {catalog}")
-        con.execute(f"ATTACH {attach_literal(bounded)} AS {catalog} {clause}")
+        _attach_by_its_place(con, bounded, catalog, clause, known)
         limits[catalog] = int(statement_timeout_s * 1000)
 
 

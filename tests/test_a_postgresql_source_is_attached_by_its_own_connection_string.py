@@ -4,7 +4,8 @@ DuckDB can keep its secrets, the settings it connects by, in a table of a Postgr
 one named `duckdb_secrets`. mnemiq attaches every PostgreSQL source without one (`SECRET_STORAGE_TABLE ''`, in
 `mnemiq.adapters.duckdb.attach_postgres`): it connects to each source by that source's own connection string, and a
 table or view of that name is a relation of the source like any other, read when a statement names it and not as
-a source is attached. A secret an operator keeps for DuckDB on the machine mnemiq runs on is used as before.
+a source is attached. Nor is a secret an operator keeps for DuckDB on the machine mnemiq runs on used: one that adds to
+the string stops the start (`test_duckdb_lists_a_postgresql_source_by_where_it_is` has the rest of that rule).
 
 The live cases run on the server MNEMIQ_TEST_PG_KEYS_DSN names, on worlds made as
 `test_a_postgresql_statement_is_decided_with_its_own_operators_and_casts` makes them: without it they skip, or fail
@@ -13,6 +14,7 @@ where MNEMIQ_TEST_PG_KEYS_REQUIRED is 1 (`tests/pg_server.py`). The rest need no
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import duckdb
@@ -22,13 +24,15 @@ from psycopg import sql as pgsql
 
 import mnemiq.adapters.duckdb as duckdb_module
 import mnemiq.adapters.federated as federated_module
-from mnemiq.adapters.duckdb import DuckDBAdapter, attach_literal
+from mnemiq.adapters.duckdb import DuckDBAdapter, UnparseableDSN, attach_literal
 from mnemiq.adapters.federated import FederatedAdapter
 from mnemiq.config import SourceSpec
 from tests.pg_server import server_dsn
 from tests.test_a_postgresql_statement_is_decided_with_its_own_operators_and_casts import World
 
 NO_TABLE = "SECRET_STORAGE_TABLE ''"
+# The secret each ATTACH names, which mnemiq makes for it under a random name (`_Recorded.attached`).
+ONE_OF_ITS_OWN = "SECRET <one of its own>"
 
 
 # ---- the ATTACH each kind of source is sent, without a server -------------------------------------------------------
@@ -45,6 +49,8 @@ class _Recorded:
         return self
 
     def fetchone(self):
+        if "duckdb_secrets()" in self.sql[-1]:  # DuckDB keeps no unnamed secret on this machine
+            return None
         if duckdb_module.FILTER_PUSHDOWN in self.sql[-1]:
             return (False,)
         return (8,) if "current_setting('threads')" in self.sql[-1] else ("0",)
@@ -56,8 +62,9 @@ class _Recorded:
         pass
 
     def attached(self) -> list[str]:
-        """The options of each ATTACH sent, in order: what follows the catalog's name."""
-        return [sql[sql.rindex(" (TYPE ") + 1:] for sql in self.sql if sql.startswith("ATTACH ")]
+        """The options of each ATTACH sent, in order: what follows the catalog's name, the secret's own replaced."""
+        return [re.sub(r"\bSECRET mnemiq_[0-9a-f]{32}\b", ONE_OF_ITS_OWN, sql[sql.rindex(" (TYPE ") + 1:])
+                for sql in self.sql if sql.startswith("ATTACH ")]
 
 
 @pytest.fixture
@@ -75,7 +82,7 @@ def recorded(monkeypatch):
 @pytest.mark.parametrize("limit,attaches", [(None, 1), (30, 2)], ids=["no limit", "attached again with the limit"])
 def test_a_postgresql_source_is_attached_without_a_table_of_secrets(recorded, read_only, mode, limit, attaches):
     DuckDBAdapter.postgres("host=h dbname=d", read_only=read_only, statement_timeout_s=limit)
-    assert recorded.attached() == [f"(TYPE POSTGRES{mode}, {NO_TABLE})"] * attaches
+    assert recorded.attached() == [f"(TYPE POSTGRES{mode}, {NO_TABLE}, {ONE_OF_ITS_OWN})"] * attaches
 
 
 @pytest.mark.parametrize("read_only,mode", [(True, ", READ_ONLY"), (False, "")], ids=["read-only", "writable"])
@@ -84,7 +91,8 @@ def test_only_the_postgresql_sources_of_a_federation_are_attached_with_the_optio
                       SourceSpec(id="one", kind="postgres", target="host=h dbname=one", catalog="one", schema="public"),
                       SourceSpec(id="two", kind="postgres", target="host=h dbname=two", catalog="two", schema="public")],
                      read_only=read_only)
-    assert recorded.attached() == [f"(TYPE SQLITE{mode})"] + [f"(TYPE POSTGRES{mode}, {NO_TABLE})"] * 2
+    assert recorded.attached() == [f"(TYPE SQLITE{mode})"] + [
+        f"(TYPE POSTGRES{mode}, {NO_TABLE}, {ONE_OF_ITS_OWN})"] * 2
 
 
 @pytest.mark.parametrize("build,options", [(DuckDBAdapter.sqlite, "(TYPE SQLITE, READ_ONLY)"),
@@ -95,7 +103,7 @@ def test_a_source_of_another_kind_is_attached_as_it_was(recorded, build, options
 
 
 def test_a_scanner_that_does_not_know_the_option_attaches_no_source(monkeypatch, recorded):
-    """The ATTACH fails, and is not tried again without the option."""
+    """The ATTACH fails, its secret is dropped, and it is not tried again without the option."""
     execute = recorded.execute
 
     def refusing(sql, *args):
@@ -107,7 +115,10 @@ def test_a_scanner_that_does_not_know_the_option_attaches_no_source(monkeypatch,
     monkeypatch.setattr(recorded, "execute", refusing)
     with pytest.raises(duckdb.BinderException, match="Unrecognized option"):
         DuckDBAdapter.postgres("host=h dbname=d", statement_timeout_s=30)
-    assert recorded.attached() == [f"(TYPE POSTGRES, READ_ONLY, {NO_TABLE})"]
+    assert recorded.attached() == [f"(TYPE POSTGRES, READ_ONLY, {NO_TABLE}, {ONE_OF_ITS_OWN})"]
+    (attach,) = (sql for sql in recorded.sql if sql.startswith("ATTACH "))
+    secret = attach.rsplit(" ", 1)[1].rstrip(")")
+    assert recorded.sql[recorded.sql.index(attach) + 1] == f"DROP SECRET IF EXISTS {secret}"
 
 
 # ---- live ------------------------------------------------------------------------------------------------------------
@@ -246,16 +257,16 @@ def test_a_table_of_that_name_with_columns_of_its_own_is_read_as_any_other(world
 
 
 @pytest.mark.parametrize("shape", SHAPES)
-def test_a_secret_kept_for_duckdb_on_this_machine_is_used_as_before(worlds, adapters, tmp_path, shape):
-    """DuckDB's own persistent secret, in its directory of them, still gives a PostgreSQL connection a setting the
-    source's string leaves out."""
+def test_a_secret_kept_for_duckdb_on_this_machine_that_adds_to_the_string_stops_the_start(worlds, adapters, tmp_path,
+                                                                                          shape):
+    """DuckDB's own persistent secret, in its directory of them, would give a PostgreSQL connection a setting the
+    source's string leaves out: mnemiq uses none, and says which setting that is."""
     with _own_secrets_in(duckdb.connect(), tmp_path) as con:
         duckdb_module.load_extension(con, "postgres", local_only=False)
         con.execute("CREATE PERSISTENT SECRET (TYPE postgres, application_name 'kept on this machine')")
-    single = shape.startswith("single")
-    adapter = adapters(shape, 30, worlds("the first"), *([] if single else [worlds("the second")]))
-    catalogs = ["src"] if single else ["fa", "fb"]
-    assert [_connected_as(adapter, catalog) for catalog in catalogs] == ["kept on this machine"] * len(catalogs)
+    made = [worlds("the first"), *([] if shape.startswith("single") else [worlds("the second")])]
+    with pytest.raises(UnparseableDSN, match=r"\(application_name\)"):
+        adapters(shape, 30, *made)
 
 
 def test_the_ci_job_with_a_postgresql_server_runs_this_module():
