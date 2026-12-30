@@ -5,7 +5,9 @@ from __future__ import annotations
 import os
 import sys
 
+from mnemiq.adapters import place
 from mnemiq.adapters.duckdb_postgres import DuckDBPostgresAdapter
+from mnemiq.adapters.resolve import source_spec
 from mnemiq.agent.loop import Agent
 from mnemiq.agent.synthesize import LLMSynthesizer
 from mnemiq.authz.grants import DenyAll, FileAuthzProvider, GrantSet
@@ -20,6 +22,7 @@ from mnemiq.semantic.retrieval import retrieve
 from mnemiq.semantic.withheld import withheld_from
 from mnemiq.store.bootstrap import init_store
 from mnemiq.store.snapshot_store import current_version, load_snapshot
+from mnemiq.superset.settings import SupersetConfigError, refuse_superset_mode
 
 
 class _AllowAll:
@@ -46,6 +49,11 @@ def main() -> int:
 
     question = sys.argv[1]
     settings = Settings.from_env()
+    try:
+        refuse_superset_mode(settings, "scripts/answer.py")
+    except SupersetConfigError as exc:
+        print(exc, file=sys.stderr)
+        return 1
     source_id = os.getenv("MNEMIQ_SOURCE_ID", "acme")
     store_path = os.getenv("MNEMIQ_STORE_PATH", "mnemiq.duckdb")
 
@@ -55,6 +63,12 @@ def main() -> int:
         print("no snapshot: run enrich_acme.py then build_store.py", file=sys.stderr)
         return 1
     snapshot = load_snapshot(con, version)
+    adapter = DuckDBPostgresAdapter(settings.pg_dsn, local_only=settings.local_only,
+                                    statement_timeout_s=DEFAULT_TIMEOUT_S)
+    spec = place.by_dsn(source_spec(settings, source_id), settings)
+    if (why := place.elsewhere(settings, spec, snapshot.made_from, place.connected(adapter, [spec], settings)[spec.id])) is not None:
+        print(why, file=sys.stderr)
+        return 1
 
     if settings.authz_path:
         authz = FileAuthzProvider(settings.authz_path)
@@ -106,8 +120,7 @@ def main() -> int:
                                declare_assumed_terms=settings.guard_undefined_terms,
                                reasoning=settings.writer_reasoning, rules=settings.writer_rules),
         synthesizer=LLMSynthesizer(LLMClient(settings)),
-        adapter=DuckDBPostgresAdapter(settings.pg_dsn, local_only=settings.local_only,
-                                  statement_timeout_s=DEFAULT_TIMEOUT_S),
+        adapter=adapter,
         cache=TwoTierCache(L1Cache()),
         guard_undefined_terms=settings.guard_undefined_terms,
         guard_fanout=settings.guard_fanout,

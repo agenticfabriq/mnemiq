@@ -43,6 +43,7 @@ logger = logging.getLogger(__name__)
 #   version        recomputed by the caller (`content_version`); `version_scheme` is stamped as the row is
 #                  saved (`save_snapshot`); `value_index_digest` is recomputed by the caller from the values it
 #                  harvests over the merged snapshot, before the version
+#   made_from      the run's, or none where the earlier snapshot says none: it would vouch for tables this run did not read
 MERGE_FIELDS: dict[str, str] = {
     "version": "version",
     "source_id": "run",
@@ -65,6 +66,7 @@ MERGE_FIELDS: dict[str, str] = {
     "certified_refs": "run",
     "version_scheme": "version",
     "value_index_digest": "version",
+    "made_from": "made_from",
 }
 _PER_TABLE = tuple(field for field, rule in MERGE_FIELDS.items() if rule in ("per_table", "union"))
 VIEWS_JOB = "discover:views"
@@ -201,6 +203,8 @@ def merge_run(kept: Snapshot, run: Snapshot) -> tuple[Snapshot, list[str]]:
     # the run's own.
     update["relationships"] = ([r for r in kept.relationships if r.from_ in stay and r.to in stay]
                                + list(run.relationships))
+    if not kept.made_from:
+        update["made_from"] = []
     return run.model_copy(update=update, deep=True), kept_failed
 
 

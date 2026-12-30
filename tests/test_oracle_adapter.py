@@ -2361,3 +2361,11 @@ def test_comments_read_live():
         with contextlib.closing(_adapter(read_only=False)) as w:
             w.execute("COMMENT ON TABLE t_claim IS ''")
             w.execute("COMMENT ON COLUMN t_claim.id IS ''")
+
+
+def test_the_database_says_its_container_and_itself():
+    """`DB_NAME` inside a pluggable database is that one's name again, so the container's is `CDB_NAME`."""
+    adapter = _adapter()
+    container, name = adapter.database_name().split("/")
+    ((db_name, con_name),) = adapter.execute("SELECT SYS_CONTEXT('USERENV', 'DB_NAME'), SYS_CONTEXT('USERENV', 'CON_NAME') FROM dual")
+    assert name == con_name == db_name and container and container != name

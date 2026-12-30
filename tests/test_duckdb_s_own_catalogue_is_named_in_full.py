@@ -259,6 +259,7 @@ COMMENT ON COLUMN t.c IS 'the column c'; COMMENT ON COLUMN t2.id IS 'the column 
 CREATE SCHEMA apart; CREATE VIEW apart.w AS SELECT 1 AS one;
 CREATE SCHEMA mnemiq;
 CREATE TABLE mnemiq.copy_state AS SELECT 'complete' AS state;
+CREATE TABLE mnemiq.copy_source AS SELECT 'db/SHOP' AS target, 'APP' AS owner, 'PDB1' AS con_name;
 CREATE TABLE mnemiq.declared_keys AS SELECT 't' AS from_table, 'id' AS from_column, 't2' AS to_table, 'id' AS to_column,
   'k' AS constraint_name, 1 AS position;
 """
@@ -266,6 +267,7 @@ READINGS = {
     "introspect": lambda a: a.introspect(), "list_columns": lambda a: a.list_columns(),
     "table_columns": lambda a: a.table_columns("t"), "comments": lambda a: a.comments(["t"]),
     "foreign_keys": lambda a: a.foreign_keys(), "copy_state": lambda a: a.copy_state(),
+    "copied_from": lambda a: a.copied_from(), "database_name": lambda a: a.database_name(),
     "view_definitions": lambda a: a.view_definitions(), "builtin_functions": lambda a: sorted(a.builtin_functions()),
 }
 
@@ -276,6 +278,7 @@ def test_the_rows_a_duckdb_file_holds_are_read_with_it_in_use(tmp_path):
     path = _file("duckdb", tmp_path, BASE + """
 CREATE SCHEMA mnemiq;
 CREATE VIEW mnemiq.copy_state AS SELECT 'copying' AS state WHERE current_database() = 'src';
+CREATE VIEW mnemiq.copy_source AS SELECT 'db/SHOP' AS target, 'APP' AS owner WHERE current_database() = 'src';
 CREATE VIEW mnemiq.declared_keys AS SELECT 't' AS from_table, 'id' AS from_column, 't2' AS to_table, 'id' AS to_column,
   'k' AS constraint_name, 1 AS position WHERE current_database() = 'src';
 """)
@@ -283,7 +286,7 @@ CREATE VIEW mnemiq.declared_keys AS SELECT 't' AS from_table, 'id' AS from_colum
     assert con.execute("FROM mnemiq.copy_state").fetchall() == con.execute("FROM mnemiq.declared_keys").fetchall() == []
     con.close()
     adapter = adapter_for(SourceSpec(id="rows", kind="duckdb", target=path, catalog="src", schema="main"))
-    assert adapter.copy_state() == "copying"
+    assert adapter.copy_state() == "copying" and adapter.copied_from() == ("db/SHOP", "APP", None)
     assert adapter.foreign_keys() == [("t", "id", "t2", "id", "k")]
 
 
@@ -298,6 +301,7 @@ def test_a_function_of_a_duckdb_file_takes_the_place_of_none_a_reading_calls(tmp
     before = {name: read(plain) for name, read in READINGS.items()}
     assert before["comments"] == ({"t": "the table t"}, {("t", "c"): "the column c"})
     assert before["foreign_keys"] == [("t", "id", "t2", "id", "k")] and before["copy_state"] == "complete"
+    assert before["copied_from"] == ("db/SHOP", "APP", "PDB1") and before["database_name"] is None
     assert before["view_definitions"] == [("v", "CREATE VIEW v AS SELECT id FROM t;", "duckdb")]
     assert plain.user_functions() == plain.reachable_user_functions() == ["doubled"]
     plain.close()
@@ -348,7 +352,7 @@ def test_the_relations_read_hold_the_rows_of_information_schema_s_in_their_order
 # not among them, and fails `test_every_public_call_is_made_here` until it is: so its statements are held to the rule too.
 CALLS = {
     "introspect": (), "list_columns": (), "table_columns": ("t",), "comments": (["t"],), "foreign_keys": (),
-    "copy_state": (), "user_functions": (), "reachable_user_functions": (), "builtin_functions": (),
+    "copy_state": (), "copied_from": (), "database_name": ("fa",), "user_functions": (), "reachable_user_functions": (), "builtin_functions": (),
     "view_definitions": (), "target_facts": (["t", "fa.t"],), "execute": ("SELECT id FROM {t}",),
     "execute_arrow": ("SELECT id FROM {t}",), "execute_write": ("SELECT id FROM {t}", ["fa"]),
     "source_unavailable": (ValueError("no"),), "close": (),

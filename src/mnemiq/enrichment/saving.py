@@ -192,13 +192,15 @@ def not_this_deployments(settings, run: Unsaved) -> str | None:
         return f"it was enriched {made}, and this deployment enriches {reads}"
     from mnemiq.adapters.resolve import source_spec
 
-    if (mine := source_spec(settings).id) != run.snapshot.source_id:
-        return f"it is of source {run.snapshot.source_id!r}, and this deployment enriches {mine!r}"
+    if (mine := source_spec(settings)).id != run.snapshot.source_id:
+        return f"it is of source {run.snapshot.source_id!r}, and this deployment enriches {mine.id!r}"
     if settings.superset_mode:
         from mnemiq.runtime import superset_source_refusal
 
         return superset_source_refusal(run.snapshot, settings)  # another Superset database or schema may have the same id
-    return None
+    from mnemiq.adapters import place
+
+    return place.elsewhere(settings, mine, run.snapshot.made_from)
 
 
 def _saved_in_time(settings, run: Unsaved, finishing: str | None):

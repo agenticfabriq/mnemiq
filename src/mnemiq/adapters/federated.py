@@ -6,6 +6,7 @@ import pyarrow as pa
 
 from mnemiq.adapters.base import TableKind, TargetFacts
 from mnemiq.adapters.duckdb import (
+    postgres_database_name,
     COLUMNS,
     OUTSIDE_THE_SOURCE,
     UNBOUNDED,
@@ -122,6 +123,13 @@ class FederatedAdapter:
         """Closes its DuckDB connection, and with it the source it attached: a runtime whose build failed after this
         adapter opened closes it (`runtime.build_runtime`), as does a sweep or an eval done with it."""
         self._con.close()
+
+    def database_name(self, catalog: str) -> str | None:
+        """What the PostgreSQL database attached as `catalog` calls itself; None for a file."""
+        if catalog not in self._postgres:
+            return None
+        with admitted_cursor(self._con, (), self._admission) as cur:
+            return postgres_database_name(cur, catalog)
 
     # The same three catalogue reads the single-source DuckDB path uses, on the same kind of
     # connection. Without them a federated deployment got `never_asked` and M43's residual fix

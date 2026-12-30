@@ -981,7 +981,7 @@
     "title": "CertifiedRecord",
     "type": "object"
   },
-  "format_version": "1.14.0",
+  "format_version": "1.15.0",
   "identity_context": {
     "properties": {
       "attributes": {
@@ -2068,6 +2068,59 @@
         "title": "Metric",
         "type": "object"
       },
+      "Place": {
+        "description": "A source's database, as far as one can be told from another: where it was reached, and what it calls itself. Never who\nconnected, nor how (`mnemiq.adapters.place`).",
+        "properties": {
+          "address": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Address"
+          },
+          "database": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Database"
+          },
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "source_schema": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Source Schema"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "title": "Place",
+        "type": "object"
+      },
       "Quality": {
         "properties": {
           "id": {
@@ -2400,6 +2453,13 @@
           "$ref": "#/$defs/Job"
         },
         "title": "Jobs",
+        "type": "array"
+      },
+      "made_from": {
+        "items": {
+          "$ref": "#/$defs/Place"
+        },
+        "title": "Made From",
         "type": "array"
       },
       "metrics": {
