@@ -1887,6 +1887,11 @@ def _bounded(con, setup: Sequence[str], sql: str, timeout_s: float | None, fetch
                 if timer is not None:
                     timer.cancel()
     except _TargetUnread as unread:
+        # Told each time: a role that may not read what the check asks never answers, and nothing else shows it.
+        logger.warning("the source of catalog %r did not say what its columns' types are (%s): a write that reads none of "
+                       "them goes on without the check of those it writes there", unread.args[0],
+                       "its statement timeout ended it" if _ended_by_statement_timeout(unread.__cause__)
+                       else "it refused, or its answer was not read")
         others = [catalog for catalog in targets if catalog != unread.args[0]]
         left = None if timeout_s is None else max(0.0, started + timeout_s - time.monotonic())
         return _bounded(con, setup, sql, left, fetch, admission, before_send, checked=checked, targets=others,

@@ -562,12 +562,12 @@ too. Nor is a turn's statement after its first sent once the turn's budget runs 
 none of the check's statements either. A statement mnemiq cannot check this way is refused too: one whose plan cannot be
 read, or the types of the columns it reads (of a table whose name holds a backslash, say), and an `EXPLAIN ANALYZE`.
 Where a source a write names, and reads no column of, by the names of its tables, does not answer the check, the write is
-sent with nothing compared, or refused, for a table there, and what the others answer still counts; where it reads a
-column of that source, it is not sent. Each such source is waited for in turn, no longer than its statement time limit,
-or what is left of the call's own. Nothing is compared, or refused, for writing a table whose name no such statement can
-hold (one with a backslash, say) either. In a federation, only the attached sources that DuckDB's own record shows
-holding a table of a name the statement reads, and those a write names, are sent the check's statements; DuckDB's reading
-again is of every attached PostgreSQL source. Each statement of mnemiq's reads of a source's catalogue for the check is
+sent with nothing compared, or refused, for a table there, a warning in the log says so, and what the others answer still
+counts; where it reads a column of that source, it is not sent. Each such source is waited for in turn, no longer than
+its statement time limit, or what is left of the call's own. Nothing is compared, or refused, for writing a table whose
+name no such statement can hold (one with a backslash, say) either. In a federation, only the attached sources that
+DuckDB's own record shows holding a table of a name the statement reads, and those a write names, are sent the check's
+statements; DuckDB's reading again is of every attached PostgreSQL source. Each statement of mnemiq's reads of a source's catalogue for the check is
 ended by the source once it has run what was left of the call's time limit as its read began, where that comes before the
 statement timeout the source was attached under: the source's own where it was tighter than the statement time limit, as
 read when mnemiq attached the source -- a role's, a database's, or an operator's own `-c statement_timeout` in the

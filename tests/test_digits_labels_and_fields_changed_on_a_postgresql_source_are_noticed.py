@@ -437,12 +437,17 @@ def _send(adapter, prefix: str, sql: str, timeout_s: float | None, before_send) 
         adapter.execute(sql, timeout_s, before_send=before_send)
 
 
+# What the log says of a source a call goes on without.
+NOT_COMPARED = ("the source of catalog '{}' did not say what its columns' types are ({}): a write that reads none of them "
+                "goes on without the check of those it writes there")
+
+
 @pytest.mark.parametrize("timeout_s", [None, 30])
 @pytest.mark.parametrize("shape", WRITABLE)
-def test_a_write_is_sent_where_the_source_does_not_say_what_its_table_is(worlds, shape, timeout_s):
+def test_a_write_is_sent_where_the_source_does_not_say_what_its_table_is(worlds, caplog, shape, timeout_s):
     """To a role that may not read all the check asks of the catalogue, and of a name the check cannot ask: a write that
     reads no column is sent as DuckDB makes it, once, its `before_send` run once; a statement that reads one is
-    refused."""
+    refused. The log says so of each write to a table the check asks about."""
     world = _world(worlds, MONEY, 'CREATE TABLE public."a\\b" (id integer);\n')
     with psycopg.connect(world.dsn, autocommit=True) as con:
         con.execute("REVOKE SELECT ON pg_catalog.pg_auth_members FROM PUBLIC")
@@ -454,6 +459,8 @@ def test_a_write_is_sent_where_the_source_does_not_say_what_its_table_is(worlds,
                 f'INSERT INTO {prefix}"a\\b" VALUES (1)'):
         _send(adapter, prefix, sql, timeout_s, lambda sql=sql: turns.append(sql))
         assert turns.pop() == sql and not turns
+    assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == 2 * [
+        NOT_COMPARED.format("fa" if prefix else "src", "it refused, or its answer was not read")]
     assert world.run("SELECT id, c::text FROM public.t_case ORDER BY id") == [(1, "5.00"), (2, "5.00")]
     assert world.run('SELECT id FROM public."a\\b"') == [(1,)]
     for sql in (f"SELECT c FROM {prefix}t_case", f"INSERT INTO {prefix}t_case SELECT id + 9, c FROM {prefix}t_case"):
@@ -716,9 +723,10 @@ def test_a_write_is_not_sent_where_a_source_it_reads_does_not_answer_the_check(w
 @pytest.mark.parametrize(("case", "value", "asks", "stored"), [
     (MONEY, "1.25", "_column_facts", "1.25"), (NUMBERS, "{'a': n, 'b': n + 1}", "_made_of", "(8,9)")],
     ids=["what its table is", "what a composite is made of"])
-def test_a_write_is_sent_where_a_source_it_reads_nothing_from_does_not_answer_the_check(worlds, monkeypatch, case, value,
-                                                                                         asks, stored):
-    """No column of it: the source it writes to does not say `asks` once; the one its rows are read from answers."""
+def test_a_write_is_sent_where_a_source_it_reads_nothing_from_does_not_answer_the_check(worlds, monkeypatch, caplog,
+                                                                                         case, value, asks, stored):
+    """No column of it: the source it writes to does not say `asks` once; the one its rows are read from answers. The log
+    says so, and holds no connection string."""
     world, other, sent = _world(worlds, case), _world(worlds, MONEY, "CREATE TABLE public.t_rows (n integer);\n"
                                                       "INSERT INTO public.t_rows VALUES (8);\n"), []
     adapter, prefix = _attached("federated writable", world.as_reader, other.as_reader, statement_timeout_s=1)
@@ -727,6 +735,7 @@ def test_a_write_is_sent_where_a_source_it_reads_nothing_from_does_not_answer_th
     assert adapter.execute_write(sql, ["fa", "fb"], before_send=lambda: sent.append("sent")) == [(1,)]
     assert not due and sent == ["sent"]
     assert world.run("SELECT c::text FROM public.t_case WHERE id = 8") == [(stored,)]
+    assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == [NOT_COMPARED.format("fa", "its statement timeout ended it")]
 
 
 def _three(worlds) -> tuple[World, FederatedAdapter]:
@@ -743,8 +752,8 @@ def _three(worlds) -> tuple[World, FederatedAdapter]:
 
 @pytest.mark.parametrize("always", [False, True], ids=["once", "each time"])
 @pytest.mark.parametrize("silent", [["fb"], ["fb", "fc"]], ids=["one", "two"])
-def test_a_source_that_does_not_answer_the_check_loses_its_own_comparison_and_no_other(worlds, monkeypatch, silent,
-                                                                                        always):
+def test_a_source_that_does_not_answer_the_check_loses_its_own_comparison_and_no_other(worlds, monkeypatch, caplog,
+                                                                                        silent, always):
     """The write takes rows, and no column, from two sources beside the one it writes, whose column's digits changed: it is
     begun again without each that does not answer, one fewer each time, and stored as the column now is, sent once."""
     world, adapter = _three(worlds)
@@ -764,6 +773,8 @@ def test_a_source_that_does_not_answer_the_check_loses_its_own_comparison_and_no
     # the last call of the check asked each that is left twice, before and after DuckDB read the catalogue again
     rounds = [["fa", "fb"], ["fa", "fc", "fa", "fc"]] if silent == ["fb"] else [["fa", "fb"], ["fa", "fc"], ["fa", "fa"]]
     assert asked == [catalog for each in rounds for catalog in each]
+    assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == [
+        NOT_COMPARED.format(c, "its statement timeout ended it") for c in silent]
 
 
 def test_a_call_begun_again_without_a_source_has_the_time_that_is_left_of_its_limit(worlds, monkeypatch):
