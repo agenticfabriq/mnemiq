@@ -60,8 +60,8 @@ def main() -> int:
     snapshot = load_snapshot(con, version)
     adapter = DuckDBPostgresAdapter(settings.pg_dsn, local_only=settings.local_only,
                                     statement_timeout_s=DEFAULT_TIMEOUT_S)
-    # The source of the deployment, at the DSN this connects by.
-    spec = replace(source_spec(settings, source_id), kind="postgres", target=settings.pg_dsn or "")
+    # The source of the deployment, at the DSN this connects by and in the schema the adapter reads.
+    spec = replace(source_spec(settings, source_id), kind="postgres", target=settings.pg_dsn or "", schema="public")
     asked = place.databases(adapter, [spec]).get(spec.id)
     if (why := place.elsewhere(settings, spec, snapshot.made_from, asked)) is not None:
         print(why, file=sys.stderr)

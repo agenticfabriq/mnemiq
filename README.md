@@ -351,9 +351,9 @@ the line to paste:
 "same_as": [{"target": "host=db-old port=5432 dbname=shop"}]
 ```
 
-An item takes a `target`, and a `kind` and a `schema` where they are not the entry's own. Without a
-`target` it means the entry's own address, and `database` names the database that used to answer
-there. A running server that is offered another database's snapshot keeps its own, and refuses
+An item takes a `target`, and a `kind` and a `schema` where they are not the entry's own. Where the
+database called itself something else, `database` says what. Without a `target` an item means the
+entry's own address, for a database that used to answer there. A running server that is offered another database's snapshot keeps its own, and refuses
 writes until it is offered one of its database. A snapshot from an earlier version says nothing of
 where it was made, and is used as before until you enrich again. mnemiq cannot see a server or a
 file replaced by another at the same address, when the database there has the same name. A file's

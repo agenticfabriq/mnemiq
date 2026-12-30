@@ -392,7 +392,10 @@ It reads the source's `"tables"` (every table the schema owner holds when there 
    tables name the source it serves. The store records the address the copy was made from, and is
    served there as it is. To serve it at another address of the same database, a primary whose
    standby you copied, add that address to the entry:
-   `"same_as": [{"target": "standby.example.com:1521/ERP"}]`.
+   `"same_as": [{"target": "standby.example.com:1521/ERP"}]`. A copy made through a TNS alias
+   records the pluggable database's name and not the address, since the alias can lead elsewhere on
+   the machine that enriches the copy. Its store is then told from another database's by that name
+   and the schema alone: where a test and a production database share both, copy by address.
 
 **What the copy keeps.** Table and column comments (written as DuckDB comments, which enrich reads
 from the copy as it reads them from Oracle, under the same rules), and the foreign keys the schema

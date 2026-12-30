@@ -6,6 +6,8 @@ MNEMIQ_TEST_PG_KEYS_REQUIRED is 1 (`tests/pg_server.py`). `test_a_snapshot_is_us
 
 import json
 import os
+import subprocess
+import sys
 import uuid
 from pathlib import Path
 
@@ -130,6 +132,27 @@ def test_a_service_whose_entry_now_leads_elsewhere(world, pair, tmp_path, monkey
     services.write_text(entry.format(**conninfo_to_dict(a), dbname=a_name))
     with pytest.raises(SnapshotMissing, match=b_name):
         build_runtime(world.settings())
+
+
+@pytest.mark.parametrize("script,dsn", [("answer.py", True), ("ask.py", True), ("ask.py", False)])
+def test_the_scripts_are_held_to_the_schema_they_read(world, pair, monkeypatch, script, dsn):  # noqa: F811
+    (a, _b), _names = pair
+    with psycopg.connect(a, autocommit=True) as con:
+        con.execute("CREATE SCHEMA sales")
+        for table in ("customer", "orders"):
+            con.execute(f"CREATE TABLE sales.{table} AS TABLE {table}")
+    world.point(a, kind="postgres", schema="sales")
+    world.made()
+    asked = world.model.calls
+    if dsn:  # they read `public` there, whatever the entry says
+        monkeypatch.setenv("MNEMIQ_PG_DSN", a)
+    else:  # it only plans, and the entry names another by now
+        world.point(a, kind="postgres", schema="public")
+    monkeypatch.setenv("MNEMIQ_SOURCE_ID", "shop")
+    root = Path(__file__).resolve().parents[1]
+    ran = subprocess.run([sys.executable, str(root / "scripts" / script), "How many orders?"], capture_output=True, text=True,
+                         env={**os.environ, "PYTHONPATH": str(root / "src")}, timeout=60)
+    assert ran.returncode == 1 and "What differs: schema" in ran.stderr and world.model.calls == asked, ran.stderr
 
 
 def test_the_ci_job_with_a_postgresql_server_runs_this_module():

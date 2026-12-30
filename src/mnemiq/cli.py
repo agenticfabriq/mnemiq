@@ -600,12 +600,17 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
     if in_use is not None:
         print(f"WARNING: {in_use}, as a running server does. enrich goes on, and saves at its end if the store is free by "
               "then; if not, it keeps what it made in a file for `mnemiq enrich --finish`", file=sys.stderr)
+    # Asked once: what the earlier snapshot is held to is what this one records.
+    here = [] if settings.superset_mode else place.made_from(spec, settings, adapter)
     kept = None
     if add:
         kept, refusal = _kept_for_add(settings, spec)
         if refusal is None and kept is not None:
             refusal = (_add_for_superset_refusal(kept, spec, binding)
-                       or place.elsewhere(settings, spec, kept.made_from, place.databases(adapter, [spec]).get(spec.id)))
+                       or place.elsewhere(settings, spec, kept.made_from, here[0].database))
+            if refusal is None and here[0].database is None and any(p.database for p in kept.made_from if p.kind == spec.kind):
+                refusal = (f"source {spec.id!r}: the earlier snapshot says which database it was made from, and the one connected to "
+                           "did not say which it is (the warning above says why): run this again")
         if refusal:
             print(refusal, file=sys.stderr)
             return 1
@@ -666,7 +671,7 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
         print(str(exc), file=sys.stderr)
         return 1
     if not superset:  # which it reads through is `superset:source`'s to say
-        snap = snap.model_copy(update={"made_from": place.made_from(spec, settings, adapter)})
+        snap = snap.model_copy(update={"made_from": here})
     # Read what the profile jobs say BEFORE spending LLM calls on the result or saving it. M59,
     # as corrected: the statuses were already read and REPORTED by the WARNING at the tail of this
     # function, which pre-dates this check. What nobody did was ACT on them -- the run exited 0 and

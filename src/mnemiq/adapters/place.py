@@ -20,6 +20,10 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_SCHEMA = {"postgres": "public", "sqlite": "main", "duckdb": "main"}
 _URL = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]+:")  # a scheme of two letters or more, which no drive is
+# libpq reads a URI's user up to its first `@` or `/`, so one left unescaped in a password leaves the rest of it in a part kept
+# here; and it takes a whole connection string written as a database's name for that name.
+_MAY_HOLD_A_PASSWORD = re.compile(r"[@=]|://")
+_SAYS_WHERE = re.compile(r"[/(:]")  # an Oracle connect string that is no alias of a `tnsnames.ora`
 
 
 def read(kind: str, target: str, schema: str | None, *, database: str | None = None, config_dir: str | None = None) -> Place:
@@ -59,7 +63,11 @@ def made_from(spec: SourceSpec, settings: Settings, adapter) -> list[Place]:
     found = [place_of(spec, settings, databases(adapter, [spec]).get(spec.id))]
     if spec.kind == "duckdb" and (copied := adapter.copied_from()) is not None:
         target, owner, database = copied
-        found.append(read("oracle", target, owner, database=database, config_dir=settings.oracle_config_dir))
+        # An alias led where the `tnsnames.ora` of the machine that made the copy says, and this may be another.
+        found.append(read("oracle", target if _SAYS_WHERE.search(target) else "", owner, database=database))
+        if found[-1].address is None and not database:
+            logger.warning("source %r is a copy that records neither the address nor the name of the database it was made from, so a "
+                           "store made on it is not checked against the Oracle source it is served on: make the copy again", spec.id)
     return found
 
 
@@ -111,13 +119,15 @@ def _address(kind: str, target: str, config_dir: str | None) -> dict[str, str] |
             given = parse_dsn(target)
         except UnparseableDSN:
             return None
-        return {key: str(given[key]) for key in SHOWN_KEYS if given.get(key)}
+        found = {key: str(given[key]) for key in SHOWN_KEYS if given.get(key)}
+        return None if any(_MAY_HOLD_A_PASSWORD.search(value) for value in found.values()) else found
     if kind == "oracle":
         return _oracle_address(target, config_dir)
-    if not _URL.match(target):
-        return {"path": os.path.normpath(target)}
+    if not _URL.match(target):  # each `..` is kept: after a link, it leads up from where the link does
+        parts = "/".join(part for part in target.split("/") if part not in ("", "."))
+        return {"path": f"/{parts}" if target.startswith("/") else parts or "."}
     # Its query can hold a key; and what stands before an `@` cannot be told from a password that holds a `/` or a `?`.
-    return None if "@" in target else {"path": re.split(r"[?#;]", target, maxsplit=1)[0]}
+    return None if "@" in target else {"path": target.partition("?")[0]}
 
 
 def _oracle_address(target: str, config_dir: str | None) -> dict[str, str] | None:
@@ -173,23 +183,25 @@ def _written(place: Place) -> tuple:
 
 
 def _same(item: SamePlace, here: Place, there: Place, config_dir: str | None) -> bool:
-    """Whether `item` of the source at `here` says that `there` is that source: by what is written, and only what it says. Where
-    it names no other address, or no other database at this one, another name there is another database still."""
+    """Whether `item` of the source at `here` says that `there` is that source: only what it says. An address it names was this
+    database's, and not every database's that answers there: one known by another name has to be named too, by `database` or
+    in the target."""
     kind, schema = item.kind or here.kind, item.schema or here.source_schema
     if kind != there.kind or (schema or "").casefold() != (there.source_schema or "").casefold():
         return False
+    named = None
     if item.target is None:
-        own = True
         if there.address is not None and (here.address is None or here.kind != kind or _written(here) != _written(there)):
             return False
     else:
         said = read(kind, item.target, schema, config_dir=config_dir)
         if said.address is None or there.address is None or _written(said) != _written(there):
             return False
-        own = here.kind == kind and here.address is not None and _written(said) == _written(here)
+        if here.kind != kind or here.address is None or _written(said) != _written(here):  # else it names what the entry does
+            named = said.address.get("dbname")
     if item.database:
         return not there.database or _same_name(kind, item.database, there.database)
-    return not (own and _another_name(here, there))
+    return not _another_name(here, there) or (named is not None and there.database in (None, named))
 
 
 def _item(here: Place, there: Place) -> dict[str, str]:
@@ -200,7 +212,10 @@ def _item(here: Place, there: Place) -> dict[str, str]:
         found["target"] = _target(there)
     if there.source_schema and (there.source_schema or "").casefold() != (here.source_schema or "").casefold():
         found["schema"] = there.source_schema
-    if own and there.database and _another_name(here, there):
+    # Unless it goes without saying: the database here says the same name, or the target printed holds it. Where the one here
+    # was not asked, as at a build, it may say another when a server asks.
+    told = not own and there.address.get("dbname") == there.database
+    if there.database and not told and (here.database is None or _another_name(here, there)):
         found["database"] = there.database
     return found
 
@@ -213,15 +228,16 @@ def _target(place: Place) -> str:
     if place.kind == "postgres":
         from psycopg.conninfo import make_conninfo
 
-        return make_conninfo(**at)
+        return make_conninfo(**at) or "port=5432"  # the client's own defaults, which an entry cannot give as nothing
     hosts, ports = at["host"].split(","), at.get("port", "").split(",")
     if "sid" not in at:
+        hosts = [f"[{host}]" if ":" in host else host for host in hosts]  # as this form alone writes an IPv6 address
         return f"{','.join(f'{host}:{port}' for host, port in zip(hosts, ports, strict=False))}/{at.get('service', '')}"
     each = "".join(f"(ADDRESS=(PROTOCOL=TCP)(HOST={host})(PORT={port}))" for host, port in zip(hosts, ports, strict=False))
     return f"(DESCRIPTION=(ADDRESS_LIST={each})(CONNECT_DATA=(SID={at['sid']})))"
 
 
 def _shown(place: Place) -> str:
-    where = "an address that could not be read" if place.address is None else (_target(place) or "the default address")
+    where = "an address that could not be read" if place.address is None else _target(place)
     named = f", a database that calls itself {place.database!r}" if place.database else ""
     return f"{place.kind} at {where}, schema {place.source_schema!r}{named}"
