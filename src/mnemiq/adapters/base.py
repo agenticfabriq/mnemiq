@@ -57,6 +57,17 @@ class SourceStoppedAnswering(ConnectionError):
     `ConnectionError`, read as the source not answering, never as a fault of the statement."""
 
 
+class OutsideTheSource(RuntimeError):
+    """An adapter's own word that a statement needs what is outside its source and mnemiq does not read: a view a
+    DuckDB file keeps, say, or another file. The words are mnemiq's and name no path, so the caller reads them as they are.
+    `repairable` says whether the proof's refusal is the model's to repair (`mnemiq.sql.prove`): not where no rewriting of
+    the statement mends it."""
+
+    def __init__(self, words: str, *, repairable: bool = False) -> None:
+        super().__init__(words)
+        self.repairable = repairable
+
+
 class TableKind(StrEnum):
     """An adapter's own word for what a table is, for a write through DuckDB's PostgreSQL scanner, which changes a row
     by its place in the one table that stores it (`TargetFacts.kind`, read by `mnemiq.sql.write_targets`)."""

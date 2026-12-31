@@ -19,10 +19,12 @@ import duckdb
 import pyarrow as pa
 
 from mnemiq.adapters import pg_projection
-from mnemiq.adapters.base import (STRICTNESS, NoConnectionInTime, QueryCancelled, QueryTimedOut, SourceNotReached,
-                                  SourceStoppedAnswering, TableKind, TargetFacts)
+from mnemiq.adapters.base import (STRICTNESS, NoConnectionInTime, OutsideTheSource, QueryCancelled, QueryTimedOut,
+                                  SourceNotReached, SourceStoppedAnswering, TableKind, TargetFacts)
+from mnemiq.adapters.duckdb_file import OUTSIDE_THE_FILE, PlainTables
 from mnemiq.adapters.pg_keys import DECLARED_KEYS, EQ, pg_catalog_operator, schema_literal
-from mnemiq.duckdb_extensions import connect_duckdb, load_extension, lock_configuration, statement_cursor
+from mnemiq.duckdb_extensions import (connect_duckdb, external_access_off, load_extension, lock_configuration,
+                                      statement_cursor)
 from mnemiq.execute.runner import StatementWithheld
 from mnemiq.redact import SHOWN_KEYS, connection_strings_withheld, shown_as
 from mnemiq.sql.identifiers import ascii_lower
@@ -940,6 +942,11 @@ def _not_read(why: str) -> duckdb.PermissionException:
     the source refusing the statement (the runner, the proof, a write), never as the source not answering."""
     return duckdb.PermissionException(f"mnemiq does not send this statement to the PostgreSQL source: {why}")
 
+
+# What DuckDB 1.5.4 says of a function or a type it does not have and an extension it has not loaded does.
+_OF_AN_EXTENSION = re.compile(r'(Function )?with name "([^"]+)" is not in the catalog, but it exists in the ')
+# The most names of a DuckDB file's views, tables and macros the log is told at once.
+_NAMED_AT_MOST = 20
 
 # The words DuckDB 1.5.4 reserves that begin a query, none of which can name an EXPLAIN option: a parenthesized group
 # right after EXPLAIN that begins with one of them, or with a parenthesis, is the query it explains, not its options.
@@ -1956,6 +1963,11 @@ class DuckDBAdapter:
     # Whether each statement's projected columns are checked before it is sent (`check_projections`): on an attached
     # Postgres source.
     _checked = False
+    # What a DuckDB file keeps besides its plain tables: not listed, and no statement that uses it is sent. None for any
+    # other source, and for a file the operator trusts (`trust_views`), which is read whole and by DuckDB's own means.
+    _plain: PlainTables | None = None
+    # The last statement that may have given a file that is not trusted a view or a macro, None before the first.
+    _changed: object | None = None
 
     def __init__(
         self,
@@ -1970,6 +1982,7 @@ class DuckDBAdapter:
         local_only: bool = False,
         statement_timeout_s: float | None = None,
         pg_pool_max: int | None = None,
+        trust_views: bool = False,
     ) -> None:
         attach_type = attach_type_allowed(attach_type)  # first: an ATTACH type mnemiq does not use opens nothing
         if attach_type == "DUCKDB" and table_schema.casefold() == KEYS_SCHEMA:
@@ -1982,6 +1995,7 @@ class DuckDBAdapter:
         self._table_schema = table_schema
         self._fk_via_postgres = fk_via_postgres
         self._attach_type = attach_type
+        self._read_only = read_only
         self._con = connect_duckdb(local_only=local_only)
         try:
             # A DuckDB file needs no extension: the engine already speaks its own format. INSTALLing a
@@ -2001,11 +2015,38 @@ class DuckDBAdapter:
             with source_faults(self._con, clear_frames=True):  # a USE of a Postgres catalog can be the statement that connects
                 for statement in self._connection_state:
                     self._con.execute(statement)
+            if self._attach_type == "DUCKDB" and trust_views is not True:  # no other value is trust
+                external_access_off(self._con)
+                self._read_what_is_kept()
             lock_configuration(self._con, local_only=local_only)
         except BaseException:
             # Closed here: a source attached before a later step failed would stay attached while the failure is held.
             self._con.close()
             raise
+
+    def _kept(self) -> PlainTables | None:
+        """`_plain`, read again first where a statement sent since may have changed what the file keeps."""
+        while (kept := self._plain) is not None and kept.after is not self._changed:
+            self._read_what_is_kept()
+        return kept
+
+    def _read_what_is_kept(self) -> None:
+        """Reads what a DuckDB file that is not trusted keeps, and names to the operator's log what its listings leave out."""
+        with self._catalogue_cursor() as cursor:  # `_changed` is taken before the reading: what ends during it is after it
+            self._plain = PlainTables(cursor, self._catalog, self._table_schema, self._changed)
+        if names := self._plain.named:
+            more = f" and {len(names) - _NAMED_AT_MOST} more" if len(names) > _NAMED_AT_MOST else ""
+            logger.warning("DuckDB file %r keeps views or macros. mnemiq does not read them, nor a table that may call one "
+                           "of them, by a default, a check, a generated column or an index; \"trust_views\": true in the "
+                           "file's entry of the manifest has all of them read. Left out: %s%s", self._catalog,
+                           ", ".join(names[:_NAMED_AT_MOST]), more)
+
+    @property
+    def why_not_reported(self) -> str:
+        """What to add where a table the operator named is not reported: what is left out of a DuckDB file not trusted."""
+        return ("; a view of a DuckDB file, and a table that may call a macro of it, are reported only where its entry sets "
+                "\"trust_views\": true"
+                if (kept := self._kept()) is not None and kept.left_out else "")
 
     @contextmanager
     def _cursor(self) -> Iterator[duckdb.DuckDBPyConnection]:
@@ -2034,7 +2075,7 @@ class DuckDBAdapter:
 
     @classmethod
     def duckdb(cls, path: str, schema: str = "d", read_only: bool = True, *,
-               local_only: bool = False) -> "DuckDBAdapter":
+               local_only: bool = False, trust_views: bool = False) -> "DuckDBAdapter":
         """A DuckDB file as the source.
 
         The class calls itself the universal executor and could attach Postgres and SQLite and not
@@ -2043,7 +2084,7 @@ class DuckDBAdapter:
         """
         return cls(attach_target=path, attach_type="DUCKDB", extension="",
                    catalog=schema, table_schema="main", fk_via_postgres=False,
-                   read_only=read_only, local_only=local_only)
+                   read_only=read_only, local_only=local_only, trust_views=trust_views)
 
     @classmethod
     def sqlite(cls, path: str, schema: str = "s", read_only: bool = True, *,
@@ -2066,7 +2107,7 @@ class DuckDBAdapter:
             rows = cur.execute(
                 f"SELECT table_name FROM {RELATIONS} WHERE {_IN_SCHEMA}", [self._catalog, self._table_schema],
             ).fetchall()
-        return [r[0] for r in rows]
+        return [r[0] for r in rows if not self._leaves_out(r[0])]
 
     def list_columns(self) -> list[tuple[str, str, str]]:
         with self._catalogue_cursor() as cur:
@@ -2075,7 +2116,7 @@ class DuckDBAdapter:
                 "ORDER BY table_name, column_index",
                 [self._catalog, self._table_schema],
             ).fetchall()
-        return [(r[0], r[1], r[2]) for r in rows]
+        return [(r[0], r[1], r[2]) for r in rows if not self._leaves_out(r[0])]
 
     def table_columns(self, name: str) -> list[tuple[str, str, str]]:
         """The rows `list_columns` holds for each table whose name equals `name` without regard to case, in its order:
@@ -2088,7 +2129,7 @@ class DuckDBAdapter:
                 "AND system.main.lower(table_name) = system.main.lower(?) ORDER BY table_name, column_index",
                 [self._catalog, self._table_schema, name],
             ).fetchall()
-        return [(r[0], r[1], r[2]) for r in rows]
+        return [(r[0], r[1], r[2]) for r in rows if not self._leaves_out(r[0])]
 
     def comments(self, tables: Sequence[str]) -> tuple[dict[str, str], dict[tuple[str, str], str]]:
         """The tables' comments and their columns', from DuckDB's own catalogue, for a DuckDB file: the shape
@@ -2159,7 +2200,7 @@ class DuckDBAdapter:
             found = cur.execute(
                 f"SELECT database_name FROM {RELATIONS} WHERE {_IN_CATALOG} AND schema_name = ? AND table_name = ?",
                 [self._catalog, KEYS_SCHEMA, COPY_STATE_TABLE]).fetchall()
-        if not found:
+        if not found or self._leaves_out(COPY_STATE_TABLE, KEYS_SCHEMA):
             return None
         with self._cursor() as cur:  # the source's own rows, read with it in use, as a statement reads them
             row = cur.execute(
@@ -2177,7 +2218,7 @@ class DuckDBAdapter:
                 f"SELECT database_name, column_name FROM {COLUMNS} WHERE {_IN_CATALOG} AND schema_name = ? AND table_name = ?",
                 [self._catalog, KEYS_SCHEMA, COPY_SOURCE_TABLE]).fetchall()
         named = {name for _catalog, name in columns}
-        if not {"target", "owner"} <= named:
+        if not {"target", "owner"} <= named or self._leaves_out(COPY_SOURCE_TABLE, KEYS_SCHEMA):
             return None
         with self._cursor() as cur:  # the source's own rows, read with it in use, as a statement reads them
             rows = cur.execute(f"SELECT target, owner, {'con_name' if 'con_name' in named else 'NULL'} "
@@ -2206,7 +2247,7 @@ class DuckDBAdapter:
             found = cur.execute(
                 f"SELECT database_name FROM {RELATIONS} WHERE {_IN_CATALOG} AND schema_name = ? AND table_name = ?",
                 [self._catalog, KEYS_SCHEMA, KEYS_TABLE]).fetchall()
-        if not found:
+        if not found or self._leaves_out(KEYS_TABLE, KEYS_SCHEMA):
             return []
         with self._cursor() as cur:  # the source's own rows, read with it in use, as a statement reads them
             try:
@@ -2373,8 +2414,11 @@ class DuckDBAdapter:
 
         A native DuckDB file answers correctly from `duckdb_views()`. A SQLite source attached
         through DuckDB's scanner exposes neither, and returns [] -- the same posture as
-        `foreign_keys`, and the reason `SQLiteAdapter` answers for itself.
+        `foreign_keys`, and the reason `SQLiteAdapter` answers for itself. A DuckDB file that is not trusted
+        reports none: its views are not read.
         """
+        if self._plain is not None:
+            return []
         if self._fk_via_postgres:  # the source is Postgres, reached through the attachment
             try:
                 with self._cursor() as cur:
@@ -2411,10 +2455,48 @@ class DuckDBAdapter:
         with self._cursor() as cur:
             return postgres_target_facts(cur, self._catalog, self._table_schema, names)
 
+    def _leaves_out(self, name: str, schema: str | None = None) -> bool:
+        """Whether `name`, of the configured schema where none is given, is not a plain table of a file not trusted."""
+        return (kept := self._kept()) is not None and kept.leaves_out(schema or self._table_schema, name)
+
+    @contextmanager
+    def _outside_the_file(self, sql: str) -> Iterator[None]:
+        """What `sql` needs besides the plain tables of a DuckDB file that is not trusted, raised as `OutsideTheSource`: a
+        view or a macro of the file (`PlainTables`), before `sql` is sent; and what DuckDB then refuses for want of it, a
+        file or an address (`external_access_off`) or a function of an extension a table's column calls. DuckDB's own words
+        can name a path, so they go to the operator's log alone. A function `sql` itself calls is left as DuckDB says it,
+        for a statement can be written without it. Where `sql` holds more than reads and writes of rows, which no decider lets
+        through but a caller of the adapter itself may send, what the file keeps is read again before the next statement."""
+        kept, changes = self._kept(), False
+        try:
+            if kept is not None:
+                with statement_cursor(self._con) as cursor:
+                    if (refused := kept.refusal(cursor, sql)) is not None:
+                        raise refused
+                    changes = not self._read_only and any(  # a MERGE by its name: DuckDB has the type from 1.4 on
+                        each.type not in _SHARED_TYPES and each.type.name != "MERGE_INTO"
+                        or each.type == duckdb.StatementType.EXPLAIN and _explains_by_running(each.query)
+                        for each in cursor.extract_statements(sql))
+            yield
+        except (duckdb.PermissionException, duckdb.CatalogException) as exc:
+            missing = _OF_AN_EXTENSION.search(str(exc))
+            tables = False
+            if missing is not None:  # a function is named by a call of it: a table can give a column its name
+                named = re.escape(missing[2]) + (r'"?\s*\(' if missing[1] else r"\b")
+                tables = re.search(rf"\b{named}", sql, re.IGNORECASE) is None
+            if self._plain is None or not (tables or isinstance(exc, duckdb.PermissionException)):
+                raise
+            logger.warning("a statement on DuckDB file %r needs what is outside the file: %s", self._catalog, exc)
+            raise OutsideTheSource(OUTSIDE_THE_FILE) from exc
+        finally:
+            if changes:  # whether it failed or not: of two statements the first may stand
+                self._changed = object()
+
     def execute(self, sql: str, timeout_s: float | None = None, *,
                 before_send: Callable[[], None] | None = None) -> list[tuple]:
-        return execute_rows_bounded(self._con, sql, timeout_s, self._connection_state, self._admission, before_send,
-                                    checked=self._checked, targets=(self._catalog,))
+        with self._outside_the_file(sql):
+            return execute_rows_bounded(self._con, sql, timeout_s, self._connection_state, self._admission, before_send,
+                                        checked=self._checked, targets=(self._catalog,))
 
     def execute_arrow(self, sql: str, timeout_s: float | None = None, *,
                       before_send: Callable[[], None] | None = None) -> pa.Table:
@@ -2422,8 +2504,9 @@ class DuckDBAdapter:
         only an interrupt bounds a query that never produces a first row -- and on a Postgres
         source only the server's statement timeout does (M152), so its cancellation is raised as
         the interrupt it is, and the runner's timed-out guidance reaches the model."""
-        return execute_bounded(self._con, sql, timeout_s, self._connection_state, self._admission, before_send,
-                               checked=self._checked, targets=(self._catalog,))
+        with self._outside_the_file(sql):
+            return execute_bounded(self._con, sql, timeout_s, self._connection_state, self._admission, before_send,
+                                   checked=self._checked, targets=(self._catalog,))
 
     def source_unavailable(self, exc: BaseException) -> bool:
         """The proof seam's question: did the source not answer, rather than answer no."""

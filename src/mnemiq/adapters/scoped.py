@@ -70,7 +70,8 @@ class TableScopedAdapter:
             raise TablesNotFound(
                 f"source {self._source_id!r} lists table(s) it does not report: "
                 f"{', '.join(missing)} -- check the names in the manifest's \"tables\" "
-                "(matched without regard to case; * and ? are patterns)")
+                "(matched without regard to case; * and ? are patterns)"
+                + getattr(self._inner, "why_not_reported", ""))
 
     def execution_columns(self) -> list[tuple[str, str, str]]:
         """The execution source's full column inventory, NOT narrowed to the manifest's scope. The

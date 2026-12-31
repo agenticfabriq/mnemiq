@@ -60,6 +60,8 @@ def test_the_default_postgres_source_attaches_exactly_as_before(recorded):
         # The deployment's calls at once on the source, unset unless it sets one: the adapter sizes it from DuckDB's
         # threads.
         "pg_pool_max": None,
+        # Whether a DuckDB file's views are read; never set for any other source.
+        "trust_views": False,
     }
 
 

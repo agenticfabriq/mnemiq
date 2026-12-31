@@ -270,8 +270,13 @@ class SourceSpec:
     exact_tables: tuple[str, ...] = ()
     # The other places this source's database is, or was, reached at: a snapshot made at one of them is used here.
     same_as: tuple[SamePlace, ...] = ()
+    # Whether the operator trusts a DuckDB file: its views and macros are then read, with what they read beside the file.
+    # False reads its plain tables alone (`mnemiq.adapters.duckdb_file`). Given by its name alone, and as a bool.
+    trust_views: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
+        if not isinstance(self.trust_views, bool):
+            raise ManifestError(f'source {self.id!r}: "trust_views" must be true or false')
         # Reserved: a federated build keeps the merged copies of every member's values under this source id, so a
         # source of that name would have its own rows taken for copies (M525). Refused before anything is written.
         if self.id == "federated":
@@ -336,7 +341,7 @@ def _refuse_unattachable(catalogs: list[str]) -> None:
 # without a word, so a misspelled "profile" fell back to exact profiling, which on a production
 # database reads every table in full many times.
 MANIFEST_KEYS = frozenset({"id", "kind", "target", "catalog", "schema", "tables", "profile",
-                           "exact_tables", "same_as"})
+                           "exact_tables", "same_as", "trust_views"})
 _SAME_AS_KEYS = ("target", "kind", "schema", "database")
 
 
@@ -355,6 +360,18 @@ def _manifest_names(entry: dict, key: str, where: str) -> tuple[str, ...]:
 
 def _manifest_tables(entry: dict, where: str) -> tuple[str, ...]:
     return _manifest_names(entry, "tables", where)
+
+
+def _manifest_trust(entry: dict, where: str) -> bool:
+    """A DuckDB file's `trust_views`, refused for any other source, and where it is not true or false."""
+    if "trust_views" not in entry:
+        return False
+    if entry.get("kind") != "duckdb":
+        raise ManifestError(f'{where}: "trust_views" says whether the views and macros a DuckDB file keeps are read, and '
+                            f'this source is {entry.get("kind")!r}; leave it out')
+    if not isinstance(entry["trust_views"], bool):
+        raise ManifestError(f'{where}: "trust_views" must be true or false')
+    return entry["trust_views"]
 
 
 def _manifest_profile(entry: dict, where: str) -> dict:
@@ -422,7 +439,8 @@ def manifest_specs(raw, path: str) -> list[SourceSpec]:
         where = f"entry {n} of the manifest {path} (source {d['id']!r})"
         specs.append(SourceSpec(id=d["id"], kind=d["kind"], target=d["target"], catalog=d["catalog"],
                                 schema=d["schema"], tables=_manifest_tables(d, where),
-                                **_manifest_profile(d, where), same_as=_manifest_same_as(d, where)))
+                                **_manifest_profile(d, where), same_as=_manifest_same_as(d, where),
+                                trust_views=_manifest_trust(d, where)))
     return refuse_ambiguous_sources(specs)
 
 

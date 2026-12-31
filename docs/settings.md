@@ -407,6 +407,38 @@ title, answered empty without asking the engine. The question is the last user m
 | `superset_currency` | `"USD"` | In Superset mode, the ISO 4217 code (`USD`, `EUR`) a currency measure is shown in: three capital letters, never a symbol, since Superset's renderer drops a symbol that is not a code. |
 | `MNEMIQ_SUPERSET_SERVICE_KEY_FILE` | unset | Not a server setting: `mnemiq enrich` and `mnemiq refresh` read it in Superset mode, and nothing else does. The file holding the API key of the Superset user enrichment reads the source as: a regular file that grants its group and others nothing (for example `chmod 600`; `0400` passes too), at most 64 KiB, holding one key. See [superset.md](superset.md#the-service-key). |
 
+**What mnemiq reads of a DuckDB file.** `"trust_views": true` in a DuckDB file's entry of the manifest at
+`MNEMIQ_SOURCES_PATH` has mnemiq read the views the file keeps, the macros it keeps, and what either reads beside the
+file: other files, addresses, DuckDB's extensions. Without it, mnemiq reads the file's plain tables and nothing else. A
+view or a macro of the file runs as mnemiq, so set it only where you trust everybody who can change the file: they can
+then have mnemiq read any file and address mnemiq itself can read, and see the statements of other people who ask.
+
+```json
+[{"id": "sales", "kind": "duckdb", "target": "/srv/sales.duckdb", "catalog": "src",
+  "schema": "main", "trust_views": true}]
+```
+
+Without it, mnemiq's connection to the file opens no other file but DuckDB's own temporary ones and no other address,
+and loads no DuckDB extension, so a function of one that is not built in (`excel`'s `text`, `inet`'s `host`) does not
+answer. mnemiq turns these off once the file is attached. Attaching a file at an address, or one that needs an extension
+to be opened, still opens that address, and loads that extension, which DuckDB may download. The views are not enriched
+and not listed, and neither is a table that may call a macro of the file as it is read or written: one with a default, a
+check, a generated column or an index, where the name of a macro stands anywhere in its definition. mnemiq names what it
+leaves out in its log as it opens the file, the first 20 and how many more, and `trust_views` brings the tables back
+with the views. A question that uses one, from a snapshot made earlier, is told why. Beside a view or a macro,
+`SHOW TABLES`, `information_schema` and DuckDB's other lists, its functions that read one (`pg_get_viewdef`), and those
+that take a query as a text (`query`, `query_table`, `json_serialize_plan`), are refused too. So is a `WITH` that has
+the name of a view, of a table left out or of one of those lists (`tables`, `columns`), which the model is asked to name
+otherwise. A file that keeps a macro named as one of DuckDB's own functions (`max`), in the schema in use or in `main`,
+is not opened: DuckDB would call the macro in place of its own, so rename it. Instead of trusting the file, you can keep
+the result of a view in a plain table of it (`CREATE TABLE ... AS SELECT ...`). After either, run `mnemiq enrich` and
+`mnemiq build` again.
+
+An access policy that mentions a view of the file, or a table left out with it, has to change too, or the file be
+trusted: mnemiq refuses rather than answer without a row filter. A filter that reads one refuses each question on the
+table it filters. A filter set for one refuses every question of its role, on plain tables too, once the source is
+enriched and built without it.
+
 **Connections to a Postgres source attached through DuckDB.** A call let in takes a connection the source's pool holds
 free, or opens one of its own; one beyond `pg_pool_max` is closed when the call holding it ends. A scan of a large
 table, one of 2,000 pages or more (about 16 MB) by the server's statistics, also runs on connections the pool opens

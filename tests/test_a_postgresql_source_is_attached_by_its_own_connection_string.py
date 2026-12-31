@@ -55,6 +55,9 @@ class _Recorded:
             return (False,)
         return (8,) if "current_setting('threads')" in self.sql[-1] else ("0",)
 
+    def fetchall(self):
+        return []
+
     def cursor(self):
         return self
 

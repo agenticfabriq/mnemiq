@@ -581,7 +581,7 @@ def test_a_source_the_engine_cannot_govern_is_not_retried_either():
         '{"sql": "SELECT claim_identifier FROM CLAIM"}',   # must never be reached
     ])
     outcome = plan_query(_packet(), _snapshot(), _GRANTS, generator,
-                         adapter=DuckDBAdapter.duckdb(path), dialect="duckdb", target="duckdb")
+                         adapter=DuckDBAdapter.duckdb(path, trust_views=True), dialect="duckdb", target="duckdb")
 
     assert isinstance(outcome, Deferred)
     assert outcome.code is DeferralReason.UNGOVERNABLE

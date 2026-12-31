@@ -972,7 +972,7 @@ def view_deployment(tmp_path):
         con.close()
         (tmp_path / "sources.json").write_text(json.dumps([{"id": SOURCE_ID, "kind": "duckdb",
                                                             "target": str(tmp_path / "source.duckdb"),
-                                                            "catalog": "src", "schema": "main"}]))
+                                                            "catalog": "src", "schema": "main", "trust_views": True}]))
         (tmp_path / "authz.json").write_text(json.dumps(VIEW_POLICY))
         settings = Settings(acme_data_dir=None, llm_base_url=stub.url, llm_api_key="stub-key", llm_model="stub-model",
                             sources_path=str(tmp_path / "sources.json"), store_path=str(tmp_path / "store.duckdb"),
