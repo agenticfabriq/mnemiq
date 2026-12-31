@@ -471,6 +471,19 @@ def _file_state(duck) -> _FileState:
                       frozenset(name for schema, name in held if schema == "main"))
 
 
+def _reader(user: str, target: str, config_dir: str | None) -> str:
+    """Who reads, as a file records it: `user`, and `AS SYSDBA` where the connection string asks for that session, which is
+    SYS's and bound by no row policy, whoever's name it is given."""
+    import oracledb
+
+    params = oracledb.ConnectParams(**({"config_dir": config_dir} if config_dir else {}))
+    try:
+        params.parse_connect_string(target)
+    except oracledb.Error:  # its message can quote the string; an alias not found here asks for nothing
+        return user
+    return user if params.mode == oracledb.AUTH_MODE_DEFAULT else f"{user} AS {params.mode.name}"
+
+
 def _same_address(recorded: str, given: str, config_dir: str | None) -> bool:
     """Whether a file that records `recorded` was copied from where the entry's string `given` leads. A string that is not
     read as one place is no other's, and its own only word for word, as an earlier version recorded it: two databases can
@@ -692,7 +705,8 @@ def _run(duck, created: bool, spec: SourceSpec, args, out: str, settings: Settin
                 source = dataclasses.replace(source, target=source.target or "the source")
             same = _same_address(state.source.target, spec.target, settings.oracle_config_dir)
             state = dataclasses.replace(state, source=dataclasses.replace(
-                state.source, target=source.target if same else "another"))
+                state.source, target=source.target if same else "another",
+                read_user=_reader(state.source.read_user, state.source.target, settings.oracle_config_dir)))
         _check_file(state, source, out)
         conn = connect(spec, settings)
         # Right after connecting, before the dictionary: which database the target reached.
@@ -732,7 +746,8 @@ def main(argv: list[str] | None = None) -> int:
             raise _Refused("MNEMIQ_ORACLE_WALLET_PASSWORD is set but MNEMIQ_ORACLE_CONFIG_DIR is not, so there is no "
                            "directory to find a wallet in")
         out = os.path.abspath(args.out)
-        source = CopySource(target=place.oracle_address(spec.target, settings.oracle_config_dir), owner=spec.schema.upper(), read_user=settings.oracle_user.upper())
+        source = CopySource(target=place.oracle_address(spec.target, settings.oracle_config_dir), owner=spec.schema.upper(),
+                            read_user=_reader(settings.oracle_user.upper(), spec.target, settings.oracle_config_dir))
         created = not os.path.exists(out)
         duck = _open_writer(out, settings.local_only)
         try:

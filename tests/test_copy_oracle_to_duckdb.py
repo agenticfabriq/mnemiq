@@ -670,6 +670,32 @@ def test_a_fresh_copy_is_resumed_whatever_its_source_is_called(deployment, targe
     assert deployment(again) == 0 and again.fetched == []
 
 
+def test_a_copy_read_as_an_administrator_is_not_added_to_as_the_reader(deployment, capsys):
+    # A SYSDBA's session is SYS's, which no row policy binds, whoever's name it is given.
+    _point(deployment, "db.example:1521/APP?pyo.mode=sysdba")
+    assert deployment(_shop()) == 0
+    assert _records(deployment.out)[0][0][2] == "READER AS SYSDBA"
+    again = _shop()
+    assert deployment(again) == 0 and again.fetched == []
+    _point(deployment, "db.example:1521/APP")
+    deployment.connects.clear()
+    assert deployment(_shop(), "--replace") == 2 and deployment.connects == []
+    assert "read_user" in capsys.readouterr().err
+
+
+def test_nor_one_an_earlier_version_made_so(deployment):
+    assert deployment(_shop()) == 0
+    _recorded_as(deployment, "db.example:1521/APP?pyo.mode=sysdba")
+    assert deployment(_shop()) == 2
+    _point(deployment, "db.example:1521/APP?pyo.mode=sysdba&pool_name=a")
+    assert deployment(_shop()) == 0
+
+
+def test_an_address_that_would_not_read_back_is_not_recorded(deployment):
+    _point(deployment, _DESCRIPTOR.format('"A(B)"'))
+    assert deployment(_shop()) == 0 and _records(deployment.out)[0][0][0] == ""
+
+
 def test_a_service_the_short_form_cannot_hold_is_no_other_hosts(deployment):
     _point(deployment, "other.example:1521/PAY")
     assert deployment(_shop()) == 0

@@ -28,7 +28,7 @@ _URL = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]+:")  # a scheme of two letters or mo
 _MAY_HOLD_A_PASSWORD = re.compile(r"[@=]|://")
 _ASCII_CASE = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 _EASY = re.compile(r"[A-Za-z0-9_.\-]*")  # what a host or a service may hold in Oracle's short form, `host:port/service`
-_CREDENTIAL = re.compile(r"(password|secret|token(?!_auth))\w*\s*=", re.IGNORECASE)
+_CREDENTIAL = re.compile(r"(password|secret|token)\s*=", re.IGNORECASE)  # how such an option's name ends
 _SAYS_WHERE = re.compile(r"[/(:]")  # an Oracle connect string that is no alias of a `tnsnames.ora`
 
 
@@ -47,9 +47,11 @@ def place_of(spec: SourceSpec, settings: Settings, database: str | None = None) 
 
 def oracle_address(target: str, config_dir: str | None = None) -> str:
     """Where the Oracle connect string `target` leads, as a target of its own that says nothing else: what a DuckDB copy records
-    of its source. Empty where it cannot be read as one place."""
+    of its source. Empty where it cannot be read as one place, or as the same one once it is written so."""
     found = read("oracle", target, None, config_dir=config_dir)
-    return "" if found.address is None else _target(found)
+    said = "" if found.address is None else _target(found)
+    again = read("oracle", said, None)
+    return said if again.address is not None and not differences(found, again) else ""
 
 
 def holds_a_password(target: str) -> bool:

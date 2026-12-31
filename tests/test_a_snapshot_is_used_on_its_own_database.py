@@ -605,6 +605,7 @@ def test_a_string_whose_parts_may_hold_a_password_is_not_read(target):
     ("config-azure://shop?azure_client_secret=x", True), ("passwords-db/S", False), ("db/PASSWORDS", False), ("LIVE", False), ("", False),
     ("(DESCRIPTION=(SECURITY=(SSL_SERVER_CERT_DN=E=dba@example.com)))", False),
     ('tcps://db/S?ssl_server_cert_dn="CN=a,E=dba@example.com"&wallet_location=/w', False), ("db/S?token_auth=OCI_TOKEN", False),
+    ("db/S?token_location=/a", False), ("(SECURITY=(TOKEN_LOCATION=/a))", False),
     ("db/S?wallet_location=/wallets/ada@example.com", False),
     ("db/S?access_token=x", True)])
 def test_whether_an_oracle_string_holds_a_password(target, holds):
