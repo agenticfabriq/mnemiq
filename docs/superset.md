@@ -363,7 +363,7 @@ mnemiq build
 - **The source as it is now.** It asks Superset to run every statement afresh, past Superset's result cache, and
   gives each statement up to 300 s.
 - **Where it read from.** The snapshot records the database and schema it was read from, which the server checks
-  before it serves the snapshot.
+  before it serves the snapshot, and `mnemiq build` in Superset mode before it indexes or publishes it.
 - **Experimental phases refused.** `MNEMIQ_ENRICH_FACTS` and `MNEMIQ_ENRICH_EXAMPLES` must be off.
 
 `mnemiq refresh` reads the catalogue through Superset the same way, and enriches and builds again when the catalogue
@@ -408,7 +408,8 @@ As it builds the runtime, it also refuses to start when:
 With a control database (`MNEMIQ_CONTROL_DSN`), a newer snapshot published later is held to the same rule. If this
 deployment would not serve it, every question and every `/v1/schema` request is answered 503 until one it serves is
 published; its log says why, and `mnemiq refresh` enriches it again (on Oracle, `mnemiq enrich --for-superset`, then
-`mnemiq build`).
+`mnemiq build`). `mnemiq build` run with this deployment's settings publishes no such snapshot. Run without them, as for
+Oracle, it cannot tell.
 
 **Commands that answer as one identity refuse Superset mode:** `mnemiq ask` and MCP over stdio (`mnemiq serve`
 without `--http`) name `mnemiq serve --http` instead, and `mnemiq write` says Superset mode is read-only. Anything else
