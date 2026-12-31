@@ -49,6 +49,8 @@ ASOF = {
     "USING": ("SELECT x.id, b.v FROM (SELECT * FROM {a}) x ASOF JOIN {b} b USING (id, t)", [[1, "x"]]),
     "two of them": (f"SELECT x.id, b.v, c.v AS w FROM {{a}} x ASOF JOIN {{b}} b {ON} ASOF JOIN {{b}} c ON x.id = c.id AND "
                     "x.t > c.t", [[1, "x", "x"]]),
+    "after a number that begins with its point": (f"SELECT x.id, b.v FROM (SELECT * FROM {{a}}) x JOIN {{a}} y ON x.id = y.id "
+                                                  f"AND y.t > .5 ASOF JOIN {{b}} b {ON}", [[1, "x"]]),
     "a count over it": (f"SELECT count(*) FROM (SELECT * FROM {{a}}) x ASOF JOIN {{b}} b {ON}", [[1]]),
     "in a condition": (f"SELECT id FROM {{a}} WHERE id IN (SELECT x.id FROM (SELECT * FROM {{a}}) x ASOF JOIN {{b}} b {ON})",
                        [[1]]),
@@ -127,6 +129,17 @@ def test_a_merge_of_a_table_with_a_numeric_duckdb_cannot_plan_over_is_refused_by
     assert world.run("SELECT id, c, n FROM public.t_case") == [(1, 0, 3)]
 
 
+@pytest.mark.parametrize("name", ["'t_case'", "'T_Case' /* the table's */", "$$t_case$$", "$a$t_case$a$", "E't_case'"])
+def test_a_table_named_by_a_string_is_found_where_the_text_is_asked(worlds, name):
+    """DuckDB reads one where a table's name stands."""
+    world = _tables(worlds, DIGITS)
+    merge = "MERGE INTO t_w w USING (SELECT * FROM {name} WHERE {c} > '0.5') s ON w.id = s.id WHEN NOT MATCHED BY SOURCE THEN DELETE"
+    answers = _alone(world, "single writable", *[("execute", merge.replace("{name}", each).replace("{c}", column)) for each, column in (
+        (name, "c"), (name.replace("t_case", "t_b").replace("T_Case", "T_B"), "v"))])
+    assert answers[0][0] == 0 and 'column "c" of "src"."public"."t_case" is not read through DuckDB' in answers[0][1], answers
+    assert answers[1][0] == 1 and isinstance(answers[1][1], list), answers
+
+
 @pytest.mark.parametrize("shape", WRITABLE)
 def test_an_internal_error_after_a_statement_of_the_same_call_goes_on_as_it_is(worlds, shape):
     """The error ends the transaction the first statement was sent in, so nothing of the call is kept."""
@@ -149,6 +162,7 @@ NAMES_IT = (
     "WITH q AS (SELECT x.id FROM (SELECT * FROM {a}) x ASOF JOIN {c} b ON x.id >= b.id WHERE b.c > '0.5') SELECT id FROM q",
     "SELECT (SELECT max(b.c) FROM (SELECT * FROM {a}) x ASOF JOIN {c} b ON x.id >= b.id) AS m",
     "SELECT x.id FROM {c} x ASOF JOIN {a} b ON x.id >= b.id WHERE x.c > 0.5",
+    "SELECT asof\U0001f3e0.id FROM {c} AS asof\U0001f3e0 JOIN {a} b ON asof\U0001f3e0.id = b.id WHERE asof\U0001f3e0.c > '0.5'",
     "SELECT 1; SELECT x.id FROM {c} x ASOF JOIN {a} b ON x.id >= b.id WHERE x.c > '0.5'",
     "INSERT INTO {w} (id) SELECT x.id FROM {c} x ASOF JOIN {a} b ON x.id >= b.id WHERE x.c > '0.5'",
     "INSERT INTO {c} (id, c) SELECT x.id + 7, 0.0000000001 FROM (SELECT * FROM {a}) x ASOF JOIN {b} b ON x.id >= b.id")
@@ -167,12 +181,81 @@ def test_a_numeric_duckdb_cannot_plan_over_is_refused_by_name_through_an_asof_jo
     assert [answer for _, answer in answers[len(NAMES_IT):]] == [[[1]], [[1]]]
 
 
+# Reads a column by the name DuckDB makes of the join's text, which the plain JOIN's text does not give; `{t}` is a table
+# the outer query reads the id of alone.
+BY_ITS_NAME = "SELECT COLUMNS('ASOF') FROM (SELECT EXISTS (FROM (SELECT * FROM {t}) x ASOF JOIN {a} b USING (id)))"
+
+
+@pytest.mark.parametrize("shape", WRITABLE)
+def test_a_statement_that_does_not_bind_as_a_plain_join_is_refused_over_a_numeric_duckdb_cannot_plan_over(worlds, shape):
+    """And answered where it names no table that has one, what the call sent before it kept."""
+    world = _tables(worlds, DIGITS)
+    over = {t: _over(BY_ITS_NAME.replace("{t}", t), shape) for t in ("{c}", "{b}")}
+    refused, answered, _ = _alone(world, shape, ("execute", over["{c}"]), ("execute", over["{b}"]), (_door(shape), _over(
+        "UPDATE {w} SET v = 'first' WHERE id = 1; ", shape) + over["{b}"]))
+    assert refused[0] == 0 and '"public"."t_case" is not read through DuckDB' in refused[1], refused
+    assert answered == (1, [[True]])
+    assert world.run("SELECT v FROM public.t_w WHERE id = 1") == [("first",)]
+
+
+def test_a_type_named_asof_before_a_join_is_read_as_one(worlds):
+    """Its name goes with the join's word, and what is left does not bind: the statement is answered where it names no table
+    with a numeric DuckDB cannot plan over, and refused before it is planned as it runs where it names one."""
+    world = _tables(worlds, DIGITS + "CREATE TYPE public.asof AS ENUM ('q');")
+    sql = "SELECT x.id FROM {t} x JOIN t_a y ON 'q' = 'q'::asof AND x.id = y.id LEFT JOIN t_b z ON 'q' = 'q'::asof LEFT JOIN t_w w ON true"
+    answered, refused, read = _alone(world, "single writable", *[("execute", each) for each in (
+        sql.replace("{t}", "t_b") + " WHERE z.id = 1 AND w.id = 9", sql.replace("{t}", "t_case"), sql.replace(
+            "{t}", "t_case") + " WHERE x.c > '0.5'")])
+    assert answered[0] == 1 and sorted(answered[1]) == [[1], [2]], answered
+    for (planned, answer), column in ((refused, "a column of"), (read, 'column "c" of')):
+        assert planned == 0 and f'{column} "src"."public"."t_case" is not read through DuckDB' in answer, answer
+
+
+@pytest.mark.parametrize("shape", WRITABLE)
+def test_an_internal_error_of_the_first_plan_stands_but_for_a_merge(worlds, monkeypatch, shape):
+    adapter, _ = _attached(shape, _tables(worlds, 'CREATE TABLE public."t\U0001f3e0" (id integer, c numeric(4, 18));').as_reader)
+    plan, planned = duckdb_module.projected_scans, []
+
+    def fails_first(*args):
+        planned.append(args[1])
+        if len(planned) == 1:
+            raise duckdb.InternalException("INTERNAL Error: of the first plan")
+        return plan(*args)
+
+    monkeypatch.setattr(duckdb_module, "projected_scans", fails_first)
+    for sql in ("SELECT id FROM {a}", "UPDATE {w} SET v = 'x' WHERE id = 5", f"SELECT x.id FROM {{a}} x ASOF JOIN {{b}} b {ON}"):
+        planned.clear()
+        with pytest.raises(duckdb.InternalException, match="of the first plan"):
+            getattr(adapter, _door(shape) if "UPDATE" in sql else "execute")(_over(sql, shape), *(
+                [["fa"]] if "UPDATE" in sql and _door(shape) == "execute_write" else []))
+        assert len(planned) == 1
+    planned.clear()  # a MERGE that names a table with such a column, in letters past ASCII
+    with pytest.raises(duckdb.PermissionException, match='"public"."t\U0001f3e0" is not read'):
+        adapter.execute(_over("MERGE INTO {w} w USING {a} s ON w.id = s.id WHEN MATCHED THEN DELETE", shape).replace(
+            "t_a", "t\U0001f3e0"))
+
+
+def test_a_check_on_a_cursor_that_is_no_calls_leaves_its_transaction_alone(monkeypatch):
+    def fails(*args):
+        raise duckdb.InternalException("INTERNAL Error: of the first plan")
+
+    monkeypatch.setattr(duckdb_module, "projected_scans", fails)
+    with duckdb.connect() as con:
+        con.execute("CREATE TABLE kept (id integer); BEGIN; INSERT INTO kept VALUES (1)")
+        merge, = con.extract_statements("MERGE INTO kept USING (SELECT 2 AS id) s USING (id) WHEN NOT MATCHED BY SOURCE THEN DELETE")
+        for cursor in (con, duckdb_module._Bounded(con, None)):
+            with pytest.raises(duckdb.InternalException):
+                duckdb_module.check_projections(cursor, merge)
+        assert con.execute("SELECT id FROM kept").fetchall() == [(1,)]
+
+
 # What stays of a statement, and a join's own ASOF, that goes.
 KEPT = ('SELECT id FROM "asof" JOIN t_b USING (id)', 'SELECT x.id FROM t_a "asof" JOIN t_b x USING (id)',
         "SELECT 1 AS asof", "SELECT x.asof FROM t_a x JOIN t_b y ON y.id = x.asof LEFT JOIN t_b z ON true",
         "SELECT (x.r) . /* of r */ asof FROM t_a x JOIN t_b y ON (x.r) . /* of r */ ASOF JOIN t_b z ON true",
         "SELECT 'x ASOF JOIN y', $$x ASOF JOIN y$$, E'x ASOF JOIN y' FROM t_a /* ASOF JOIN */ x -- ASOF JOIN",
-        "SELECT asof(1), main.asof(2)", "SELECT x.id FROM t_a a$asof JOIN t_b x USING (id)",
+        "SELECT asof(1), main.asof(2)", "SELECT x.id FROM t_a AS asof\U0001f3e0 JOIN t_b x USING (id)",
+        "SELECT x.id FROM t_a a$asof JOIN t_b x USING (id)",
         "SELECT x.id FROM t_a asof$ JOIN t_b x USING (id)", "SELECT 1 AS asof FROM t_a a\u017fof JOIN t_b x USING (id)", "SELECT id FROM t_a")
 
 
@@ -180,6 +263,8 @@ def test_only_the_word_of_a_join_is_taken_out():
     assert duckdb_module._without_asof("FROM a ASOF JOIN b USING (id)") == "FROM a  JOIN b USING (id)"
     for sql in KEPT:
         assert duckdb_module._without_asof(sql) == sql
+    for before in ("t > .5 ", "t > 5.", "t > .5", "v = 'a'", 'a "asof"', "v = 'q'::asof ", "a\U0001f3e0 ", "v = 'q'::"):
+        assert duckdb_module._without_asof(f"{before}ASOF JOIN b") == f"{before} JOIN b"
     for word in ("ASOF ", "asof\n", "aSoF/* the last */", "asof -- the last\n"):
         for join in ("JOIN", "inner join", "LEFT JOIN", "LEFT OUTER JOIN", "RIGHT JOIN", "FULL JOIN", "SEMI JOIN", "Anti Join"):
             for before, after in (("SELECT x.asof, 'é ASOF JOIN' FROM t_a x ", " t_b y ON x.id >= y.asof"),
@@ -208,13 +293,13 @@ def test_what_is_named_asof_is_read_and_the_statement_run_is_the_one_sent(worlds
 
 
 @pytest.mark.parametrize("shape", WRITABLE)
-def test_an_error_quotes_the_statement_as_it_was_sent(worlds, shape):
-    """DuckDB's own, as it words it of the statement planned as it runs."""
+def test_an_error_that_quotes_the_statement_quotes_it_as_it_was_sent(worlds, shape):
+    """DuckDB's own, as it words it of the statement planned as it runs, or without the line it quotes."""
     adapter, _ = _attached(shape, _tables(worlds).as_reader)
     asof = f"FROM {{a}} x ASOF JOIN {{b}} b {ON}"
     for sql in (f"SELECT nope {asof}", f"SELECT x.id {asof} JOIN {{b}}x USING (id)", f"SELECT nope(x.id) {asof}",
                 f"SELECT sum(x.id), x.t {asof}", f"SELECT x.id {asof} WHERE", "SELECT x.id FROM {a} x ASOF JOIN {b} b ON x.id = b.id",
-                f"SELECT x.id {asof} LIMIT 'x'", f"SELECT x.id {asof} WHERE b.v ~ '('"):
+                f"SELECT x.id {asof} LIMIT 'x'", f"SELECT strftime(DATE '2020-01-01', '%Q') {asof}", f"SELECT x.id {asof} WHERE b.v ~ '('"):
         sql = _over(sql, shape)
         with pytest.raises(duckdb.Error) as said, adapter._con.cursor() as cursor:
             if shape.startswith("single"):
@@ -224,7 +309,7 @@ def test_an_error_quotes_the_statement_as_it_was_sent(worlds, shape):
             with pytest.raises(type(said.value)) as raised:
                 send(sql)
             words, line, _ = str(said.value).partition("\n\nLINE ")
-            ends_the_call = isinstance(said.value, duckdb.DataError)
+            ends_the_call = not isinstance(said.value, (duckdb.BinderException, duckdb.CatalogException, duckdb.ParserException))
             assert str(raised.value) == (words if ends_the_call else str(said.value)), sql
             assert not line or ends_the_call or "ASOF JOIN" in str(raised.value)
     assert adapter.execute(_over(f"SELECT x.id {asof}", shape)) == [(1,)]
