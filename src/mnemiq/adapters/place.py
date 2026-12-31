@@ -27,6 +27,8 @@ _URL = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]+:")  # a scheme of two letters or mo
 # here; and it takes a whole connection string written as a database's name for that name.
 _MAY_HOLD_A_PASSWORD = re.compile(r"[@=]|://")
 _ASCII_CASE = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+_EASY = re.compile(r"[A-Za-z0-9_.\-]*")  # what a host or a service may hold in Oracle's short form, `host:port/service`
+_CREDENTIAL = re.compile(r"(password|secret|secret_access_key|token)\s*=", re.IGNORECASE)  # how such an option's name ends
 _SAYS_WHERE = re.compile(r"[/(:]")  # an Oracle connect string that is no alias of a `tnsnames.ora`
 
 
@@ -41,6 +43,21 @@ def place_of(spec: SourceSpec, settings: Settings, database: str | None = None) 
     """The place `spec` names, where the database there calls itself `database`: None where it was not asked."""
     schema = spec.schema or (settings.oracle_user if spec.kind == "oracle" else None)
     return read(spec.kind, spec.target, schema, database=database, config_dir=settings.oracle_config_dir)
+
+
+def oracle_address(target: str, config_dir: str | None = None) -> str:
+    """Where the Oracle connect string `target` leads, as a target of its own that says nothing else: what a DuckDB copy records
+    of its source. Empty where it cannot be read as one place, or as the same one once it is written so."""
+    found = read("oracle", target, None, config_dir=config_dir)
+    said = "" if found.address is None else _target(found)
+    again = read("oracle", said, None)
+    return said if again.address is not None and not differences(found, again) else ""
+
+
+def holds_a_password(target: str) -> bool:
+    """Whether an Oracle connect string that a copy was made by has a password in it, as an option. Never a user's: mnemiq
+    gives the user and the password apart from the string, and one that names them too does not connect (measured)."""
+    return _CREDENTIAL.search(target) is not None
 
 
 def by_dsn(spec: SourceSpec, settings: Settings) -> SourceSpec:
@@ -83,15 +100,21 @@ def made_from(spec: SourceSpec, settings: Settings, adapter) -> list[Place]:
     found = [place_of(spec, settings, _asked(adapter, spec))]
     if spec.kind == "duckdb" and (copied := adapter.copied_from()) is not None:
         target, owner, database = copied
-        # An alias led where the `tnsnames.ora` of the machine that made the copy says, and this may be another.
+        if holds_a_password(target):
+            logger.warning("source %r is a copy that holds a password: an earlier version of the copy script recorded the whole "
+                           "connection string it was given. Make the copy again in a new file, delete this one, and change the "
+                           "password if the file has been anywhere else", spec.id)
+        # An earlier version recorded an alias as it was written. It led where the `tnsnames.ora` of that machine says, and this
+        # may be another.
         says_where = _SAYS_WHERE.search(target) is not None
         found.append(origin := read("oracle", target if says_where else "", owner, database=database))
-        if origin.address is None and (says_where or not database):
+        if origin.address is None:
             logger.warning("source %r is a copy of an Oracle source, and %s. So a store made on it is told from another database's by "
                            "%s alone: %s", spec.id,
-                           "its address could not be read here" if says_where else "it records neither that one's address nor its name",
+                           "its address could not be read here" if says_where else "it does not record that one's address",
                            "the schema and the pluggable database's name" if database else "the schema",
-                           "install mnemiq[oracle], which reads it, and enrich again" if says_where else "make the copy again")
+                           "install mnemiq[oracle], which reads it, and enrich again" if says_where else
+                           "make the copy again, from a connection string that names one service")
     return found
 
 
@@ -165,7 +188,8 @@ def _address(kind: str, target: str, config_dir: str | None) -> dict[str, str] |
 
 
 def _oracle_address(target: str, config_dir: str | None) -> dict[str, str] | None:
-    """As the driver reads it, an alias through `tnsnames.ora`; None where it cannot, or is not installed."""
+    """As the driver reads it, an alias through `tnsnames.ora`; None where it cannot, or is not installed. What it takes for a
+    host and a service is where it connects, so of a string that did connect no part of them is anything else."""
     try:
         import oracledb
 
@@ -280,11 +304,13 @@ def _target(place: Place) -> str:
 
         return make_conninfo(**{key: at[key] for key in SHOWN_KEYS if key in at}) or "port=5432"  # the client's own defaults, which an entry cannot give as nothing
     hosts, ports = at.get("host", "").split(","), at.get("port", "").split(",")
-    if "sid" not in at:
+    if "sid" not in at and all(_EASY.fullmatch(part) for part in (*(host.replace(":", "") for host in hosts), at.get("service", ""))):
         hosts = [f"[{host}]" if ":" in host else host for host in hosts]  # as this form alone writes an IPv6 address
+        # Its `/` stays where there is no service: without one the driver takes the whole for an alias.
         return f"{','.join(f'{host}:{port}' for host, port in zip(hosts, ports, strict=False))}/{at.get('service', '')}"
     each = "".join(f"(ADDRESS=(PROTOCOL=TCP)(HOST={host})(PORT={port}))" for host, port in zip(hosts, ports, strict=False))
-    return f"(DESCRIPTION=(ADDRESS_LIST={each})(CONNECT_DATA=(SID={at['sid']})))"
+    named = "".join(f"({name}={at[key]})" for name, key in (("SERVICE_NAME", "service"), ("SID", "sid")) if key in at)
+    return f"(DESCRIPTION=(ADDRESS_LIST={each})(CONNECT_DATA={named}))"
 
 
 def _shown(place: Place) -> str:
