@@ -931,6 +931,14 @@ _RECORDED_NAMES = (
     "JOIN system.main.duckdb_databases() AS d ON d.database_name = c.database_name AND d.type = 'postgres' "
     "WHERE system.main.list_contains(?, c.table_name) "
     "OR system.main.contains(c.table_name, system.main.chr(10))")
+# Every decimal column, or list of one, DuckDB's record of its attached PostgreSQL catalogs holds
+# (`_Bounded.recorded_decimals`).
+_RECORDED_DECIMALS = (
+    f"SELECT c.* EXCLUDE (column_index) FROM {COLUMNS} AS c JOIN system.main.duckdb_databases() AS d "
+    "ON d.database_name = c.database_name AND d.type = 'postgres' WHERE system.main.starts_with(c.data_type, 'DECIMAL(')")
+# Turns DuckDB's optimiser off, or on again, for the one connection it is sent on, a locked configuration or not; which
+# optimisers are off (`disabled_optimizers`) is a setting of the whole database's, and locked (DuckDB 1.5.4).
+_OPTIMISER = "PRAGMA {}_optimizer".format
 # What has DuckDB read an attached PostgreSQL source's catalogue again, on the statement after it: sent holding the
 # database's catalogue lock exclusive (`_Hold.read_again`).
 _READ_CATALOGUE_AGAIN = "CALL pg_clear_cache()"
@@ -948,10 +956,42 @@ _OF_AN_EXTENSION = re.compile(r'(Function )?with name "([^"]+)" is not in the ca
 # The most names of a DuckDB file's views, tables and macros the log is told at once.
 _NAMED_AT_MOST = 20
 
-# The words DuckDB 1.5.4 reserves that begin a query, none of which can name an EXPLAIN option: a parenthesized group
-# right after EXPLAIN that begins with one of them, or with a parenthesis, is the query it explains, not its options.
-_QUERY_WORDS = frozenset({"SELECT", "WITH", "TABLE", "FROM", "PIVOT", "UNPIVOT", "DESCRIBE", "SHOW", "SUMMARIZE"})
+# The words a query in parentheses can begin with in DuckDB 1.5.4, none of which names an EXPLAIN option it takes (all but
+# VALUES it reserves): a parenthesized group right after EXPLAIN that begins with one of them, or with a parenthesis, is
+# the query it explains, not its options.
+_QUERY_WORDS = frozenset({"SELECT", "WITH", "TABLE", "FROM", "VALUES", "PIVOT", "PIVOT_LONGER", "PIVOT_WIDER", "UNPIVOT",
+                          "DESC", "DESCRIBE", "SHOW", "SUMMARIZE"})
 _QUOTED_NAME = re.compile(r'"((?:[^"]|"")*)"')
+_WORD = re.compile(rf"{_QUOTED_NAME.pattern}|[\w$]+|.?", re.DOTALL)  # a token without the blanks and comments after it
+
+
+def _words(text: str) -> tuple[list[tuple], list[str]]:
+    """DuckDB's tokens of `text`, and the text from the start of each to the next one's. The tokenizer gives where each
+    token starts as an offset in the text's UTF-8 bytes, so the words are read from those bytes: read as an index of the
+    text's characters, a character of more than one byte before a word moved the word read off it."""
+    tokens, data = duckdb.tokenize(text), text.encode("utf-8")
+    return tokens, [data[start:tokens[i + 1][0] if i + 1 < len(tokens) else len(data)].decode("utf-8", errors="replace")
+                    for i, (start, _) in enumerate(tokens)]
+
+
+def _options(tokens: list[tuple], words: list[str]) -> range:
+    """The tokens of the parenthesized group of options right after EXPLAIN, the first token, where there is one."""
+    if len(tokens) > 2 and tokens[1][1] == duckdb.token_type.operator and words[1].startswith("(") and not (
+            words[2].startswith("(") or (re.match(r"\w*", words[2]).group(0).upper() in _QUERY_WORDS)):
+        depth = 0
+        for i in range(1, len(tokens)):
+            if tokens[i][1] == duckdb.token_type.operator:
+                depth += {"(": 1, ")": -1}.get(words[i][:1], 0)
+                if depth == 0:
+                    return range(2, i)
+        return range(2, len(tokens))
+    return range(0)
+
+
+def _explained(text: str) -> str:
+    """The statement the EXPLAIN statement `text` explains: all after EXPLAIN, or after its options and their bracket."""
+    tokens, words = _words(text)
+    return "".join(words[_options(tokens, words).stop + 1:])
 
 
 def _explains_by_running(text: str) -> bool:
@@ -959,23 +999,9 @@ def _explains_by_running(text: str) -> bool:
     a name, being ANALYZE (or ANALYSE); and, in the parenthesized group of options right after EXPLAIN, a quoted name
     being one, its quotes taken off as DuckDB takes them (`""` a quote) -- DuckDB folds an option's name to lower case,
     quoted or not. A quoted name anywhere else is a name of the query's own (an option is named only in that group). A
-    plain EXPLAIN plans and sends no table's rows. The tokenizer gives where each token starts as an offset in the
-    text's UTF-8 bytes, so the words are read from those bytes: read as an index of the text's characters, a character
-    of more than one byte before ANALYZE moved the word read off it."""
-    tokens, data = duckdb.tokenize(text), text.encode("utf-8")
-    words = [data[start:tokens[i + 1][0] if i + 1 < len(tokens) else len(data)].decode("utf-8", errors="replace")
-             for i, (start, _) in enumerate(tokens)]
-    options = range(0)  # the tokens of the group of options, where EXPLAIN (its first token) has one
-    if len(tokens) > 2 and tokens[1][1] == duckdb.token_type.operator and words[1].startswith("(") and not (
-            words[2].startswith("(") or (re.match(r"\w*", words[2]).group(0).upper() in _QUERY_WORDS)):
-        depth, end = 0, len(tokens)
-        for i in range(1, len(tokens)):
-            if tokens[i][1] == duckdb.token_type.operator:
-                depth += {"(": 1, ")": -1}.get(words[i][:1], 0)
-                if depth == 0:
-                    end = i
-                    break
-        options = range(2, end)
+    plain EXPLAIN plans and sends no table's rows."""
+    tokens, words = _words(text)
+    options = _options(tokens, words)
     for i, (_, kind) in enumerate(tokens):
         if kind not in (duckdb.token_type.keyword, duckdb.token_type.identifier):
             continue
@@ -1199,10 +1225,7 @@ def _unreadable_columns(cursor, statement: str, hold, targets: Sequence[str], to
                                 "built-in types with no cast, which mnemiq takes as such only for a type whose name "
                                 "begins with no underscore, or an array whose name is an underscore and its element's")
             elif reason == pg_projection.UNHELD_DIGITS:
-                why = "DuckDB holds no decimal of its precision and scale, and would {} its numbers as others or fail"
-                raise _not_read(f"{where} is not read through DuckDB: {why.format('read')}" if is_read else
-                                f"{where} is not written through DuckDB: {why.format('write')}. Leave it out of what is "
-                                "written, an INSERT by listing the columns it writes")
+                raise _unheld(where, is_read)
             elif reason is not None:
                 raise _not_read(f"{where} is not read through DuckDB: DuckDB reads a column of its type through a "
                                 "cast PostgreSQL resolves on the server, and a cast from its type, or the conversion "
@@ -1233,6 +1256,106 @@ def _unreadable_columns(cursor, statement: str, hold, targets: Sequence[str], to
     for each in known:
         _refuse(each)
     return [each for each in stale if each not in known]
+
+
+def _unheld(where: str, is_read: bool) -> duckdb.PermissionException:
+    """The refusal of a statement that reads, or only writes, the numeric column described (`where`), of digits DuckDB
+    holds no decimal of (`pg_projection.numeric_reading`)."""
+    why = "DuckDB holds no decimal of its precision and scale, and would {} its numbers as others or fail"
+    return _not_read(f"{where} is not read through DuckDB: {why.format('read')}" if is_read else
+                     f"{where} is not written through DuckDB: {why.format('write')}. Leave it out of what is written, an "
+                     "INSERT by listing the columns it writes")
+
+
+def _unbound(cursor, statement: str, hold) -> duckdb.PermissionException | None:
+    """The refusal of `statement`, which DuckDB failed to plan by an internal error, where its text names a table DuckDB
+    records with a column of digits it cannot plan over, compared with another number, say: it names the column, or the
+    table alone where the text does not spell the column. None where the text names no such table: DuckDB's own error
+    then stands. Where the source has other digits by now, DuckDB reads the catalogue again, for the statement sent next.
+    The error has ended the call's transaction, and nothing of the call goes on after it: what is asked of the source
+    here is asked in another, which the call's time bounds (`_Bounded.bounded`)."""
+    with suppress(duckdb.Error):  # a check outside any call has none open, and begins none
+        cursor.execute("ROLLBACK")
+        cursor.execute("BEGIN")
+    words = {_name(word) for word in map(_WORD.match, _words(statement)[1])}
+    found = sorted((_lines(ascii_lower(column)) not in words, catalog, schema, table, column)
+                   for catalog, schema, table, column, kind in cursor.recorded_decimals()
+                   if pg_projection.unplannable(kind) and _lines(ascii_lower(table)) in words)
+    if not found or not _may_name_unplannable(cursor, statement, {_lines(each[3]) for each in found}):
+        return None
+    untold, catalog, *key = found[0]
+    where = "a column of " + ".".join(map(_quoted, (catalog, *key[:2]))) if untold else _where(catalog, *key)
+    fact = _column_facts(cursor, catalog, [key[1]]).get(tuple(key), pg_projection.ColumnFacts(found=False))
+    if pg_projection.unplannable_now(fact):
+        return _unheld(where, True)
+    hold.read_again(cursor)
+    return _not_read(f"DuckDB's record of {where} was not the source's, and DuckDB has read the source's catalogue again "
+                     "now. Send the statement again")
+
+
+def _unplannable_columns(cursor, statement: str, hold, told: Callable[[], tuple]) -> list[_Stale]:
+    """The columns `statement` names, or gives a value, that DuckDB records with digits it cannot plan over
+    (`pg_projection.unplannable`), found before DuckDB plans it as it will run: by a plan made with DuckDB's optimiser
+    off, which it can make over such a column too, and which holds every table of the other and each column of theirs the
+    statement names, one the optimiser leaves out among them. Such a column the source holds with digits DuckDB has no
+    decimal of is refused, as `_unreadable_columns` refuses it; one the source holds otherwise is returned, for DuckDB
+    to read the catalogue again (`check_projections`). The source is asked of such a column alone.
+
+    It is planned on the call's own cursor: another would take a second connection of the source's, and see another
+    transaction's catalogue. The optimiser is on again before anything else is planned on it; where the plan fails, the
+    call's time runs out or it is cancelled before that, this raises, and the cursor is closed with nothing sent. DuckDB
+    fails to plan some statements over such a column with its optimiser off too, by an internal error: `_unbound`."""
+    written: set[str] = set()
+    cursor.execute(_OPTIMISER("disable"))
+    try:
+        scans = projected_scans(cursor, statement, None, written)
+    except duckdb.InternalException as exc:
+        raise (_unbound(cursor, statement, hold) or exc) from None
+    cursor.execute(_OPTIMISER("enable"))
+    named = [(_lines(table), {line for column in columns for line in _lines(column)}) for table, columns in scans if columns]
+    targets = {_lines(table) for table in written}
+    if not _may_name_unplannable(cursor, statement, targets.union(table for table, _ in named)):
+        return []
+    found = []
+    for catalog, *key, kind in cursor.recorded_decimals():
+        table, column = _lines(key[1]), set(_lines(key[2]))
+        is_read = any(table == each and column <= lines for each, lines in named)
+        if pg_projection.unplannable(kind) and (
+                is_read or table in targets and _gives_a_value(cursor, *told(), catalog, *key)):
+            fact = _column_facts(cursor, catalog, [key[1]]).get(tuple(key), pg_projection.ColumnFacts(found=False))
+            if pg_projection.unplannable_now(fact):
+                raise _unheld(_where(catalog, *key), is_read)
+            found.append(_Stale(_where(catalog, *key), (catalog, fact), kind, True))
+    return found
+
+
+def _name(word: re.Match) -> tuple[str, ...]:
+    """The name a word of a statement, as `_WORD` matches it, is one of, in lower case and as `_lines` reads a name."""
+    return _lines(ascii_lower(word[0] if word[1] is None else word[1].replace('""', '"')))
+
+
+def _may_name_unplannable(cursor, statement: str, tables: set[tuple[str, ...]]) -> bool:
+    """Whether a table `statement` names has a column DuckDB cannot plan over, by DuckDB's record of it, which asks the
+    source nothing. `tables` are those of its plan, which gives each without its schema, as `_lines` reads a name: so
+    each is looked up under every name the statement's text spells it by, as DuckDB binds that name. True too where the
+    text spells one by no name DuckDB finds."""
+    tables = {tuple(map(ascii_lower, table)) for table in tables}
+    left, words = set(tables), [_WORD.match(word) for word in _words(statement)[1]] if tables else []
+    spelled: dict[str, tuple[str, ...]] = {}  # each name the text gives one of them, and the table's, once however often
+    for i, word in enumerate(words):
+        name = _name(word)
+        if name in tables:
+            first = i
+            while first > 1 and words[first - 1][0] == ".":
+                first -= 2
+            spelled["".join(each[0] for each in words[first:i + 1])] = name
+    for each, name in spelled.items():
+        with suppress(duckdb.ProgrammingError):  # a column of the name, say
+            columns = cursor.execute(f"DESCRIBE SELECT * FROM {each}").fetchall()
+            if any(pg_projection.unplannable(kind) for _, kind, *_ in columns):
+                return True
+            left.discard(name)
+    return bool(left)
 
 
 def _told(statement: str) -> tuple:
@@ -1349,11 +1472,12 @@ def check_projections(cursor, statement, hold=None, targets: Sequence[str] = ())
     whose reading turns on DuckDB's record of it -- its type, and a numeric's digits, an enum's labels and a composite's
     fields, asked of the source for a statement that reads one --, or a relation the scan could read that DuckDB's
     record does not describe, has DuckDB read the source's catalogue again, and the statement checked again from its plan
-    on; still not the source's, it is refused. An EXPLAIN is let through unchecked where it plans alone, and
-    refused where it runs what it explains; a part of a statement DuckDB's parser gives no text of its own (a PIVOT's,
-    which it runs while planning) is refused before anything is planned. A table the statement writes values to is
-    compared too, in the catalogs `targets`, and a column of digits DuckDB holds no decimal of is written no more than
-    it is read (`_unreadable_columns`).
+    on; still not the source's, it is refused. Before each such plan, one made with DuckDB's optimiser off finds the
+    columns of digits DuckDB cannot plan over (`_unplannable_columns`). An EXPLAIN that plans alone is checked for those
+    alone, and refused where that plan cannot be read (`projected_scans`) or it runs what it explains; a part of a
+    statement DuckDB's parser gives no text of its own (a PIVOT's, which it runs while planning) is refused before
+    anything is planned. A table the statement writes values to is compared too, in the catalogs `targets`, and a column
+    of digits DuckDB holds no decimal of is written no more than it is read (`_unreadable_columns`).
 
     Of an enum or a composite DuckDB can record other than the source has from a new reading as well. Two readings that
     give the same record show it, both made for this call, whose transaction read the source's type too, and none is made
@@ -1371,7 +1495,7 @@ def check_projections(cursor, statement, hold=None, targets: Sequence[str] = ())
     if statement.type == duckdb.StatementType.EXPLAIN:
         if _explains_by_running(text):
             raise _not_read("EXPLAIN ANALYZE runs the statement it explains, which is not checked ahead")
-        return
+        text = _explained(text)
     if not text.strip():
         raise _not_read("DuckDB's parser gives a part of it no text of its own, so it cannot be planned ahead")
     if not isinstance(cursor, _Bounded):
@@ -1380,7 +1504,9 @@ def check_projections(cursor, statement, hold=None, targets: Sequence[str] = ())
     told = functools.cache(lambda: _told(text))  # read once, and only where a column asks: it can list thousands of rows
     met: dict[tuple, tuple] = {}  # a column, as it is on the source -> DuckDB's record of it at each check so far
     for readings_left in (3, 2, 1, 0):
-        stale = _unreadable_columns(cursor, text, hold, targets, told)
+        stale = _unplannable_columns(cursor, text, hold, told) or (
+            [] if statement.type == duckdb.StatementType.EXPLAIN else
+            _unreadable_columns(cursor, text, hold, targets, told))
         met = {(each.where, each.live): (*met.get((each.where, each.live), ()), each.recorded) for each in stale}
         unsettled = []
         for each in stale:
@@ -1684,6 +1810,16 @@ class _Bounded:
 
     def in_time(self) -> None:
         _within(self._waiting.deadline)
+
+    def recorded_decimals(self) -> list[tuple[str, str, str, str, str]]:
+        """What `_RECORDED_DECIMALS` answers, read outside the source's schema, where DuckDB would ask the source for the
+        names of its own it looks up: the call's search path is reset for it and set back after. On the call's cursor, so
+        within the call's time and on the one connection of the source the call has: one of its own opened another."""
+        path = duckdb_search_path(self)
+        self.execute(OUTSIDE_THE_SOURCE)
+        recorded = self.execute(_RECORDED_DECIMALS).fetchall()
+        self.execute(f"SET search_path = {attach_literal(path)}")
+        return recorded
 
     def recorded_type(self, catalog: str, schema: str, table: str, column: str):
         """The type DuckDB's record has of the column, as DuckDB binds a read of it, which it is not sent: nothing is
