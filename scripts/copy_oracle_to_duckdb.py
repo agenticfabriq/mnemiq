@@ -22,9 +22,10 @@ What it does, in order:
 - **Resumes.** Each table is copied in one DuckDB transaction, committed after its last row with its row in
   `mnemiq.copied_tables`, so a copy stopped mid-table, even by the process dying, leaves no trace of that table. A rerun
   skips a table recorded complete unless `--replace`. The file records the one source it copies (`mnemiq.copy_source`:
-  its host, port and service, the owner and the read user, and nothing else of its connection string), and a file
-  recording another, or holding tables with no record of their source, is refused before Oracle is reached. A string
-  that leads to several services is no one place: its copy records none, and is not added to.
+  its host, port and service, the owner and the read user, with the administrator's session the connection string asks
+  for, and nothing else of that string), and a file recording another, or holding tables with no record of their source,
+  is refused before Oracle is reached. A string that leads to several services, or that cannot be written shorter and
+  read back the same, is no one place: its copy records none, and is not added to.
 - **Comments and keys.** `ALL_TAB_COMMENTS` and `ALL_COL_COMMENTS` become DuckDB `COMMENT ON` statements, and the keys
   `ALL_CONSTRAINTS` declares between copied tables of the owner become rows of `mnemiq.declared_keys`. The DuckDB
   adapter reads both, so a store enriched on the copy keeps them. Nothing in DuckDB enforces a key, so an orphan row

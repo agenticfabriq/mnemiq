@@ -28,7 +28,7 @@ _URL = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]+:")  # a scheme of two letters or mo
 _MAY_HOLD_A_PASSWORD = re.compile(r"[@=]|://")
 _ASCII_CASE = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 _EASY = re.compile(r"[A-Za-z0-9_.\-]*")  # what a host or a service may hold in Oracle's short form, `host:port/service`
-_CREDENTIAL = re.compile(r"(password|secret|token)\s*=", re.IGNORECASE)  # how such an option's name ends
+_CREDENTIAL = re.compile(r"(password|secret|secret_access_key|token)\s*=", re.IGNORECASE)  # how such an option's name ends
 _SAYS_WHERE = re.compile(r"[/(:]")  # an Oracle connect string that is no alias of a `tnsnames.ora`
 
 

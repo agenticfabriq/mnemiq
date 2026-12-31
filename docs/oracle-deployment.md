@@ -415,8 +415,10 @@ leaves no trace of the table it was copying (and, with `--replace`, keeps the co
 run it again and it copies what is missing, skipping the tables it recorded as copied whole
 (`--replace` copies those again too). The file records the one source it is a copy of
 (`mnemiq.copy_source`: its host, port and service, the database reached there by that database's own
-names, so an address that now leads elsewhere is told apart, the owner and the user that read it) and
-nothing else of the connection string, or no address where the string lists several services, and each
+names, so an address that now leads elsewhere is told apart, the owner, and the user that read it, as
+`READER AS SYSDBA` where the connection string asks for that session, which no row policy binds) and
+nothing else of the connection string. It records no address where the string lists several services,
+or names one that Oracle's address syntax cannot give back. It records too each
 table copied whole (`mnemiq.copied_tables`), so a file holding another source's copy, or tables with
 no record of their source, is refused before Oracle is reached, as is a file that records no address: copy into a new `--out`
 instead. An earlier version recorded the
