@@ -10,15 +10,24 @@ import re
 import threading
 import time
 import types
+from contextlib import contextmanager
 
 import duckdb
 import pytest
 
 import mnemiq.adapters.duckdb as duckdb_module
 from mnemiq.adapters import pg_projection
-from mnemiq.adapters.pg_projection import STALE, UNTRUSTED_CAST, UNTRUSTED_OWNER, ColumnFacts
-from mnemiq.adapters.base import NoConnectionInTime, QueryTimedOut
+from mnemiq.adapters.pg_projection import (STALE, TOO_DEEP, UNHELD_DIGITS, UNTOLD, UNTRUSTED_CAST, UNTRUSTED_OWNER,
+                                           ColumnFacts, Part)
+from mnemiq.adapters.base import NoConnectionInTime, QueryTimedOut, SourceNotReached
+from mnemiq.authz.grants import GrantSet
 from mnemiq.execute.runner import StatementWithheld
+from mnemiq.sql.decide_write import decide_write
+from mnemiq.sql.marks import parse_one
+from mnemiq.sql.policy import AccessPolicy
+from mnemiq.sql.qualify import object_key
+from mnemiq.sql.scope import table_and_columns_written
+from mnemiq.sql.verdict import ApprovedWrite
 
 
 @pytest.mark.parametrize(("recorded", "uncast", "array", "reads"), [
@@ -34,8 +43,8 @@ def test_duckdbs_record_reads_uncast_only_as_the_live_types_own_reading(recorded
 
 @pytest.mark.parametrize(("recorded", "oid", "array", "reads"), [
     ("INTEGER", 23, False, True), ("INTEGER[]", 23, True, True), ("INTEGER[][]", 23, True, True),
-    ("VARCHAR", 25, False, True), ("DOUBLE", 1700, False, True), ("DECIMAL(10,2)", 1700, False, True),
-    ("DECIMAL(10,2)[]", 1700, True, True), ("TIMESTAMP WITH TIME ZONE", 1184, False, True),
+    ("VARCHAR", 25, False, True), ("DOUBLE", 1700, False, True), ("DOUBLE[]", 1700, True, True),
+    ("DECIMAL(10,2)", 1700, False, False), ("TIMESTAMP WITH TIME ZONE", 1184, False, True),
     ("STRUCT(x DOUBLE, y DOUBLE)", 600, False, True), ("UINTEGER", 26, False, True),
     ("VARCHAR", 23, False, False), ("INTEGER", 23, True, False), ("INTEGER[]", 23, False, False),
     ("BIGINT", 23, False, False), ("VARCHAR", 1700, False, False), ("TIMESTAMP", 1184, False, False)])
@@ -43,6 +52,34 @@ def test_duckdbs_record_of_a_built_in_column_reads_uncast_only_as_duckdb_reads_i
     """The built-in types DuckDB 1.5.4 reads with no cast, as it records them (pinned against DuckDB on a server by
     `test_duckdb_reads_with_no_cast_exactly_the_built_in_types_the_check_reads_as_they_are`)."""
     assert pg_projection.reads_uncast(recorded, f"builtin:{oid}", array) is reads
+
+
+@pytest.mark.parametrize(("recorded", "array", "text"), [
+    ("VARCHAR", False, True), ("VARCHAR[]", True, True), ("VARCHAR[][]", True, True), ("VARCHAR[]", False, False),
+    ("VARCHAR", True, False), ("DECIMAL(10,2)", False, False), ("DOUBLE[]", False, False), ("DECIMAL(10,2)[]", True, False),
+    ("ENUM('VARCHAR')", False, False)])
+def test_a_record_is_text_only_where_it_says_so_for_as_many_levels_as_the_type_has(recorded, array, text):
+    facts = ColumnFacts(found=True, of_an_array=array)
+    assert pg_projection.recorded_as_text(recorded, facts) is text
+
+
+@pytest.mark.parametrize(("digits", "recorded"), [
+    ((10, 2), "DECIMAL(10,2)"), ((1, 0), "DECIMAL(1,0)"), ((2, 5), "DECIMAL(2,5)"), ((18, 18), "DECIMAL(18,18)"),
+    ((19, 19), "DECIMAL(19,19)"), ((19, 38), "DECIMAL(19,38)"), ((38, 0), "DECIMAL(38,0)"),
+    ((38, 38), "DECIMAL(38,38)"), ((39, 0), "DOUBLE"), ((39, -2), "DOUBLE"), ((39, 39), "DOUBLE"),
+    ((1000, 1000), "DOUBLE"), ((1000, -1000), "DOUBLE"), ((18, 19), None), ((10, 38), None), ((38, 39), None),
+    ((38, 256), None), ((3, 1000), None), ((38, -1), None), ((18, -1), None), ((3, -1000), None),
+    ((38, -1000), None), (None, "DOUBLE")])
+def test_a_numeric_is_recorded_by_the_digits_its_type_modifier_holds(digits, recorded):
+    """Read by that record alone, a column and an array; and one of digits DuckDB has no decimal for by none, which no
+    reading of the catalogue again would mend."""
+    modifier = -1 if digits is None else ((digits[0] << 16) | (digits[1] & 0x7FF)) + 4  # as PostgreSQL makes it
+    assert pg_projection.numeric_reading(modifier) == recorded
+    for array in (False, True):
+        facts, levels = ColumnFacts(found=True, uncast="builtin:1700", of_an_array=array, modifier=modifier), "[]" * array
+        for record in ("DOUBLE", "DECIMAL(10,2)", "DECIMAL(10,3)", "DECIMAL(38,0)", recorded or "VARCHAR"):
+            expected = UNHELD_DIGITS if recorded is None else None if record == recorded else STALE
+            assert pg_projection.refusal_reason(facts, record + levels, frozenset()) == expected, (record, array)
 
 
 TRUSTED = ColumnFacts(found=True, owners_trusted=True)
@@ -70,7 +107,7 @@ def _casts(*functions: int, to: int = VARCHAR) -> frozenset[tuple[int, int]]:
     (ColumnFacts(found=True, uncast="composite", owners_trusted=True), "VARCHAR", frozenset(), STALE),
     # a built-in type DuckDB reads with no cast, its record agreeing: read whoever can act as its type's owner
     (ColumnFacts(found=True, uncast="builtin:23", owners_trusted=False), "INTEGER", frozenset(), None),
-    (ColumnFacts(found=True, uncast="builtin:1700", owners_trusted=False), "DECIMAL(10,2)", frozenset(), None),
+    (ColumnFacts(found=True, uncast="builtin:1700", owners_trusted=False), "DOUBLE", frozenset(), None),
     (ColumnFacts(found=True, uncast="builtin:1043", of_an_array=True, owners_trusted=False), "VARCHAR[]", frozenset(),
      None),
     # its record another reading: DuckDB's record is not the source's, whoever owns the type
@@ -158,20 +195,33 @@ def test_the_functions_a_cast_runs_are_read_only_where_they_decide_the_read():
 
 
 def test_each_column_is_keyed_by_where_it_is_and_one_the_source_does_not_answer_for_is_absent():
-    rows = [("public", "t", "a", None, None, False, "d_mood", None, True, None, None),
-            ("public", "t", "a", None, None, False, "d_mood", None, True, VARCHAR, 17),
-            ("public", "t", "a", None, None, False, "d_mood", None, True, BYTEA, 18),
-            ("other", "t", "a", "enum", None, True, "_mood", "mood", False, None, None),
-            ("other", "t", "n", None, 23, False, "int4", None, False, None, None),
-            ("other", "t", "m", None, 1043, True, "_varchar", "varchar", False, None, None)]
+    rows = [("public", "t", "a", None, None, -1, 90, False, "d_mood", None, True, None, None),
+            ("public", "t", "a", None, None, -1, 90, False, "d_mood", None, True, VARCHAR, 17),
+            ("public", "t", "a", None, None, -1, 90, False, "d_mood", None, True, BYTEA, 18),
+            ("other", "t", "a", "enum", None, -1, 70, True, "_mood", "mood", False, None, None),
+            ("other", "t", "n", None, 23, -1, 23, False, "int4", None, False, None, None),
+            ("other", "t", "m", None, 1043, 14, 1043, True, "_varchar", "varchar", False, None, None),
+            ("other", "t", "d", None, 1700, 655366, 1700, False, "numeric", None, False, None, None),
+            ("other", "t", "k", "composite", None, -1, 71, False, "pair", None, False, None, None),
+            ("other", "t", "l", "enum", None, -1, 72, False, "point", None, False, None, None),
+            ("other", "t", "r", None, None, -1, 16384, True, "_r", "r", False, None, None),
+            ("other", "t", "i", None, None, -1, 16383, False, "inet", None, False, None, None)]
     facts = pg_projection.facts_from_rows(rows)
     assert facts == {
-        ("public", "t", "a"): ColumnFacts(found=True, owners_trusted=True,
-                                          cast_functions=frozenset({(VARCHAR, 17), (BYTEA, 18)})),
-        ("other", "t", "a"): ColumnFacts(found=True, uncast="enum", of_an_array=True),
+        ("public", "t", "a"): ColumnFacts(
+            found=True, owners_trusted=True, cast_functions=frozenset({(VARCHAR, 17), (BYTEA, 18)}), type_name="d_mood"),
+        ("other", "t", "a"): ColumnFacts(
+            found=True, uncast="enum", of_an_array=True, made_as=70, type_name="_mood"),
         # a built-in type's mark, made of its oid as the source gives it, a number
-        ("other", "t", "n"): ColumnFacts(found=True, uncast="builtin:23"),
-        ("other", "t", "m"): ColumnFacts(found=True, uncast="builtin:1043", of_an_array=True)}
+        ("other", "t", "n"): ColumnFacts(found=True, uncast="builtin:23", type_name="int4"),
+        ("other", "t", "m"): ColumnFacts(
+            found=True, uncast="builtin:1043", of_an_array=True, modifier=14, type_name="_varchar"),
+        ("other", "t", "d"): ColumnFacts(found=True, uncast="builtin:1700", modifier=655366, type_name="numeric"),
+        ("other", "t", "k"): ColumnFacts(found=True, uncast="composite", made_as=71, type_name="pair"),
+        ("other", "t", "l"): ColumnFacts(found=True, uncast="enum", made_as=72, type_name="point"),
+        # a type a later object made is known by its oid too
+        ("other", "t", "r"): ColumnFacts(found=True, of_an_array=True, made_as=16384, type_name="_r"),
+        ("other", "t", "i"): ColumnFacts(found=True, type_name="inet")}
     assert ("public", "t", "b") not in facts
 
 
@@ -198,21 +248,29 @@ def test_a_column_whose_types_are_not_plainly_named_is_decided_as_one_read_throu
     record of it, with no reading of the catalogue again; a trusted one read where no conversion runs a function this
     engine does not trust."""
     array = element_name is not None
-    rows = [("public", "t", "c", uncast, native, array, type_name, element_name, False, VARCHAR_ARRAY, 7),
-            ("public", "t", "s", uncast, native, array, type_name, element_name, True, VARCHAR, 7)]
+    rows = [("public", "t", "c", uncast, native, -1, 70, array, type_name, element_name, False, VARCHAR_ARRAY, 7),
+            ("public", "t", "s", uncast, native, -1, 70, array, type_name, element_name, True, VARCHAR, 7)]
     facts = pg_projection.facts_from_rows(rows)
     role, trusted = facts[("public", "t", "c")], facts[("public", "t", "s")]
-    assert role == ColumnFacts(found=True, of_an_array=array, cast_functions=_casts(7, to=VARCHAR_ARRAY))
+    assert role == ColumnFacts(
+        found=True, of_an_array=array, cast_functions=_casts(7, to=VARCHAR_ARRAY), type_name=type_name)
     reading = "ENUM('a')" if uncast == "enum" else "STRUCT(a INTEGER)"
     for recorded in (reading, reading + "[]", "VARCHAR", "VARCHAR[]"):
         assert pg_projection.refusal_reason(role, recorded, frozenset()) == UNTRUSTED_OWNER, recorded
         assert pg_projection.refusal_reason(trusted, recorded, frozenset({7})) == UNTRUSTED_CAST, recorded
         assert pg_projection.refusal_reason(trusted, recorded, frozenset()) is None, recorded
     # plainly named, the same column is read as DuckDB's record of it reads it
-    plain = pg_projection.facts_from_rows([("public", "t", "c", uncast, native, array, "zz" if not array else "_zz",
+    plain = pg_projection.facts_from_rows([("public", "t", "c", uncast, native, -1, 70, array, "zz" if not array else "_zz",
                                             "zz" if array else None, False, None, None)])[("public", "t", "c")]
     assert pg_projection.refusal_reason(plain, reading + ("[]" if array else ""), frozenset()) is None
     assert pg_projection.refusal_reason(plain, "VARCHAR[]", frozenset()) == STALE
+
+
+def test_the_same_facts_are_written_alike_in_whatever_order_the_source_gives_them():
+    """What is known of a type's record is kept by how its facts are written (`_Stale.pair`)."""
+    rows = [("public", "t", "c", None, None, -1, 20000, False, "own", None, True, VARCHAR, oid) for oid in (16400, 16406)]
+    assert len({repr({(VARCHAR, oid) for *_, oid in order}) for order in (rows, rows[::-1])}) == 2  # a set of them is not
+    assert len({repr(pg_projection.facts_from_rows(order)) for order in (rows, rows[::-1])}) == 1
 
 
 def test_the_built_in_types_read_with_no_cast_are_plainly_named():
@@ -226,6 +284,176 @@ def test_the_built_in_types_read_with_no_cast_are_plainly_named():
         assert pg_projection.plainly_named(name, None), name
         if oid in pg_projection.NATIVE_ARRAY_ELEMENTS:
             assert pg_projection.plainly_named("_" + name, name), name
+
+
+# What types are made of, by oid: 70 an enum, 71 a composite of a text, an integer, an array of 70, a numeric and a
+# point, 72 of 71 and an array of it, 73 a domain over an integer, 74 of an integer and an inet, 75 of a name, 76 of a
+# 73, 77 of a range and an array of it, 78 of the array, 80 of 79, an enum of no label, 81 a domain over
+# 70, 82 of an integer and an 81, 83 of a 74, 84 a domain over 74, 85 of an 84, 86 of an int2vector,
+# 87 of an array of text, 88 of a 70 named as DuckDB names an enum's labels.
+MADE = {
+    70: [Part("low", None), Part("high", None)],
+    71: [Part("a", 25), Part("b", 23), Part("m", 70, True), Part("n", 1700), Part("p", 600)],
+    72: [Part("i", 71), Part("is", 71, True)], 73: [Part(None, 23)],
+    74: [Part("a", 23), Part("i", 869)], 75: [Part("n", 19, textual=True)], 76: [Part("d", 73)],
+    77: [Part("w", 90), Part("ws", 90, True)], 78: [Part("ws", 90, True)], 80: [Part("e", 79)], 81: [Part(None, 70)],
+    82: [Part("a", 23), Part("d", 81)], 83: [Part("c", 74)], 84: [Part(None, 74)], 85: [Part("d", 84)],
+    86: [Part("a", 23), Part("v", 21, True)], 87: [Part("ts", 25, True, textual=True)], 88: [Part("values", 70)]}
+
+
+@pytest.mark.parametrize(("oid", "recorded", "reason"), [
+    (70, "ENUM('low', 'high')", None), (70, "ENUM('high', 'low')", STALE), (70, "ENUM('low')", STALE),
+    (71, "STRUCT(a VARCHAR, b INTEGER, m ENUM('low', 'high')[], n DOUBLE, p STRUCT(x DOUBLE, y DOUBLE))", None),
+    (71, "STRUCT(b VARCHAR, a INTEGER, m ENUM('low', 'high')[], n DOUBLE, p STRUCT(x DOUBLE, y DOUBLE))", STALE),
+    (71, "STRUCT(a VARCHAR, b BIGINT, m ENUM('low', 'high')[], n DOUBLE, p STRUCT(x DOUBLE, y DOUBLE))", STALE),
+    (71, "STRUCT(a VARCHAR, b INTEGER, m ENUM('low')[], n DOUBLE, p STRUCT(x DOUBLE, y DOUBLE))", STALE),
+    (71, "STRUCT(a VARCHAR, b INTEGER, m ENUM('low', 'high'), n DOUBLE, p STRUCT(x DOUBLE, y DOUBLE))", STALE),
+    (71, "STRUCT(a VARCHAR, b INTEGER, m ENUM('low', 'high')[], n DOUBLE)", STALE),
+    (71, "STRUCT(a VARCHAR, b INTEGER, m ENUM('low', 'high')[], n DOUBLE, p DOUBLE[])", STALE),
+    (71, "ENUM('low', 'high')", STALE), (70, "STRUCT(low VARCHAR, high VARCHAR)", STALE),
+    (72, "STRUCT(i STRUCT(a INTEGER), \"is\" STRUCT(a INTEGER)[])", STALE),
+    (72, "STRUCT(i INTEGER, \"is\" INTEGER[])", STALE),
+    # a field recorded as text: as it is sent, or as DuckDB records what it does not know or find, the rest compared still
+    (75, "STRUCT(n VARCHAR)", None), (75, "STRUCT(n INTEGER)", STALE), (76, "STRUCT(d INTEGER)", None),
+    (82, "STRUCT(a INTEGER, d ENUM('low', 'high'))", None), (72, "STRUCT(i VARCHAR, \"is\" VARCHAR[])", UNTOLD),
+    (74, "STRUCT(a INTEGER, i VARCHAR)", UNTOLD), (74, "STRUCT(i INTEGER, a VARCHAR)", STALE),
+    (74, "STRUCT(a INTEGER, i INTEGER)", STALE), (74, "STRUCT(a VARCHAR, i VARCHAR)", STALE),
+    (71, "STRUCT(a VARCHAR, b INTEGER, m VARCHAR, n DOUBLE, p STRUCT(x DOUBLE, y DOUBLE))", UNTOLD),
+    (71, "STRUCT(a VARCHAR, b INTEGER, m VARCHAR, n DOUBLE, p VARCHAR)", STALE),
+    (76, "STRUCT(d VARCHAR)", UNTOLD), (76, "STRUCT(d BIGINT)", STALE), (80, "STRUCT(e VARCHAR)", UNTOLD),
+    (80, "STRUCT(e ENUM('low'))", STALE), (82, "STRUCT(a INTEGER, d ENUM('low'))", STALE),
+    (82, "STRUCT(a INTEGER, d VARCHAR)", UNTOLD), (82, "STRUCT(a INTEGER, d DATE)", STALE),
+    (83, "STRUCT(c STRUCT(a INTEGER))", STALE), (83, "STRUCT(c STRUCT(a INTEGER, i VARCHAR))", UNTOLD),
+    (85, "STRUCT(d STRUCT(a INTEGER, i VARCHAR))", UNTOLD), (86, "STRUCT(a INTEGER, v VARCHAR)", UNTOLD),
+    (86, "STRUCT(a INTEGER, v SMALLINT[])", None),
+    # as a column recorded as text itself, which is read through a cast, and of a type of no parts made later
+    (70, "VARCHAR", STALE), (72, "VARCHAR", STALE),
+    (77, "STRUCT(w VARCHAR, ws VARCHAR)", UNTOLD), (77, "STRUCT(w VARCHAR)", STALE),
+    (78, "STRUCT(ws VARCHAR[])", UNTOLD), (78, "STRUCT(ws VARCHAR)", UNTOLD), (87, "STRUCT(ts VARCHAR[])", None),
+    (87, "STRUCT(ts VARCHAR)", UNTOLD), (88, "ENUM('low', 'high')", STALE), (88, "STRUCT(values ENUM('low', 'high'))", None)])
+def test_a_record_of_an_enum_or_a_composite_is_compared_by_all_the_type_is_made_of(oid, recorded, reason):
+    record = duckdb.sqltype(recorded)
+    for listed in (record, duckdb.list_type(record), duckdb.list_type(duckdb.list_type(record))):
+        facts = ColumnFacts(found=True, made_as=oid, of_an_array=listed is not record)
+        assert pg_projection.made_reason(listed, facts, MADE) == reason
+
+
+class _Asked(dict):
+    """What types are made of, counting how often it is asked."""
+
+    asked = 0
+
+    def get(self, *args):
+        self.asked += 1
+        return super().get(*args)
+
+    def __getitem__(self, key):
+        self.asked += 1
+        return super().__getitem__(key)
+
+
+def test_a_type_met_at_many_places_is_compared_once():
+    """A type whose two fields are of one whose two fields are of one, and so on: 2 ** 14 places in the record."""
+    made = _Asked({i: [Part("a", i + 1), Part("b", i + 1)] for i in range(20000, 20014)} | {20014: [Part("n", 23)]})
+    record, wrong = duckdb.struct_type({"n": "INTEGER"}), duckdb.struct_type({"n": "BIGINT"})
+    for _ in range(14):
+        record, wrong = duckdb.struct_type({"a": record, "b": record}), duckdb.struct_type({"a": record, "b": wrong})
+    facts = ColumnFacts(found=True, made_as=20000)
+    assert pg_projection.made_reason(record, facts, made) is None and made.asked == 15
+    assert pg_projection.made_reason(wrong, facts, made) == STALE and made.asked <= 15 + 2 * 15
+
+
+class _Record:
+    """DuckDB's record of a composite, which fails once its text is asked for, as long as its places are many, or its
+    fields a tenth time."""
+
+    id = "struct"
+
+    def __init__(self, **children) -> None:
+        self._children, self._asked = list(children.items()), 0
+
+    @property
+    def children(self) -> list:
+        self._asked += 1
+        assert self._asked < 10, "the record was gone through again"
+        return self._children
+
+    def __str__(self) -> str:
+        raise AssertionError("the record was written out")
+
+
+def test_a_record_of_as_many_places_as_no_text_holds_is_compared():
+    """2 ** 60 places, of a type at each of 60 levels."""
+    made = _Asked({i: [Part("a", i + 1), Part("b", i + 1)] for i in range(20000, 20060)} | {20060: [Part("n", 23)]})
+    record = _Record(n=duckdb.sqltypes.INTEGER)
+    for _ in range(60):
+        record = _Record(a=record, b=record)
+    assert pg_projection.made_reason(record, ColumnFacts(found=True, made_as=20000), made) is None and made.asked == 61
+
+
+@pytest.mark.parametrize("arrays", [False, True])
+def test_types_within_one_another_are_compared_to_a_depth(arrays):
+    """An array of a type is no further type: a composite holding an array of a composite is two."""
+    made = {i: [Part("v", i + 1, arrays)] for i in range(20000, 20200)} | {20200: [Part("v", 23)]}
+    records = [duckdb.struct_type({"v": "INTEGER"})]
+    while len(records) < 201:
+        records.append(duckdb.struct_type({"v": duckdb.list_type(records[-1]) if arrays else records[-1]}))
+    for levels, reason in ((1, None), (99, None), (100, TOO_DEEP), (200, TOO_DEEP)):
+        facts = ColumnFacts(found=True, made_as=20201 - levels)
+        assert pg_projection.made_reason(records[levels - 1], facts, made) == reason, levels
+        assert pg_projection.made_reason(records[levels], facts, made) == (STALE if levels < 100 else TOO_DEEP), levels
+    both = made | {20301: [Part("deep", 20001), Part("n", 23)]}  # and a field that is not the source's settles it
+    record = duckdb.struct_type({"deep": records[199], "n": "BIGINT"})
+    assert pg_projection.made_reason(record, ColumnFacts(found=True, made_as=20301), both) == STALE
+
+
+def test_a_numeric_is_held_where_the_power_of_ten_cut_to_its_integer_is_past_its_values():
+    """The kinds of a scale DuckDB's decimal has that are not held are these, each of a scale past its precision."""
+    kinds = [(p, s) for p in range(1, 39) for s in range(0, (18 if p <= 18 else 38) + 1)]
+    reads = {(p, s): pg_projection.numeric_reading((p << 16 | s) + 4) for p, s in kinds}
+    assert [kind for kind in kinds if reads[kind] is None] == [
+        (p, s) for p in (1, 2, 3) for s in (16, 17, 18)] + [(4, 12), (4, 16), (4, 17), (4, 18), (9, 14)]
+    assert all(read in (None, f"DECIMAL({p},{s})") for (p, s), read in reads.items())
+
+
+def test_a_type_recorded_as_an_enum_or_a_composite_is_compared_by_what_it_is_made_of():
+    """A domain over a composite, one over an integer, a range, which is made of nothing, and a domain over an array of
+    the composite. An array's record is a list, and a list the record of no composite."""
+    made = {20000: [Part(None, 20001)], 20001: [Part("x", 23)], 20002: [Part(None, 23)], 20004: [Part(None, 20001, True)]}
+    record = duckdb.struct_type({"x": "INTEGER"})
+    for oid, alone, listed in ((20000, None, STALE), (20002, STALE, STALE), (20003, STALE, STALE), (20004, STALE, None)):
+        facts = ColumnFacts(found=True, made_as=oid)
+        assert pg_projection.made_reason(record, facts, made) == alone, oid
+        assert pg_projection.made_reason(duckdb.list_type(record), facts, made) == listed, oid
+        an_array = ColumnFacts(found=True, made_as=oid, of_an_array=True)
+        assert pg_projection.made_reason(duckdb.list_type(record), an_array, made) == alone, oid
+    assert pg_projection.made_reason(duckdb.sqltype("ENUM('x')"), ColumnFacts(found=True, made_as=20000), made) == STALE
+
+
+def test_a_type_met_at_many_places_is_taken_once_into_what_it_is_known_by():
+    """A type whose two fields are of one whose two fields are of one, and so on, 12 levels of it."""
+    made = _Asked({i: [Part("a", i + 1), Part("b", i + 1, True)] for i in range(20000, 20012)} | {20012: [Part("n", 23)]})
+    assert len(pg_projection.all_made_of(20000, made)) == 13 and made.asked == 2 * 13
+
+
+def test_a_type_is_known_by_all_it_is_made_of_at_every_level():
+    """A label of an enum, two composites down, by a field recorded as text among them."""
+    assert pg_projection.all_made_of(72, MADE) != pg_projection.all_made_of(72, MADE | {70: [Part("low", None)]})
+    assert pg_projection.all_made_of(85, MADE) != pg_projection.all_made_of(85, MADE | {74: [Part("a", 23)]})
+    assert pg_projection.all_made_of(72, MADE) == pg_projection.all_made_of(72, MADE | {74: [Part("a", 23)]})
+
+
+@pytest.mark.parametrize(("oid", "name"), [(601, "lseg"), (602, "path"), (603, "box"), (604, "polygon"), (628, "line"),
+                                           (718, "circle")])
+def test_a_field_of_a_geometric_type_is_read_by_a_record_of_its_numbers_alone(oid, name):
+    """Of a composite's geometric field and one of an array of it, DuckDB 1.5.4 records a list of numbers, and a list of
+    those: by any other record the column is read again."""
+    made = {70: [Part("g", oid, type_name=name), Part("gs", oid, True, type_name=f"_{name}")]}
+    for recorded, reason in (("STRUCT(g DOUBLE[], gs DOUBLE[][])", None), ("STRUCT(g DOUBLE, gs DOUBLE[][])", STALE),
+                             ("STRUCT(g STRUCT(x DOUBLE, y DOUBLE), gs DOUBLE[][])", STALE),
+                             ("STRUCT(g DOUBLE[], gs DOUBLE[])", STALE)):
+        facts = ColumnFacts(found=True, made_as=70)
+        assert pg_projection.made_reason(duckdb.sqltype(recorded), facts, made) == reason, recorded
 
 
 def test_a_name_a_literal_cannot_hold_here_is_refused_before_anything_is_read():
@@ -321,8 +549,8 @@ class _Catalogued:
     and `other.t.c` one of a role's; and DuckDB's record describing `public.t` and, until DuckDB has read the source's
     catalogue again `described_after` times, not `other.t`. Every statement is recorded."""
 
-    FACTS = [("public", "t", "c", None, None, False, "d_int", None, True, None, None),
-             ("other", "t", "c", None, None, False, "d_mood", None, False, None, None)]
+    FACTS = [("public", "t", "c", None, None, -1, 90, False, "d_int", None, True, None, None),
+             ("other", "t", "c", None, None, -1, 91, False, "d_mood", None, False, None, None)]
 
     def __init__(self, described_after: int | None):
         self.sql, self.rows, self.described_after = [], [], described_after
@@ -369,11 +597,11 @@ def test_a_relation_of_the_scans_name_duckdb_cannot_describe_is_read_again_and_o
 
 class _Timed:
     """A cursor's stand-in for the whole check on the attached catalogs `catalogs`, each holding a table `t` whose
-    column `c` is of a trusted type, the source's own record of it `live` (an enum, or a type DuckDB reads through a
-    cast) and DuckDB's record VARCHAR until DuckDB has read the source's catalogue again, then `again`. Every statement
-    is recorded."""
+    column `c` is of a trusted type, the source's own record of it `live` (a built-in type's oid, or a type DuckDB reads
+    through a cast) and DuckDB's record VARCHAR until DuckDB has read the source's catalogue again, then `again`. Every
+    statement is recorded."""
 
-    def __init__(self, catalogs: list[str], live: str | None = None, again: str = "VARCHAR"):
+    def __init__(self, catalogs: list[str], live: int | None = None, again: str = "VARCHAR"):
         self.sql, self.rows, self.catalogs, self.live, self.again = [], [], catalogs, live, again
 
     def execute(self, sql, *args):
@@ -385,8 +613,8 @@ class _Timed:
         elif sql == duckdb_module._RECORDED_NAMES:
             self.rows = [(self.catalogs[0], "t")]
         elif sql.startswith("SELECT * FROM postgres_query("):
-            self.rows = [("public", "t", "c", self.live, None, False, "mood" if self.live else "inet", None, True,
-                          None, None)]
+            self.rows = [("public", "t", "c", None, self.live, -1, self.live or 869, False,
+                          "int4" if self.live else "inet", None, True, None, None)]
         elif sql.startswith("DESCRIBE "):
             cleared = duckdb_module._READ_CATALOGUE_AGAIN in self.sql
             self.rows = [("c", self.again if cleared else "VARCHAR", "YES", None, None, None)]
@@ -493,12 +721,12 @@ def test_the_time_a_reads_bound_takes_to_send_counts_against_the_read(monkeypatc
 
 
 def test_a_bound_covers_its_read_alone_so_duckdbs_own_reads_of_the_catalogue_run_under_none():
-    """A column of an enum DuckDB recorded as another type: the check has DuckDB read the source's catalogue again, and
-    reads the facts again after. Each of the check's reads is bounded and the bound lifted right after it, nothing sent
-    between, so DuckDB's own reads of the catalogue -- in its plan, and in its record of each attached catalog -- run
-    under no bound of the check's."""
+    """A column of an integer DuckDB recorded as another type: the check has DuckDB read the source's catalogue again,
+    and reads the facts again after. Each of the check's reads is bounded and the bound lifted right after it, nothing
+    sent between, so DuckDB's own reads of the catalogue -- in its plan, and in its record of each attached catalog --
+    run under no bound of the check's."""
     (statement,) = duckdb.connect().extract_statements("SELECT c FROM t")
-    cursor = _Timed(["fa", "fb"], live="enum", again="ENUM('a', 'b')")
+    cursor = _Timed(["fa", "fb"], live=23, again="INTEGER")
     duckdb_module.check_projections(duckdb_module._Bounded(cursor, time.monotonic() + 10), statement)
     sent = [(catalog, what.split()[0]) for catalog, what in _sent_to_sources(cursor)]
     assert sent == [("fa", "bound"), ("fa", "read"), ("fa", "restored")] * 2, sent
@@ -766,10 +994,10 @@ class _Locked:
         elif sql == duckdb_module._POSTGRES_CATALOGS:
             self.rows = [("src",)]
         elif sql.startswith("SELECT * FROM postgres_query("):
-            self.rows = [("public", "t", "c", "enum", None, False, "mood", None, True, None, None)]
+            self.rows = [("public", "t", "c", None, 23, -1, 23, False, "int4", None, True, None, None)]
         elif sql.startswith("DESCRIBE "):
             cleared = any(sent == duckdb_module._READ_CATALOGUE_AGAIN for sent, _ in self.sql)
-            self.rows = [("c", "VARCHAR" if self.stale and not cleared else "ENUM('a')", "YES", None, None, None)]
+            self.rows = [("c", "VARCHAR" if self.stale and not cleared else "INTEGER", "YES", None, None, None)]
         else:
             self.rows = []
         return self
@@ -810,10 +1038,11 @@ def test_a_read_whose_plan_calls_pg_clear_cache_is_checked_again_from_its_start_
 
 
 def test_a_call_that_must_have_the_record_read_again_gives_up_its_hold_and_checks_again_from_the_start():
-    """The call holds the lock shared through its check; DuckDB's record stale, it gives up its hold, has the record
-    read again holding the lock alone, and takes it shared again to check the statement from its plan on and send it --
-    never waiting on its own hold. A call that finds the record stale after another call read it again since its hold
-    began reads it again no more."""
+    """The call holds the lock shared through its check; DuckDB's record stale, it gives up its hold -- never waiting
+    on its own --, has the record read again holding the lock alone, and holds it alone until it has checked the
+    statement again from its plan on, so the record it checks is the one DuckDB made for it; the statement it sends
+    holding it shared. A call that finds the record stale after another call read it again since its hold began looks at
+    that record first."""
     lock = duckdb_module._CatalogueLock()
     cursor = _Locked(lock, stale=True)
     duckdb_module._send(cursor, "SELECT c FROM t", True, None, lock=lock)
@@ -821,8 +1050,9 @@ def test_a_call_that_must_have_the_record_read_again_gives_up_its_hold_and_check
     assert len(again) == 1 and cursor.sql[again[0]][1] == "exclusive", cursor.sql
     assert [how for sql, how in cursor.sql[:again[0]]] == ["shared"] * again[0]
     after = cursor.sql[again[0] + 1:]
-    assert after[0][0].startswith("EXPLAIN (FORMAT JSON) ") and all(how == "shared" for _, how in after), after
-    assert _sent_as(cursor, "SELECT c FROM t") == ["shared"] and lock.generation == 1
+    assert after[0][0].startswith("EXPLAIN (FORMAT JSON) ") and after[-1] == ("SELECT c FROM t", "shared"), after
+    assert len(after) > 3 and all(how == "exclusive" for _, how in after[:-1]), after
+    assert lock.generation == 1 and lock._owner is None and not lock._shared
 
     # A call whose hold began before another call had the record read again sends no read again of its own: the
     # record it found stale has been read again since.
@@ -830,11 +1060,41 @@ def test_a_call_that_must_have_the_record_read_again_gives_up_its_hold_and_check
     cursor = _Locked(lock)
     with duckdb_module._Hold(lock, duckdb_module._Waiting(None, None), exclusive=False) as hold:
         lock.generation += 1  # as another call's read again since this hold began leaves it
-        hold.read_again(cursor)
-        assert cursor.sql == [] and cursor.held() == "shared"
-        hold.read_again(cursor)  # none since: sent, holding the lock alone
-        assert cursor.sql == [(duckdb_module._READ_CATALOGUE_AGAIN, "exclusive")] and lock.generation == 2
+        assert hold.read_again(cursor) is True  # that call's record, which no other changes from here on
+        assert cursor.sql == [] and cursor.held() == "exclusive"
+        assert hold.read_again(cursor) is False  # its own: sent, holding the lock alone
+        assert hold.read_again(cursor) is False
+        assert cursor.sql == [(duckdb_module._READ_CATALOGUE_AGAIN, "exclusive")] * 2 and lock.generation == 3
+        assert cursor.held() == "exclusive"
     assert lock._owner is None and not lock._shared
+
+
+def test_a_hold_made_exclusive_for_the_check_is_shared_again_once_it_is_done_with_no_call_between():
+    lock = duckdb_module._CatalogueLock()
+    cursor = _Locked(lock)
+    within = duckdb_module._Waiting(time.monotonic() + 2, None)
+    with duckdb_module._Hold(lock, within, exclusive=False) as hold:
+        hold.checked()  # nothing read again: held shared throughout
+        assert cursor.held() == "shared"
+        hold.read_again(cursor)
+        another, another_held, another_gives, _ = _holding(lock, exclusive=True)
+        assert _until(lambda: lock.waiting() == 1)
+        hold.checked()
+        assert cursor.held() == "shared" and lock._owner is None and not another_held.wait(0.3)
+        hold.checked()
+        assert cursor.held() == "shared"
+    assert another_held.wait(5) and not lock._shared
+    another_gives.set()
+    another.join(5)
+    # a statement that must run alone, by its type or by its plan, does so though its check read the catalogue again
+    for exclusive in (True, False):
+        with duckdb_module._Hold(lock, within, exclusive=exclusive) as hold:
+            hold.read_again(cursor)
+            if not exclusive:
+                hold.exclusive_now()
+            hold.checked()
+            assert cursor.held() == "exclusive"
+        assert lock._owner is None and not lock._shared
 
 
 def test_a_statement_waiting_for_the_lock_past_its_time_is_not_sent():
@@ -886,6 +1146,231 @@ class _Turn:
 
     def peek(self) -> bool:
         return self.spent
+
+
+def test_a_calls_setup_and_mnemiqs_own_reads_of_a_catalogue_hold_the_lock():
+    """Either can be what DuckDB reads the source's catalogue for. A call holds it through its setup alone, each of its
+    statements taking a hold of its own; mnemiq's own reads, which take none, throughout."""
+    con = duckdb.connect()
+    lock, me = duckdb_module._catalogue_lock(con), threading.get_ident()
+    admission, waiting = duckdb_module.Admission(1, 0.2), duckdb_module._Waiting(None, None, 0.2)
+    with duckdb_module.admitted_cursor(con, ("SELECT 1",), admission):
+        assert lock._shared == {me: 1}
+    with duckdb_module.admitted_cursor(con, ("SELECT 1",), admission, None, waiting):
+        assert not lock._shared
+    for given in (None, waiting):
+        with pytest.raises(duckdb.BinderException), duckdb_module.admitted_cursor(
+                con, ("SELECT no_such_column",), admission, None, given):
+            pass
+        assert not lock._shared
+    # nothing is sent while the catalogue is read again, and the wait for it ends
+    holder, held, gives, _ = _holding(lock, exclusive=True)
+    assert held.wait(5)
+    try:
+        for given in (None, waiting):
+            with pytest.raises(NoConnectionInTime), duckdb_module.admitted_cursor(
+                    con, ("SELECT no_such_column",), admission, None, given):
+                pass
+        started = time.monotonic()
+        with pytest.raises(NoConnectionInTime):  # within the call's own limit
+            duckdb_module.execute_rows_bounded(con, "SELECT 1", 0.3, ("SELECT no_such_column",),
+                                               duckdb_module.Admission(1, 30))
+        with pytest.raises(StatementWithheld):  # and while its turn does not withhold it
+            duckdb_module.execute_rows_bounded(con, "SELECT 1", None, (), duckdb_module.Admission(1, 30), _Turn(spent=True))
+        assert time.monotonic() - started < 5
+    finally:
+        gives.set()
+        holder.join(5)
+
+
+# What a write writes, by its text: its table, and the columns it gives a value, None where it may give every one one.
+WRITES = {
+    "INSERT INTO fa.t (id, n) VALUES (1, 2)": ["id", "n"],
+    "INSERT INTO fa.t (id) SELECT n FROM fb.s": ["id"],
+    "INSERT INTO fa.t VALUES (1, 2, 3)": None,
+    "INSERT INTO fa.t SELECT id, n, n FROM fb.s": None,
+    "INSERT INTO fa.t BY NAME SELECT 1 AS id, n AS k FROM fb.s": ["id", "k"],
+    'INSERT INTO fa.t (id, /* and k */ "n") VALUES (1, 2)': ["id", "n"],
+    "INSERT INTO fa.t (id, n) VALUES (1, 2) ON CONFLICT DO NOTHING": ["id", "n"],
+    "INSERT INTO fa.t (id, n) VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET k = excluded.n": ["id", "n", "k"],
+    "INSERT INTO fa.t VALUES (1, 2, 3) ON CONFLICT (id) DO UPDATE SET k = 4": None,
+    "UPDATE fa.t SET n = 5 WHERE id = 1": ["n"],
+    "UPDATE fa.t SET (n, k) = (5, id) WHERE id = 1": ["n", "k"],
+    "UPDATE fa.t AS x SET k = x.n WHERE x.id = 1": ["k"],
+    "UPDATE fa.t SET (n) = 5 WHERE id = 1": ["n"],
+    "UPDATE fa.t SET k = s.n FROM fb.s AS s WHERE s.id = 1 AND t.id = s.id": ["k"],
+}
+
+
+@pytest.mark.parametrize("sql", list(WRITES))
+def test_the_table_and_the_columns_a_write_writes_are_read_as_the_write_decision_reads_them(sql):
+    """Of the statement the decision approves and of the one it has the adapter send: each names the target the decision
+    does, in a catalog it hands on with the write."""
+    visible = {"fa.t": {"id", "n", "k"}, "fb.s": {"id", "n"}}
+    decided = decide_write(sql, visible, GrantSet(frozenset(visible), writable=frozenset({"fa.t"})),
+                           policy=AccessPolicy(policy_schema=visible), writes_enabled=True,
+                           registry={"fa": "public", "fb": "public"})
+    assert isinstance(decided, ApprovedWrite), decided
+    for text in (sql, decided.target_sql):
+        target, names = table_and_columns_written(parse_one(text, read="duckdb"))
+        assert object_key(target) in ("fa.t", "fa.public.t") and decided.target == "fa.t" and "fa" in decided.catalogs, text
+        assert (names if names is None else [name.name for name in names]) == WRITES[sql], text
+
+
+@pytest.mark.parametrize(("sql", "table"), [
+    ("INSERT INTO t DEFAULT VALUES", "t"), ("UPDATE t SET k = 1, 'n' = 5", "t"), ("UPDATE t SET (k, 'n') = (1, 5)", "t"),
+    ("INSERT INTO t (id) VALUES (1) ON CONFLICT (id) DO UPDATE SET 'n' = 5", "t"),
+    ("MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET k = 1", None), ("SELECT id FROM t", None),
+    ("DELETE FROM t WHERE id = 1", None)])
+def test_a_write_whose_columns_are_not_told_may_give_every_one_a_value(sql, table):
+    target, names = table_and_columns_written(parse_one(sql, read="duckdb"))
+    assert (target and target.name) == table and names is None
+
+
+@pytest.mark.parametrize(("sql", "gives"), [
+    ("INSERT INTO t (id, n) VALUES (1, 2)", True), ("INSERT INTO t (id, N) VALUES (1, 2)", True),
+    ('INSERT INTO "T" (id, "N") VALUES (1, 2)', True), ("INSERT INTO t VALUES (1, 2)", True),
+    ("INSERT INTO t (id) VALUES (1)", False), ('INSERT INTO t (id, "n.n", "n""") VALUES (1, 2, 3)', False),
+    ("INSERT INTO own.t (n) VALUES (1)", True), ("INSERT INTO src.t (n) VALUES (1)", True),
+    ("INSERT INTO SRC.Own.t (n) VALUES (1)", True), ("INSERT INTO other.t (n) VALUES (1)", False),
+    ("INSERT INTO src.other.t (n) VALUES (1)", False), ("INSERT INTO other.own.t (n) VALUES (1)", False),
+    ("INSERT INTO tt (n) VALUES (1)", False), ("MERGE INTO tt USING s ON tt.id = s.id WHEN MATCHED THEN DELETE", True),
+    ("INSERT INTO t (id) VALUES (1) /* sqlglot.meta x=1 */", True), ("INSERT INTO t (id) VALUES (", True)])
+def test_a_write_gives_a_column_a_value_where_its_text_names_the_table_and_the_column_or_does_not_tell(sql, gives):
+    """The column n of src.own.t, by a call that is in the schema own; DuckDB tells no two names apart by their case. The
+    text mnemiq does not read may give any column one."""
+    with duckdb.connect() as con:
+        con.execute("ATTACH ':memory:' AS src; CREATE SCHEMA src.own; USE src.own")
+        assert duckdb_module._gives_a_value(con, *duckdb_module._told(sql), "src", "own", "t", "n") is gives
+        con.execute("USE memory")
+        told = duckdb_module._told("INSERT INTO t (n) VALUES (1)")
+        assert duckdb_module._gives_a_value(con, *told, "src", "own", "t", "n") is False
+
+
+def test_a_call_begins_its_transaction_again_only_where_its_setup_may_have_had_a_record_made(monkeypatch):
+    """Once for each setup from when a call last held the lock alone, as one that drops the record does; and where that
+    failed, the next call does. A ROLLBACK that fails is of a transaction the source has ended."""
+    sent, failing, statement_cursor = [], {}, duckdb_module.statement_cursor
+
+    class Told:
+        def __init__(self, cursor) -> None:
+            self._cursor = cursor
+
+        def execute(self, sql):
+            sent.append(sql)
+            result = self._cursor.execute(sql)
+            if sql in failing:
+                raise failing.pop(sql)
+            return result
+
+    @contextmanager
+    def called(*args, **more):
+        with statement_cursor(*args, **more) as cursor:
+            yield Told(cursor)
+
+    def setting_up(con, admission, *setup: str) -> list[str]:
+        sent.clear()
+        with duckdb_module.admitted_cursor(con, setup, admission):
+            pass
+        return list(sent)
+
+    monkeypatch.setattr(duckdb_module, "statement_cursor", called)
+    con, pooled = duckdb.connect(), duckdb_module.Admission(1, 30)
+    again = ["SELECT 1", "SELECT 2", "ROLLBACK", "BEGIN", "SELECT 1", "SELECT 2"]
+    failing["BEGIN"] = duckdb.OperationalError("server closed the connection unexpectedly")
+    with pytest.raises(SourceNotReached, match="none of its statements was sent"):
+        setting_up(con, pooled, "SELECT 1", "SELECT 2")
+    failing["ROLLBACK"] = duckdb.Error("server closed the connection unexpectedly")
+    assert setting_up(con, pooled, "SELECT 1", "SELECT 2") == again
+    assert setting_up(con, pooled, "SELECT 1", "SELECT 2") == ["SELECT 1", "SELECT 2"]
+    assert setting_up(con, pooled, "SELECT 2") == ["SELECT 2"]
+    assert setting_up(con, pooled, "SELECT 1", "SELECT 3") == ["SELECT 1", "SELECT 3", "ROLLBACK", "BEGIN",
+                                                               "SELECT 1", "SELECT 3"]
+    assert setting_up(con, pooled) == []
+    with duckdb_module._Hold(duckdb_module._catalogue_lock(con), duckdb_module._Waiting(None), exclusive=True):
+        pass
+    assert setting_up(con, pooled, "SELECT 1", "SELECT 2") == again
+    assert setting_up(duckdb.connect(), duckdb_module.UNBOUNDED, "SELECT 1") == ["SELECT 1"]  # no transaction of its own
+
+
+def test_what_a_calls_setup_sets_holds_once_its_transaction_begins_again():
+    con = duckdb.connect()
+    con.execute("ATTACH ':memory:' AS src; CREATE SCHEMA src.public; SET search_path = 'src.public'")
+    for setup, held in ((("USE src.public",), ("src", "public", "src.public")),
+                        (("USE src.public", "RESET search_path"), ("memory", "main", ""))):
+        with duckdb_module.admitted_cursor(con, setup, duckdb_module.Admission(1, 30)) as cursor:
+            assert cursor.execute("SELECT current_database(), current_schema(), current_setting('search_path')"
+                                  ).fetchall() == [held]
+
+
+def test_a_wait_for_the_lock_in_a_calls_setup_counts_once_towards_its_limit():
+    """A call cut off at its limit that waited under half of it is answered as its statement timing out."""
+    con = duckdb.connect()
+    holder, held, gives, _ = _holding(duckdb_module._catalogue_lock(con), exclusive=True)
+    assert held.wait(5)
+    threading.Timer(0.9, gives.set).start()
+    with pytest.raises(QueryTimedOut):
+        duckdb_module.execute_rows_bounded(con, "SELECT count(*) FROM range(1000000) a, range(1000000) b", 3,
+                                           ("SELECT 1",), duckdb_module.Admission(1, 30), checked=True)
+    holder.join(5)
+
+
+@pytest.mark.parametrize("before", ["its statement", "it starts again"])
+def test_a_call_with_no_limit_of_its_own_waits_for_the_lock_no_longer_than_the_statement_time_limit_in_all(
+        monkeypatch, before):
+    """It waits for one call before its setup and for another before its statement, or before it starts again, the
+    source not having answered about the table it writes: for each within that limit, and for both past it."""
+    con = duckdb.connect()
+    lock, others = duckdb_module._catalogue_lock(con), []
+
+    def another() -> None:
+        others.append(_holding(lock, exclusive=True))
+        threading.Timer(1.6, others[-1][2].set).start()
+
+    def between() -> None:  # asked for while the call holds the lock, so had before the call has it again
+        another()
+        assert _until(lambda: lock.waiting() == 1)
+
+    def setup():
+        yield "SELECT 1"
+        between()
+
+    def unanswered(cursor, statement, hold, targets) -> None:
+        if targets:
+            between()
+            raise duckdb_module._TargetUnread("src")
+
+    if before == "it starts again":
+        monkeypatch.setattr(duckdb_module, "check_projections", unanswered)
+    another()
+    assert others[0][1].wait(5)
+    with pytest.raises(NoConnectionInTime):
+        duckdb_module.execute_rows_bounded(
+            con, "SELECT 1", None, setup() if before == "its statement" else ("SELECT 1",),
+            duckdb_module.Admission(1, 2), checked=True, targets=("src",))
+    assert others[1][1].is_set()
+    for holder, *_ in others:
+        holder.join(5)
+
+
+def test_a_call_that_starts_again_has_what_is_left_of_its_time_limit(monkeypatch):
+    """Not the whole of it again: the source took its time not to answer about the table the call writes."""
+    limits, bounded = [], duckdb_module._bounded
+
+    def called(con, setup, sql, timeout_s, *rest, **more):
+        limits.append(timeout_s)
+        return bounded(con, setup, sql, timeout_s, *rest, **more)
+
+    def unanswered(cursor, statement, hold, targets) -> None:
+        if targets:
+            time.sleep(0.2)
+            raise duckdb_module._TargetUnread("src")
+
+    monkeypatch.setattr(duckdb_module, "_bounded", called)
+    monkeypatch.setattr(duckdb_module, "check_projections", unanswered)
+    assert duckdb_module.execute_rows_bounded(duckdb.connect(), "SELECT 1", 30, (), duckdb_module.Admission(1, 30),
+                                              checked=True, targets=("src",)) == [(1,)]
+    assert len(limits) == 2 and limits[0] == 30 and 0 < limits[1] <= 29.8
 
 
 def test_a_turn_whose_budget_is_spent_sends_none_of_the_checks_reads_and_the_check_records_no_send():

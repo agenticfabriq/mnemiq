@@ -1061,19 +1061,20 @@ _PLANNED_CONVERSION = ("SELECT a.attnum FROM pg_catalog.pg_attribute AS a "
 
 def test_the_checks_own_catalogue_statements_convert_only_through_casts_postgresql_made():
     """Read from PostgreSQL's own parse tree and plan of each catalogue statement the check sends a source -- the facts
-    (the name holding a line break too), the functions this engine does not trust --: every conversion node in them,
-    explicit or implicit, those parse analysis resolves and those the planner adds, is a cast PostgreSQL made with the
-    cluster between its two types (its oid below the first a later object gets), which DROP CAST refuses and CREATE
-    CAST cannot make a second of, or no conversion at all; none converts by text, which a cast a role makes would take
-    the place of. Read so, an unqualified `AS text`, an implicit conversion and a set operation's conversion of a
-    branch's column are seen as any other is: a UNION of a smallint and an integer column holds no conversion in its
-    parse tree, and its plan holds that of the smallint to integer. The bound and the bound lifted are no query at all:
-    each parses as a command setting `statement_timeout`, local to the transaction, to a number or to its default,
-    naming no relation and holding no expression, so nothing in them is converted."""
+    (the name holding a line break too), the functions this engine does not trust, what the types are made of --: every
+    conversion node in them, explicit or implicit, those parse analysis resolves and those the planner adds, is a cast
+    PostgreSQL made with the cluster between its two types (its oid below the first a later object gets), which DROP
+    CAST refuses and CREATE CAST cannot make a second of, or no conversion at all; none converts by text, which a cast a
+    role makes would take the place of. Read so, an unqualified `AS text`, an implicit conversion and a set operation's
+    conversion of a branch's column are seen as any other is: a UNION of a smallint and an integer column holds no
+    conversion in its parse tree, and its plan holds that of the smallint to integer. The bound and the bound lifted are
+    no query at all: each parses as a command setting `statement_timeout`, local to the transaction, to a number or to
+    its default, naming no relation and holding no expression, so nothing in them is converted."""
     from mnemiq.adapters import pg_projection
 
     statements = {"facts": pg_projection.column_facts_statement(["t_case", "a\nb"]),
-                  "functions": pg_projection.untrusted_functions_statement([16400, 16401])}
+                  "functions": pg_projection.untrusted_functions_statement([16400, 16401]),
+                  "made of": pg_projection.made_of_statement([16400, 16401])}
     commands = {"bound": pg_projection.time_limit_statement(1500, 30000),
                 "bound lifted": pg_projection.TIME_LIMIT_RESTORED}
     probe = World(server_dsn())
@@ -1100,8 +1101,8 @@ def test_the_checks_own_catalogue_statements_convert_only_through_casts_postgres
         assert sets[label]["name"] == "statement_timeout" and sets[label]["is_local"] == "true", (label, parsed)
     assert re.fullmatch(r"\(\{A_CONST\s+:val\s+1500\s+:location\s+\d+\}\)", sets["bound"]["args"]), sets
     assert sets["bound lifted"]["args"] == "<>", sets  # to its default
-    # Each tree is read: both statements name a name as text and an int as an oid.
-    assert all(seen[label][tree] for label in ("facts", "functions") for tree in ("parse tree", "plan")), seen
+    # Each tree is read: each statement names a name as text and an int as an oid.
+    assert all(seen[label][tree] for label in statements for tree in ("parse tree", "plan")), seen
     for label, by_tree in seen.items():
         for tree, found in by_tree.items():
             for node, source, target, function in found:
@@ -2082,7 +2083,9 @@ def test_duckdb_reads_with_no_cast_exactly_the_built_in_types_the_check_reads_as
         elif oid != _CAST_TARGET:
             assert as_it_is, (kind, sent[i])
             assert fact.uncast == f"builtin:{oid}" and fact.of_an_array is array, (kind, fact)
-            assert pg_projection.reads_uncast(recorded[i], fact.uncast, fact.of_an_array), (kind, recorded[i])
+            reads = pg_projection.reads_uncast(recorded[i], fact.uncast, fact.of_an_array, fact.modifier)
+            # numeric(5,-2) is sent as it is, and DuckDB has no decimal for its digits
+            assert reads is (kind != "numeric(5,-2)"), (kind, recorded[i])
 
 
 def test_the_ci_job_with_a_postgresql_server_runs_this_module():

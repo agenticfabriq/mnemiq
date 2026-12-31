@@ -85,13 +85,15 @@ def test_a_federated_write_hands_the_check_to_the_call(monkeypatch):
 
     handed = {}
     monkeypatch.setattr(federated, "execute_rows_bounded",
-                        lambda con, sql, timeout_s, setup=(), admission=None, before_send=None, checked=False:
-                        handed.update(before_send=before_send, checked=checked) or [])
+                        lambda con, sql, timeout_s, setup=(), admission=None, before_send=None, checked=False,
+                        targets=(): handed.update(before_send=before_send, checked=checked, targets=targets) or [])
     adapter = FederatedAdapter.__new__(FederatedAdapter)
-    adapter._con, adapter.registry, adapter._admission, adapter._checked = object(), {}, None, True
-    adapter.execute_write("UPDATE claims.public.claim SET status = 'open'", [], before_send=_refuse)
-    # And the check of the write's projected columns, which a federation with a PostgreSQL source runs.
-    assert handed["before_send"] is _refuse and handed["checked"] is True
+    adapter._con, adapter._admission, adapter._checked = object(), None, True
+    adapter.registry, adapter._postgres = {"claims": "public", "notes": "main"}, {"claims"}
+    adapter.execute_write("UPDATE claims.public.claim SET status = 'open'", ["notes", "claims"], before_send=_refuse)
+    # And the check of the write's projected columns, which a federation with a PostgreSQL source runs, with the
+    # PostgreSQL ones of its catalogs, where the table it writes is compared.
+    assert handed["before_send"] is _refuse and handed["checked"] is True and handed["targets"] == ["claims"]
 
 
 def test_an_oracle_write_is_checked_after_its_connection_and_before_its_statement(monkeypatch):

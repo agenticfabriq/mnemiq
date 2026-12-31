@@ -646,6 +646,24 @@ def insert_columns(ast: exp.Expression) -> list[exp.Identifier] | None:
     return names
 
 
+def table_and_columns_written(ast: exp.Expression) -> tuple[exp.Table | None, list[exp.Identifier] | None]:
+    """The table an INSERT or an UPDATE writes (`_written_targets`), and the names of the columns it gives a value: those
+    an INSERT writes (`insert_columns`), and those its ON CONFLICT or the UPDATE sets. None for the names where it may
+    give every column one: an INSERT that lists none, DEFAULT VALUES, which DuckDB makes the values of, and a SET item
+    whose left side is not a column or a list of columns, written as names. None for the table of any other statement,
+    a MERGE among them, or of a target that is no table."""
+    found = _written_targets(ast) if isinstance(ast, (exp.Insert, exp.Update)) else []
+    if not found:
+        return None, None
+    names = None if ast.args.get("default") else insert_columns(ast)
+    holder = ast if isinstance(ast, exp.Update) else ast.args.get("conflict")
+    lefts = [item.this.unnest() for item in (holder.expressions if holder is not None else ())]
+    sets = [each for left in lefts for each in (left.expressions if isinstance(left, exp.Tuple) else [left])]
+    if names is None or not all(isinstance(each, exp.Column) for each in sets):
+        return found[0], None
+    return found[0], [*names, *(each.this for each in sets)]
+
+
 def insert_target(ast: exp.Expression) -> exp.Table | None:
     """The table an INSERT writes (`_written_targets`); None for another statement, or a target that is no table."""
     found = _written_targets(ast) if isinstance(ast, exp.Insert) else []
