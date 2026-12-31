@@ -65,6 +65,11 @@ class Column(BaseModel):
     # `apply_certified`: the levels the column carried in, with the certified dimensions' added --
     # a level is never dropped by a re-apply. A certified column record's own value is not read.
     dimension_pii_levels: list[str] = Field(default_factory=list)
+    # The levels reading this column takes beside the two above until somebody settles them, sorted: every sensitive
+    # level where enrichment asked the model and no level came of it (`unclassified`), or the level a certified record
+    # naming no reviewer states where the column has another. A level from a record that names its reviewer clears it.
+    # Empty on a column no model was asked about, which is read by its own level alone.
+    unsettled_pii_levels: list[str] = Field(default_factory=list)
     coded_values: list[CodedValue] = Field(default_factory=list)
     code_scheme: CodeScheme | None = None
     # Profile counts. None means "profiling did not run", never zero -- a fabricated
@@ -91,12 +96,17 @@ class Column(BaseModel):
     # no longer named. None: no record was laid on it since the field existed, which tells of no field.
     certified_fields: list[str] | None = None
 
+    @property
+    def unclassified(self) -> bool:
+        """Whether enrichment asked for this column's level and none came: it has none, and is read as needing each."""
+        return self.pii_level is None and bool(self.unsettled_pii_levels)
+
     def pii_levels(self) -> frozenset[str]:
-        """Every level this column is read under, its own and its dimensions', `none` aside.
+        """Every level this column is read under, its own, its dimensions' and the unsettled ones, `none` aside.
         Reading it raw takes clearance for each (`sql.policy`), and any sensitive one keeps its
         values out of the index (`semantic.values`)."""
         return frozenset(
-            level for level in (self.pii_level, *self.dimension_pii_levels)
+            level for level in (self.pii_level, *self.dimension_pii_levels, *self.unsettled_pii_levels)
             if level and level != "none"
         )
 

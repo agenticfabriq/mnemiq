@@ -96,6 +96,10 @@ def render_grounding_block(items: list[tuple[str, str, float]]) -> str:
     return "\n".join(lines)
 
 
+_PII_RULE = """- pii_level: "phi" for health information; "pii" for data identifying a person (names,
+  addresses, contact details, government identifiers); "none" otherwise."""
+
+
 def system_prompt() -> str:
     types = ", ".join(SEMANTIC_TYPES)
     levels = ", ".join(PII_LEVELS)
@@ -137,8 +141,7 @@ Rules:
 - Only document columns that were given to you. Never add a column.
 - Only use observed values that were given to you as keys of code_meanings.
 - Explain every observed value you are given, unless it is genuinely undecodable.
-- pii_level: "phi" for health information; "pii" for data identifying a person (names,
-  addresses, contact details, government identifiers); "none" otherwise.
+{_PII_RULE}
 - An identifier column is a reference, not a vocabulary: leave its code_meanings empty.
 """
 
@@ -147,3 +150,33 @@ def user_prompt(facts_block: str, grounding_block: str = "") -> str:
     if grounding_block:
         return f"{grounding_block}\n\n{facts_block}\n\nDocument these columns as JSON."
     return f"{facts_block}\n\nDocument these columns as JSON."
+
+
+def levels_system_prompt() -> str:
+    """The second question, for the columns a reply gave no level for: their levels, and nothing else."""
+    levels = ", ".join(PII_LEVELS)
+    return f"""{PERSONA}
+
+You will be given a table name and deterministic facts about some of its columns. Say of each
+column whether it holds personal data.
+
+Return ONLY a JSON object, no prose and no code fences, of exactly this shape:
+
+{{
+  "columns": [
+    {{
+      "name": "<the column name, exactly as given>",
+      "pii_level": "<one of: {levels}, or null>"
+    }}
+  ]
+}}
+
+Rules:
+- Answer for every column given to you, and for no other.
+{_PII_RULE}
+- null only when you cannot tell, from what you were given, whether the column holds personal data.
+"""
+
+
+def levels_user_prompt(facts_block: str) -> str:
+    return f"{facts_block}\n\nGive the pii_level of each of these columns as JSON."

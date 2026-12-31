@@ -266,6 +266,13 @@
             ],
             "default": null,
             "title": "Unique Within"
+          },
+          "unsettled_pii_levels": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Unsettled Pii Levels",
+            "type": "array"
           }
         },
         "required": [
@@ -981,7 +988,7 @@
     "title": "CertifiedRecord",
     "type": "object"
   },
-  "format_version": "1.15.0",
+  "format_version": "1.16.0",
   "identity_context": {
     "properties": {
       "attributes": {
@@ -1549,6 +1556,13 @@
             ],
             "default": null,
             "title": "Unique Within"
+          },
+          "unsettled_pii_levels": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Unsettled Pii Levels",
+            "type": "array"
           }
         },
         "required": [

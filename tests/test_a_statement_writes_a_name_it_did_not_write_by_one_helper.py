@@ -437,6 +437,8 @@ NOT_A_STATEMENT = {
     ("config.py", "_manifest_profile", "k", '"{}"'): "an error message listing the manifest's keys",
     ("enrichment/examples.py", "_example_system_prompt", "dialect", 'guage>", "sql": "<a {} SELECT>"}]}'):
         "the reply's JSON shape, in a model's prompt",
+    ("enrichment/prompts.py", "levels_system_prompt", "levels", 'i_level": "<one of: {}, or null>"\n    }\n  '):
+        "the reply's JSON shape, in a model's prompt",
     ("enrichment/prompts.py", "system_prompt", "levels", 'i_level": "<one of: {}, or null>",\n      "'):
         "the reply's JSON shape, in a model's prompt",
     ("enrichment/prompts.py", "system_prompt", "types", 'ic_type": "<one of: {}, or null>",\n      "'):

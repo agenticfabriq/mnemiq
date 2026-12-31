@@ -10,7 +10,7 @@ from mnemiq.adapters.duckdb_postgres import DuckDBPostgresAdapter
 from mnemiq.adapters.resolve import source_spec
 from mnemiq.agent.loop import Agent
 from mnemiq.agent.synthesize import LLMSynthesizer
-from mnemiq.authz.grants import DenyAll, FileAuthzProvider, GrantSet
+from mnemiq.authz.grants import DenyAll, FileAuthzProvider, GrantSet, classified_levels
 from mnemiq.cache.store import L1Cache, TwoTierCache
 from mnemiq.config import Settings
 from mnemiq.contract import IdentityContext
@@ -74,11 +74,9 @@ def main() -> int:
         authz = FileAuthzProvider(settings.authz_path)
     elif os.getenv("MNEMIQ_ALLOW_ALL") == "1":
         indexed = [r[0] for r in con.execute("SELECT object_id FROM semantic_object").fetchall()]
-        authz = _AllowAll(indexed, {c.pii_level for c in snapshot.columns
-                                   if c.pii_level and c.pii_level != "none"}
-                          if snapshot else frozenset())
+        authz = _AllowAll(indexed, classified_levels(snapshot) if snapshot else frozenset())
         print("WARNING: MNEMIQ_ALLOW_ALL=1 -- every table is visible, and every column: "
-              "PII levels the enrichment tagged are CLEARED, so those values can appear "
+              "PII levels the enrichment tagged are CLEARED, unclassified columns included, so those values can appear "
               "in the SQL and in the printed answer", file=sys.stderr)
     else:
         authz = DenyAll()

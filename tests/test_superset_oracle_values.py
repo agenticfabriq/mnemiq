@@ -1002,10 +1002,11 @@ def test_codes_the_model_drops_are_no_longer_marked():
 
 
 @pytest.mark.parametrize("own, stated, laid, marked", [
-    ("pii", "phi", "phi", True),
+    ("none", "phi", "phi", True),
+    ("pii", "phi", "pii", False),  # an unattested record replaces no sensitive level: its own is needed beside it
     ("pii", "none", "pii", False),  # an unattested record may not lower a level: the column's own is kept
     ("none", "personal", "pii", False),  # a level outside the vocabulary is read as the most sensitive
-], ids=["laid as stated", "a refused downgrade", "an unrecognised level"])
+], ids=["laid as stated", "added beside the column's own", "a refused downgrade", "an unrecognised level"])
 def test_the_mark_names_a_level_only_where_the_records_level_was_laid(own, stated, laid, marked):
     snapshot = _unharvested()
     held = snapshot.model_copy(update={"columns": [

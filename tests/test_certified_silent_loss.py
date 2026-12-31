@@ -139,14 +139,22 @@ def test_the_shared_step_reports_what_the_corpus_PINS():
     times. It is what stops the LLM re-guessing a certified meaning, so a caller that computed it
     from a different list than it applied would silently free the difference."""
     from mnemiq.contract import Column, Snapshot
+    from mnemiq.contract.records import Provenance
     from mnemiq.enrichment.certified import CertifiedSet, _parse, apply_certified_set
 
     records, _ = _parse([_column_record("claim.ssn"), _record("gloss")])
+    for record in records:
+        record.envelope.provenance = Provenance(status="certified", certifier="reviewer@acme.example")
     snap = Snapshot(version="v1", source_id="s", created_at="2026-01-01T00:00:00Z",
                     columns=[Column(id="claim.ssn", object_id="claim", name="ssn")])
     _out, protected = apply_certified_set(snap, CertifiedSet(records))
     assert protected == {"claim.ssn": frozenset({"description", "pii_level"})}, \
         "columns only, each with the fields its record states -- a definition pins no column"
+
+    # A level is pinned only by a record that names who certified it: the model is asked for any other.
+    records[0].envelope.provenance = None
+    _out, protected = apply_certified_set(snap, CertifiedSet(records))
+    assert protected == {"claim.ssn": frozenset({"description"})}
 
 
 # --- M82: the documented endpoint, and the refusal that explains it ---

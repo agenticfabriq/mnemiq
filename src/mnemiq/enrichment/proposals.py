@@ -95,6 +95,11 @@ def _in_vocabulary(value: object, vocabulary: tuple[str, ...]) -> str | None:
     return value if isinstance(value, str) and value in vocabulary else None
 
 
+def _pii_level(value: object) -> str | None:
+    """The level a reply states, whatever its case: "PHI" is an answer, and dropped it would read as none was given."""
+    return _in_vocabulary(value.strip().lower() if isinstance(value, str) else value, PII_LEVELS)
+
+
 def parse_annotation(raw: str, table: str, allowed: dict[str, set[str]]) -> TableAnnotation:
     """Screen a model proposal into an annotation. Never raises; drops what it cannot verify.
 
@@ -132,7 +137,7 @@ def parse_annotation(raw: str, table: str, allowed: dict[str, set[str]]) -> Tabl
                 name=name,
                 description=_clean_text(item.get("description"), _MAX_DESCRIPTION),
                 semantic_type=_in_vocabulary(item.get("semantic_type"), SEMANTIC_TYPES),
-                pii_level=_in_vocabulary(item.get("pii_level"), PII_LEVELS),
+                pii_level=_pii_level(item.get("pii_level")),
                 code_meanings=meanings,
             )
         )

@@ -40,9 +40,10 @@ A **correlated** or **lookup** meaning is a value of another column, so it also 
 it was read from (`read_from`), and it is kept only while that column is not personal data (`pii` or
 `phi`, by its own level or a certified dimension's). Where the label turns out to be personal, a
 correlated code stays without its meaning, and a lookup's code goes with its meaning, since a key's
-values are read only to be named. A meaning your dictionary gives stays: you wrote it. A label nothing
-has classified counts as not personal, as it does for access. Classification is read when a snapshot is
-made, so run `mnemiq enrich` again after changing it.
+values are read only to be named. A meaning your dictionary gives stays: you wrote it. A label enrichment
+could not classify counts as personal, as it does for access
+([Where a column's level comes from](access-policy.md#where-a-columns-level-comes-from)). Classification is
+read when a snapshot is made, so run `mnemiq enrich` again after changing it.
 
 ---
 

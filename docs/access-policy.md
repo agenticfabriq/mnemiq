@@ -34,12 +34,25 @@ A role given as a list grants read access to those tables. A role given as an ob
   - A column classified `pii` or `phi` is read raw where `pii_clearance` lists every level it carries.
   - It is masked where each of its levels is in `pii_clearance` or `pii_mask`. A masked column may be selected, but not used in a filter, join, grouping, ordering or aggregate.
   - Otherwise it is denied.
+  - A column enrichment could not classify is read as if it carried both, so only a role cleared for `pii` and `phi` reads it raw. See [Where a column's level comes from](#where-a-columns-level-comes-from).
   - A write sets only a column read raw: an UPDATE's SET, an INSERT's column list (and the output names of a DuckDB `INSERT ... BY NAME` source), and an upsert's conflict target and update may name no masked or denied column. An INSERT that gives values without listing the columns they go to writes every column of its table, so it is refused where the table has a masked or denied column, or a column the snapshot does not list (one added at the source since it was read). The left side of each SET item, an UPDATE's or an upsert's, must be the column's name or a parenthesised list of names; anything else, a quoted string among them, is refused, since some engines read a string there as a column's name. A query inside an INSERT's RETURNING or upsert, a VALUES list included, is refused, whatever it names, since it can read the row written or met.
 - `row_filters`: the rows of a table this role may see.
 
 An identity holding several roles may read every table any of them grants. Two roles filtering the same table combine with `OR`. A filter one role sets still applies when another role grants the same table without one.
 
 **Name a table as the source stores it.** Oracle stores an unquoted `customer` as `CUSTOMER` and Postgres stores an unquoted `Customer` as `customer`, so that is the spelling a grant and the snapshot use. The deciders approve a table only where the engine reads it as a name the identity holds, written as it is stored. On Oracle, `FROM customer` against a grant on `CUSTOMER` is refused with the spelling to write instead. A grant on a quoted lowercase `customer` is read only by `FROM "customer"`, since Oracle reads the unquoted name as `CUSTOMER`, which may be another table.
+
+## Where a column's level comes from
+
+**The model gives it during `mnemiq enrich`: `pii`, `phi`, or `none` for neither.** A column its reply gives no level for is asked about once more. One still without a level is unclassified, as is every column whose call failed. mnemiq does not take that to mean the column is safe to show: it needs clearance for both levels, and no value read from it is kept.
+
+**`mnemiq enrich` names every unclassified column.** If the call failed, enrich those tables again. To redo only them, list them alone under the source's `"tables"`, run `mnemiq enrich --add`, then list all your tables again. If the model cannot tell, as with a name it cannot decode, certify the column's level first.
+
+**A certified record decides the level where it names who certified it.** One that names nobody can only add to what a column needs. Its `none` never replaces the model's `pii` or `phi`, and if it says `pii` where the model says `phi`, reading the column takes both.
+
+**Enrich again after upgrading.** A snapshot made before mnemiq had this rule does not record which columns the model gave no level for, so they are read as not personal until their tables are enriched again. `mnemiq enrich --add` enriches only the tables listed and keeps every other as it was.
+
+In Superset mode no column is hidden by its level, since Superset decides who reads what.
 
 ## Row filters
 

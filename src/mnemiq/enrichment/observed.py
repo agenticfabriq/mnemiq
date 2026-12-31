@@ -27,7 +27,7 @@ def settle_observed_values(snapshot: Snapshot, stated: Mapping[str, Collection[s
     keep. `stated` maps a column's id to the fields a certified record states for it (`apply_certified_set`): codes a
     record states are a person's vocabulary, not observed values, and stay. Never changed itself, and not re-versioned.
 
-    A personal column, by its own level or a dimension's over it (`Column.pii_levels`), keeps no code and no partition
+    A personal column, by any level it is read under (`Column.pii_levels`), keeps no code and no partition
     that names a value: its observed values ARE the personal data, which its name may not have given away. Profiling is
     the first line of defense (`catalog.py`). A measure keeps no code either, since its values are samples, not a
     vocabulary.
@@ -37,9 +37,10 @@ def settle_observed_values(snapshot: Snapshot, stated: Mapping[str, Collection[s
     names a key, whose values profiling leaves unread, so the code was there for the name alone. So does one a lookup
     found no name for (`ground_from_lookup`) and the dictionary, laid before, gave none.
 
-    A column nothing classified (the model gave no answer for it) is not personal here, as `build_access_policy` reads
-    it: whoever may read its table reads it raw, so a name taken from it is kept too. `mnemiq enrich` names the tables
-    and columns left undescribed."""
+    A column the model was asked about and gave no level for (`Column.unclassified`) is personal here, as
+    `build_access_policy` reads it: only someone cleared for every level reads it raw, so no value read from it is kept,
+    nor a name taken from it. `mnemiq enrich` names such columns. Before the model is asked, a column has no level and
+    is not personal yet."""
     personal = {column.id for column in snapshot.columns if _personal(column)}
     vouched = _vouched(snapshot, {column.id for column in snapshot.columns} - personal)
     return snapshot.model_copy(update={
