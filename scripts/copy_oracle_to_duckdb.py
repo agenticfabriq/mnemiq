@@ -477,8 +477,8 @@ def _same_address(recorded: str, given: str, config_dir: str | None) -> bool:
     have one name, a test one made from production's among them."""
     if recorded == given:
         return True
-    one, other = (place.oracle_address(target, config_dir) for target in (recorded, given))
-    return bool(one and other) and not place.differences(place.read("oracle", one, None), place.read("oracle", other, None))
+    one, other = (place.read("oracle", target, None, config_dir=config_dir) for target in (recorded, given))
+    return one.address is not None and other.address is not None and not place.differences(one, other)
 
 
 def _check_file(state: _FileState, source: CopySource, out: str) -> None:

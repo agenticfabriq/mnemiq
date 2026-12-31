@@ -378,7 +378,7 @@ def test_the_store_made_on_a_copy_of_an_oracle_source_is_that_sources(world):
     assert build_runtime(world.settings()).snapshot.source_id == "shop", "and on the copy itself"
 
 
-def test_a_copy_made_through_an_alias_does_not_say_where_that_led(world, monkeypatch):
+def test_a_copy_made_through_an_alias_does_not_say_where_that_led(world, monkeypatch, caplog):
     # The alias was resolved where the copy was made. The machine that enriches it can have another of that name.
     (world.path / "tnsnames.ora").write_text("SHOP=(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=elsewhere)(PORT=1521))"
                                              "(CONNECT_DATA=(SERVICE_NAME=S)))\n")
@@ -388,6 +388,7 @@ def test_a_copy_made_through_an_alias_does_not_say_where_that_led(world, monkeyp
     world.point(world.path / "copy.duckdb", kind="duckdb")
     assert _cmd_enrich(world.settings()) == 0
     assert world.latest().made_from[1] == Place(kind="oracle", source_schema="APP", address=None, database="PDB1")
+    assert "pluggable database's name alone" in caplog.text
     assert place.read("oracle", "SHOP", "APP", config_dir=str(world.path)).address["host"] == "elsewhere", "as a source's own is"
 
 
@@ -397,6 +398,13 @@ def test_a_copy_enriched_where_its_oracle_address_cannot_be_read_is_warned_of(wo
     world.point(world.path / "copy.duckdb", kind="duckdb")
     assert _cmd_enrich(world.settings()) == 0
     assert world.latest().made_from[1].address is None and "mnemiq[oracle]" in caplog.text
+
+
+def test_a_copy_that_records_no_address_is_warned_of(world, caplog):
+    _copy(world.path / "copy.duckdb", ("", *COPIED[1:]))
+    world.point(world.path / "copy.duckdb", kind="duckdb")
+    assert _cmd_enrich(world.settings()) == 0
+    assert "pluggable database's name alone" in caplog.text and "one service" in caplog.text
 
 
 @pytest.mark.parametrize("target,warned", [("db:1521/SHOP?wallet_password=hunter2", True), ("db:1521/SHOP", False)])
@@ -505,6 +513,10 @@ SAME = [
     ("postgres", "host=a,b port=1,2 dbname=shop", "host=b,a port=2,1 dbname=shop"),
     ("postgres", "host=a,b port=7 dbname=shop", "host=a,b port=7,7 dbname=shop"),
     ("oracle", "db:1521/SHOP", "tcps://DB/shop?wallet_password=hunter2"),
+    ("oracle", "db:1521/SHOP", 'tcps://db/SHOP?ssl_server_cert_dn="CN=a,E=dba@example.com"'),
+    ("oracle", "db:1521/SHOP", "tcps://db/SHOP?wallet_location=/wallets/ada@example.com"),
+    ("oracle", "db:1521/SHOP", 'db/SHOP?retry_count=3&pool_name="a&b@c"&wallet_location="/wallets/ada@example.com"'),
+    ("oracle", "db:1521/SHOP", "db/SHOP?pyo.wallet_location=/wallets/a@b&token_location=/a@b"),
     ("oracle", "db:1521/SHOP", "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=SHOP)))"),
     ("sqlite", "data/./shop.db", "data/shop.db"),
     ("duckdb", "data/shop.db", os.path.abspath("data/shop.db")),
@@ -533,6 +545,7 @@ OTHER = [
     ("oracle", "db:1521/SHOP", LISTED.format("SERVICE_NAME=PAY", "SERVICE_NAME=PAY")),
     ("oracle", "db:1521/PAY", "db:1521/"),
     ("oracle", "db:1521/PAY", "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=S$X)))"),
+    ("oracle", "db:1521/PAY", "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=PAY:POOLED)))"),
     ("oracle", "db:1521/PAY", "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=PAY/ROLL)))"),
     ("oracle", "db:1521/PAY", "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=PAY)(SID=X)))"),
     ("oracle", "db:1521/SHOP", "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=::1)(PORT=1521))(CONNECT_DATA=(SID=X)))"),
@@ -541,7 +554,8 @@ OTHER = [
 
 @pytest.mark.parametrize("kind,one,other", SAME)
 def test_one_place_written_two_ways(kind, one, other):
-    assert place.differences(_at(kind, one), _at(kind, other)) == []
+    both = _at(kind, one), _at(kind, other)
+    assert all(read.address is not None for read in both) and place.differences(*both) == []
 
 
 @pytest.mark.parametrize("kind,one,other", OTHER)
@@ -584,6 +598,17 @@ def test_a_path_through_a_link_is_where_the_link_leads(tmp_path, monkeypatch):
                                     "dbname='postgresql://ada:hunter2@db/shop'", "dbname='host=db password=hunter2'"])
 def test_a_string_whose_parts_may_hold_a_password_is_not_read(target):
     assert _at("postgres", target).address is None
+
+
+@pytest.mark.parametrize("target,holds", [
+    ("db/S?wallet_password=x", True), ("(SECURITY=(WALLET_PASSWORD = x))", True), ("db/S?pyo.wallet_password=x", True),
+    ("config-azure://shop?azure_client_secret=x", True), ("passwords-db/S", False), ("db/PASSWORDS", False), ("LIVE", False), ("", False),
+    ("(DESCRIPTION=(SECURITY=(SSL_SERVER_CERT_DN=E=dba@example.com)))", False),
+    ('tcps://db/S?ssl_server_cert_dn="CN=a,E=dba@example.com"&wallet_location=/w', False), ("db/S?token_auth=OCI_TOKEN", False),
+    ("db/S?wallet_location=/wallets/ada@example.com", False),
+    ("db/S?access_token=x", True)])
+def test_whether_an_oracle_string_holds_a_password(target, holds):
+    assert place.holds_a_password(target) is holds
 
 
 def test_two_schemas_one_database_can_hold_are_two():

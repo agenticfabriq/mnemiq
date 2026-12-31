@@ -393,7 +393,10 @@ It reads the source's `"tables"` (every table the schema owner holds when there 
    served there as it is. To serve it at another address of the same database, a primary whose
    standby you copied, add that address to the entry:
    `"same_as": [{"target": "standby.example.com:1521/ERP"}]`. For a source given by a TNS alias,
-   that address is the one the alias led to on the machine that made the copy.
+   that address is the one the alias led to on the machine that made the copy. A copy that records no
+   address, of a source whose string lists several services, is told from another database's by its
+   schema and the pluggable database's name alone, and `mnemiq enrich` says so: where a test and a
+   production database share both, copy by a string that names one service.
 
 **What the copy keeps.** Table and column comments (written as DuckDB comments, which enrich reads
 from the copy as it reads them from Oracle, under the same rules), and the foreign keys the schema

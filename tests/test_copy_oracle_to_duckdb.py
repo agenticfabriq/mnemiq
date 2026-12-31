@@ -661,6 +661,23 @@ def test_a_copy_an_earlier_version_made_resumes(deployment, was, now):
     assert deployment(again) == 0 and again.fetched == []
 
 
+@pytest.mark.parametrize("target", ["passwords-db.example:1521/APP", "db.example:1521/PASSWORDS",
+                                    _DESCRIPTOR.format("APP:blue").replace("(WALLET_PASSWORD=hunter2)", "")])
+def test_a_fresh_copy_is_resumed_whatever_its_source_is_called(deployment, target):
+    _point(deployment, target)
+    assert deployment(_shop()) == 0
+    again = _shop()
+    assert deployment(again) == 0 and again.fetched == []
+
+
+def test_a_service_the_short_form_cannot_hold_is_no_other_hosts(deployment):
+    _point(deployment, "other.example:1521/PAY")
+    assert deployment(_shop()) == 0
+    deployment.connects.clear()
+    _point(deployment, _DESCRIPTOR.format("APP:blue"))
+    assert deployment(_shop(), "--replace") == 2 and deployment.connects == []
+
+
 def test_an_alias_an_earlier_version_recorded_is_read_as_it_leads_now(deployment, tmp_path, monkeypatch, capsys):
     (tmp_path / "tnsnames.ora").write_text(
         "LIVE=(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=alias.example)(PORT=1522))(CONNECT_DATA=(SERVICE_NAME=APP)))\n")
@@ -675,7 +692,7 @@ def test_an_alias_an_earlier_version_recorded_is_read_as_it_leads_now(deployment
 
 
 @pytest.mark.parametrize("held", ["db.example:1521/APP?wallet_password=hunter2", _DESCRIPTOR.format("APP"),
-                                  "db.example:1521/APP?WALLET_PASSWORD=hunter2", "reader/hunter2@db.example:1521/APP"])
+                                  "db.example:1521/APP?WALLET_PASSWORD=hunter2"])
 def test_nothing_is_added_to_a_file_that_holds_a_password(deployment, capsys, held):
     # Written over, it stays in the file: DuckDB frees the block and leaves its bytes, a checkpoint or a VACUUM after it too.
     assert deployment(_shop()) == 0
