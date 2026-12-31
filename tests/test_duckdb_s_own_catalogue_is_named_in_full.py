@@ -360,7 +360,8 @@ CALLS = {
 OTHERWISE = {"postgres", "duckdb", "sqlite", "functions_cover_view_bodies", "dialect"}
 # What a statement that is no query may begin with: none of them reads DuckDB's catalogue.
 NO_QUERY = ("ATTACH", "DETACH", "USE", "SET", "RESET", "BEGIN", "COMMIT", "ROLLBACK", "INSTALL", "LOAD",
-            "CALL PG_CLEAR_CACHE()", "CREATE TEMPORARY SECRET", "DROP SECRET")
+            "CALL PG_CLEAR_CACHE()", "CREATE TEMPORARY SECRET", "DROP SECRET", "PRAGMA DISABLE_OPTIMIZER",
+            "PRAGMA ENABLE_OPTIMIZER")
 VIEWS = {name for name, in CATALOGUE.execute(
     "SELECT view_name FROM system.main.duckdb_views() WHERE internal").fetchall()}
 OF_ROWS = {name for name, in CATALOGUE.execute(

@@ -46,6 +46,7 @@ Nothing here touches DuckDB: `mnemiq.adapters.duckdb` reads the plan and sends t
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import NamedTuple
@@ -365,6 +366,16 @@ def numeric_reading(modifier: int) -> str | None:
     return f"DECIMAL({precision},{scale})" if power >= 10 ** min(precision, scale) else None
 
 
+def unplannable(duckdb_type: str) -> bool:
+    """Whether DuckDB cannot plan every statement over a column it records as `duckdb_type` (DuckDB 1.5.4, on x86-64): a
+    decimal, or a list of one, whose scale is past the last power of ten it holds for the precision, or whose power is 0
+    once cut to 16 bits. `numeric_reading` gives none of these. The record's digits are read, not the source's, whose
+    scale below 0 DuckDB records as another one: a numeric(4,-238) as a DECIMAL(4,18)."""
+    digits = re.match(r"DECIMAL\((\d+),(\d+)\)", duckdb_type)
+    precision, scale = map(int, digits.groups()) if digits else (0, 0)
+    return scale > (18 if precision <= 18 else 38) or precision <= 4 and scale > 15
+
+
 def reads_uncast(duckdb_type: str, uncast: str, of_an_array: bool, modifier: int = -1) -> bool:
     """Whether DuckDB's record of a column, its type as DuckDB writes it (`duckdb_columns().data_type`), is the reading
     DuckDB gives a column of the live type `uncast` (`enum`, `composite` or a built-in type of `NATIVE_BUILTINS`, or,
@@ -529,6 +540,13 @@ def refusal_reason(facts: ColumnFacts, duckdb_type: str, untrusted_functions: fr
     if facts.owners_trusted and not functions_run(facts) & untrusted_functions:
         return READ  # whatever DuckDB sends, PostgreSQL resolves nothing of a role's
     return UNTRUSTED_OWNER if not facts.owners_trusted else UNTRUSTED_CAST
+
+
+def unplannable_now(facts: ColumnFacts) -> bool:
+    """Whether the column, as it is on the source, is a numeric DuckDB holds no decimal of and would record, reading the
+    catalogue again, with digits it cannot plan over (`unplannable`): each of the two in 8 bits."""
+    return (facts.uncast == f"{_NATIVE}{NUMERIC}" and numeric_reading(facts.modifier) is None
+            and unplannable(f"DECIMAL({(facts.modifier - 4) >> 16},{(facts.modifier - 4) & 0xFF})"))
 
 
 def needs_function_read(facts: ColumnFacts, duckdb_type: str) -> bool:

@@ -5,6 +5,7 @@ before it reads anything (`mnemiq.adapters.duckdb.check_projections`). Its cases
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import threading
@@ -562,6 +563,8 @@ class _Catalogued:
             self.rows = _plan(_node("POSTGRES_SCAN", Table="t", Projections="c"))
         elif sql == duckdb_module._POSTGRES_CATALOGS:
             self.rows = [("src",)]
+        elif sql == "SELECT system.main.current_setting('search_path')":
+            self.rows = [("src.public",)]
         elif sql.startswith("SELECT * FROM postgres_query("):
             self.rows = self.FACTS
         elif sql == 'DESCRIBE "src"."public"."t"' or (
@@ -664,6 +667,8 @@ def test_each_read_of_the_catalogue_is_bounded_on_the_source_by_the_calls_time_l
     untimed = _Timed(["src"])
     duckdb_module.check_projections(duckdb_module._Bounded(untimed, None), statement)
     assert _sent_to_sources(untimed) == [("src", "read")]
+    # A table of no such digits, by the name the statement gives it: DuckDB's whole record is not read for them.
+    assert "DESCRIBE SELECT * FROM t" in untimed.sql and duckdb_module._RECORDED_DECIMALS not in untimed.sql
     # More time left than PostgreSQL's statement timeout can hold: bounded at the largest it takes.
     long = _Timed(["src"])
     duckdb_module.check_projections(duckdb_module._Bounded(long, time.monotonic() + 10 ** 8), statement)
@@ -756,7 +761,10 @@ def test_a_bound_covers_its_read_alone_so_duckdbs_own_reads_of_the_catalogue_run
     # a quoted name in the query explained, after its options or in a query written in parentheses, is a name
     ('EXPLAIN (FORMAT JSON) SELECT "analyze" FROM t', False), ('EXPLAIN (SELECT "analyze" FROM t)', False),
     ('EXPLAIN ((SELECT "analyze" FROM t))', False), ('EXPLAIN (FROM t SELECT "analyze")', False),
-    ('EXPLAIN (FORMAT JSON) (SELECT "analyze" FROM t)', False)])
+    ('EXPLAIN (FORMAT JSON) (SELECT "analyze" FROM t)', False), ("EXPLAIN (VALUES (1))", False),
+    ("EXPLAIN (VALUES (1)) UNION ALL (SELECT 2)", False), ("EXPLAIN ( /* c */ values (1)) UNION SELECT 2", False),
+    ("EXPLAIN (FORMAT JSON) (VALUES (1))", False), ("EXPLAIN (SELECT x FROM t) UNION ALL (SELECT 2)", False),
+    ("EXPLAIN (WITH y AS (TABLE t) SELECT * FROM y) UNION ALL (TABLE t)", False), ("EXPLAIN ((SELECT 1)) LIMIT 1", False)])
 def test_an_explain_is_let_through_only_where_it_plans_alone(text, runs):
     """Each spelling's `runs` is DuckDB's own: it answers an EXPLAIN that runs what it explains with an analyzed
     plan."""
@@ -769,23 +777,40 @@ def test_an_explain_is_let_through_only_where_it_plans_alone(text, runs):
         with pytest.raises(duckdb.PermissionException, match="EXPLAIN ANALYZE"):
             duckdb_module.check_projections(_Planned([]), statement)
     else:
-        cursor = _Planned([])
+        cursor = _Planned(_plan(_node("DUMMY_SCAN")))
         duckdb_module.check_projections(cursor, statement)
-        assert cursor.sql == []  # nothing planned, nothing read
+        off, plan, on = cursor.sql  # planned once, DuckDB's optimiser off for it, and nothing read
+        assert (off, on) == ("PRAGMA disable_optimizer", "PRAGMA enable_optimizer")
+        assert {key for key, _ in explaining.execute(plan).fetchall()} == {"physical_plan"}  # what the EXPLAIN explains
+        assert text.endswith(plan.removeprefix("EXPLAIN (FORMAT JSON) "))
 
 
-QUERY_WORDS = ["DESCRIBE", "FROM", "PIVOT", "SELECT", "SHOW", "SUMMARIZE", "TABLE", "UNPIVOT", "WITH"]
+QUERY_WORDS = ["DESC", "DESCRIBE", "FROM", "PIVOT", "PIVOT_LONGER", "PIVOT_WIDER", "SELECT", "SHOW", "SUMMARIZE", "TABLE",
+               "UNPIVOT", "VALUES", "WITH"]
 
 
 @pytest.mark.parametrize("word", QUERY_WORDS)
 def test_a_word_a_query_in_parentheses_begins_with_is_no_explain_option(word):
     """The parenthesized group after EXPLAIN is read as the query it explains, not as its options, where it begins with
-    one of these words, each of which DuckDB reserves: none can name an option."""
+    one of these words, each of which DuckDB reserves, or takes for no option."""
     assert sorted(duckdb_module._QUERY_WORDS) == QUERY_WORDS
-    with pytest.raises(duckdb.ParserException, match="syntax error"):
+    error, why = ((duckdb.NotImplementedException, "Unimplemented explain type: values") if word == "VALUES" else
+                  (duckdb.ParserException, "syntax error"))
+    with pytest.raises(error, match=why):
         duckdb.connect().extract_statements(f"EXPLAIN ({word}) SELECT 1")
-    with pytest.raises(duckdb.ParserException, match="syntax error"):
+    with pytest.raises(error, match=why):
         duckdb.connect().extract_statements(f'EXPLAIN ({word}, "analyze") SELECT 1')
+
+
+def test_the_words_a_query_in_parentheses_begins_with_are_all_there():
+    """Of every keyword of DuckDB's, those one of these can follow in parentheses, as DuckDB's parser reads them."""
+    con, begins = duckdb.connect(), set()
+    for word, in con.execute("SELECT DISTINCT upper(keyword_name) FROM duckdb_keywords()").fetchall():
+        for rest in ("t", "(1)", "1", "t ON x", "t ON x INTO NAME n VALUE v", "x AS (SELECT 1) SELECT 1", "INTO t VALUES (1)",
+                     "FROM t", "t SET x = 1", "TABLES", "t USING count(*)", "* FROM t", ""):
+            with contextlib.suppress(duckdb.Error):
+                begins |= {word} if con.extract_statements(f"EXPLAIN ({word} {rest})") else set()
+    assert sorted(begins) == QUERY_WORDS
 
 
 def test_a_part_of_a_statement_duckdbs_parser_gives_no_text_is_refused_before_it_is_planned():
@@ -1033,7 +1058,7 @@ def test_a_read_whose_plan_calls_pg_clear_cache_is_checked_again_from_its_start_
     sql = "SELECT c FROM t, pg_clear_cache()"
     duckdb_module._send(cursor, sql, True, None, lock=lock)
     plans = [how for statement, how in cursor.sql if statement.startswith("EXPLAIN (FORMAT JSON) ")]
-    assert plans == ["shared", "exclusive"], cursor.sql  # planned again once held alone
+    assert plans == ["shared"] * 2 + ["exclusive"] * 2, cursor.sql  # planned again once held alone, twice each time
     assert _sent_as(cursor, sql) == ["exclusive"]
 
 
@@ -1050,7 +1075,10 @@ def test_a_call_that_must_have_the_record_read_again_gives_up_its_hold_and_check
     assert len(again) == 1 and cursor.sql[again[0]][1] == "exclusive", cursor.sql
     assert [how for sql, how in cursor.sql[:again[0]]] == ["shared"] * again[0]
     after = cursor.sql[again[0] + 1:]
-    assert after[0][0].startswith("EXPLAIN (FORMAT JSON) ") and after[-1] == ("SELECT c FROM t", "shared"), after
+    # from its first plan on, DuckDB's optimiser off for it
+    assert [sql for sql, _ in after[:3]] == ["PRAGMA disable_optimizer", "EXPLAIN (FORMAT JSON) SELECT c FROM t",
+                                             "PRAGMA enable_optimizer"], after
+    assert after[-1] == ("SELECT c FROM t", "shared"), after
     assert len(after) > 3 and all(how == "exclusive" for _, how in after[:-1]), after
     assert lock.generation == 1 and lock._owner is None and not lock._shared
 
