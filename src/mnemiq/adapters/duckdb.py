@@ -994,6 +994,26 @@ def _explained(text: str) -> str:
     return "".join(words[_options(tokens, words).stop + 1:])
 
 
+# The words one of which follows ASOF where it is a join's; elsewhere it is a name, after a dot or an AS, or a function's.
+_JOIN_WORDS = frozenset({"join", "inner", "left", "right", "full", "semi", "anti"})
+
+
+def _without_asof(statement: str) -> str:
+    """`statement` with each ASOF JOIN of it a plain JOIN of the same tables on the same condition, which names the same
+    columns: what is planned with DuckDB's optimiser off, and never run. DuckDB 1.5.4 cannot plan every ASOF JOIN so: its
+    `PhysicalPlanGenerator::PlanAsOfLoopJoin` estimates the join's rows once both sides are planned, their scans' data
+    moved away, where the optimiser has not estimated them before. Once a release can,
+    `test_duckdb_alone_cannot_plan_an_asof_join_with_its_optimiser_off` fails, and this may go."""
+    if "asof" not in ascii_lower(statement):
+        return statement
+    words = _words(statement)[1]
+    bare = [ascii_lower(_WORD.match(word)[0]) for word in words]
+    for i, word in enumerate(bare[:-1]):
+        if word == "asof" and bare[i + 1] in _JOIN_WORDS and bare[i - 1] != ".":
+            words[i] = " "
+    return "".join(words)
+
+
 def _explains_by_running(text: str) -> bool:
     """Whether an EXPLAIN statement `text` runs what it explains: any word DuckDB's tokenizer reads in it, a keyword or
     a name, being ANALYZE (or ANALYSE); and, in the parenthesized group of options right after EXPLAIN, a quoted name
@@ -1270,10 +1290,10 @@ def _unheld(where: str, is_read: bool) -> duckdb.PermissionException:
 def _unbound(cursor, statement: str, hold) -> duckdb.PermissionException | None:
     """The refusal of `statement`, which DuckDB failed to plan by an internal error, where its text names a table DuckDB
     records with a column of digits it cannot plan over, compared with another number, say: it names the column, or the
-    table alone where the text does not spell the column. None where the text names no such table: DuckDB's own error
-    then stands. Where the source has other digits by now, DuckDB reads the catalogue again, for the statement sent next.
-    The error has ended the call's transaction, and nothing of the call goes on after it: what is asked of the source
-    here is asked in another, which the call's time bounds (`_Bounded.bounded`)."""
+    table alone where the text does not spell the column. None where the text names no such table. Where the source has
+    other digits by now, DuckDB reads the catalogue again, for the statement sent next. The error has ended the call's
+    transaction: what is asked of the source here, and what of the call goes on after it (`_unplannable_columns`), is
+    asked in another, which the call's time bounds (`_Bounded.bounded`)."""
     with suppress(duckdb.Error):  # a check outside any call has none open, and begins none
         cursor.execute("ROLLBACK")
         cursor.execute("BEGIN")
@@ -1304,13 +1324,27 @@ def _unplannable_columns(cursor, statement: str, hold, told: Callable[[], tuple]
     It is planned on the call's own cursor: another would take a second connection of the source's, and see another
     transaction's catalogue. The optimiser is on again before anything else is planned on it; where the plan fails, the
     call's time runs out or it is cancelled before that, this raises, and the cursor is closed with nothing sent. DuckDB
-    fails to plan some statements over such a column with its optimiser off too, by an internal error: `_unbound`."""
+    fails to plan some statements over such a column with its optimiser off too, by an internal error: `_unbound`. And it
+    fails so over none, with its optimiser off alone, on a MERGE's WHEN NOT MATCHED BY SOURCE (DuckDB 1.5.4): such a
+    statement is planned as it will run next, in the transaction begun since, unless the call sent another in the one the
+    error ended. An ASOF JOIN is planned here as a plain one (`_without_asof`); where that does not bind, the statement
+    does not either, and DuckDB says so of the statement's own text next."""
     written: set[str] = set()
+    planned = _without_asof(statement)
     cursor.execute(_OPTIMISER("disable"))
     try:
-        scans = projected_scans(cursor, statement, None, written)
+        scans = projected_scans(cursor, planned, None, written)
     except duckdb.InternalException as exc:
-        raise (_unbound(cursor, statement, hold) or exc) from None
+        refused = _unbound(cursor, statement, hold)
+        if refused or not cursor.first:
+            raise (refused or exc) from None
+        scans = []
+    except (duckdb.BinderException, duckdb.CatalogException, duckdb.ParserException):  # which end no transaction
+        if planned == statement:
+            raise
+        scans = []
+    except duckdb.DataError as exc:  # without the line of the text it quotes
+        raise exc if planned == statement else type(exc)(str(exc).split("\n\nLINE ")[0]) from None
     cursor.execute(_OPTIMISER("enable"))
     named = [(_lines(table), {line for column in columns for line in _lines(column)}) for table, columns in scans if columns]
     targets = {_lines(table) for table in written}
@@ -1797,11 +1831,12 @@ class _Bounded:
     """The call's cursor as the check reads the plan and the catalogue on it (`check_projections`): each statement it
     sends is sent only while the call may go on (`_Waiting`: its time left, and its turn not withholding its statement,
     read without recording a send), and each of its reads of a source's catalogue runs bounded on the source by the
-    call's time too (`bounded`), capped by each catalog's statement timeout in `limits` (`_source_limits`)."""
+    call's time too (`bounded`), capped by each catalog's statement timeout in `limits` (`_source_limits`). `first` is
+    whether the call has sent no statement before the one checked."""
 
     def __init__(self, cursor, deadline: float | None, peek: Callable[[], bool] | None = None,
-                 limits: dict[str, int | None] | None = None) -> None:
-        self._cursor, self._waiting = cursor, _Waiting(deadline, peek)
+                 limits: dict[str, int | None] | None = None, first: bool = True) -> None:
+        self._cursor, self._waiting, self.first = cursor, _Waiting(deadline, peek), first
         self._limits = {} if limits is None else limits
 
     def execute(self, *args):
@@ -1894,7 +1929,7 @@ def _send(cursor, sql: str, checked: bool, before_send: Callable[[], None] | Non
         with _Hold(lock, _Waiting(deadline, peek, wait_s, waited), statement.type not in _SHARED_TYPES) as hold:
             while True:
                 try:
-                    check_projections(_Bounded(cursor, deadline, peek, limits), statement, hold, targets)
+                    check_projections(_Bounded(cursor, deadline, peek, limits, i == 0), statement, hold, targets)
                     hold.checked()
                     break
                 except _CheckAgain:
