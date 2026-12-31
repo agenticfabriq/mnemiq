@@ -1264,9 +1264,9 @@ def test_a_numeric_is_read_only_where_duckdb_holds_its_digits(worlds, kind, arra
     assert adapter.execute("SELECT n FROM t_other") == [(7,)]
 
 
-# Digits DuckDB holds no decimal of, and a value of them no plan of DuckDB's fails on. It fails to plan a write of a
-# number to a numeric(4, 18) or a numeric(10, 19) on x86-64, so those are tested by a read alone (`UNHELD`).
+# Digits DuckDB holds no decimal of, and a value of them: of the third and fourth, DuckDB cannot plan every write.
 WRITTEN = {"numeric(4, 12)": "0.000000000001", "numeric(9, 14)": "0.00000000000012",
+           "numeric(4, 18)": "0.0000000001", "numeric(10, 19)": "0.0000000001",
            "numeric(18, 20)": "0.00000000012345678901", "numeric(38, 39)": "0.05",
            "numeric(38, -2)": "12345.67", "numeric(5, -2)": "'45600'", "numeric(4, 12)[]": "[0.000000000001]"}
 # Writes that give `c` a value, a DEFAULT among them, since DuckDB makes that value too; and those that do not.

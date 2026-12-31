@@ -544,7 +544,20 @@ field's, DuckDB takes for another. DuckDB looks a type up by its name in lower c
 underscore for an array of the rest, so it can confuse two types. For each, read a view that converts the column. A write
 that gives such a `numeric` a value is refused too, naming it, or with DuckDB's own error for a constant, since DuckDB
 would write its numbers as others or fail; leave the column out, and the table's other columns are written. An `INSERT`
-that does not list its columns gives every column a value, and so does `DEFAULT VALUES`. A column refused for its types'
+that does not list its columns gives every column a value, and so does `DEFAULT VALUES`. Over some of those digits
+DuckDB cannot plan every statement: a scale above 18 with a precision of 18 or less, above 38 with one of 38 or less,
+or of 16 to 18 with one of 4 or less, as DuckDB records them (it records some scales below 0 as such a one). So before
+DuckDB plans a statement as it will run it, an `EXPLAIN` included, mnemiq has it plan the statement with its optimiser
+off, and refuses it there, naming the column, where it names one of such digits or gives it a value; where the
+statement does not spell the column (a `NATURAL JOIN`), it can name the table alone. That holds of a column a
+subquery's `*` names and the rest of the statement leaves out, too; a statement that names no such column is sent. In a
+federation, a write to a table that has such a column is not sent while any attached PostgreSQL source does not answer.
+Where the source has given the column other digits since DuckDB recorded it, DuckDB reads the catalogue again and the
+statement goes on. DuckDB itself raises an internal error for some comparisons of a `numeric` whose scale is past its
+precision with another `numeric` or a number of a fraction (`c > 0.5`): over digits it cannot plan over, mnemiq refuses
+the statement in the words above, or, where the source has other digits by now, once, saying to send it again; over the
+others (`numeric(4,12)`, and `numeric(2,5)`, which it reads) DuckDB's error is the answer.
+A column refused for its types'
 names can stay refused once they are told apart, until mnemiq is restarted. DuckDB's plan names a table without its
 schema, so mnemiq judges every table of a name the statement reads: a column of another schema's table of that name can
 have the statement refused. mnemiq has DuckDB read a source's catalogue again only while no call of the same
@@ -560,7 +573,8 @@ waits to be let in; one still waiting then is answered as the source not answeri
 call cut off at its own limit after waiting at least half of it, to be let in and for such holds together, is answered so
 too. Nor is a turn's statement after its first sent once the turn's budget runs out while it waits, and such a turn sends
 none of the check's statements either. A statement mnemiq cannot check this way is refused too: one whose plan cannot be
-read, or the types of the columns it reads (of a table whose name holds a backslash, say), and an `EXPLAIN ANALYZE`.
+read (a `CREATE TABLE ... AS` on the source, say, and its `EXPLAIN`), or the types of the columns it reads (of a table whose
+name holds a backslash, say), and an `EXPLAIN ANALYZE`.
 Where a source a write names, and reads no column of, by the names of its tables, does not answer the check, the write is
 sent with nothing compared, or refused, for a table there, a warning in the log says so, and what the others answer still
 counts; where it reads a column of that source, it is not sent. Each such source is waited for in turn, no longer than
