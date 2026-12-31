@@ -1037,6 +1037,7 @@ def index_latest(settings: Settings, con, *, saving=None, turn=None) -> list[tup
     from functools import partial
 
     from mnemiq.llm.embeddings import LLMEmbedder
+    from mnemiq.runtime import superset_source_refusal
     from mnemiq.semantic.store import build_indexes
     from mnemiq.store.snapshot_store import current_version, load_snapshot, save_snapshot
 
@@ -1044,7 +1045,12 @@ def index_latest(settings: Settings, con, *, saving=None, turn=None) -> list[tup
         held = saving if saving is not None and saving.source_id == spec.id else None
         if held is None and (version := current_version(con, spec.id)) is not None:
             held = load_snapshot(con, version)
-        if held is not None and (why := place.elsewhere(settings, spec, held.made_from)) is not None:
+        if held is None:
+            continue
+        # As a server in Superset mode does when it starts: published, one it refuses would leave each request refused.
+        why = (superset_source_refusal(held, settings) if settings.superset_mode
+               else place.elsewhere(settings, spec, held.made_from))
+        if why is not None:
             print(why, file=sys.stderr)
             return None
     embedder = LLMEmbedder(settings)

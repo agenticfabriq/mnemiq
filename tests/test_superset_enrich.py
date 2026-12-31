@@ -26,7 +26,7 @@ import pytest
 import mnemiq.adapters.resolve as resolve_module
 import mnemiq.runtime as runtime_module
 from mnemiq.adapters.sqlite import SQLiteAdapter
-from mnemiq.cli import _cmd_enrich, _cmd_refresh
+from mnemiq.cli import _cmd_build, _cmd_enrich, _cmd_refresh
 from mnemiq.config import Settings
 from mnemiq.contract.semantic import CodeScheme, Job
 from mnemiq.enrichment.grounding import ground_codes
@@ -600,6 +600,57 @@ def test_the_enriched_snapshot_starts_the_deployment_it_was_read_for(tmp_path, m
                          ({"superset_schema": "sales"}, "schema")):
         with pytest.raises(SnapshotMissing, match=f"enriched from {named}"):
             build_runtime(settings.model_copy(update=other))
+
+
+@pytest.fixture
+def published(monkeypatch):
+    """What `mnemiq build` tells the control database: (source, version), in order."""
+    told = []
+    monkeypatch.setattr("mnemiq.store.control.publish_version", lambda _dsn, source_id, version: told.append((source_id, version)))
+    return told
+
+
+def _indexed(settings: Settings) -> list[tuple]:
+    con = init_store(settings.store_path)
+    try:
+        return con.execute("SELECT source_id, object_id, version FROM semantic_object ORDER BY ALL").fetchall()
+    except duckdb.CatalogException:  # nothing was ever indexed
+        return []
+    finally:
+        con.close()
+
+
+@pytest.mark.parametrize("changed,said", [
+    ({"superset_database_id": DATABASE_ID + 1}, "enriched from Superset database"), ({"superset_schema": "sales"}, "enriched from schema"),
+    ({"superset_database_id": None}, "MNEMIQ_SUPERSET_DATABASE_ID")])
+def test_a_build_refuses_what_its_server_would_not_serve(tmp_path, model, fake, key_file, no_direct_source, published, capsys,
+                                                         changed, said):
+    """A store made for another Superset database or schema: published, each server of the source would refuse every request
+    until one it serves is. Refused before the model is sent a card, and the index and what is published stay."""
+    settings = _settings(tmp_path, model, fake, control_dsn="postgresql://stand-in")
+    assert _cmd_enrich(settings) == 0 and _cmd_build(settings) == 0
+    before = _indexed(settings)
+    assert before and published == [(SOURCE_ID, _saved(settings).version)] and model.embedding_calls
+    published.clear()
+    model.embedding_calls = 0
+    capsys.readouterr()
+    assert _cmd_build(settings.model_copy(update=changed)) == 1
+    assert said in capsys.readouterr().err
+    assert model.embedding_calls == 0 and _indexed(settings) == before and published == []
+
+
+@pytest.mark.parametrize("jobs,said", [
+    ([], "was not enriched through Superset"), ([_source_job().model_copy(update={"status": "failed"})], "did not finish")])
+def test_nor_one_made_another_way_or_not_finished(tmp_path, model, fake, key_file, no_direct_source, published, capsys, jobs, said):
+    settings = _settings(tmp_path, model, fake, control_dsn="postgresql://stand-in")
+    assert _cmd_enrich(settings) == 0
+    made = _saved(settings)
+    con = init_store(settings.store_path)
+    save_snapshot(con, made.model_copy(update={"jobs": jobs, "version": "another"}))
+    con.close()
+    capsys.readouterr()
+    assert _cmd_build(settings) == 1 and said in capsys.readouterr().err
+    assert model.embedding_calls == 0 and _indexed(settings) == [] and published == []
 
 
 def test_the_source_a_snapshot_was_read_from_is_part_of_its_version():

@@ -554,6 +554,18 @@ def _deployment(tmp_path, served, jobs) -> Settings:
     return superset_deployment(tmp_path, model.url, fake.url, jobs=jobs, superset_schema=schema)
 
 
+def test_a_build_in_superset_mode_holds_an_oracle_snapshot_to_the_gate(tmp_path, served, capsys):
+    """Built where the server runs, with its settings, and not only where it was enriched."""
+    from mnemiq.cli import _cmd_build
+
+    fake, model = served
+    settings = _deployment(tmp_path, served, [_oracle_job()]).model_copy(update={
+        "embed_base_url": model.url, "embed_api_key": "stub-key", "embed_model": "stub-embed"})
+    assert _cmd_build(settings.model_copy(update={"superset_schema": "elsewhere"})) == 1
+    assert "enriched from Oracle schema" in capsys.readouterr().err and model.embedding_calls == 0
+    assert _cmd_build(settings) == 0 and model.embedding_calls
+
+
 def test_boot_sets_oracles_dialect_for_a_snapshot_read_from_oracle(tmp_path, served):
     fake, model = served
     runtime = build_runtime(_deployment(tmp_path, served, [_oracle_job()]))
