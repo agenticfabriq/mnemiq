@@ -65,10 +65,11 @@ def test_a_record_is_text_only_where_it_says_so_for_as_many_levels_as_the_type_h
 
 
 @pytest.mark.parametrize(("digits", "recorded"), [
-    ((10, 2), "DECIMAL(10,2)"), ((1, 0), "DECIMAL(1,0)"), ((2, 5), "DECIMAL(2,5)"), ((18, 18), "DECIMAL(18,18)"),
-    ((19, 19), "DECIMAL(19,19)"), ((19, 38), "DECIMAL(19,38)"), ((38, 0), "DECIMAL(38,0)"),
+    ((10, 2), "DECIMAL(10,2)"), ((1, 0), "DECIMAL(1,0)"), ((1, 1), "DECIMAL(1,1)"), ((5, 5), "DECIMAL(5,5)"),
+    ((18, 18), "DECIMAL(18,18)"), ((19, 19), "DECIMAL(19,19)"), ((38, 0), "DECIMAL(38,0)"),
     ((38, 38), "DECIMAL(38,38)"), ((39, 0), "DOUBLE"), ((39, -2), "DOUBLE"), ((39, 39), "DOUBLE"),
-    ((1000, 1000), "DOUBLE"), ((1000, -1000), "DOUBLE"), ((18, 19), None), ((10, 38), None), ((38, 39), None),
+    ((1000, 1000), "DOUBLE"), ((1000, -1000), "DOUBLE"), ((1, 2), None), ((2, 5), None), ((5, 6), None),
+    ((19, 38), None), ((37, 38), None), ((38, -254), None), ((18, 19), None), ((10, 38), None), ((38, 39), None),
     ((38, 256), None), ((3, 1000), None), ((38, -1), None), ((18, -1), None), ((3, -1000), None),
     ((38, -1000), None), (None, "DOUBLE")])
 def test_a_numeric_is_recorded_by_the_digits_its_type_modifier_holds(digits, recorded):
@@ -408,13 +409,11 @@ def test_types_within_one_another_are_compared_to_a_depth(arrays):
     assert pg_projection.made_reason(record, ColumnFacts(found=True, made_as=20301), both) == STALE
 
 
-def test_a_numeric_is_held_where_the_power_of_ten_cut_to_its_integer_is_past_its_values():
-    """The kinds of a scale DuckDB's decimal has that are not held are these, each of a scale past its precision."""
-    kinds = [(p, s) for p in range(1, 39) for s in range(0, (18 if p <= 18 else 38) + 1)]
-    reads = {(p, s): pg_projection.numeric_reading((p << 16 | s) + 4) for p, s in kinds}
-    assert [kind for kind in kinds if reads[kind] is None] == [
-        (p, s) for p in (1, 2, 3) for s in (16, 17, 18)] + [(4, 12), (4, 16), (4, 17), (4, 18), (9, 14)]
-    assert all(read in (None, f"DECIMAL({p},{s})") for (p, s), read in reads.items())
+def test_a_numeric_is_held_where_its_scale_is_no_more_than_its_precision_and_not_below_0():
+    """Every precision DuckDB's decimal has, with every scale PostgreSQL takes."""
+    for p, s in ((p, s) for p in range(1, 39) for s in range(-1000, 1001)):
+        held = f"DECIMAL({p},{s})" if 0 <= s <= p else None
+        assert pg_projection.numeric_reading((p << 16 | s & 0x7FF) + 4) == held, (p, s)
 
 
 def test_a_type_recorded_as_an_enum_or_a_composite_is_compared_by_what_it_is_made_of():
