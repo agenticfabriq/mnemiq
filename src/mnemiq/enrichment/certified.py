@@ -20,7 +20,7 @@ from pydantic import ValidationError
 from mnemiq.config import CERTIFIED_RECORDS_PATH, shown_url_setting, verity_url_problem
 from mnemiq.contract import PII_LEVELS, CertifiedRecord, CodedValue, Column, Job, Snapshot
 from mnemiq.contract.records import PAYLOAD_ID_TYPES, PAYLOAD_TYPES, RecordIdsDiffer, ids_agree, shown_id
-from mnemiq.contract.semantic import CertifiedRef, Relationship
+from mnemiq.contract.semantic import CertifiedRef, Relationship, known_pii_level
 from mnemiq import verity_http
 from mnemiq.enrichment.verity_auth import access_token
 from mnemiq.ontology.records import ConceptScheme
@@ -1163,7 +1163,7 @@ def _is_attested(record: CertifiedRecord) -> bool:
     return (
         provenance is not None
         and provenance.status == "certified"
-        and bool(provenance.certifier)
+        and bool((provenance.certifier or "").strip())
     )
 
 
@@ -1340,19 +1340,19 @@ def apply_certified(snapshot: Snapshot, records: list[CertifiedRecord]) -> Snaps
         # None is the value every consumer reads as harmless -- so absent and null are one case.
         stated = cert.model_fields_set
         states_level = cert.pii_level is not None
-        pii_level = cert.pii_level if states_level else col.pii_level
+        stated_level = known_pii_level(cert.pii_level)
+        pii_level = stated_level if states_level else col.pii_level
         # M41. `Column.pii_level` is `str | None` and this is the one producer that does not clamp
         # to the vocabulary (enrichment parses through `_in_vocabulary`), so an unrecognised value
         # used to land on the column -- and `_qualifies` gates harvesting on
         # `pii_level not in SENSITIVE_PII`, which anything unrecognised passes. That fails OPEN:
         # "personal", "sensitive", a typo'd "pii " all read as sensitive to a human and as
         # harvestable to the code. The value is recorded and read as the most sensitive.
-        unrecognised = states_level and pii_level not in PII_LEVELS
-        if unrecognised:
+        if states_level and stated_level is None:
             logger.warning(
                 "unrecognised pii_level %r on %r (not one of %s) -- an unrecognised level must "
                 "not be read as non-sensitive",
-                pii_level, col.id, "/".join(PII_LEVELS),
+                cert.pii_level, col.id, "/".join(PII_LEVELS),
             )
             unrecognised_levels.append(col.id)
             pii_level = _MOST_SENSITIVE
@@ -1363,7 +1363,7 @@ def apply_certified(snapshot: Snapshot, records: list[CertifiedRecord]) -> Snaps
         # read a health column raw. Its `none` is laid only where nothing says otherwise yet, and the model is still
         # asked (`apply_certified_set`): a column enrichment left unclassified stays so.
         unsettled = col.unsettled_pii_levels
-        needs = {level for level in (col.pii_level, *unsettled) if level in SENSITIVE_PII}
+        needs = col.own_pii_levels()
         if states_level and attested.get(col.id, False):
             unsettled = []
         elif states_level and pii_level in SENSITIVE_PII:
@@ -1384,20 +1384,23 @@ def apply_certified(snapshot: Snapshot, records: list[CertifiedRecord]) -> Snaps
         # which it leaves. A level is named only where the record's was laid: not where a downgrade
         # was refused, nor where an unrecognised level was read as the most sensitive.
         update["certified_fields"] = sorted(
-            field for field in stated_meaning(cert) if field != "pii_level" or pii_level == cert.pii_level)
+            field for field in stated_meaning(cert)
+            if field != "pii_level" or (stated_level is not None and pii_level == stated_level))
         new_cols.append(col.model_copy(update=update))
 
     # M135. A certified dimension's `pii_level`, read as a column's (M41): an unrecognised level
     # is recorded beside the columns' and read as `_MOST_SENSITIVE`, never as nothing.
     dimensions = []
     for dim in by_type.get("dimension", []):
-        if dim.pii_level is not None and dim.pii_level not in PII_LEVELS:
-            logger.warning(
-                "unrecognised pii_level %r on dimension %r (not one of %s) -- read as %r",
-                dim.pii_level, dim.id, "/".join(PII_LEVELS), _MOST_SENSITIVE,
-            )
-            unrecognised_levels.append(f"dimension:{dim.id}")
-            dim = dim.model_copy(update={"pii_level": _MOST_SENSITIVE})
+        if dim.pii_level is not None:
+            level = known_pii_level(dim.pii_level)
+            if level is None:
+                logger.warning(
+                    "unrecognised pii_level %r on dimension %r (not one of %s) -- read as %r",
+                    dim.pii_level, dim.id, "/".join(PII_LEVELS), _MOST_SENSITIVE,
+                )
+                unrecognised_levels.append(f"dimension:{dim.id}")
+            dim = dim.model_copy(update={"pii_level": level or _MOST_SENSITIVE})
         dimensions.append(dim)
     if dimensions:
         by_type["dimension"] = dimensions

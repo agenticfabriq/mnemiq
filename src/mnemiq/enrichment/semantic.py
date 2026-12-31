@@ -57,22 +57,23 @@ def _annotated(column: Column, annotation: ColumnAnnotation, kept: Collection[st
     # decided once every column has its level (`settle_observed_values`).
 
     # The fields a certified record stated (`certified_fields`) name what the column holds: every one written here is
-    # the model's now, so it is no longer named, but for a record's level that stands over the model's answer.
+    # the model's now, so it is no longer named, but for a record's level the column still holds.
     certified = (None if column.certified_fields is None
                  else [field for field in column.certified_fields
-                       if field not in written or (field == "pii_level" and written[field] != annotation.pii_level)])
+                       if field not in written or (field == "pii_level" and written[field] == column.pii_level)])
     return column.model_copy(update={**written, "certified_fields": certified})
 
 
 def _level(column: Column, answer: str | None) -> dict[str, object]:
     """The level fields of `column` once the model has been asked for its level and gave `answer`.
 
-    No answer is not `none`: the column has no level, and reading it takes every one. A sensitive level the column holds
+    No answer is not `none`: the column has no level, and reading it takes every one. What a column with a level takes
     here was laid by a certified record that names no reviewer (one that does keeps the model's out), so it is added to
     the model's, never put in its place: such a record can make a column need more, and never less."""
     if answer is None:
         return {"pii_level": None, "unsettled_pii_levels": sorted(SENSITIVE_PII)}
-    needs = {level for level in (answer, column.pii_level) if level in SENSITIVE_PII}
+    laid = column.own_pii_levels() if column.pii_level is not None else frozenset()
+    needs = laid | ({answer} - {"none"})
     level = answer if answer in needs or not needs else column.pii_level
     return {"pii_level": level, "unsettled_pii_levels": sorted(needs - {level})}
 
@@ -147,11 +148,10 @@ def enrich_semantic(
             else:
                 unanswered_for[column.id] = _unanswered(column, kept)
             now = annotated.get(column.id) or unanswered_for[column.id]
-            needs = {level for level in (now.pii_level, *now.unsettled_pii_levels) if level in SENSITIVE_PII}
-            if column.pii_level == "none" and "pii_level" not in kept and needs and (
+            if column.pii_level == "none" and "pii_level" not in kept and now.own_pii_levels() and (
                     "pii_level" in (column.certified_fields or ())):
                 # Laid by a record that names no certifier, before the model was asked.
-                warn_of_a_refused_downgrade(column.id, needs, "none")
+                warn_of_a_refused_downgrade(column.id, now.own_pii_levels(), "none")
                 refused.append(column.id)
         # The columns no level came for, by name on the table's job: read by nobody not cleared for every level.
         unclassified = [c.name for c in columns if (annotated.get(c.id) or unanswered_for[c.id]).unclassified]

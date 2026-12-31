@@ -44,15 +44,15 @@ An identity holding several roles may read every table any of them grants. Two r
 
 ## Where a column's level comes from
 
-**The model gives it during `mnemiq enrich`: `pii`, `phi`, or `none` for neither.** A column its reply gives no level for is asked about once more. One still without a level is unclassified, as is every column whose call failed. mnemiq does not take that to mean the column is safe to show: it needs clearance for both levels, and no value read from it is kept.
+**The model gives it during `mnemiq enrich`: `pii`, `phi`, or `none` for neither.** A column its reply gives no level for is asked about once more. One still without a level is unclassified, as is every column whose call failed. mnemiq does not take that to mean the column is safe to show: it needs clearance for both levels, and enrichment keeps none of its codes and no name read from it.
 
-**`mnemiq enrich` names every unclassified column.** If the call failed, enrich those tables again. To redo only them, list them alone under the source's `"tables"`, run `mnemiq enrich --add`, then list all your tables again. If the model cannot tell, as with a name it cannot decode, certify the column's level first.
+**`mnemiq enrich` names every unclassified column, and gives the command that classifies them.** If the call failed, enrich those tables again. To redo only them, list them alone under the source's `"tables"` (and in `"exact_tables"`, if you use it, only patterns that match one of them), run `mnemiq enrich --add`, then list all your tables again. If the model cannot tell, as with a name it cannot decode, certify the column's level first.
 
-**A certified record decides the level where it names who certified it.** One that names nobody can only add to what a column needs. Its `none` never replaces the model's `pii` or `phi`, and if it says `pii` where the model says `phi`, reading the column takes both.
+**A certified record decides the level where it names who certified it.** One that names nobody, or only blank space, can only add to what a column needs. Its `none` never replaces the model's `pii` or `phi`, and if it says `pii` where the model says `phi`, reading the column takes both.
 
 **Enrich again after upgrading.** A snapshot made before mnemiq had this rule does not record which columns the model gave no level for, so they are read as not personal until their tables are enriched again. `mnemiq enrich --add` enriches only the tables listed and keeps every other as it was.
 
-In Superset mode no column is hidden by its level, since Superset decides who reads what.
+In Superset mode no column is hidden by its level, since Superset decides who reads what. There `--add` needs `--for-superset` for an Oracle source, and is not available for one enriched through Superset: run `mnemiq enrich` again.
 
 ## Row filters
 

@@ -214,8 +214,9 @@ def test_a_snapshot_no_model_was_asked_about_reads_as_before():
 # --- a certified record that names no reviewer --------------------------------------------------------------------
 
 
-def _record(level, *, attested: bool, name: str = "diagnosis", **stated) -> CertifiedRecord:
-    provenance = {"status": "certified", **({"certifier": "steward@acme.example"} if attested else {})}
+def _record(level, *, attested: bool, name: str = "diagnosis", certifier: str | None = None, **stated) -> CertifiedRecord:
+    certifier = "steward@acme.example" if attested else certifier
+    provenance = {"status": "certified", **({"certifier": certifier} if certifier is not None else {})}
     return CertifiedRecord.model_validate({
         "envelope": {"object_type": "column", "object_id": f"patient.{name}", "version": "h1", "source_system": "verity",
                      "provenance": provenance},
@@ -241,6 +242,60 @@ def test_a_record_naming_no_reviewer_only_adds(record, model, needs):
     again = apply_certified(out, records)
     assert _needs(again, "diagnosis") == needs
     assert _needs(apply_certified(again, records), "diagnosis") == needs
+
+
+@pytest.mark.parametrize("attested", [True, False])
+@pytest.mark.parametrize("record,model,needs", ADDS_ONLY)
+def test_laying_a_record_again_changes_nothing(record, model, needs, attested):
+    """`mnemiq enrich --add` lays every record again over the finished snapshot. A mark or a level that moved then would
+    give one content two versions, and a replica would swap in what it already serves."""
+    records = [_record(record, attested=attested)]
+    out = _enriched(Model({"diagnosis": model}), "id", "diagnosis", records=records)
+    again = apply_certified(out, records)
+    assert again.columns == out.columns and apply_certified(again, records).columns == out.columns
+
+
+@pytest.mark.parametrize("record,model,needs", ADDS_ONLY)
+def test_enriching_what_was_enriched_loses_no_level_a_record_added(record, model, needs):
+    records = CertifiedSet([_record(record, attested=False)])
+    out = _enriched(Model({"diagnosis": model}), "diagnosis", records=records.records)
+    laid, protected = apply_certified_set(out, records)
+    again = enrich_semantic(laid, LLMEnricher(Model({"diagnosis": model})), protected=protected)
+    assert _needs(again, "diagnosis") == needs
+
+
+@pytest.mark.parametrize("certifier", ["", "  ", "\t\n"])
+def test_a_blank_name_is_no_reviewer(certifier):
+    records = [_record("none", attested=False, certifier=certifier)]
+    assert _needs(_enriched(Model({"diagnosis": "phi"}), "diagnosis", records=records), "diagnosis") == {"phi"}
+    unanswered = _enriched(Model({"diagnosis": None}), "diagnosis")
+    assert _needs(apply_certified(unanswered, records), "diagnosis") == BOTH
+
+
+@pytest.mark.parametrize("attested", [True, False])
+@pytest.mark.parametrize("stated,level", [("PHI", "phi"), (" Pii ", "pii"), ("None", "none")])
+def test_a_records_level_is_read_whatever_its_case_too(stated, level, attested):
+    """Read as a word mnemiq does not know, a reviewer's `PHI` became `pii`, which another clearance opens."""
+    out = apply_certified(_snapshot("diagnosis"), [_record(stated, attested=attested)])
+    assert _column(out, "diagnosis").pii_level == level
+    assert "pii_level" in _column(out, "diagnosis").certified_fields
+    assert not [j for j in out.jobs if j.kind == "certified_pii_level_unrecognised"]
+
+
+def test_a_certified_dimensions_level_is_read_whatever_its_case_too():
+    dimension = CertifiedRecord.model_validate({
+        "envelope": {"object_type": "dimension", "object_id": "dx", "version": "h1", "source_system": "verity"},
+        "payload": {"id": "dx", "name": "dx", "label": "Diagnosis", "source": "patient", "expr": "diagnosis", "pii_level": "PHI"}})
+    out = apply_certified(_snapshot("diagnosis"), [dimension])
+    assert _column(out, "diagnosis").dimension_pii_levels == ["phi"] and out.dimensions[0].pii_level == "phi"
+
+
+@pytest.mark.parametrize("stated", ["none", "pii", "phi"])
+def test_a_level_stored_under_a_word_no_longer_used_still_counts(stated):
+    """A kept table's column can hold a level the vocabulary has since lost. The policy enforces it, so a record naming
+    no reviewer may not take it off."""
+    out = apply_certified(_snapshot("diagnosis", pii_level="direct"), [_record(stated, attested=False)])
+    assert out.columns[0].pii_levels() == {"direct"} | ({stated} - {"none"})
 
 
 @pytest.mark.parametrize("record,model,needs", ADDS_ONLY)
@@ -294,12 +349,13 @@ def test_a_none_left_out_for_want_of_a_reviewer_is_recorded_where_it_would_have_
         found = [(j.id, j.status, j.checkpoints) for j in snapshot.jobs if j.kind == "certified_pii_downgrade_refused"]
         assert found == ([("certified:pii_downgrade_refused", "refused", ["patient.diagnosis"])] if refused else [])
     assert ("patient.diagnosis" in caplog.text) is refused
-    assert "pii_level" not in (_column(out, "diagnosis").certified_fields or [])
+    assert ("pii_level" in _column(out, "diagnosis").certified_fields) is not refused
 
 
-def test_a_level_a_record_added_is_named_as_the_records_only_while_it_is():
-    kept = _enriched(Model({"diagnosis": "none"}), "diagnosis", records=[_record("pii", attested=False)])
-    assert "pii_level" in _column(kept, "diagnosis").certified_fields
+def test_a_level_a_record_added_is_named_as_the_records_only_while_the_column_holds_it():
+    for answer in ("none", "pii"):
+        kept = _enriched(Model({"diagnosis": answer}), "diagnosis", records=[_record("pii", attested=False)])
+        assert "pii_level" in _column(kept, "diagnosis").certified_fields
     changed = _enriched(Model({"diagnosis": "phi"}), "diagnosis", records=[_record("pii", attested=False)])
     assert _column(changed, "diagnosis").pii_level == "phi"
     assert "pii_level" not in _column(changed, "diagnosis").certified_fields
@@ -316,6 +372,33 @@ def test_an_unclassified_columns_values_are_kept_nowhere():
     assert _column(out, "diagnosis").coded_values == []
     assert _column(out, "diagnosis").unique_within == {"IS NULL": ["id"]}
     assert settle_observed_values(out, {}) == out
+
+
+@pytest.mark.parametrize("level", [None, "pii", "phi"])
+def test_a_suggested_code_system_reads_no_value_of_a_column_that_takes_clearance(level):
+    """Suggestions are made after enrichment, from each column's values, and saved to a file: they read again, from the
+    source, what the snapshot had just let go of."""
+    from mnemiq.ontology.binder import suggest_bindings
+    from mnemiq.ontology.records import OntologyRecords
+
+    class Source:
+        dialect = "duckdb"
+
+        def __init__(self):
+            self.read = []
+
+        def execute(self, sql):
+            self.read.append(sql)
+            return [("E11",), ("I10",), ("J45",), ("Ada Example",)]
+
+    records = OntologyRecords.model_validate({"schemes": [{"id": "icd", "label": "ICD-10 diagnosis", "concepts": [
+        {"id": code, "notation": code, "pref_label": code, "scheme_id": "icd"} for code in ("E11", "I10", "J45")]}]})
+    source = Source()
+    out = _enriched(Model({"diagnosis": level}), "diagnosis", "icd_code", distinct_count=4)
+    suggested = suggest_bindings(source, out, records)
+    assert [sql for sql in source.read if "diagnosis" in sql] == []
+    assert any("icd_code" in sql for sql in source.read), "the control: another column's values are read"
+    assert all(s.column_id != "patient.diagnosis" for s in suggested)
 
 
 def test_everything_cleared_clears_an_unclassified_column():

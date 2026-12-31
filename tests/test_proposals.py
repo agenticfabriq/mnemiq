@@ -1,6 +1,7 @@
 import pytest
 
-from mnemiq.enrichment.proposals import PII_LEVELS, SEMANTIC_TYPES, parse_annotation
+from mnemiq.contract import PII_LEVELS
+from mnemiq.enrichment.proposals import SEMANTIC_TYPES, parse_annotation
 
 ALLOWED = {"fireplace": {"yes", "no"}, "claim_identifier": set()}
 

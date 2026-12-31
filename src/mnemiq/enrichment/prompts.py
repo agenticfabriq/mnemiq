@@ -3,7 +3,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
-from mnemiq.enrichment.proposals import PII_LEVELS, SEMANTIC_TYPES
+from mnemiq.contract import PII_LEVELS
+from mnemiq.enrichment.proposals import SEMANTIC_TYPES
 
 # ONE persona for every LLM call in the engine: a different persona per prompt causes
 # output drift.

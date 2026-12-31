@@ -11,6 +11,14 @@ from .values import CodedValue, JoinKey, MeasureExpr
 PII_LEVELS: tuple[str, ...] = ("none", "pii", "phi")
 
 
+def known_pii_level(stated: object) -> str | None:
+    """The level `stated` names, whatever its case, or None where it names none of `PII_LEVELS`. What a model or a
+    certified record states is read through this: "PHI" is an answer, and read as an unknown word it would be dropped,
+    or taken for another level."""
+    level = stated.strip().lower() if isinstance(stated, str) else None
+    return level if level in PII_LEVELS else None
+
+
 class SourceBinding(BaseModel):
     id: str
     source_id: str
@@ -101,14 +109,15 @@ class Column(BaseModel):
         """Whether enrichment asked for this column's level and none came: it has none, and is read as needing each."""
         return self.pii_level is None and bool(self.unsettled_pii_levels)
 
+    def own_pii_levels(self) -> frozenset[str]:
+        """What reading this column takes by its own level and the unsettled ones, its dimensions' aside."""
+        return frozenset(level for level in (self.pii_level, *self.unsettled_pii_levels) if level and level != "none")
+
     def pii_levels(self) -> frozenset[str]:
         """Every level this column is read under, its own, its dimensions' and the unsettled ones, `none` aside.
         Reading it raw takes clearance for each (`sql.policy`), and any sensitive one keeps its
         values out of the index (`semantic.values`)."""
-        return frozenset(
-            level for level in (self.pii_level, *self.dimension_pii_levels, *self.unsettled_pii_levels)
-            if level and level != "none"
-        )
+        return self.own_pii_levels() | {level for level in self.dimension_pii_levels if level and level != "none"}
 
 
 class ViewDefinition(BaseModel):

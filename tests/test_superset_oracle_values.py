@@ -981,7 +981,7 @@ def test_a_description_the_model_writes_over_a_marked_column_is_no_longer_marked
         code_scheme=CodeScheme(id="scheme-cert", label="Certified scheme"))])
     assert _column(laid, ORDERS).certified_fields == ["code_scheme", "description", "pii_level", "semantic_type"]
     reply = json.dumps({"columns": [{"name": "STATUS", "description": "Written by the model", "semantic_type": "code",
-                                     "pii_level": "none"}]})
+                                     "pii_level": "pii"}]})
     described = enrich_semantic(laid, FakeEnricher({ORDERS: reply}))
     status = _column(described, ORDERS)
     assert status.description == "Written by the model" and status.certified_fields == ["code_scheme"]
