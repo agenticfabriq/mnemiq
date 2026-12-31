@@ -10,7 +10,7 @@ caller could have read those values plainly itself:
 - a column its policy neither denies nor masks: `visible` lists tables a caller may read, not which of their columns
   it may read raw, so a granted table's denied column is still in it (Codex's review);
 - a string column, as the value index reads them, and not personal data by the index's own rules (a sensitive name,
-  or a `pii` or `phi` level), cleared or not.
+  or any level `Column.pii_levels` gives), cleared or not.
 
 Computed columns are the decider's to drop (`decide`), since only the source can say which they are.
 """

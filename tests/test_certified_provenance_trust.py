@@ -138,10 +138,9 @@ def test_a_clean_overlay_records_no_refusal_job():
 
 # --- M41: the vocabulary is a convention, not an invariant --------------------
 # M1 guards the DIRECTION of a level change; nothing guarded the level being a level at all.
-# `Column.pii_level` is `str | None`, and this overlay is the one producer that does not clamp
-# to PII_LEVELS -- so an off-vocabulary string lands on the column, and `_qualifies` gates on
-# `pii_level not in SENSITIVE_PII`, which an unrecognised value passes. It fails OPEN: a level
-# that *reads* as sensitive to a human ("personal", "sensitive", a typo'd "pii ") is harvested.
+# A record can state any string. Laid as stated it is a word no clearance names and no reader has a
+# rule for; left out, the column reads as if nothing had been said. So a level that *reads* as
+# sensitive to a human ("personal", "sensitive") is laid as the most sensitive one.
 
 
 def test_an_off_vocabulary_level_does_not_become_harvestable():

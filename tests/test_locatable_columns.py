@@ -30,11 +30,19 @@ def _locatable(columns, grants: GrantSet, views=()):
 
 
 def test_a_denied_column_with_a_neutral_name_on_a_granted_table_is_left_out():
-    """A `direct`-level column the caller holds no clearance for is denied whatever its name: neither the name rule nor
-    the personal-data levels the index skips would catch it, so the policy's own denial must (Codex's review)."""
+    """A `direct`-level column the caller holds no clearance for is denied whatever its name: the name rule would not
+    catch it."""
     found = _locatable([_col("orders", "batch_ref"), _col("orders", "ref_code", pii="direct")],
                        GrantSet(frozenset({"orders"})))
     assert ("orders", "batch_ref") in found and ("orders", "ref_code") not in found
+
+
+def test_a_column_under_any_level_is_left_out_for_a_caller_cleared_for_it():
+    """The value index holds no value of a column under a level, whoever asks, so none is looked for in one."""
+    for level in ("pii", "phi", "direct"):
+        found = _locatable([_col("orders", "batch_ref"), _col("orders", "ref_code", pii=level)],
+                           GrantSet(frozenset({"orders"}), pii_clearance=frozenset({level})))
+        assert found == {("orders", "batch_ref")}, level
 
 
 def test_a_granted_view_over_a_row_filtered_table_is_left_out():

@@ -385,7 +385,7 @@ def test_an_unclassified_columns_values_are_kept_nowhere():
 def test_whatever_level_the_policy_enforces_keeps_a_columns_values_out(level):
     """`direct` is a level older snapshots hold and no reply gives now. The policy denies the column by it, so its values
     may not reach a reader through the index, or as the names of another column's codes."""
-    from mnemiq.semantic.values import _qualifies
+    from mnemiq.semantic.values import _qualifies, sensitive_columns
 
     named = CodedValue(code="A", meaning="Ada Example", source="correlated", read_from="patient.status_name")
     snapshot = _snapshot("status", "status_name", distinct_count=2)
@@ -397,6 +397,11 @@ def test_whatever_level_the_policy_enforces_keeps_a_columns_values_out(level):
     ward = _snapshot("ward", distinct_count=2).columns[0]
     assert _qualifies(ward, max_distinct=200), "the control: nothing but its level keeps a ward out of the index"
     assert not _qualifies(ward.model_copy(update={"pii_level": level}), max_distinct=200)
+    # What an earlier generation of the index and the copies of a federation let go of.
+    held = _snapshot("ward")
+    assert sensitive_columns(held) == [], "the control"
+    held.columns[0].pii_level = level
+    assert sensitive_columns(held) == [("patient", "ward")]
 
 
 @pytest.mark.parametrize("level", [None, "pii", "phi"])

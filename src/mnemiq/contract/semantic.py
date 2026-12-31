@@ -115,8 +115,8 @@ class Column(BaseModel):
 
     def pii_levels(self) -> frozenset[str]:
         """Every level this column is read under, its own, its dimensions' and the unsettled ones, `none` aside.
-        Reading it raw takes clearance for each (`sql.policy`), and any sensitive one keeps its
-        values out of the index (`semantic.values`)."""
+        Reading it raw takes clearance for each (`sql.policy`), and any one keeps its values out of
+        the index (`semantic.values`)."""
         return self.own_pii_levels() | {level for level in self.dimension_pii_levels if level and level != "none"}
 
 
