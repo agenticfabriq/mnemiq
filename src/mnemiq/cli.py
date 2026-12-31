@@ -1047,7 +1047,7 @@ def index_latest(settings: Settings, con, *, saving=None, turn=None) -> list[tup
             held = load_snapshot(con, version)
         if held is None:
             continue
-        # As the server holds it before it serves it: published, one it refuses would leave each request refused.
+        # As a server in Superset mode does when it starts: published, one it refuses would leave each request refused.
         why = (superset_source_refusal(held, settings) if settings.superset_mode
                else place.elsewhere(settings, spec, held.made_from))
         if why is not None:

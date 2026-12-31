@@ -408,8 +408,13 @@ As it builds the runtime, it also refuses to start when:
 With a control database (`MNEMIQ_CONTROL_DSN`), a newer snapshot published later is held to the same rule. If this
 deployment would not serve it, every question and every `/v1/schema` request is answered 503 until one it serves is
 published; its log says why, and `mnemiq refresh` enriches it again (on Oracle, `mnemiq enrich --for-superset`, then
-`mnemiq build`). `mnemiq build` run with this deployment's settings publishes no such snapshot. Run without them, as for
-Oracle, it cannot tell.
+`mnemiq build`).
+
+`mnemiq build` run with this deployment's settings holds a snapshot to the rule above, as the server does when it
+starts, and publishes none that breaks it. Two things it cannot tell. Run without those settings, as for Oracle, it does
+not know the rule's terms. And a server answers in the SQL of the database it was started for: after publishing a
+snapshot of an Oracle database in place of a PostgreSQL one, or the reverse, restart the server, which refuses every
+request until then.
 
 **Commands that answer as one identity refuse Superset mode:** `mnemiq ask` and MCP over stdio (`mnemiq serve`
 without `--http`) name `mnemiq serve --http` instead, and `mnemiq write` says Superset mode is read-only. Anything else
