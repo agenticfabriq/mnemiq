@@ -255,13 +255,16 @@ def test_laying_a_record_again_changes_nothing(record, model, needs, attested):
     assert again.columns == out.columns and apply_certified(again, records).columns == out.columns
 
 
-@pytest.mark.parametrize("record,model,needs", ADDS_ONLY)
-def test_enriching_what_was_enriched_loses_no_level_a_record_added(record, model, needs):
+@pytest.mark.parametrize("then", ["none", "pii", "phi", None])
+@pytest.mark.parametrize("record,model,needs", [*ADDS_ONLY, (None, None, BOTH), (None, "phi", {"phi"})])
+def test_enriching_what_was_enriched_takes_no_need_off(record, model, needs, then):
+    """`mnemiq enrich` profiles a table afresh and asks of that. Asked of a snapshot already enriched, a model's answer
+    cannot say which of a column's needs a record gave it, so it takes none of them off."""
     records = CertifiedSet([_record(record, attested=False)])
     out = _enriched(Model({"diagnosis": model}), "diagnosis", records=records.records)
     laid, protected = apply_certified_set(out, records)
-    again = enrich_semantic(laid, LLMEnricher(Model({"diagnosis": model})), protected=protected)
-    assert _needs(again, "diagnosis") == needs
+    again = enrich_semantic(laid, LLMEnricher(Model({"diagnosis": then})), protected=protected)
+    assert _needs(again, "diagnosis") == needs | (BOTH if then is None else {then} - {"none"})
 
 
 @pytest.mark.parametrize("certifier", ["", "  ", "\t\n"])
@@ -294,8 +297,12 @@ def test_a_certified_dimensions_level_is_read_whatever_its_case_too():
 def test_a_level_stored_under_a_word_no_longer_used_still_counts(stated):
     """A kept table's column can hold a level the vocabulary has since lost. The policy enforces it, so a record naming
     no reviewer may not take it off."""
-    out = apply_certified(_snapshot("diagnosis", pii_level="direct"), [_record(stated, attested=False)])
-    assert out.columns[0].pii_levels() == {"direct"} | ({stated} - {"none"})
+    records = CertifiedSet([_record(stated, attested=False)])
+    laid, protected = apply_certified_set(_snapshot("diagnosis", pii_level="direct"), records)
+    assert laid.columns[0].pii_levels() == {"direct"} | ({stated} - {"none"})
+    for answer in ("none", "phi", None):
+        asked = enrich_semantic(laid, LLMEnricher(Model({"diagnosis": answer})), protected=protected)
+        assert "direct" in asked.columns[0].pii_levels() and not _reads(asked, "diagnosis", "pii", "phi")
 
 
 @pytest.mark.parametrize("record,model,needs", ADDS_ONLY)
@@ -372,6 +379,24 @@ def test_an_unclassified_columns_values_are_kept_nowhere():
     assert _column(out, "diagnosis").coded_values == []
     assert _column(out, "diagnosis").unique_within == {"IS NULL": ["id"]}
     assert settle_observed_values(out, {}) == out
+
+
+@pytest.mark.parametrize("level", ["pii", "phi", "direct"])
+def test_whatever_level_the_policy_enforces_keeps_a_columns_values_out(level):
+    """`direct` is a level older snapshots hold and no reply gives now. The policy denies the column by it, so its values
+    may not reach a reader through the index, or as the names of another column's codes."""
+    from mnemiq.semantic.values import _qualifies
+
+    named = CodedValue(code="A", meaning="Ada Example", source="correlated", read_from="patient.status_name")
+    snapshot = _snapshot("status", "status_name", distinct_count=2)
+    snapshot = snapshot.model_copy(update={"columns": [
+        snapshot.columns[0].model_copy(update={"coded_values": [named]}),
+        snapshot.columns[1].model_copy(update={"pii_level": level, "coded_values": [CodedValue(code="Ada Example")]})]})
+    assert not _reads(snapshot, "status_name")
+    assert "Ada Example" not in settle_observed_values(snapshot, {}).model_dump_json()
+    ward = _snapshot("ward", distinct_count=2).columns[0]
+    assert _qualifies(ward, max_distinct=200), "the control: nothing but its level keeps a ward out of the index"
+    assert not _qualifies(ward.model_copy(update={"pii_level": level}), max_distinct=200)
 
 
 @pytest.mark.parametrize("level", [None, "pii", "phi"])

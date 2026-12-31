@@ -1281,9 +1281,9 @@ def apply_certified(snapshot: Snapshot, records: list[CertifiedRecord]) -> Snaps
 
     **`pii_level` is trusted only from an attested record (M1).** An unattested one may still supply
     description, semantic_type, names, coded_values and code_scheme, and may still *raise* sensitivity --
-    it simply cannot move a column OUT of `SENSITIVE_PII`, because that is the set
-    `semantic.values._qualifies` gates value harvesting on. The rule is set membership against that
-    same set rather than an ordering over the level strings, so the check and the gate cannot drift.
+    it takes away nothing the column needs (`Column.own_pii_levels`), which is what the access policy
+    enforces and what keeps the column's values out of the index (`semantic.values._qualifies`). Levels
+    are compared as a set, never ordered, so the check and the gates cannot drift.
 
     A list holding a record whose envelope and payload name different objects is refused whole
     (`CertifiedSetRefused`) before anything is laid, however the record was built.
@@ -1342,12 +1342,9 @@ def apply_certified(snapshot: Snapshot, records: list[CertifiedRecord]) -> Snaps
         states_level = cert.pii_level is not None
         stated_level = known_pii_level(cert.pii_level)
         pii_level = stated_level if states_level else col.pii_level
-        # M41. `Column.pii_level` is `str | None` and this is the one producer that does not clamp
-        # to the vocabulary (enrichment parses through `_in_vocabulary`), so an unrecognised value
-        # used to land on the column -- and `_qualifies` gates harvesting on
-        # `pii_level not in SENSITIVE_PII`, which anything unrecognised passes. That fails OPEN:
-        # "personal", "sensitive", a typo'd "pii " all read as sensitive to a human and as
-        # harvestable to the code. The value is recorded and read as the most sensitive.
+        # M41. A record can state a level outside the vocabulary: "personal", "sensitive". Laid as
+        # stated it would be a word no clearance names, and dropped it would read as nothing said.
+        # The value is recorded and read as the most sensitive.
         if states_level and stated_level is None:
             logger.warning(
                 "unrecognised pii_level %r on %r (not one of %s) -- an unrecognised level must "

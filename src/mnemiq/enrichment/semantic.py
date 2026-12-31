@@ -67,14 +67,14 @@ def _annotated(column: Column, annotation: ColumnAnnotation, kept: Collection[st
 def _level(column: Column, answer: str | None) -> dict[str, object]:
     """The level fields of `column` once the model has been asked for its level and gave `answer`.
 
-    No answer is not `none`: the column has no level, and reading it takes every one. What a column with a level takes
-    here was laid by a certified record that names no reviewer (one that does keeps the model's out), so it is added to
-    the model's, never put in its place: such a record can make a column need more, and never less."""
+    No answer is not `none`: the column has no level, and reading it takes every one. What the column takes already
+    stays, whatever the answer. On a table just profiled that is what a certified record naming no reviewer laid (one
+    that names its reviewer keeps the model's level out), which can make a column need more, and never less."""
+    needs = column.own_pii_levels() | (SENSITIVE_PII if answer is None else {answer} - {"none"})
     if answer is None:
-        return {"pii_level": None, "unsettled_pii_levels": sorted(SENSITIVE_PII)}
-    laid = column.own_pii_levels() if column.pii_level is not None else frozenset()
-    needs = laid | ({answer} - {"none"})
-    level = answer if answer in needs or not needs else column.pii_level
+        level = None
+    else:
+        level = answer if answer in needs or not needs else column.pii_level
     return {"pii_level": level, "unsettled_pii_levels": sorted(needs - {level})}
 
 

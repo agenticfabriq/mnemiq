@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from mnemiq.catalog import is_sensitive_name
 from mnemiq.contract import Snapshot
-from mnemiq.semantic.values import SENSITIVE_PII, _is_string_type
+from mnemiq.semantic.values import _is_string_type
 from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.views import ViewInventory
 
@@ -39,7 +39,7 @@ def locatable_columns(snapshot: Snapshot, visible: dict[str, set[str]], policy: 
                 or table.lower() in views_folded or table.lower() in filtered
                 or (table.lower(), name.lower()) in withheld
                 or not _is_string_type(column.data_type)
-                or is_sensitive_name(name) or column.pii_levels() & SENSITIVE_PII):
+                or is_sensitive_name(name) or column.pii_levels()):
             continue
         found.append((table, name))
     return tuple(dict.fromkeys(found))

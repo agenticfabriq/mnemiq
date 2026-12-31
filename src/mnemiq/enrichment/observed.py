@@ -13,7 +13,6 @@ from functools import cache
 
 from mnemiq.contract import CodedValue, Column, Snapshot
 from mnemiq.enrichment.grounding import CORRELATED, LOOKUP, columns_by_table, is_nameless, label_columns
-from mnemiq.semantic.values import SENSITIVE_PII
 
 # A measurement is not a controlled vocabulary. A small sample makes one look like the other,
 # and "0.7 means the value 0.7" is noise that would compete with real signal in the index.
@@ -48,7 +47,7 @@ def settle_observed_values(snapshot: Snapshot, stated: Mapping[str, Collection[s
 
 
 def _personal(column: Column) -> bool:
-    return bool(column.pii_levels() & SENSITIVE_PII)
+    return bool(column.pii_levels())
 
 
 def _settled(column: Column, stated: Collection[str], vouched: Callable[[Column, CodedValue], bool]) -> Column:
