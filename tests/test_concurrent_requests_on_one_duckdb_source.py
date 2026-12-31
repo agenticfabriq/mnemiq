@@ -28,13 +28,16 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from unittest import mock
 
 import duckdb
 import pytest
 
 from mnemiq.adapters.duckdb import DuckDBAdapter
+from mnemiq.adapters.duckdb_file import MAY_BE_CALLED
 from mnemiq.adapters.federated import FederatedAdapter
 from mnemiq.config import SourceSpec
+from mnemiq.duckdb_extensions import external_access_off
 from tests.concurrency import HELD_ROW, Call, Held, answered_while_busy, hammer, needs_fifo
 
 PARTS = 8
@@ -75,10 +78,22 @@ def _sqlite_file(path: Path) -> str:
     return str(path)
 
 
+@pytest.fixture(autouse=True)
+def _the_pipe_may_be_read(monkeypatch):
+    monkeypatch.setattr("mnemiq.adapters.duckdb_file.MAY_BE_CALLED", MAY_BE_CALLED | {"read_csv"})
+
+
 def _source(kind: str, tmp_path: Path):
-    """An adapter of `kind` over a source holding every part's rows, as a deployment builds it."""
+    """An adapter of `kind` over a source holding every part's rows, as a deployment builds it. A DuckDB file's
+    connection opens no other file, so there the folder of the pipe a statement is held on (`Held`) is left open, and
+    the function that reads it may be called (`_the_pipe_may_be_read`)."""
     if kind == "duckdb":
-        return DuckDBAdapter.duckdb(_duckdb_file(tmp_path / "claims.duckdb"))
+        def off_but_for_the_pipes(con) -> None:
+            con.execute(f"SET GLOBAL allowed_directories = ['{tmp_path}']")
+            external_access_off(con)
+
+        with mock.patch("mnemiq.adapters.duckdb.external_access_off", off_but_for_the_pipes):
+            return DuckDBAdapter.duckdb(_duckdb_file(tmp_path / "claims.duckdb"))
     if kind == "sqlite":
         return DuckDBAdapter.sqlite(_sqlite_file(tmp_path / "claims.sqlite"))
     assert kind == "federated", kind
@@ -205,8 +220,9 @@ def test_a_federated_call_reads_the_catalogs_as_the_adapters_connection_does(tmp
 
 
 def test_a_local_only_adapter_refuses_a_set_on_every_call(tmp_path):
-    """The configuration lock holds on the cursor a statement runs on, as on the adapter's connection."""
-    adapter = DuckDBAdapter.duckdb(_duckdb_file(tmp_path / "claims.duckdb"), local_only=True)
+    """The configuration lock holds on the cursor a statement runs on, as on the adapter's connection. The file is
+    trusted, so that DuckDB is given the SET: beside its view mnemiq sends a SELECT or a write alone."""
+    adapter = DuckDBAdapter.duckdb(_duckdb_file(tmp_path / "claims.duckdb"), local_only=True, trust_views=True)
     for sql in ("SET autoload_known_extensions = true", "SET lock_configuration = false"):
         with pytest.raises(duckdb.InvalidInputException, match="Cannot change configuration option"):
             adapter.execute(sql)

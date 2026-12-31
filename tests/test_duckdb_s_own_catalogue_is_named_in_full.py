@@ -111,7 +111,8 @@ def _file(engine: str, tmp_path: Path, ddl: str, name: str = "source") -> str:
 
 
 def _of_file(engine: str, path: str) -> DuckDBAdapter:
-    return {"sqlite": DuckDBAdapter.sqlite, "duckdb": DuckDBAdapter.duckdb}[engine](path)
+    """A DuckDB file is trusted here: its views and macros are listed and its functions called, which is what is asked."""
+    return DuckDBAdapter.sqlite(path) if engine == "sqlite" else DuckDBAdapter.duckdb(path, trust_views=True)
 
 
 def _holds(adapter, before: dict, names: dict[str, list[str]]) -> None:
@@ -285,7 +286,7 @@ CREATE VIEW mnemiq.declared_keys AS SELECT 't' AS from_table, 'id' AS from_colum
     con = duckdb.connect(path)  # its catalog has the file's name there
     assert con.execute("FROM mnemiq.copy_state").fetchall() == con.execute("FROM mnemiq.declared_keys").fetchall() == []
     con.close()
-    adapter = adapter_for(SourceSpec(id="rows", kind="duckdb", target=path, catalog="src", schema="main"))
+    adapter = adapter_for(SourceSpec(id="rows", kind="duckdb", target=path, catalog="src", schema="main", trust_views=True))
     assert adapter.copy_state() == "copying" and adapter.copied_from() == ("db/SHOP", "APP", None)
     assert adapter.foreign_keys() == [("t", "id", "t2", "id", "k")]
 
@@ -357,7 +358,7 @@ CALLS = {
     "execute_arrow": ("SELECT id FROM {t}",), "execute_write": ("SELECT id FROM {t}", ["fa"]),
     "source_unavailable": (ValueError("no"),), "close": (),
 }
-OTHERWISE = {"postgres", "duckdb", "sqlite", "functions_cover_view_bodies", "dialect"}
+OTHERWISE = {"postgres", "duckdb", "sqlite", "functions_cover_view_bodies", "dialect", "why_not_reported"}
 # What a statement that is no query may begin with: none of them reads DuckDB's catalogue.
 NO_QUERY = ("ATTACH", "DETACH", "USE", "SET", "RESET", "BEGIN", "COMMIT", "ROLLBACK", "INSTALL", "LOAD",
             "CALL PG_CLEAR_CACHE()", "CREATE TEMPORARY SECRET", "DROP SECRET", "PRAGMA DISABLE_OPTIMIZER",

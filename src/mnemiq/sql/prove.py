@@ -38,6 +38,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
+from mnemiq.adapters.base import OutsideTheSource
 from mnemiq.sql.verdict import Refusal, RefusalCode
 
 logger = logging.getLogger(__name__)
@@ -53,6 +54,8 @@ class Proof(StrEnum):
 class ProofOutcome:
     proof: Proof
     detail: str | None = None  # the source's words: the operator's log and the repair loop read them
+    # Set where the adapter's own words refuse it, `detail` then these, for the caller: whether the model may repair it.
+    outside: bool | None = None
 
 
 def source_did_not_answer(adapter: Any, exc: Exception) -> bool:
@@ -93,7 +96,7 @@ def prove_outcome(adapter: Any, target_sql: str) -> ProofOutcome:
             logger.warning("The source could not be asked to prove a plan: %s", exc)
             return ProofOutcome(Proof.UNAVAILABLE, str(exc))
         logger.warning("EXPLAIN refused a plan; the source said: %s", exc)
-        return ProofOutcome(Proof.REJECTED, str(exc))
+        return ProofOutcome(Proof.REJECTED, str(exc), outside=exc.repairable if isinstance(exc, OutsideTheSource) else None)
     return ProofOutcome(Proof.ACCEPTED)
 
 
@@ -113,6 +116,8 @@ def _refusal(outcome: ProofOutcome) -> Refusal:
                      "persists; the server log has the source's error."),
             source_detail=outcome.detail,
         )
+    if outcome.outside is not None:
+        return Refusal(code=RefusalCode.EXPLAIN_FAILED, message=outcome.detail, repairable_override=outcome.outside)
     return Refusal(
         code=RefusalCode.EXPLAIN_FAILED,
         message="The source rejected this query.",

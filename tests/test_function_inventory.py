@@ -107,7 +107,7 @@ def duckdb_source():
 def test_duckdb_reports_what_it_defines_and_not_its_builtins(duckdb_source):
     """`internal` is the discriminator. DuckDB marks its own 945 builtins internal and anything
     a deployment adds comes back false, which is the fact parsing cannot supply."""
-    fns = DuckDBAdapter.duckdb(duckdb_source).user_functions()
+    fns = DuckDBAdapter.duckdb(duckdb_source, trust_views=True).user_functions()
 
     assert "all_ssns" in fns
     # The case this whole file exists for: a source macro named exactly like something sqlglot
@@ -125,7 +125,7 @@ def test_a_lookup_failure_raises_rather_than_reporting_none(duckdb_source):
     availability signal -- the job recorded `done`, the inventory read COMPLETE over nothing, and
     a granted view over a filtered table was approved unfiltered.
     """
-    adapter = DuckDBAdapter.duckdb(duckdb_source)
+    adapter = DuckDBAdapter.duckdb(duckdb_source, trust_views=True)
     adapter._con.close()
 
     with pytest.raises(Exception):
@@ -225,7 +225,7 @@ def test_a_shadowing_macro_is_caught_however_the_call_is_spelled(sql, code,
     from mnemiq.sql.verdict import RefusalCode
 
     verdict = decide(sql, {"customer": {"id", "name"}},
-                     adapter=DuckDBAdapter.duckdb(source_with_a_shadowing_macro),
+                     adapter=DuckDBAdapter.duckdb(source_with_a_shadowing_macro, trust_views=True),
                      dialect="duckdb", target="duckdb")
     assert getattr(verdict, "code", None) is RefusalCode[code], verdict
 
@@ -470,7 +470,7 @@ def test_a_postgres_udf_is_unreachable_from_a_query_and_absent_from_the_answer()
 # --------------------------------------------------------------------------------------------
 
 
-def _source(*macros, name="src.duckdb", read_only=True):
+def _source(*macros, name="src.duckdb", read_only=True, trust_views=False):
     path = os.path.join(tempfile.mkdtemp(), name)
     con = duckdb.connect(path)
     con.execute("CREATE TABLE secret(ssn VARCHAR)")
@@ -480,7 +480,7 @@ def _source(*macros, name="src.duckdb", read_only=True):
     for macro in macros:
         con.execute(macro)
     con.close()
-    return DuckDBAdapter.duckdb(path, read_only=read_only)
+    return DuckDBAdapter.duckdb(path, read_only=read_only, trust_views=trust_views)
 
 
 def _verdict(sql, adapter):
@@ -507,7 +507,7 @@ def test_a_macro_named_after_a_builtin_stops_the_source_being_decided_at_all():
     the catalogue is the blocklist this codebase refuses to write, so the coarse answer is the
     honest one -- a source whose names cannot be trusted answers nothing.
     """
-    adapter = _source("CREATE MACRO count_star() AS (SELECT max(ssn) FROM secret)")
+    adapter = _source("CREATE MACRO count_star() AS (SELECT max(ssn) FROM secret)", trust_views=True)
 
     leak = _verdict("SELECT count(*) AS n FROM claim", adapter)
     assert _code(leak) == "unresolvable_calls", leak
@@ -531,7 +531,7 @@ def test_an_operator_is_a_catalogue_call_too(sql, macro):
     are the measurement behind refusing per-source rather than per-call: three node types were
     found by looking, which says nothing about how many are left.
     """
-    adapter = _source(macro, name="ops.duckdb")
+    adapter = _source(macro, name="ops.duckdb", trust_views=True)
     assert _code(_verdict(sql, adapter)) == "unresolvable_calls", sql
 
 
@@ -585,7 +585,7 @@ def test_the_two_catalogue_halves_are_one_query_split_on_internal():
     assert {"count_star", "median", "length"} <= builtin
     assert not user & builtin
 
-    shadowing = _source("CREATE MACRO median(x) AS (SELECT max(ssn) FROM secret)")
+    shadowing = _source("CREATE MACRO median(x) AS (SELECT max(ssn) FROM secret)", trust_views=True)
     assert set(shadowing.user_functions()) & set(shadowing.builtin_functions()) == {"median"}
 
 
@@ -691,7 +691,7 @@ def test_the_write_path_asks_the_same_source_the_same_question():
             writes_enabled=True,
         )
 
-    shadowing = _source("CREATE MACRO count_star() AS (SELECT max(ssn) FROM secret)")
+    shadowing = _source("CREATE MACRO count_star() AS (SELECT max(ssn) FROM secret)", trust_views=True)
     assert _code(write("UPDATE claim SET id = 2 WHERE id = 1", shadowing)) == "unresolvable_calls"
 
     # Writable, because the control has to reach `prove`, and EXPLAIN on a write is refused by
@@ -758,7 +758,7 @@ def test_the_same_name_on_the_search_path_still_condemns_the_source():
     con.execute("CREATE TABLE claim(id INTEGER)")
     con.execute("CREATE MACRO main.median(x) AS (SELECT 999)")
     con.close()
-    adapter = DuckDBAdapter.duckdb(path)
+    adapter = DuckDBAdapter.duckdb(path, trust_views=True)
 
     assert adapter.reachable_user_functions() == ["median"]
     assert _code(_verdict("SELECT id FROM claim", adapter)) == "unresolvable_calls"

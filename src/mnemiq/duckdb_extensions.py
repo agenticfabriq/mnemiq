@@ -258,6 +258,18 @@ def fetch_extensions(out: Path, names: Iterable[str] = ALL_EXTENSIONS, *,
     return written
 
 
+def external_access_off(con: duckdb.DuckDBPyConnection) -> None:
+    """Once a connection's sources are attached, for good: DuckDB reads and writes no file but the sources' and its own
+    temporary ones by its own means for a statement (`COPY`, `IMPORT`, `read_csv`), finds no variable of the process by
+    a name, installs and loads no extension, keeps no secret, and takes no other temporary folder. It takes the place of
+    no check of a statement: which may be sent is for the deciders and any check right before it is sent, as before. The
+    sources are read, written and connected to as before, a file attached is read as it is now, and DuckDB still writes
+    what does not fit in memory to its own temporary folder (measured, DuckDB 1.5.4)."""
+    for setting in ("python_enable_replacements", "autoinstall_known_extensions", "autoload_known_extensions",
+                    "enable_external_access"):
+        con.execute(f"SET GLOBAL {setting} = false")  # for each cursor of the connection too, which calls run on
+
+
 def lock_configuration(con: duckdb.DuckDBPyConnection, *, local_only: bool) -> None:
     """The last step of a local-only connection's setup that runs model-written SQL: no later
     `SET` but of `schema` or `search_path` -- `SET autoload_known_extensions = true` above all --
