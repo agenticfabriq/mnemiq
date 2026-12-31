@@ -399,6 +399,15 @@ def test_a_copy_enriched_where_its_oracle_address_cannot_be_read_is_warned_of(wo
     assert world.latest().made_from[1].address is None and "mnemiq[oracle]" in caplog.text
 
 
+@pytest.mark.parametrize("target,warned", [("db:1521/SHOP?wallet_password=hunter2", True), ("db:1521/SHOP", False)])
+def test_a_copy_that_holds_a_password_is_warned_of(world, caplog, target, warned):
+    _copy(world.path / "copy.duckdb", (target, *COPIED[1:]))
+    world.point(world.path / "copy.duckdb", kind="duckdb")
+    assert _cmd_enrich(world.settings()) == 0
+    assert ("holds a password" in caplog.text) is warned and "hunter2" not in caplog.text
+    assert world.latest().made_from[1].address == {"host": "db", "port": "1521", "service": "SHOP"}, "and it is read as before"
+
+
 @pytest.mark.parametrize("origin", [("other:1521/SHOP", *COPIED[1:]), None], ids=["another source's", "no copy"])
 def test_nothing_is_added_from_another_copy_at_the_same_path(world, capsys, origin):
     path = world.path / "copy.duckdb"
@@ -522,6 +531,10 @@ OTHER = [
     ("postgres", "host=db dbname=shop", "user=ada"),
     ("oracle", "db:1521/SHOP", "[::1]:1521/SHOP"),
     ("oracle", "db:1521/SHOP", LISTED.format("SERVICE_NAME=PAY", "SERVICE_NAME=PAY")),
+    ("oracle", "db:1521/PAY", "db:1521/"),
+    ("oracle", "db:1521/PAY", "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=S$X)))"),
+    ("oracle", "db:1521/PAY", "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=PAY/ROLL)))"),
+    ("oracle", "db:1521/PAY", "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=db)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME=PAY)(SID=X)))"),
     ("oracle", "db:1521/SHOP", "(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=::1)(PORT=1521))(CONNECT_DATA=(SID=X)))"),
 ]
 

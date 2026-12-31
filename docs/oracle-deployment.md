@@ -392,10 +392,8 @@ It reads the source's `"tables"` (every table the schema owner holds when there 
    tables name the source it serves. The store records the address the copy was made from, and is
    served there as it is. To serve it at another address of the same database, a primary whose
    standby you copied, add that address to the entry:
-   `"same_as": [{"target": "standby.example.com:1521/ERP"}]`. A copy made through a TNS alias
-   records the pluggable database's name and not the address, since the alias can lead elsewhere on
-   the machine that enriches the copy. Its store is then told from another database's by that name
-   and the schema alone: where a test and a production database share both, copy by address.
+   `"same_as": [{"target": "standby.example.com:1521/ERP"}]`. For a source given by a TNS alias,
+   that address is the one the alias led to on the machine that made the copy.
 
 **What the copy keeps.** Table and column comments (written as DuckDB comments, which enrich reads
 from the copy as it reads them from Oracle, under the same rules), and the foreign keys the schema
@@ -413,11 +411,16 @@ transaction, committed after its last row, so a copy that stops part way, even b
 leaves no trace of the table it was copying (and, with `--replace`, keeps the copy it was replacing):
 run it again and it copies what is missing, skipping the tables it recorded as copied whole
 (`--replace` copies those again too). The file records the one source it is a copy of
-(`mnemiq.copy_source`: the target, the database it reached by that database's own names, so a TNS
-alias that now resolves elsewhere is told apart, the owner and the user that read it, never a
-password) and each
+(`mnemiq.copy_source`: its host, port and service, the database reached there by that database's own
+names, so an address that now leads elsewhere is told apart, the owner and the user that read it) and
+nothing else of the connection string, or no address where the string lists several services, and each
 table copied whole (`mnemiq.copied_tables`), so a file holding another source's copy, or tables with
-no record of their source, is refused before Oracle is reached: copy into a new `--out` instead. The
+no record of their source, is refused before Oracle is reached, as is a file that records no address: copy into a new `--out`
+instead. An earlier version recorded the
+whole connection string. If that string held a password (`?wallet_password=...`), the script adds
+nothing to the file and `mnemiq enrich` warns of it, since nothing takes the password out of the file
+again: make the copy again in a new one, delete the old one, and change the password if the file has
+been anywhere else. Give a wallet's password as `MNEMIQ_ORACLE_WALLET_PASSWORD` instead. The
 copy holds the file from that check to its end, so a second copy into it, or anything else opening
 it, is refused until the first is done. Until a run has published its tables, comments and keys,
 the file records the copy as unfinished (`mnemiq.copy_state`), and `mnemiq enrich` and `mnemiq

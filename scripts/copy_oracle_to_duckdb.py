@@ -22,8 +22,9 @@ What it does, in order:
 - **Resumes.** Each table is copied in one DuckDB transaction, committed after its last row with its row in
   `mnemiq.copied_tables`, so a copy stopped mid-table, even by the process dying, leaves no trace of that table. A rerun
   skips a table recorded complete unless `--replace`. The file records the one source it copies (`mnemiq.copy_source`:
-  target, owner and read user, never a password), and a file recording another, or holding tables with no record of
-  their source, is refused before Oracle is reached.
+  its host, port and service, the owner and the read user, and nothing else of its connection string), and a file
+  recording another, or holding tables with no record of their source, is refused before Oracle is reached. A string
+  that leads to several services is no one place: its copy records none, and is not added to.
 - **Comments and keys.** `ALL_TAB_COMMENTS` and `ALL_COL_COMMENTS` become DuckDB `COMMENT ON` statements, and the keys
   `ALL_CONSTRAINTS` declares between copied tables of the owner become rows of `mnemiq.declared_keys`. The DuckDB
   adapter reads both, so a store enriched on the copy keeps them. Nothing in DuckDB enforces a key, so an orphan row
@@ -55,6 +56,7 @@ from fnmatch import fnmatchcase
 import duckdb
 import pyarrow as pa
 
+from mnemiq.adapters import place
 from mnemiq.adapters.duckdb import (
     COLUMNS, COPY_SOURCE_TABLE, COPY_STATE_TABLE, KEYS_SCHEMA, KEYS_TABLE, RELATIONS,
 )
@@ -98,13 +100,12 @@ _LOBS = ("SELECT l.table_name, SUM(s.bytes) FROM user_lobs l JOIN user_segments 
 
 @dataclass(frozen=True)
 class CopySource:
-    """The source a file is a copy of: the Oracle target, the schema owner whose tables it holds, the user that read
-    them, whose grants (and any row policy) decide which rows it saw, and the database the target reached, by its own
-    names (`DB_UNIQUE_NAME`, `CON_NAME`): with a config directory one TNS alias can resolve to another database, so the
-    target string alone does not say which one it is. The two names are None until the copy has connected. Never a
-    password."""
+    """The source a file is a copy of: where it is, the schema owner whose tables it holds, the user that read them, whose
+    grants (and any row policy) decide which rows it saw, and the database reached there, by its own names
+    (`DB_UNIQUE_NAME`, `CON_NAME`): one address can come to lead to another database. The two names are None until the
+    copy has connected."""
 
-    target: str
+    target: str  # `place.oracle_address`, never the string as given; empty where that is not read as one place
     owner: str
     read_user: str
     db_unique_name: str | None = None
@@ -458,10 +459,26 @@ def _file_state(duck) -> _FileState:
                            "into a new --out")
         sources = duck.execute(f"SELECT target, owner, read_user, db_unique_name, con_name "
                                f"FROM {KEYS_SCHEMA}.{SOURCE_TABLE}").fetchall()
+        # Not written over: DuckDB frees the block that held it and leaves its bytes in the file, whatever follows (measured,
+        # a checkpoint and a VACUUM included).
+        if any(place.holds_a_password(target) for target, *_rest in sources):
+            raise _Refused("the file holds a password: an earlier version of this script recorded the whole connection "
+                           "string it was given, and nothing removes it. Copy into a new --out, delete this file, and "
+                           "change the password if the file has been anywhere else")
     completed = ({r[0] for r in duck.execute(f"SELECT table_name FROM {KEYS_SCHEMA}.{COMPLETED_TABLE}").fetchall()}
                  if (KEYS_SCHEMA, COMPLETED_TABLE) in held else set())
     return _FileState(CopySource(*sources[0]) if len(sources) == 1 else None, len(sources), frozenset(completed),
                       frozenset(name for schema, name in held if schema == "main"))
+
+
+def _same_address(recorded: str, given: str, config_dir: str | None) -> bool:
+    """Whether a file that records `recorded` was copied from where the entry's string `given` leads. A string that is not
+    read as one place is no other's, and its own only word for word, as an earlier version recorded it: two databases can
+    have one name, a test one made from production's among them."""
+    if recorded == given:
+        return True
+    one, other = (place.oracle_address(target, config_dir) for target in (recorded, given))
+    return bool(one and other) and not place.differences(place.read("oracle", one, None), place.read("oracle", other, None))
 
 
 def _check_file(state: _FileState, source: CopySource, out: str) -> None:
@@ -474,8 +491,12 @@ def _check_file(state: _FileState, source: CopySource, out: str) -> None:
             raise _Refused(f"{out} holds {len(state.tables)} table(s) but no record of the source they were copied "
                            "from, so they cannot be told apart from this source's; copy into a new --out")
         return
-    differ = [name for name in ("target", "owner", "read_user")
-              if getattr(state.source, name) != getattr(source, name)]
+    if not source.target:
+        raise _Refused("the source's connection string is not read as one address (it lists several services, say), so whether "
+                       f"{out} is a copy of it cannot be told; copy into a new --out")
+    differ = [name for name in ("owner", "read_user") if getattr(state.source, name) != getattr(source, name)]
+    if state.source.target != source.target:  # `_run` has read them as addresses
+        differ.insert(0, "target")
     if differ:
         raise _Refused(f"{out} is a copy of another source: its {', '.join(differ)} differ(s) from this run's (it "
                        f"records owner {state.source.owner!r}, read as {state.source.read_user!r}); a resume would "
@@ -484,7 +505,7 @@ def _check_file(state: _FileState, source: CopySource, out: str) -> None:
         return  # not connected yet: the database's names are checked once it is
     database = [name for name in ("db_unique_name", "con_name") if getattr(state.source, name) != getattr(source, name)]
     if database:
-        raise _Refused(f"{out} is a copy of another database: the target {source.target!r} now reaches "
+        raise _Refused(f"{out} is a copy of another database: {source.target or 'its source'} now reaches "
                        f"{source.db_unique_name}/{source.con_name}, and the file records "
                        f"{state.source.db_unique_name}/{state.source.con_name}; copy into a new --out")
 
@@ -666,6 +687,12 @@ def _run(duck, created: bool, spec: SourceSpec, args, out: str, settings: Settin
     conn = None
     try:
         state = _file_state(duck)
+        if state.source is not None:
+            if state.source.target == spec.target:  # an earlier version's record, word for word
+                source = dataclasses.replace(source, target=source.target or "the source")
+            same = _same_address(state.source.target, spec.target, settings.oracle_config_dir)
+            state = dataclasses.replace(state, source=dataclasses.replace(
+                state.source, target=source.target if same else "another"))
         _check_file(state, source, out)
         conn = connect(spec, settings)
         # Right after connecting, before the dictionary: which database the target reached.
@@ -705,7 +732,7 @@ def main(argv: list[str] | None = None) -> int:
             raise _Refused("MNEMIQ_ORACLE_WALLET_PASSWORD is set but MNEMIQ_ORACLE_CONFIG_DIR is not, so there is no "
                            "directory to find a wallet in")
         out = os.path.abspath(args.out)
-        source = CopySource(target=spec.target, owner=spec.schema.upper(), read_user=settings.oracle_user.upper())
+        source = CopySource(target=place.oracle_address(spec.target, settings.oracle_config_dir), owner=spec.schema.upper(), read_user=settings.oracle_user.upper())
         created = not os.path.exists(out)
         duck = _open_writer(out, settings.local_only)
         try:

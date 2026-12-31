@@ -575,6 +575,118 @@ def test_the_source_and_each_completed_table_are_recorded_in_the_file(deployment
     assert sorted(DuckDBAdapter.duckdb(deployment.out).introspect()) == ["CUSTOMER", "ORDERS"], "records are not tables"
 
 
+_DESCRIPTOR = ("(DESCRIPTION=(ADDRESS=(PROTOCOL=TCPS)(HOST=db.example)(PORT=1521))(CONNECT_DATA=(SERVICE_NAME={}))"
+               "(SECURITY=(MY_WALLET_DIRECTORY=/w)(WALLET_PASSWORD=hunter2)))")
+_TO_TWO_SERVICES = f"(DESCRIPTION_LIST={_DESCRIPTOR.format('APP')}{_DESCRIPTOR.format('OTHER')})"
+
+
+def _point(deployment, target: str) -> None:
+    deployment.manifest.write_text(json.dumps([{**_SOURCE, "target": target}]))
+
+
+def _recorded_as(deployment, target: str) -> None:
+    """The file as an earlier version of the script left it: the string of the source's entry, whole."""
+    con = duckdb.connect(deployment.out)
+    con.execute("UPDATE mnemiq.copy_source SET target = ?", [target])
+    con.close()
+
+
+@pytest.mark.parametrize("target,recorded", [
+    ("db.example:1521/APP?wallet_password=hunter2", "db.example:1521/APP"), ("tcps://db.example/APP?wallet_password=hunter2",
+                                                                             "db.example:1521/APP"),
+    (_DESCRIPTOR.format("APP"), "db.example:1521/APP"), ("LIVE", "alias.example:1522/APP")])
+def test_the_file_records_where_the_source_is_and_nothing_else_of_its_string(deployment, tmp_path, monkeypatch, capsys, target,
+                                                                             recorded):
+    (tmp_path / "tnsnames.ora").write_text(
+        "LIVE=(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=alias.example)(PORT=1522))(CONNECT_DATA=(SERVICE_NAME=APP)))\n")
+    monkeypatch.setenv("MNEMIQ_ORACLE_CONFIG_DIR", str(tmp_path))
+    _point(deployment, target)
+    assert deployment(_shop()) == 0
+    assert deployment.connects[0][0] == target, "it connects by the whole string"
+    assert _records(deployment.out)[0] == [(recorded, "APP", "READER", "APPDB", "APPPDB")]
+    assert deployment(_shop(database=("OTHERDB", "APPPDB"))) == 2, "and says where it is when it leads elsewhere"
+    said = capsys.readouterr()
+    assert "another database" in said.err and "hunter2" not in said.out + said.err
+    for path in (deployment.out, deployment.out + ".source.json"):
+        with open(path, "rb") as fh:
+            assert b"hunter2" not in fh.read()
+    again = _shop()
+    assert deployment(again) == 0 and again.fetched == [], "and a copy is resumed by it"
+
+
+@pytest.mark.parametrize("now", ["db.example:1521/APP?wallet_password=another", "tcp://DB.example/app", _DESCRIPTOR.format("APP")])
+def test_a_copy_resumes_however_its_sources_string_is_written(deployment, now):
+    _point(deployment, "db.example:1521/APP?wallet_password=hunter2")
+    assert deployment(_shop()) == 0
+    _point(deployment, now)
+    again = _shop()
+    assert deployment(again) == 0 and again.fetched == []
+
+
+_WITHOUT_PASSWORDS = _TO_TWO_SERVICES.replace("(WALLET_PASSWORD=hunter2)", "")
+
+
+def test_a_copy_of_a_source_that_is_no_one_place_is_made_and_not_added_to(deployment, capsys):
+    # Two services, and so perhaps two databases: which of them a file holds is not told from what it records.
+    _point(deployment, _TO_TWO_SERVICES)
+    assert deployment(_shop()) == 0 and _records(deployment.out)[0][0][0] == ""
+    with open(deployment.out, "rb") as fh:
+        assert b"hunter2" not in fh.read()
+    deployment.connects.clear()
+    for target in (_TO_TWO_SERVICES, _TO_TWO_SERVICES.replace("db.example", "test.example"), "test.example:1521/APP"):
+        _point(deployment, target)
+        assert deployment(_shop(), "--replace") == 2 and deployment.connects == [], "one test database has production's names"
+        said = capsys.readouterr().err
+        assert ("several services" if target != "test.example:1521/APP" else "another source") in said and "hunter2" not in said
+
+
+@pytest.mark.parametrize("was", ["NO_ALIAS_HERE", _WITHOUT_PASSWORDS])
+def test_an_earlier_record_that_cannot_be_read_is_another_source_unless_the_same_word_for_word(deployment, capsys, was):
+    assert deployment(_shop()) == 0
+    _recorded_as(deployment, was)
+    deployment.connects.clear()
+    assert deployment(_shop()) == 2 and deployment.connects == []
+    assert "another source" in capsys.readouterr().err
+    _point(deployment, was)
+    again = _shop()
+    assert deployment(again) == 0 and again.fetched == []
+
+
+@pytest.mark.parametrize("was,now", [("db.example:1521/APP?ssl_server_dn_match=off", "db.example:1521/APP")])
+def test_a_copy_an_earlier_version_made_resumes(deployment, was, now):
+    assert deployment(_shop()) == 0
+    _recorded_as(deployment, was)
+    _point(deployment, now)
+    again = _shop()
+    assert deployment(again) == 0 and again.fetched == []
+
+
+def test_an_alias_an_earlier_version_recorded_is_read_as_it_leads_now(deployment, tmp_path, monkeypatch, capsys):
+    (tmp_path / "tnsnames.ora").write_text(
+        "LIVE=(DESCRIPTION=(ADDRESS=(PROTOCOL=TCP)(HOST=alias.example)(PORT=1522))(CONNECT_DATA=(SERVICE_NAME=APP)))\n")
+    monkeypatch.setenv("MNEMIQ_ORACLE_CONFIG_DIR", str(tmp_path))
+    assert deployment(_shop()) == 0
+    _recorded_as(deployment, "LIVE")
+    deployment.connects.clear()
+    assert deployment(_shop()) == 2 and deployment.connects == [], "refused before Oracle is reached"
+    assert "another source: its target" in capsys.readouterr().err
+    _point(deployment, "alias.example:1522/APP")
+    assert deployment(_shop()) == 0
+
+
+@pytest.mark.parametrize("held", ["db.example:1521/APP?wallet_password=hunter2", _DESCRIPTOR.format("APP"),
+                                  "db.example:1521/APP?WALLET_PASSWORD=hunter2", "reader/hunter2@db.example:1521/APP"])
+def test_nothing_is_added_to_a_file_that_holds_a_password(deployment, capsys, held):
+    # Written over, it stays in the file: DuckDB frees the block and leaves its bytes, a checkpoint or a VACUUM after it too.
+    assert deployment(_shop()) == 0
+    _recorded_as(deployment, held)
+    deployment.connects.clear()
+    capsys.readouterr()
+    assert deployment(_shop(), "--replace") == 2 and deployment.connects == []
+    said = capsys.readouterr().err
+    assert "password" in said and "new --out" in said and "hunter2" not in said
+
+
 @pytest.mark.parametrize("changed", ["target", "schema", "user"])
 def test_a_file_holding_another_sources_copy_is_refused_before_any_read(deployment, monkeypatch, capsys, changed):
     assert deployment(_shop()) == 0
