@@ -356,6 +356,7 @@ _MADE_OF = '"made", "part_name", "part_type", "of_an_array", "type_name", "textu
 _MADE_TYPE = re.compile(r", 0, CAST\((\d+) AS pg_catalog\.oid\)\)")
 _FUNCTION = re.compile(r"nt\.oid OPERATOR\(pg_catalog\.=\) CAST\((\d+) AS pg_catalog\.oid\)")
 _LEFT = re.compile(r"SET LOCAL statement_timeout = (\d+)")
+_LEFT_TO_THE_COMMIT = "SET CONSTRAINTS ALL IMMEDIATE"  # what a write leaves to its transaction's end, checked before it
 _IN_A_NEW_TRANSACTION = re.compile(rf"(?:{_BEGIN}; )?(?P<statement>.*)", re.DOTALL)
 _LOCKS_BUILT: set[str] = set()
 
@@ -481,11 +482,12 @@ def _no_filter_sent(sent: list[str], tables: set[str], *, unfiltered: bool = Fal
     scanner's own ctid bound (a LIMIT only where the read is `unfiltered`); it makes the change `write` asks for, as
     the scanner makes it, and no other, a read none; a write's record is one writable transaction on each of the
     `catalogs` catalogs the call reads, the first opened by its first statement and each before the write's scan, all
-    ended by its last statements, COMMITs, and by nothing between; and every other statement is one the scanner makes
+    ended by its last statements, COMMITs, and by nothing between; each is sent `_LEFT_TO_THE_COMMIT` once, after the
+    change and before the first COMMIT, and a read none; and every other statement is one the scanner makes
     around its scans, or one of the catalogue reads of the check a statement passes before it is sent
     (`_checks_own`)."""
-    scanned, changes = set(), []
-    for statement in sent:
+    scanned, changes, before_the_end, changed_last = set(), [], [], None
+    for at, statement in enumerate(sent):
         scan, change = _scan(statement), _change(statement)
         if scan:
             table, predicate, limited = scan
@@ -493,6 +495,9 @@ def _no_filter_sent(sent: list[str], tables: set[str], *, unfiltered: bool = Fal
             scanned.add(table)
         elif change:
             changes.append(change)
+            changed_last = at
+        elif write and statement == _LEFT_TO_THE_COMMIT:
+            before_the_end.append(at)
         else:
             assert _AROUND.fullmatch(statement) or _catalogue_read(statement) or _checks_own(statement), statement
     assert scanned == tables, (scanned, tables, sent)
@@ -512,6 +517,7 @@ def _no_filter_sent(sent: list[str], tables: set[str], *, unfiltered: bool = Fal
         assert begins and begins[0] == 0 and max(begins) < first_scan and len(begins) == catalogs, sent
         assert ends == list(range(len(sent) - len(begins), len(sent))), sent
         assert all(sent[i] == "COMMIT" for i in ends), sent
+        assert len(before_the_end) == catalogs and all(changed_last < i < ends[0] for i in before_the_end), sent
         assert all(sent[i] in (_BEGIN_WRITABLE, f"{_BEGIN_WRITABLE}; {_CATALOGUE_BATCH}")
                    or sent[i].startswith(f"{_BEGIN_WRITABLE}; ") and _checks_own(sent[i]) for i in begins), sent
 
@@ -585,7 +591,7 @@ _DELETE_BIG = """DELETE FROM "public".big WHERE ctid IN ('(0,1)')"""
 
 def test_the_record_check_takes_the_change_a_write_asks_for():
     for operation, record in (("UPDATE", _UPDATE_TV), ("DELETE", _DELETE_TV)):
-        _no_filter_sent([_BEGIN_WRITABLE, *record, "COMMIT"], {"tv"}, write=(operation, "tv"))
+        _no_filter_sent([_BEGIN_WRITABLE, *record, _LEFT_TO_THE_COMMIT, "COMMIT"], {"tv"}, write=(operation, "tv"))
 
 
 @pytest.mark.parametrize(("record", "write"), [
@@ -603,21 +609,35 @@ def test_the_record_check_takes_the_change_a_write_asks_for():
 def test_the_record_check_fails_any_change_but_the_one_the_write_asks_for(record, write):
     """Each record scans tv as the write's own scan does, so the change under test is what fails it."""
     with pytest.raises(AssertionError):
-        _no_filter_sent([_BEGIN_WRITABLE, *record, "COMMIT"], {"tv"}, write=write)
+        _no_filter_sent([_BEGIN_WRITABLE, *record, _LEFT_TO_THE_COMMIT, "COMMIT"], {"tv"}, write=write)
 
 
 @pytest.mark.parametrize("record", [
-    [_BEGIN_WRITABLE, _DELETE_TV[0], "COMMIT", _DELETE_TV[1], "COMMIT"],
-    [_BEGIN_WRITABLE, *_DELETE_TV, "COMMIT", "COMMIT"],
-    [_BEGIN_WRITABLE, _DELETE_TV[0], "COMMIT", _BEGIN_WRITABLE, _DELETE_TV[1], "COMMIT"],
-    [_BEGIN_WRITABLE, *_DELETE_TV, "ROLLBACK"],
-    ["BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY", *_DELETE_TV, "COMMIT"],
+    [_BEGIN_WRITABLE, _DELETE_TV[0], "COMMIT", _DELETE_TV[1], _LEFT_TO_THE_COMMIT, "COMMIT"],
+    [_BEGIN_WRITABLE, *_DELETE_TV, _LEFT_TO_THE_COMMIT, "COMMIT", "COMMIT"],
+    [_BEGIN_WRITABLE, _DELETE_TV[0], "COMMIT", _BEGIN_WRITABLE, _DELETE_TV[1], _LEFT_TO_THE_COMMIT, "COMMIT"],
+    [_BEGIN_WRITABLE, *_DELETE_TV, _LEFT_TO_THE_COMMIT, "ROLLBACK"],
+    ["BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY", *_DELETE_TV, _LEFT_TO_THE_COMMIT, "COMMIT"],
 ], ids=["a COMMIT between the scan and the change", "two COMMITs", "the change in a transaction of its own",
         "a ROLLBACK for its end", "a read-only transaction"])
 def test_the_record_check_fails_a_write_not_made_in_one_writable_transaction_it_commits(record):
     """The DELETE's own scan and change each time, so the transaction's bounds are what fail it."""
     with pytest.raises(AssertionError):
         _no_filter_sent(record, {"tv"}, write=("DELETE", "tv"))
+
+
+def test_the_record_check_takes_what_a_write_leaves_to_its_end_once_before_its_commit_and_of_no_read():
+    scan, change = _DELETE_TV
+    _no_filter_sent([_BEGIN_WRITABLE, scan, change, _LEFT_TO_THE_COMMIT, "COMMIT"], {"tv"}, write=("DELETE", "tv"))
+    for record in ([scan, change, "COMMIT"], [scan, _LEFT_TO_THE_COMMIT, change, "COMMIT"],
+                   [scan, change, _LEFT_TO_THE_COMMIT, _LEFT_TO_THE_COMMIT, "COMMIT"],
+                   [scan, change, "SET CONSTRAINTS ALL DEFERRED", "COMMIT"]):
+        with pytest.raises(AssertionError):
+            _no_filter_sent([_BEGIN_WRITABLE, *record], {"tv"}, write=("DELETE", "tv"))
+    for begin in (_BEGIN_WRITABLE, f"{_BEGIN_WRITABLE} READ ONLY"):
+        _no_filter_sent([begin, scan, "COMMIT"], {"tv"})
+        with pytest.raises(AssertionError):
+            _no_filter_sent([begin, scan, _LEFT_TO_THE_COMMIT, "COMMIT"], {"tv"})
 
 
 # ---- on a server -----------------------------------------------------------------------------------------------------
