@@ -269,9 +269,9 @@ def largest_prompts(con, snapshot, settings, dialect: str,
     )
     allowed = {table for table in grants.objects if withheld is None or not withheld(table)}
     not_raw = frozenset((c.object_id, c.name) for c in snapshot.columns if not read_raw(c, grants))
-    examples = _largest_examples(con, k, allowed, not_raw, examples_held(snapshot, corrections=False))
+    examples = _largest_examples(con, k, allowed, not_raw, examples_held(snapshot, grants, corrections=False))
     corrections = ([] if settings.corrections_min_similarity is None else
-                   _largest_examples(con, MAX_CORRECTIONS, allowed, not_raw, examples_held(snapshot, corrections=True),
+                   _largest_examples(con, MAX_CORRECTIONS, allowed, not_raw, examples_held(snapshot, grants, corrections=True),
                                      table="correction"))
     packet.examples, packet.corrections = examples, corrections
     # The same tables as one retrieval can bring them: each shared definition once, nothing
