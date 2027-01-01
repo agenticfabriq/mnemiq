@@ -74,6 +74,13 @@ def test_a_column_is_headed_by_its_caller_s_words(con, sql, headings, rows):
     assert verdict.asked_plan == _decided(sql, AccessPolicy(policy_schema=SCHEMA)).asked_plan
 
 
+def test_the_words_are_printed_from_the_expression_as_it_was_read(con):
+    verdict = _decided("SELECT  (select MAX( amount )  from orders), DATE '2024-01-02' + (SELECT max(id) FROM orders)::INTEGER",
+                       AccessPolicy(row_filters=FILTER, policy_schema=SCHEMA))
+    assert [column[0] for column in con.execute(verdict.target_sql).description] == [
+        NEWEST, "CAST('2024-01-02' AS DATE) + CAST((SELECT max(id) FROM orders) AS INT)"]
+
+
 def test_a_pattern_matches_the_words_and_nothing_else(con):
     policy = AccessPolicy(row_filters=FILTER, policy_schema=SCHEMA)
     verdict = _decided(f"SELECT COLUMNS('mnemiq') FROM (SELECT id, {NEWEST} FROM plain) q", policy)
@@ -167,6 +174,7 @@ def test_names_cut_alike_are_numbered_past_every_name_there():
     assert _taken_by("oracle", words, {cut, "a" * 126 + " 2"}) == "a" * 126 + " 3"
     assert _taken_by("oracle", "é" * 90, {"é" * 64}) == "é" * 63 + " 2"
     assert _taken_by("duckdb", words, {words}) == words
+    assert _taken_by("mysql", words, set()) == "a" * 64
 
 
 def test_an_expression_whose_words_were_not_kept_is_headed_by_its_place():

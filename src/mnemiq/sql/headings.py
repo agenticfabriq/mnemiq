@@ -2,8 +2,10 @@
 
 DuckDB, SQLite and Oracle head an unnamed expression by its text, and the text is the one that runs: a table the decider
 reads through a derived table of its own, or by an alias of its own, is written so in the heading. Such an expression
-is given the words its caller wrote as its name. PostgreSQL heads it by a short name of its own (`max`, `exists`) and a
-VALUES list by its place (`col0`), and both stay; so does every heading the decider's names are not in."""
+is given what its caller wrote as its name: the expression as it was read, printed again, so spacing, the case of a
+function's name and a literal's form can differ from the caller's own text. PostgreSQL heads it by a short name of its
+own (`max`, `exists`) and a VALUES list by its place (`col0`), and both stay; so does every heading the decider's names
+are not in."""
 from __future__ import annotations
 
 from sqlglot import exp
@@ -12,7 +14,7 @@ from mnemiq.sql.marks import mark, marked
 
 _WORDS = "mnemiq_heading"
 _OWN = "mnemiq_"  # how every name the decider gives begins
-_LONGEST = {"oracle": 128}  # bytes of a name, where an engine refuses a longer one
+_LONGEST = {"oracle": 128, "mysql": 64}  # bytes of a name, where an engine has a longest one
 
 
 def _own_names(node: exp.Expression) -> set[str]:
@@ -41,7 +43,8 @@ def _unnamed(projection: exp.Expression) -> bool:
 
 
 def keep_words(tree: exp.Expression, dialect: str) -> None:
-    """Keep on each unnamed expression of `tree`, the statement as its caller wrote it, its words and its names."""
+    """Keep on each unnamed expression of `tree`, the statement as it was read, its words, printed from it, and the
+    names in it."""
     for select in _lists(tree):
         for projection in select.expressions:
             if _unnamed(projection):
