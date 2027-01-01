@@ -2778,7 +2778,7 @@ def test_a_read_on_one_connection_ends_at_the_calls_time(worlds):
         assert time.monotonic() - started < 2
 
 
-# ---- a table made another since its write was decided -----------------------------------------------------------------
+# ---- a table made another since DuckDB read the catalogue, or since its write was decided ------------------------------
 
 PARENT = "CREATE TABLE public.t_child () INHERITS (public.t_case); INSERT INTO public.t_child VALUES (71, 71), (72, 72)"
 RULE = "CREATE RULE also AS ON INSERT TO public.t_case DO ALSO NOTHING"
@@ -2839,3 +2839,49 @@ def test_a_write_that_reads_another_table_of_the_name_is_refused_for_the_one_it_
     assert answer is None and "with partitions" in str(error), (answer, error)
     assert _run(world.dsn, "SELECT n FROM public.t_case ORDER BY id") == [(1,), (8,), (8,)]
     assert _run(world.dsn, "SELECT n FROM old.t_case ORDER BY id") == [(2,), (3,)]
+
+
+@pytest.mark.parametrize("shape", ["single writable", "federated writable"])
+@pytest.mark.parametrize("change", ["ADD COLUMN z int DEFAULT {}", "DROP COLUMN {0}, ADD COLUMN z int DEFAULT {1}", "RENAME COLUMN {0} TO z"],
+                         ids=["added", "added as another is dropped", "renamed"])
+def test_a_column_added_since_duckdb_read_the_catalogue_is_joined_by(worlds, change, shape):
+    """By a NATURAL JOIN, whose text names none: two tables that have one of the name by now, and not in DuckDB's record."""
+    world = worlds(_table("t_case", 2, "id int, o int", "g, 5") + _table("t_small", 2, "id int, p int", "g, 6"))
+    adapter, prefix = _attached(shape, world.as_reader)
+    both = f"SELECT count(*) FROM {prefix}t_case NATURAL JOIN {prefix}t_small"
+    assert adapter.execute(both) == [(2,)]
+    for table, column, value in (("t_case", "o", 5), ("t_small", "p", 6)):
+        _run(world.as_maker, f"ALTER TABLE public.{table} " + change.format(*([value] if "{0}" not in change else [column, value])))
+    assert adapter.execute(both) == [(0,)] == _run(world.dsn, "SELECT count(*) FROM public.t_case NATURAL JOIN public.t_small")
+
+
+@pytest.mark.parametrize("shape", ["single writable", "federated writable"])
+def test_a_column_added_since_duckdb_read_the_catalogue_is_read(worlds, shape):
+    """By a `*`."""
+    world = worlds(_table("t_case", 2, "id int, n int", "g, g"))
+    adapter, prefix = _attached(shape, world.as_reader)
+    assert adapter.execute(f"SELECT * FROM {prefix}t_case ORDER BY id") == [(1, 1), (2, 2)]
+    _run(world.as_maker, "ALTER TABLE public.t_case ADD COLUMN y text DEFAULT 'new'")
+    assert adapter.execute(f"SELECT * FROM {prefix}t_case ORDER BY id") == [(1, 1, "new"), (2, 2, "new")]
+
+
+def test_a_table_with_two_columns_whose_names_differ_in_case_alone_is_read_as_it_was(worlds, monkeypatch):
+    """DuckDB records the second by another name: that is no column added, and nothing is read again for it."""
+    world = worlds('CREATE TABLE public.t_case (id int, a int, "A" int); INSERT INTO public.t_case VALUES (1, 2, 3);')
+    adapter, _ = _attached("single read-only", world.as_reader)
+    assert adapter.execute("SELECT id, a FROM t_case") == [(1, 2)]
+    monkeypatch.setattr(call_locks._Locks, "reads_record_again", lambda *of: pytest.fail("read again"))
+    assert adapter.execute("SELECT id, a FROM t_case") == [(1, 2)]
+
+
+@pytest.mark.parametrize("shape", ["single writable", "federated writable"])
+@pytest.mark.parametrize("says", ["COMMIT", "ROLLBACK", "BEGIN", "END", "START TRANSACTION", "ABORT"])
+def test_a_string_that_begins_or_ends_a_transaction_is_refused_and_nothing_of_it_sent(worlds, says, shape):
+    """It would give back what the call holds, and keep what was written before an error."""
+    world = worlds(OWN_DIGITS)
+    adapter, prefix = _attached(shape, world.as_reader)
+    for sql in (f"UPDATE {prefix}t_case SET n = 7; {says}; SELECT count(*) FROM {prefix}t_case", says):
+        sent: list = []
+        answer, error = _write(adapter, prefix, sql, lambda sent=sent: sent.append(1))
+        assert answer is None and "it begins or ends a transaction" in str(error) and not sent, (answer, error)
+    assert _run(world.dsn, "SELECT n FROM public.t_case ORDER BY id") == [(1,), (2,), (3,)] and _held(world) == []

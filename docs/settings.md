@@ -664,17 +664,19 @@ parent once the read has begun: a child or a partition can be attached meanwhile
 INHERITS`, `ATTACH PARTITION` where there is no default partition), and the read can then have some of its rows and not
 the others. Attach one while nothing reads the parent, or read again after. Whether a write may be sent to its table
 (not an `UPDATE` or a `DELETE` of one that others inherit from, say) is asked once more right before it is sent, but for
-an `INSERT` in a string of several statements; a child attached after that, or, where the table could not be locked
-before anything else, in the moment before its lock, is not noticed, and the write can change a row of the child's as
-well. Attach none while the parent is written.
+an `INSERT` in a string of several statements or into a source that does not answer the check about its table (above); a
+child attached after that, or, where the table could not be locked before anything else, in the moment before its lock,
+is not noticed, and the write can change a row of the child's as well. Attach none while the parent is written.
 
 A call waits half a second at a time for a table another session holds or waits for: then it gives back every lock it
 has, and asks again, until its own time limit, or, without one, the statement time limit, runs out. It is then answered
 as the source not answering, and its statement was not sent. Between two such waits it stands in no queue of the
 source's, and it needs all its tables at once: beside sessions that lock them with hardly a break, a read or a write can
-use up its time so. With neither (`enrich_statement_timeout_s` set to 0), it asks until the table is given; a
-`statement_timeout` or a `lock_timeout` of the source's own still ends that. A migration whose statements run each in a
-transaction of its own is waited for one after another: where the table was changed since DuckDB read the source's
+use up its time so. A later statement of a string of several holds the tables of those before it meanwhile, and waits in
+one go to the same limit, where the whole string is rolled back. With neither (`enrich_statement_timeout_s` set to 0),
+it asks until the table is given, so such a string and a migration of two sources can then wait for each other for good;
+a `statement_timeout` or a `lock_timeout` of the source's own still ends that. A migration whose statements run each in
+a transaction of its own is waited for one after another: where the table was changed since DuckDB read the source's
 catalogue, the catalogue is read again and the statement checked again, each time it was, or another call had it read,
 for as long as the call may wait; where nothing limits that, a hundred times at most, and for 30 seconds, counted anew
 after each wait for the table. A call that gives up so is answered as the source not answering too, its statement not
@@ -684,8 +686,9 @@ once more, each table then read whole on the call's own connection, which is slo
 sent twice. Every connection to the source is opened with `lock_timeout` set to that half second, and a call's own
 connection is given the source's own `lock_timeout` back before anything else, for its own reads of the catalogue and
 for a write's wait for a row; one set tighter than half a second, by the role, the database or the connection's options,
-is what each wait lasts, and one set looser is how long a call waits for a table in all. The source is attached once
-more at start for this.
+is what each wait lasts, and one set looser is how long a call waits for a table in all. A `statement_timeout` of the
+source's own that is tighter than that ends each such wait too, and the call asks again until its own limit. The source
+is attached once more at start for this.
 
 Which tables a statement could read is taken from its text first, as widely as it could mean: the table in the schema the
 source is configured with, the one in `public`, and every table of the name in a schema whose name stands anywhere in
@@ -734,6 +737,7 @@ through DuckDB:
   differs so from that of one in any other schema, where a later statement of a string, or a query or a name given as a
   string, names it, and one named with its catalog alone, beside one in `main` in such a federation, or in `public` on a
   single source, which is read with its schema written. With two PostgreSQL sources in the federation each is read;
+- one that begins or ends a transaction (`BEGIN`, `COMMIT`, `ROLLBACK`), and the string it stands in: each call is one;
 - a statement too large to be planned in the 64 MB that empty database is given: tens of megabytes of values, say;
 - a function or a type of a DuckDB extension mnemiq does not load, `host()` and a cast to `INET` among them: a column of
   a type DuckDB has none of its own for is read as the text PostgreSQL casts it to, an `inet`'s with its netmask

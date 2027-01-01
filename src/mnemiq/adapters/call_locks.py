@@ -259,6 +259,7 @@ _EXPLAINS_ROWS = re.compile(rf"{_GAP}EXPLAIN{_GAP}(?:ANALY[SZ]E{_GAP}|\([\w\s,]*
 
 # Why a statement is refused that makes one, whatever it runs on, and an EXPLAIN that runs what it explains.
 MAKES_A_QUERY = "it makes a view or a macro, and what that reads would show in no statement that uses it"
+ENDS_THE_CALLS = "it begins or ends a transaction, and each call is one of its own"
 RUNS_WHAT_IT_EXPLAINS = "EXPLAIN ANALYZE runs the statement it explains, which is not checked ahead"
 # And one that calls either of these, whatever it gives them.
 _OF_A_TEXT = ("json_execute_serialized_sql", "json_serialize_plan")
@@ -566,7 +567,7 @@ def _places(table: Table) -> set[Table]:
 
 
 # What kind each join of a query is, in the tree DuckDB's parser gives of it, as text, where a string's own quotes are
-# escaped; and the kinds SQLite has. By any other (`a asof JOIN b`, `a semi JOIN b`) SQLite reads a table called so.
+# escaped; and the kinds SQLite has. By any other (`a asof JOIN b`, `a semi JOIN b`) SQLite reads `a` under that name.
 _A_JOIN = re.compile(r'"(?:ref_type|join_type)":"(\w+)"')
 _SQLITES_JOINS = frozenset({"REGULAR", "NATURAL", "CROSS", "INNER", "LEFT", "RIGHT", "FULL"})
 
@@ -1077,7 +1078,7 @@ class _Locks:
             if not text:  # DuckDB's own part of a PIVOT
                 continue
             if kind == duckdb.StatementType.TRANSACTION:
-                raise _not_read("it begins or ends a transaction, and each call on SQLite files is one of its own")
+                raise _not_read(ENDS_THE_CALLS)
             if kind == duckdb.StatementType.CREATE and not _KEEPS_NO_QUERY.match(text):
                 raise _not_read(MAKES_A_QUERY)
             if (kind == duckdb.StatementType.EXPLAIN and not _EXPLAINS_ROWS.match(text)

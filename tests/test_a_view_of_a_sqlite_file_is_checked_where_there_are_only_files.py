@@ -12,6 +12,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import duckdb
@@ -606,3 +607,14 @@ def test_a_view_with_a_join_to_duckdb_that_sqlite_does_not_have_is_refused(tmp_p
     decided, = _each_in_a_process_of_its_own(kind, file, [["lite.v" if kind == "several" else "v", ["note"]]])
     assert decided == ("not approved", "")
     assert _each_in_a_process_of_its_own(kind, file, ["SELECT note FROM lite.main.fine"]) == [("answered", "[('n',)]")]
+
+
+@KINDS
+@pytest.mark.parametrize("sql", ["INSERT INTO lite.main.x (id) VALUES (9)", "SELECT count(*) FROM lite.main.x"])
+def test_a_statement_over_files_is_not_sent_once_its_time_has_run_out(tmp_path, kind, sql):
+    """In `before_send`, while nothing of DuckDB's runs that the limit could end."""
+    file = _file(tmp_path / "s.sqlite", "")
+    answer, error = _outcome(lambda: _alone(kind, file, read_only=False).execute_arrow(sql, 0.1, before_send=lambda: time.sleep(0.3)))
+    assert answer is None and isinstance(error, duckdb.InterruptException) and "before its statement was sent" in str(error), (answer, error)
+    with contextlib.closing(sqlite3.connect(file)) as made:
+        assert made.execute("SELECT count(*) FROM x").fetchone() == (2,)

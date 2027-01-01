@@ -23,7 +23,7 @@ from sqlglot import exp
 from mnemiq.adapters import pg_locks, pg_projection
 from mnemiq.adapters.base import (STRICTNESS, NoConnectionInTime, OutsideTheSource, QueryCancelled, QueryTimedOut,
                                   SourceNotReached, SourceStoppedAnswering, TableKind, TargetFacts)
-from mnemiq.adapters.call_locks import (MAKES_A_QUERY, RUNS_WHAT_IT_EXPLAINS, _asked_alone, _BeginAgain, _CheckAgain,
+from mnemiq.adapters.call_locks import (ENDS_THE_CALLS, MAKES_A_QUERY, RUNS_WHAT_IT_EXPLAINS, _asked_alone, _BeginAgain, _CheckAgain,
                                         _Locks, _own_lock_wait, _round_ms, _source_limits, _sources, _unanswered,
                                         keep_functions, own_lock_waits)
 from mnemiq.adapters.duckdb_file import OUTSIDE_THE_FILE, PlainTables
@@ -1126,7 +1126,9 @@ def _asking(cursor, catalog: str, reads: Sequence[str]) -> Iterator[None]:
 def _still_written_so(cursor, statement: str, relations: Mapping[str, Mapping], locks: _Locks) -> None:
     """Refuse the write `statement` where the table it writes is none it may write through DuckDB, by the rule it was decided
     by (`check_write_target`): a migration can have made it a parent of other tables since, or given it a rule. Asked once
-    more under the call's lock, and only where the facts of a table of the statement's (`relations`) say it may be such."""
+    more under the call's lock, and only where the facts of a table of the statement's (`relations`) say it may be such. The
+    table an INSERT writes is among them only where it is compared: not in a string of several statements, nor where its
+    source did not answer about it (`_TargetUnread`)."""
     for catalog, of in relations.items() if locks.kind.name in ("INSERT", "UPDATE", "DELETE", "MERGE_INTO") else ():
         for (schema, name), facts in of.items():
             if facts.kind == "r" and not facts.has_children and not facts.has_rules:
@@ -1142,15 +1144,15 @@ def _still_written_so(cursor, statement: str, relations: Mapping[str, Mapping], 
 
 def _unreadable_columns(cursor, statement: str, hold, targets: Sequence[str], told: Callable[[], tuple],
                         call: _Locks | None) -> tuple[list[_Stale], dict[str, tuple[list, list]], Callable[[], None]]:
-    """Check what `statement`'s scans project, once (`check_projections`): raise the refusal of a column that may not
-    be read, and return each column whose reading turns on DuckDB's record of it being the source's
-    (`pg_projection.STALE`, `pg_projection.made_reason`, `pg_projection.recorded_as_text`), but one whose record is known
-    to be so from fresh readings (`_CatalogueLock.as_new`): that is refused, or let by, at once. None where every column
-    may be read. With them, for a call that holds locks, what each source says of the tables of those names, by catalog:
-    the facts, and the versions of its catalogue's rows (`pg_locks.versions_statement`), to be compared with the next
-    time (`_Locks.reads_record_again`); and what is left to do before the statement is sent, once every such column is
-    let by (`_Locks.account`). A plan holding `pg_clear_cache`'s node has `hold` taken exclusive, the check then starting
-    again (`_Hold.exclusive_now`).
+    """Check what `statement`'s scans project, once (`check_projections`): raise the refusal of a column that may not be
+    read, and return each column whose reading turns on DuckDB's record of it being the source's (`pg_projection.STALE`,
+    `pg_projection.made_reason`, `pg_projection.recorded_as_text`), but one whose record is known to be so from fresh
+    readings (`_CatalogueLock.as_new`): that is refused, or let by, at once. None of them where every column may be
+    read. With them, for a call that holds locks, what each source says of the tables of those names, by catalog: the
+    facts, and the versions of its catalogue's rows (`pg_locks.versions_statement`), to be compared with the next time
+    (`_Locks.reads_record_again`); and what is left to do before the statement is sent, once every such column is let by
+    (`_Locks.account`). A plan holding `pg_clear_cache`'s node has `hold` taken exclusive, the check then starting again
+    (`_Hold.exclusive_now`).
 
     The columns of each table the statement writes values to are compared too, since DuckDB makes a value of the type
     it recorded before it sends it: every column, of every table of that name DuckDB has a record of in the catalogs
@@ -1222,6 +1224,10 @@ def _unreadable_columns(cursor, statement: str, hold, targets: Sequence[str], to
                         stale.append(_Stale(where, (catalog, schema, name), None, True))
                     continue
                 found = list(kinds) if columns is None else _projected(kinds, columns)
+                there = {pg_locks.folded(column) for *table_of, column in live[catalog] if table_of == [schema, name]}
+                if columns is not None and not there <= set(map(pg_locks.folded, kinds)):  # one added since, or renamed
+                    where = f"the source's table {_quoted(catalog)}.{_quoted(schema)}.{_quoted(name)}"
+                    stale.append(_Stale(where, (catalog, schema, name), None, True))
                 if found is not None:
                     candidates.append((catalog, schema, name, kinds, found))
         if not candidates and columns is not None:  # DuckDB's record of a table the source no longer holds so
@@ -2056,8 +2062,11 @@ def _send(cursor, sql: str, checked: bool, before_send: Callable[[], None] | Non
     if not checked:
         if before_send is not None:
             before_send()
+        _within(deadline)
         return cursor.execute(sql)
     statements = cursor.extract_statements(sql)
+    if any(statement.type == duckdb.StatementType.TRANSACTION for statement in statements):
+        raise _not_read(ENDS_THE_CALLS)
     targets = targets if len(statements) == 1 else ()
     peek = getattr(before_send, "peek", None)
     lock = _CatalogueLock() if lock is None else lock

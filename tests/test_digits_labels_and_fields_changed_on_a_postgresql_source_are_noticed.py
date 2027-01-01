@@ -614,9 +614,9 @@ def test_a_write_to_a_table_dropped_on_the_source_is_not_sent(worlds):
 
 
 def _send_all(adapter, statements: tuple[str, ...]) -> int:
-    """The `statements` sent as one string, each in a transaction of its own; how often its `before_send` was run."""
+    """The `statements` sent as one string, which is one transaction; how often its `before_send` was run."""
     turns: list[None] = []
-    sql, before_send = "; COMMIT; BEGIN; ".join(statements), lambda: turns.append(None)
+    sql, before_send = "; ".join(statements), lambda: turns.append(None)
     if hasattr(adapter, "execute_write"):
         adapter.execute_write(sql, ["fa", "fb"], before_send=before_send)
     else:
@@ -626,16 +626,16 @@ def _send_all(adapter, statements: tuple[str, ...]) -> int:
 
 @pytest.mark.parametrize("shape", WRITABLE)
 def test_no_statement_of_a_call_is_sent_twice_where_the_source_does_not_say_what_a_later_ones_table_is(worlds, shape):
-    """The first is committed before the second's table could be asked about, to a role that may not read all the check
-    asks. Of the first's table, by its name, the check asks nothing."""
-    world, single = _world(worlds, MONEY, 'CREATE TABLE public."a\\b" (id integer);\n'), shape.startswith("single")
-    last = world if single else _world(worlds, MONEY)
+    """The first is sent before the second's table could be asked about, to a role that may not read all the check asks.
+    Of the first's table, by its name, the check asks nothing."""
+    last, single = _world(worlds, MONEY, 'CREATE TABLE public."a\\b" (id integer);\n'), shape.startswith("single")
+    world = last if single else _world(worlds, MONEY)
     with psycopg.connect(last.dsn, autocommit=True) as con:
         con.execute("REVOKE SELECT ON pg_catalog.pg_auth_members FROM PUBLIC")
-    adapter, prefix = _attached(shape, world.as_reader, *([] if single else [last.as_reader]))
-    assert _send_all(adapter, (f'INSERT INTO {prefix}"a\\b" VALUES (1)',
-                               f"INSERT INTO {'' if single else 'fb.public.'}t_case VALUES (2, 1.25)")) == 1
-    assert world.run('SELECT id FROM public."a\\b"') == [(1,)]
+    adapter, _ = _attached(shape, world.as_reader, *([] if single else [last.as_reader]))
+    at = "" if single else "fb.public."
+    assert _send_all(adapter, (f'INSERT INTO {at}"a\\b" VALUES (1)', f"INSERT INTO {at}t_case VALUES (2, 1.25)")) == 1
+    assert last.run('SELECT id FROM public."a\\b"') == [(1,)]
     assert last.run("SELECT id FROM public.t_case WHERE id > 1") == [(2,)]
 
 
