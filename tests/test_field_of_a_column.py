@@ -256,7 +256,8 @@ def test_a_write_reads_a_field_as_its_column_too():
     grants = GrantSet(frozenset({"claim"}), writable=frozenset({"claim"}))
 
     def write(sql, visible):
-        return decide_write(sql, visible, grants, policy=AccessPolicy(), dialect="duckdb",
+        # The schema in full, as every shipped door passes it: a table the grant alone lists may have a column `c`.
+        return decide_write(sql, visible, grants, policy=AccessPolicy(policy_schema={**GRANTED, **OTHER}), dialect="duckdb",
                             target="duckdb", writes_enabled=True)
 
     for sql in ("UPDATE claim c SET amount = 1 WHERE c.secret.status = 'x'",

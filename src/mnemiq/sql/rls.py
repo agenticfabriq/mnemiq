@@ -14,7 +14,7 @@ from sqlglot.tokens import TokenType
 
 from mnemiq.sql.authz_guard import OCCURRENCE, POLICYS, oracle_bound, source_not_answering
 from mnemiq.sql.deadline import paused
-from mnemiq.sql.identifiers import (column_as_stored, engine_name, name_not_known, postgres_server_answer,
+from mnemiq.sql.identifiers import (column_as_stored, engine_name, entry_name, name_not_known, postgres_server_answer,
                                     reference_name, resolve_exactly, resolve_identifier)
 from mnemiq.sql.marks import carry, is_marked, mark, marked, parse_one, placed, token_places, unmark
 from mnemiq.sql.policy import AccessPolicy
@@ -3405,6 +3405,7 @@ def apply_row_and_mask(
     live: dict | None = None,
     computed: frozenset = frozenset(),
     reads: list | None = None,
+    known: KnownColumns | None = None,
 ) -> tuple[exp.Expression | Refusal, list[Narrowing]]:
     """Wrap each base table that has a row filter or a referenced masked column in a derived
     table that applies the filter and NULLs masked columns AT THE SOURCE. Returns the rewritten
@@ -3422,6 +3423,8 @@ def apply_row_and_mask(
     (on Oracle since M160). By identity and never by name: `UPDATE claim ... WHERE id IN (SELECT id FROM
     claim ...)` is two nodes with one name that need opposite treatment, and matching on the name
     would skip both -- the flat-name-set bypass M31 and the view rounds each paid for once.
+
+    `known` is the decision's map of columns (`known_columns`), made here where none is given.
 
     `reads`, where given, collects one `PinnedRead` for each derived table the rewrite puts in: its pin, the object it
     narrows and the table it reads, which the check of the text that runs holds the text to (`as_sent`).
@@ -3468,10 +3471,11 @@ def apply_row_and_mask(
     # name Oracle binds to a base table's column (`oracle_bound`) masks that table too.
     engine = executes_as or dialect
     oracle = (engine or "").lower() == "oracle"
-    schema = known_columns(visible, policy)
+    schema = known if known is not None else known_columns(visible, policy)
     taken = _pins_taken(ast, policy, schema, dialect)
     own: set[int] = set()
-    owners = column_tables(ast, engine, schema, bound_here=own)
+    items: dict[int, tuple] = {}
+    owners = column_tables(ast, engine, schema, bound_here=own, items=items)
     bound = oracle_bound(ast, schema) if oracle else {}
     projected = (_projected_on_oracle(ast, bound, visible, policy, computed)
                  if oracle and isinstance(ast, exp.Query) else None)
@@ -3489,6 +3493,8 @@ def apply_row_and_mask(
                     and binding.column.lower() in cols:
                 referenced_masked.add(tbl)  # the column Oracle binds it to
 
+    in_full = [(column, _entry_read(column, items)) for column in ast.find_all(exp.Column)
+               if column.args.get("db") is not None]
     # Resolved before the loop mutates the tree: `replace` invalidates the scope it was read from.
     for table_node in base_tables(ast, executes_as or dialect):
         if exclude is not None and table_node is exclude:
@@ -3500,6 +3506,14 @@ def apply_row_and_mask(
         needs_mask = name.lower() in referenced_masked
         if not (needs_filter or needs_mask):
             continue
+        for column, entry in in_full:
+            if entry is table_node or (entry is None and resolve_identifier(column.args["table"], engine)
+                                       == entry_name(table_node, engine)):
+                # The derived table goes by the last part of the name alone, so the name in full does not name it.
+                spelled = column.sql(dialect=dialect)
+                return Refusal(code=RefusalCode.UNKNOWN_COLUMN, subject=spelled, message=(
+                    f"{spelled!r} is written with more than its table's own name, which cannot be read here. Give the "
+                    "table an alias and write its columns by it (`alias.column`).")), []
         filt: exp.Expression | None = None
         if needs_filter:
             elsewhere = _decided_as_its_engine(name, dialect, executes_as)
@@ -3560,6 +3574,14 @@ def apply_row_and_mask(
     return ast, narrowed
 
 
+def _entry_read(column: exp.Column, items: dict[int, tuple]) -> exp.Expression | None:
+    """The FROM entry the shared binding reads the qualified `column` from (`column_tables`' `items`), or the table a
+    write writes; None where it says none: a name of a write's own clauses read from its FROM or USING."""
+    level, key, _ = items.get(id(column), (None, None, None))
+    found = (key, None) if level is None else _from_items(level).get(key)
+    return from_entry(found[0]) if found is not None and found[0] is not None else None
+
+
 def _as_written_on_oracle(derived: exp.Subquery, table_node: exp.Table) -> None:
     """On Oracle the derived table reads the table exactly as the statement writes it, quotes included (it is known by
     the name the statement gives it, as on every engine: `_known_as`); and each column it projects is written so that
@@ -3589,8 +3611,8 @@ _KEYED_PARTS = {exp.Update: frozenset({"this", "expressions", "where", "returnin
                 exp.Delete: frozenset({"this", "where", "returning"})}
 
 
-def _unkeyable(asked: exp.Expression, ast: exp.Expression, name: str, visible: dict[str, set[str]],
-               policy: AccessPolicy, live: dict | None, engine: str) -> Refusal | None:
+def _unkeyable(asked: exp.Expression, ast: exp.Expression, name: str, known: KnownColumns, live: dict | None,
+               engine: str) -> Refusal | None:
     """The refusal of a filtered UPDATE or DELETE that `_keyed_to_the_filtered_rows` cannot key, or None where it can
     be keyed. `asked` is the statement as its caller wrote it, and `ast` the same statement with the policy's derived
     tables in place, which hold the text of each filter it reads.
@@ -3643,7 +3665,7 @@ def _unkeyable(asked: exp.Expression, ast: exp.Expression, name: str, visible: d
                      "not with its schema or catalog. This is a limit of this deployment, not of your grants."),
             subject=name,
         )
-    columns = {c.lower() for c in known_columns(visible, policy).get(name, set())}
+    columns = {c.lower() for c in known.get(name, set())}
     columns |= {c.lower() for c in ((live or {}).get(name.lower()) or ())}
     reserved_names = {part for pair in _ROW_KEYS[engine] for part in pair} | {_FILTERED_ROWS, _FILTERED_KEYS}
     named = {t.name.lower() for t in ast.find_all(exp.Table)} | {c.alias.lower() for c in ast.find_all(exp.CTE)}
@@ -3697,7 +3719,7 @@ def _keyed_to_the_filtered_rows(where: exp.Expression, target: exp.Table, name: 
 
 
 def _bound_past_the_copy(ctes: tuple[exp.CTE, exp.CTE], name: str, visible: dict[str, set[str]],
-                        policy: AccessPolicy, engine: str) -> bool:
+                        known: KnownColumns, engine: str) -> bool:
     """Whether a column in the keyed write's own condition binds anywhere but the copy of the admitted rows (or a table
     the caller may read), by the guard's own reading of the query that picks the keys, standing alone with the copy
     (`column_tables`): a column it cannot bind there reaches past it, to the table written. The copy's body and every
@@ -3707,7 +3729,7 @@ def _bound_past_the_copy(ctes: tuple[exp.CTE, exp.CTE], name: str, visible: dict
     picked = chosen.this.copy()
     picked.set(_with_arg(exp.Select), exp.With(expressions=[copy.copy()]))
     named: set[int] = set()
-    bound = column_tables(picked, engine, known_columns(visible, policy), named=named)
+    bound = column_tables(picked, engine, known, named=named)
     if bound is None:
         return True
     readable = {table.lower() for table in visible}
@@ -3797,6 +3819,7 @@ def apply_row_filters_to_write(
     executes_as: str | None = None,
     live: dict | None = None,
     reads: list | None = None,
+    known: KnownColumns | None = None,
 ) -> tuple[exp.Expression | Refusal, list[Narrowing]]:
     """Govern a write with the read path's RLS. Returns the rewritten AST or a Refusal, and what
     the policy narrowed.
@@ -3833,8 +3856,9 @@ def apply_row_filters_to_write(
     filtered_target = (isinstance(ast, (exp.Update, exp.Delete)) and isinstance(target, exp.Table)
                        and policy.row_filter_for(object_key(target)) is not None)
     asked = ast.copy() if filtered_target else None
+    known = known if known is not None else known_columns(visible, policy)
     rewritten, narrowed = apply_row_and_mask(ast, policy, visible, dialect=dialect,
-                                            exclude=target, executes_as=executes_as, reads=reads)
+                                            exclude=target, executes_as=executes_as, reads=reads, known=known)
     if isinstance(rewritten, Refusal):
         return rewritten, []
     ast = rewritten
@@ -3875,11 +3899,11 @@ def apply_row_filters_to_write(
                      "of this deployment, not of your grants."),
             subject=name,
         ), []
-    unkeyed = _unkeyable(asked, ast, name, visible, policy, live, engine)
+    unkeyed = _unkeyable(asked, ast, name, known, live, engine)
     if unkeyed is not None:
         return unkeyed, []
     # The copy reads its table by a pin of its own, and each name the filter reads by its source, as a read does.
-    taken = _pins_taken(ast, policy, known_columns(visible, policy), dialect)
+    taken = _pins_taken(ast, policy, known, dialect)
     pin = _pin(taken, engine)
     pinned = _pinned_filter(predicate, visible.get(name, set()), dialect, policy.policy_schema, executes_as, pin,
                             taken, name)
@@ -3891,7 +3915,7 @@ def apply_row_filters_to_write(
         reads.append(PinnedRead(pin=pin.name, object=name, source=_reference(target)))
     ast.set("where", exp.Where(this=keyed))
     ast.set(_with_arg(type(ast)), exp.With(expressions=list(ctes)))
-    if _bound_past_the_copy(ctes, name, visible, policy, engine):
+    if _bound_past_the_copy(ctes, name, visible, known, engine):
         return Refusal(
             code=RefusalCode.POLICY_TARGET_UNSUPPORTED,
             message=(f"An UPDATE or DELETE of {name!r}, which has a row filter, is refused on this source: a column "
