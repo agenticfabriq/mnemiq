@@ -353,8 +353,8 @@ def relations_of(rows: Iterable[tuple]) -> dict[Name, Relation]:
     nothing else, no answer included, reads as that."""
     found = {}
     for row in rows:
-        oid, kind, may_select, may_use, has_children = row[-len(RELATION_FACTS):]
-        found[row[0], row[1]] = Relation(int(oid), kind, may_select is True, may_use is not False, has_children is True)
+        oid, kind, may_select, may_use, *has = row[-len(RELATION_FACTS):]
+        found[row[0], row[1]] = Relation(int(oid), kind, may_select is True, may_use is not False, *(each is True for each in has))
     return found
 
 

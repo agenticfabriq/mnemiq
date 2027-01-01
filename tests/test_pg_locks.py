@@ -1031,14 +1031,15 @@ def test_what_the_locks_need_of_a_relation_is_read_off_the_end_of_a_facts_row():
     """Only `true` is a grant of SELECT, and only `false` is a schema the role may not use: an answer that is neither
     leaves the relation one LOCK TABLE is not trusted with and one that is not left out."""
     assert [name for name, _ in pg_locks.RELATION_FACTS] == [
-        "table_oid", "table_kind", "may_select", "may_use", "has_children"]
-    rows = [("app", "t", "c", "facts", 23, 20000, "r", True, False, True),
-            ("app", "t", "d", "facts", 25, 20000, "r", True, False, True),
-            ("app", "u", "c", "facts", 23, 20001, "p", None, None, None)]
+        "table_oid", "table_kind", "may_select", "may_use", "has_children", "has_rules"]
+    rows = [("app", "t", "c", "facts", 23, 20000, "r", True, False, True, False),
+            ("app", "t", "d", "facts", 25, 20000, "r", True, False, True, False),
+            ("app", "u", "c", "facts", 23, 20001, "p", None, None, None, None), ("app", "v", "c", "facts", 23, 20002, "r", True, True, False, True)]
     assert pg_projection.relations_of(rows) == {
         ("app", "t"): pg_locks.Relation(20000, "r", may_select=True, may_use=False, has_children=True),
-        ("app", "u"): pg_locks.Relation(20001, "p", may_select=False, may_use=True, has_children=False)}
-    assert pg_projection.types_of(rows) == {("app", "t", "c"): 23, ("app", "t", "d"): 25, ("app", "u", "c"): 23}
+        ("app", "u"): pg_locks.Relation(20001, "p", may_select=False, may_use=True, has_children=False),
+        ("app", "v"): pg_locks.Relation(20002, "r", may_select=True, may_use=True, has_children=False, has_rules=True)}
+    assert pg_projection.types_of(rows) == {("app", "t", "c"): 23, ("app", "t", "d"): 25, ("app", "u", "c"): 23, ("app", "v", "c"): 23}
 
 
 def test_a_numerics_digits_are_written_as_the_source_writes_its_type():

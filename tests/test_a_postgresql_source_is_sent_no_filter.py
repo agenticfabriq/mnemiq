@@ -351,7 +351,7 @@ _ASKED = re.compile(r"asked\(name\) AS \(VALUES (\(CAST\('(?:[^']|'')*' AS pg_ca
 _NAME = re.compile(r"CAST\('((?:[^']|'')*)' AS pg_catalog\.name\)")
 _FACTS = ('"schema_name", "table_name", "column_name", "uncast", "native_type", "type_modifier", "type_oid", '
           '"of_an_array", "type_name", "element_name", "owners_trusted", "cast_target", "cast_function", "column_type", '
-          '"table_oid", "table_kind", "may_select", "may_use", "has_children"')
+          '"table_oid", "table_kind", "may_select", "may_use", "has_children", "has_rules"')
 _MADE_OF = '"made", "part_name", "part_type", "of_an_array", "type_name", "textual", "namespace"'
 _MADE_TYPE = re.compile(r", 0, CAST\((\d+) AS pg_catalog\.oid\)\)")
 _FUNCTION = re.compile(r"nt\.oid OPERATOR\(pg_catalog\.=\) CAST\((\d+) AS pg_catalog\.oid\)")

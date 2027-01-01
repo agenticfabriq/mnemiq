@@ -79,13 +79,14 @@ def lock_timeout_statement(milliseconds: int | None) -> str:
 class Relation:
     """What the source says of a relation a scan could read: its `oid`; its `kind` (`pg_class.relkind`); whether the
     connecting role `may_select` from the whole of it, and `may_use` its schema; and whether others inherit from it, or
-    did (`has_children`)."""
+    did (`has_children`), and whether it has rules, or had (`has_rules`)."""
 
     oid: int
     kind: str
     may_select: bool
     may_use: bool
     has_children: bool
+    has_rules: bool = False
 
     @property
     def by_lock_table(self) -> bool:
@@ -303,6 +304,7 @@ RELATION_FACTS = (
     ("may_select", "pg_catalog.has_table_privilege(c.oid, 'SELECT')"),
     ("may_use", "pg_catalog.has_schema_privilege(ns.oid, 'USAGE')"),
     ("has_children", "c.relhassubclass"),
+    ("has_rules", "c.relhasrules"),
 )
 
 

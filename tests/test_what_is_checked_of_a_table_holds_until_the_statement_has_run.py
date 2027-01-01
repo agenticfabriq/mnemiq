@@ -30,7 +30,7 @@ import pytest
 
 import mnemiq.adapters.duckdb as duckdb_module
 from mnemiq.adapters import call_locks, pg_locks
-from mnemiq.adapters.base import NoConnectionInTime, SourceNotReached, SourceStoppedAnswering
+from mnemiq.adapters.base import NoConnectionInTime, QueryTimedOut, SourceNotReached, SourceStoppedAnswering
 from mnemiq.adapters.duckdb import DuckDBAdapter
 from mnemiq.adapters.federated import FederatedAdapter, SourceSpec
 from mnemiq.adapters.resolve import FEDERABLE
@@ -2343,7 +2343,8 @@ def test_a_table_a_statement_names_beside_its_scans_is_found_whatever_its_name(w
 @pytest.mark.parametrize("shape", SHAPES_THAT_WRITE)
 def test_an_insert_that_says_what_to_do_about_a_row_that_is_there_is_made_whatever_the_key(worlds, shape):
     """The rows it leaves, over the keys DuckDB's record of a source has, a column of a type a table of DuckDB's own has no
-    key of among them; and a table it reads beside is held, and one that does not exist refused."""
+    key of among them; and a table it reads beside is held, and one that does not exist refused. One that updates a row of a
+    partitioned table is refused, as it is decided (`mnemiq.sql.write_targets`)."""
     keys = {"one": ("id int PRIMARY KEY, a text, n int", "id"), "two": ("id int, a text, n int, PRIMARY KEY (a, id)", "id, a"),
             "uq": ("id int UNIQUE, a text, n int", "id"), "two_keys": ("id int PRIMARY KEY, a text UNIQUE, n int", "a"), "late": ("id int, a text, n int, UNIQUE (id, a)", "a, id"),
             "part": ("id int PRIMARY KEY, a text, n int) PARTITION BY RANGE (id", "id"), "span": ("id interval PRIMARY KEY, a text, n int", "id"),
@@ -2359,9 +2360,13 @@ def test_an_insert_that_says_what_to_do_about_a_row_that_is_there_is_made_whatev
                             (f"INSERT INTO {name} VALUES ({value}, 'a', 3) ON CONFLICT ({target}) DO UPDATE SET n = {table}.n + excluded.n", 1),
                             (f"INSERT INTO {name} SELECT {value}, 'a', max(id) FROM {prefix}t_case ON CONFLICT ({target}) DO UPDATE SET n = {table}.n * excluded.n", 1),
                             (f"INSERT OR IGNORE INTO {name} VALUES ({value}, 'a', 5)", 0)):
-            assert _write(adapter, prefix, sql, lambda: held.append({name for name, _ in _held(world)})) == ([(answer,)], None), sql
-        assert _run(world.as_maker, f"SELECT a, n FROM public.{table}") == [("a", 12)], table
-        assert {"t_case", table} <= held[3], held
+            done = _write(adapter, prefix, sql, lambda: held.append({name for name, _ in _held(world)}))
+            if table == "part" and "DO UPDATE" in sql:
+                assert done[0] is None and "is a PostgreSQL table with partitions" in str(done[1]), (sql, done)
+            else:
+                assert done == ([(answer,)], None), sql
+        assert _run(world.as_maker, f"SELECT a, n FROM public.{table}") == [("a", 1 if table == "part" else 12)], table
+        assert table == "part" or {"t_case", table} <= held[3], held
     for n in (4, 5):  # with one key no target need be named, whatever else the table is held to
         sql = f"INSERT INTO {prefix}linked VALUES (1, 1, {n}) ON CONFLICT DO UPDATE SET n = excluded.n"
         assert _write(adapter, prefix, sql) == ([(1,)], None)
@@ -2771,3 +2776,66 @@ def test_a_read_on_one_connection_ends_at_the_calls_time(worlds):
             duckdb_module._send(cursor, "SELECT count(id) FROM slow", True, None, waiting.deadline,
                                 locks=locks).fetchall()
         assert time.monotonic() - started < 2
+
+
+# ---- a table made another since its write was decided -----------------------------------------------------------------
+
+PARENT = "CREATE TABLE public.t_child () INHERITS (public.t_case); INSERT INTO public.t_child VALUES (71, 71), (72, 72)"
+RULE = "CREATE RULE also AS ON INSERT TO public.t_case DO ALSO NOTHING"
+NO_PARENT = "CREATE TABLE public.t_child () INHERITS (public.t_case); DROP TABLE public.t_child"
+CHANGES_A_ROW, DELETES, INSERTS = ("UPDATE {p}t_case SET n = 9 WHERE id = 1", "DELETE FROM {p}t_case WHERE id = 1",
+                                   "INSERT INTO {p}t_case (id, n) VALUES (9, 9)")
+UPSERTS = INSERTS.replace("9, 9", "1, 9") + " ON CONFLICT (id) DO UPDATE SET n = excluded.n"
+
+
+@pytest.mark.parametrize("shape", ["single writable", "federated writable"])
+@pytest.mark.parametrize(("change", "sql", "why"), [
+    (PARENT, CHANGES_A_ROW, "other tables inherit from"), (PARENT, DELETES, "other tables inherit from"),
+    (PARENT, UPSERTS, "other tables inherit from"), (PARENT, INSERTS, None), (RULE, INSERTS, "has an INSERT rule"),
+    (RULE, UPSERTS, "has an INSERT rule"), (RULE, CHANGES_A_ROW, None), (NO_PARENT, CHANGES_A_ROW, None), (NO_PARENT, DELETES, None)],
+    ids=["a parent, an UPDATE", "a parent, a DELETE", "a parent, an upsert", "a parent, an INSERT", "a rule, an INSERT",
+         "a rule, an upsert", "a rule, an UPDATE", "a parent once, an UPDATE", "a parent once, a DELETE"])
+def test_a_write_to_a_table_made_one_it_may_not_write_so_since_it_was_decided_is_refused(worlds, change, sql, why, shape):
+    """Through DuckDB an UPDATE or a DELETE changes a row by its place, which a row of a child can have too. Refused by the
+    rule `mnemiq.sql.write_targets` decides a write by, and no other write of such a table is."""
+    world = worlds(OWN_DIGITS)
+    adapter, prefix = _attached(shape, world.as_reader, statement_timeout_s=10)
+    assert _write(adapter, prefix, CHANGES_A_ROW.format(p=prefix)) == ([(1,)], None)
+    _run(world.as_maker, change)
+    before, sent = _run(world.dsn, "SELECT tableoid::regclass::text, id, n FROM public.t_case ORDER BY id"), []
+    answer, error = _write(adapter, prefix, sql.format(p=prefix), lambda: sent.append(1))
+    if why is None:
+        assert (answer, error, sent) == ([(1,)], None, [1])
+    else:
+        assert answer is None and isinstance(error, duckdb.PermissionException) and why in str(error) and not sent, (answer, error)
+        assert _run(world.dsn, "SELECT tableoid::regclass::text, id, n FROM public.t_case ORDER BY id") == before
+
+
+@pytest.mark.parametrize("shape", ["single writable", "federated writable"])
+def test_a_write_whose_table_is_not_told_in_time_runs_out_of_it_and_is_no_refusal(worlds, monkeypatch, shape):
+    """The question is ended on the source, by what is left of the call's time."""
+    world = worlds(OWN_DIGITS + PARENT + ";")
+    adapter, prefix = _attached(shape, world.as_reader)
+    monkeypatch.setattr(duckdb_module, "postgres_target_facts", lambda cursor, catalog, *of: cursor.execute(
+        f"SELECT * FROM postgres_query('{catalog}', 'SELECT 1 AS n FROM pg_catalog.pg_sleep(20)')").fetchall())
+    started, sql = time.monotonic(), CHANGES_A_ROW.format(p=prefix)
+    answer, error = _outcome(lambda: adapter.execute_write(sql, ["fa"], 2) if prefix else adapter.execute(sql, 2))
+    assert answer is None and isinstance(error, QueryTimedOut), error
+    assert time.monotonic() - started < 6 and _held(world) == []
+    assert _run(world.dsn, "SELECT n FROM public.t_case ORDER BY id") == [(1,), (2,), (3,), (71,), (72,)]
+
+
+@pytest.mark.parametrize("shape", ["single writable", "federated writable"])
+def test_a_write_that_reads_another_table_of_the_name_is_refused_for_the_one_it_writes_alone(worlds, shape):
+    """In another schema: a partitioned one is read whole, and an UPDATE of it refused."""
+    other = ("CREATE SCHEMA old; GRANT USAGE ON SCHEMA old TO {reader}; CREATE TABLE old.t_case (id int, n int) PARTITION BY LIST (id); "
+             "CREATE TABLE old.t_part PARTITION OF old.t_case DEFAULT; INSERT INTO old.t_case VALUES (2, 2), (3, 3); "
+             "GRANT SELECT, UPDATE ON old.t_case TO {reader};")
+    world = worlds(OWN_DIGITS, other)
+    adapter, prefix = _attached(shape, world.as_reader, statement_timeout_s=10)
+    old = prefix.replace("public", "old") or "old."
+    assert _write(adapter, prefix, f"UPDATE {prefix}t_case SET n = 8 WHERE id IN (SELECT id FROM {old}t_case)") == ([(2,)], None)
+    answer, error = _write(adapter, prefix, f"UPDATE {old}t_case SET n = 8 WHERE id IN (SELECT id FROM {prefix or 'public.'}t_case)")
+    assert answer is None and "with partitions" in str(error), (answer, error)
+    assert _run(world.dsn, "SELECT n FROM public.t_case ORDER BY id") == [(1,), (8,), (8,)]
+    assert _run(world.dsn, "SELECT n FROM old.t_case ORDER BY id") == [(2,), (3,)]

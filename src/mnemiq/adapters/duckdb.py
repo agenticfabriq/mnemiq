@@ -11,12 +11,14 @@ import threading
 import time
 import uuid
 import weakref
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext, suppress
+from types import SimpleNamespace
 from typing import NamedTuple
 
 import duckdb
 import pyarrow as pa
+from sqlglot import exp
 
 from mnemiq.adapters import pg_locks, pg_projection
 from mnemiq.adapters.base import (STRICTNESS, NoConnectionInTime, OutsideTheSource, QueryCancelled, QueryTimedOut,
@@ -42,6 +44,7 @@ from mnemiq.redact import SHOWN_KEYS, connection_strings_withheld, shown_as
 from mnemiq.sql.identifiers import ascii_lower
 from mnemiq.sql.marks import parse_one
 from mnemiq.sql.scope import table_and_columns_written
+from mnemiq.sql.write_targets import check_write_target
 
 logger = logging.getLogger(__name__)
 
@@ -1120,6 +1123,23 @@ def _asking(cursor, catalog: str, reads: Sequence[str]) -> Iterator[None]:
         raise
 
 
+def _still_written_so(cursor, statement: str, relations: Mapping[str, Mapping], locks: _Locks) -> None:
+    """Refuse the write `statement` where the table it writes is none it may write through DuckDB, by the rule it was decided
+    by (`check_write_target`): a migration can have made it a parent of other tables since, or given it a rule. Asked once
+    more under the call's lock, and only where the facts of a table of the statement's (`relations`) say it may be such."""
+    for catalog, of in relations.items() if locks.kind.name in ("INSERT", "UPDATE", "DELETE", "MERGE_INTO") else ():
+        for (schema, name), facts in of.items():
+            if facts.kind == "r" and not facts.has_children and not facts.has_rules:
+                continue
+            ast = parse_one(statement, read="duckdb")
+            if not locks.is_written(ast.this.find(exp.Table), catalog, schema, name):
+                continue
+            with _as_the_calls("the table it writes"), cursor.bounded(catalog):
+                now = postgres_target_facts(cursor, catalog, schema, [name])
+            if refused := check_write_target(ast, name, SimpleNamespace(target_facts=lambda _, now=now: now)):
+                raise _not_read(refused.message)
+
+
 def _unreadable_columns(cursor, statement: str, hold, targets: Sequence[str], told: Callable[[], tuple],
                         call: _Locks | None) -> tuple[list[_Stale], dict[str, tuple[list, list]], Callable[[], None]]:
     """Check what `statement`'s scans project, once (`check_projections`): raise the refusal of a column that may not
@@ -1278,6 +1298,7 @@ def _unreadable_columns(cursor, statement: str, hold, targets: Sequence[str], to
                  if name == _SQLITE_NODE and isinstance(info.get("Table"), str)]
         read_there = {catalog: relations[catalog] for catalog in catalogs}
         locks.account(cursor, statement, tables, read_there, recorded, files)
+        _still_written_so(cursor, statement, relations, locks)
 
     said = {}
     if stale:

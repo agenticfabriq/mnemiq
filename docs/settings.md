@@ -662,7 +662,11 @@ the type. A read that runs while a type it reads is changed can fail, or give va
 new. Change such a type while nothing reads it, or read again after. Nor does it hold which tables stand beneath a
 parent once the read has begun: a child or a partition can be attached meanwhile (`INHERIT`, `CREATE TABLE ...
 INHERITS`, `ATTACH PARTITION` where there is no default partition), and the read can then have some of its rows and not
-the others. Attach one while nothing reads the parent, or read again after.
+the others. Attach one while nothing reads the parent, or read again after. Whether a write may be sent to its table
+(not an `UPDATE` or a `DELETE` of one that others inherit from, say) is asked once more right before it is sent, but for
+an `INSERT` in a string of several statements; a child attached after that, or, where the table could not be locked
+before anything else, in the moment before its lock, is not noticed, and the write can change a row of the child's as
+well. Attach none while the parent is written.
 
 A call waits half a second at a time for a table another session holds or waits for: then it gives back every lock it
 has, and asks again, until its own time limit, or, without one, the statement time limit, runs out. It is then answered

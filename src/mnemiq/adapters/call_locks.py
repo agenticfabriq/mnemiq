@@ -1262,6 +1262,14 @@ class _Locks:
                 held |= set(missing)
         return frozenset(self._older & set(every)), gone
 
+    def is_written(self, table, catalog: str, schema: str, name: str) -> bool:
+        """Whether `table`, as the text of a write names it, is `name` in `schema` of `catalog`: one written alone is where such
+        a name is looked up first."""
+        *within, last = (folded(part.name) for part in table.parts)
+        place = [folded(catalog), folded(schema)]
+        return last == folded(name) and (
+            set(within) <= set(place) if within else place == [folded(part) for part in _read_back(self._path)[:2]])
+
     def _not_held(self, catalog: str) -> NoReturn:
         """Begin again, the table the statement writes in `catalog` checked there and not held: its source did not let it be
         locked, or does not say what is to be compared under the lock, to the role of the call. What the table is made of
