@@ -2925,3 +2925,100 @@ def test_a_string_that_begins_or_ends_a_transaction_is_refused_and_nothing_of_it
         answer, error = _write(adapter, prefix, sql, lambda sent=sent: sent.append(1))
         assert answer is None and "it begins or ends a transaction" in str(error) and not sent, (answer, error)
     assert _run(world.dsn, "SELECT n FROM public.t_case ORDER BY id") == [(1,), (2,), (3,)] and _held(world) == []
+
+
+@pytest.mark.parametrize("shape", ["single writable", "federated writable"])
+def test_a_merge_is_refused_where_an_upsert_is(worlds, shape):
+    """It can insert: into a table with an INSERT rule, which DuckDB's scanner does not apply."""
+    world = worlds(OWN_DIGITS)
+    adapter, prefix = _attached(shape, world.as_reader, statement_timeout_s=10)
+    merge = (f"MERGE INTO {prefix}t_case USING (SELECT 9 AS id, 9 AS n) s ON t_case.id = s.id WHEN NOT MATCHED THEN INSERT (id, n) "
+             "VALUES (s.id, s.n)")
+    assert _write(adapter, prefix, merge)[1] is None
+    _run(world.as_maker, RULE + "; DELETE FROM public.t_case WHERE id = 9")
+    answer, error = _write(adapter, prefix, merge)
+    assert answer is None and "has an INSERT rule" in str(error), (answer, error)
+    assert _run(world.dsn, "SELECT count(*) FROM public.t_case") == [(3,)]
+
+
+# ---- what a write leaves to the end of its transaction -----------------------------------------------------------------
+
+LINKED = ("CREATE TABLE public.t_up (id int PRIMARY KEY); INSERT INTO public.t_up VALUES (1); CREATE TABLE public.t_low (up int REFERENCES "
+          "public.t_up DEFERRABLE INITIALLY DEFERRED, n int);")
+
+
+@pytest.mark.parametrize("limit", ["the call's", "the statement limit"])
+@pytest.mark.parametrize("shape", ["single writable", "federated writable"])
+def test_a_write_waits_for_a_deferred_key_no_longer_than_its_limit(worlds, shape, limit):
+    """PostgreSQL would check it as the transaction commits, where no statement timeout ends the wait for another session."""
+    world = worlds(LINKED)
+    adapter, prefix = _attached(shape, world.as_reader, statement_timeout_s=30 if limit == "the call's" else 2)
+    insert, timeout_s = f"INSERT INTO {prefix}t_low VALUES (1, 1)", 2 if limit == "the call's" else None
+    with psycopg.connect(world.dsn) as other:
+        other.execute("DELETE FROM public.t_up")
+        lets_go = threading.Timer(12, other.rollback)  # so that one that waits for it fails here, and does not stand still
+        lets_go.start()
+        started = time.monotonic()
+        answer, error = _outcome(lambda: adapter.execute_write(insert, ["fa"], timeout_s) if prefix else adapter.execute(insert, timeout_s))
+        took = time.monotonic() - started
+        lets_go.cancel()
+        assert answer is None and error is not None and took < 8, (answer, error, took)
+        assert _held(world) == []
+        other.rollback()
+    assert _run(world.dsn, "SELECT count(*) FROM public.t_low") == [(0,)]
+    assert _write(adapter, prefix, insert) == ([(1,)], None)
+
+
+@pytest.mark.parametrize("shape", ["single writable", "federated writable"])
+def test_a_string_that_writes_and_ends_with_a_read_waits_for_a_deferred_key_no_longer_either(worlds, shape):
+    world = worlds(LINKED)
+    adapter, prefix = _attached(shape, world.as_reader)
+    string = f"INSERT INTO {prefix}t_low VALUES ({{}}, 1); SELECT count(*) FROM {prefix}t_low"
+    answer, error = _write(adapter, prefix, string.format(2))
+    assert answer is None and "violates foreign key constraint" in str(error), (answer, error)
+    with psycopg.connect(world.dsn) as other:
+        other.execute("DELETE FROM public.t_up")
+        lets_go = threading.Timer(12, other.rollback)
+        lets_go.start()
+        started = time.monotonic()
+        answer, error = _outcome(lambda: adapter.execute_write(string.format(1), ["fa"], 2) if prefix else adapter.execute(string.format(1), 2))
+        took = time.monotonic() - started
+        lets_go.cancel()
+        assert answer is None and error is not None and took < 8 and _held(world) == [], (answer, error, took)
+        other.rollback()
+    assert _write(adapter, prefix, string.format(1)) == ([(1,)], None) and _run(world.dsn, "SELECT count(*) FROM public.t_low") == [(1,)]
+
+
+@pytest.mark.parametrize("shape", ["single writable", "federated writable"])
+def test_a_deferred_trigger_runs_once_for_each_row_a_write_writes(worlds, shape):
+    """Before the commit, and not as it commits once more; in a federation, where the write reads another source as well."""
+    world = worlds(LINKED + "CREATE TABLE public.t_log (n int); CREATE FUNCTION public.logs() RETURNS trigger LANGUAGE plpgsql AS "
+                   "'BEGIN INSERT INTO public.t_log VALUES (new.n); RETURN NULL; END'; CREATE CONSTRAINT TRIGGER logs AFTER INSERT ON "
+                   "public.t_low DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION public.logs();")
+    adapter, prefix = _attached(shape, world.as_reader)
+    of = "fb.public." if prefix else ""
+    assert _write(adapter, prefix, f"INSERT INTO {prefix}t_low SELECT id, id + 1 FROM {of}t_up UNION ALL SELECT id, id + 2 FROM {of}t_up"
+                  ) == ([(2,)], None)
+    assert _run(world.dsn, "SELECT n FROM public.t_log ORDER BY n") == [(2,), (3,)]
+
+
+@pytest.mark.parametrize("shape", ["single writable", "federated writable"])
+def test_a_write_that_breaks_a_deferred_key_is_refused_by_the_source_and_not_written(worlds, shape):
+    """Before the commit. And one that mends it in the same string is not: the keys are checked after the last statement."""
+    world = worlds(LINKED)
+    adapter, prefix = _attached(shape, world.as_reader)
+    answer, error = _write(adapter, prefix, f"INSERT INTO {prefix}t_low VALUES (2, 1)")
+    assert answer is None and "violates foreign key constraint" in str(error) and "SET CONSTRAINTS" in str(error), (answer, error)
+    assert _run(world.dsn, "SELECT count(*) FROM public.t_low") == [(0,)] and _held(world) == []
+    assert _write(adapter, prefix, f"INSERT INTO {prefix}t_low VALUES (2, 1); INSERT INTO {prefix}t_up VALUES (2)") == ([(1,)], None)
+    assert _run(world.dsn, "SELECT up FROM public.t_low") == [(2,)]
+
+
+@pytest.mark.parametrize("shape", ["single writable", "federated writable"])
+def test_only_a_write_asks_for_its_deferred_keys(worlds, shape):
+    world = worlds(LINKED)
+    adapter, prefix = _attached(shape, world.as_reader)
+    for sql, asked in ((f"SELECT count(*) FROM {prefix}t_low", 0), (f"EXPLAIN INSERT INTO {prefix}t_low VALUES (1, 1)", 0),
+                       (f"INSERT INTO {prefix}t_low VALUES (1, 1)", 1)):
+        sent = _statements(_sent(adapter._con, lambda sql=sql: _write(adapter, prefix, sql)))
+        assert sum("SET CONSTRAINTS ALL IMMEDIATE" in statement for statement in sent) == asked, sql

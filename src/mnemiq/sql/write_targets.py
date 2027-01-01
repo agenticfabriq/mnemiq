@@ -140,9 +140,12 @@ _WHY_RULED = {
 
 
 def how_it_meets_rows(ast: exp.Expression) -> Write:
-    """`Write.CHANGES` for an UPDATE or a DELETE; for an INSERT, `Write.ADDS` where it only adds rows, `Write.SKIPS`
-    where it is an upsert that only skips, and `Write.UPSERT` otherwise. Read as an allow-list, so an INSERT holding a
-    part this does not know reads as an upsert that updates."""
+    """`Write.CHANGES` for an UPDATE or a DELETE; `Write.UPSERT` for a MERGE, which the deciders approve none of; for an
+    INSERT, `Write.ADDS` where it only adds rows, `Write.SKIPS` where it is an upsert that only skips, and
+    `Write.UPSERT` otherwise. Read as an allow-list, so an INSERT holding a part this does not know reads as an upsert
+    that updates."""
+    if isinstance(ast, exp.Merge):
+        return Write.UPSERT
     if not isinstance(ast, exp.Insert):
         return Write.CHANGES  # an UPDATE or a DELETE: `check_write_shape` approves no other root
     if adds_rows_only(ast):

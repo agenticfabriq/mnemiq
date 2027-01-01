@@ -28,7 +28,7 @@ from mnemiq.adapters.pg_scanner import (_OPTIMISER, _QUOTED_NAME, _READ_NOT_STAR
                                         READ_IN_PARTS, _as_the_calls, _ended_by_lock_timeout,
                                         _ended_by_statement_timeout, _lines, _not_read, _postgres_execute, _quoted,
                                         _recorded_type, _recorded_types, _source_read, _without_asof,
-                                        attach_literal, unavailable_fault)
+                                        _WORD, _words, attach_literal, unavailable_fault)
 from mnemiq.duckdb_extensions import connect_duckdb
 
 logger = logging.getLogger(__name__)
@@ -715,6 +715,15 @@ def _reads(cursor, text: str, listed: Set[str], not_called: frozenset[str]) -> t
     return (None, f"it reads {', '.join(sorted(others))}") if others else (names, "")
 
 
+def _asks_the_time(text: str) -> bool:
+    """Whether the `text` of a SQLite file's view says CURRENT_DATE, CURRENT_TIME or CURRENT_TIMESTAMP with no quotes:
+    that is the time to SQLite, whatever columns there are, unless it stands for a table's column or gives one its
+    name."""
+    words = [_WORD.match(word)[0].lower() for word in _words(text)[1]]
+    return any(word in ("current_date", "current_time", "current_timestamp") and before not in (".", "as")
+               for before, word in zip(words, words[1:], strict=False))
+
+
 def _view_made(con, view: Table, text: str) -> tuple[dict[str, str] | None, list[str], str]:
     """The columns of the SQLite file's `view`, made with its own `text` in the database `con`, which has the file's
     tables, and as tables those views of it made before; the names of those it reads, each as often as it does; and what
@@ -773,6 +782,7 @@ class _Locks:
         self._limits = _source_limits(con)
         self._sent = 0.0  # when the call's last statement was sent
         self._reads = True  # whether every statement of the call's string only reads
+        self._writes = False  # whether one is neither a read nor an EXPLAIN
         self._since: float | None = None  # when the call was first held up, and began again for that
         self._starts_over = False  # it begins again for no wait of its own (`start_over`)
         self._unsaid: set[str] = set()  # the catalogs whose source once did not say what `compare` asks
@@ -829,10 +839,19 @@ class _Locks:
         (`gave_way`) is ended by its source at the end of the call's time, since DuckDB, interrupted there, still reads
         such a table to its end."""
         self._reads = self._reads and kind == duckdb.StatementType.SELECT
+        self._writes |= kind not in (duckdb.StatementType.SELECT, duckdb.StatementType.EXPLAIN)
         self._sent = time.monotonic()
         if self.gave_way:
             for catalog in sorted(self._held):
                 cursor.end_with_the_call(catalog)
+
+    def leave_nothing_to_the_commit(self, cursor: _Bounded) -> None:
+        """Have each source the call is on check now what a write leaves to the end of its transaction, a deferred
+        foreign key say, within what is left of the call's time. PostgreSQL commits with no statement timeout in force,
+        whatever is set, and can wait there for another session, every lock of the call's held."""
+        for catalog in sorted(self._patient) if self._writes else ():
+            with cursor.bounded(catalog):
+                cursor.execute(_postgres_execute(catalog, "SET CONSTRAINTS ALL IMMEDIATE"))
 
     def give_back(self) -> None:
         """Roll the call's transaction back, which gives back every lock it holds on a source, for it to begin again
@@ -1150,6 +1169,8 @@ class _Locks:
                     self._waiting.ahead()  # no interrupt stops DuckDB as it plans
                     view = (catalog, "main", listed[name][0])
                     columns, reads, why[name] = _view_made(con, view, listed[name][2])
+                    if columns is not None and _asks_the_time(listed[name][2]):  # its table has a column so called
+                        columns, why[name] = None, "it asks for the time by a name that is a column to DuckDB"
                     if columns is None and _SAYS_GONE in why[name]:  # refused where DuckDB makes it with its own
                         con.execute(f"USE {_quoted(catalog)}")
                         called, _, said = _view_made(con, view, listed[name][2])

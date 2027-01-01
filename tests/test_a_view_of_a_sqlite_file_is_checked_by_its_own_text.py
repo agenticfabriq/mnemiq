@@ -741,3 +741,22 @@ def test_a_column_called_as_such_a_function_is_read(worlds, tmp_path):  # noqa: 
     file = _file(tmp_path / "s.sqlite", 'CREATE TABLE z (id INTEGER, "user" TEXT, localtime TEXT); INSERT INTO z VALUES (1, \'ann\', \'noon\'); '
                  "CREATE VIEW v AS SELECT z.user, localtime, (SELECT max(user) FROM z) AS m FROM z JOIN x ON user <> who WHERE x.id = 1")
     assert _read(_beside(_claims(worlds), file), "", "SELECT * FROM lite.main.v") == ([("ann", "noon", "ann")], None)
+
+
+# A table with columns called as SQLite's clock: with quotes, or with its table, each is meant, and alone it is the time.
+CLOCKED = ('CREATE TABLE z (id INTEGER, "current_date" TEXT, "current_timestamp" TEXT); INSERT INTO z VALUES (1, \'stored\', \'kept\'); ')
+
+
+@pytest.mark.parametrize(("body", "answer"), [
+    ("SELECT CURRENT_DATE AS d FROM z", None), ("SELECT id FROM z WHERE Current_Timestamp = 'kept'", None),
+    ("SELECT id, /* now */ current_date FROM z", None), ("SELECT max(CURRENT_TIMESTAMP) AS d FROM z", None),
+    ('SELECT "current_date" AS d FROM z', [("stored",)]), ("SELECT z.current_date AS d FROM z", [("stored",)]),
+    ("SELECT id AS current_time FROM z", [(1,)]), ("SELECT 'CURRENT_DATE' AS d FROM z -- CURRENT_DATE", [("CURRENT_DATE",)])])
+def test_a_view_that_asks_for_the_time_is_given_no_column_called_so(worlds, tmp_path, body, answer):  # noqa: F811
+    file = _file(tmp_path / "s.sqlite", CLOCKED + f"CREATE VIEW v AS {body}")
+    said, error = _read(_beside(_claims(worlds), file), "", "SELECT * FROM lite.main.v")
+    if answer is None:
+        assert _refused_for(error), (said, error)
+    else:
+        with contextlib.closing(sqlite3.connect(file)) as made:
+            assert error is None and said == made.execute("SELECT * FROM v").fetchall() == answer, (said, error)

@@ -693,7 +693,9 @@ connection is given the source's own `lock_timeout` back before anything else, f
 for a write's wait for a row; one set tighter than half a second, by the role, the database or the connection's options,
 is what each wait lasts, and one set looser is how long a call waits for a table in all. A `statement_timeout` of the
 source's own that is tighter than that ends each such wait too, and the call asks again until its own limit; a later
-statement of a string is ended by it, and the string with it. The source is attached once more at start for this.
+statement of a string is ended by it, and the string with it. What a write leaves to the end of its transaction, a
+deferred foreign key say, is checked right before the commit, within the same limit: PostgreSQL's commit is ended by no
+time limit. The source is attached once more at start for this.
 
 Which tables a statement could read is taken from its text first, as widely as it could mean: the table in the schema the
 source is configured with, the one in `public`, and every table of the name in a schema whose name stands anywhere in
@@ -767,15 +769,16 @@ is a table, an index or a trigger counts as a view. Not taken is a view whose te
 of that file and values it gives itself: the file's own `sqlite_master`, `pragma_table_info` and a full-text table
 called as a function (`notes('word')`) are none of these; one that calls a function of DuckDB's that SQLite does not
 have (`current_setting`, `median`), or says one with no parenthesis (`current_user`; `CURRENT_DATE`, `CURRENT_TIME` and
-`CURRENT_TIMESTAMP` too, which SQLite gives in UTC and DuckDB in the time zone of the machine, but where DuckDB leaves
-the whole view to SQLite, as for a comparison with a text column), has `glob` before a parenthesis (`glob('a*', name)`
-or `name GLOB ('a*')`, for `name GLOB 'a*'`), or has a name with columns in its `WITH` that is such a function's (`WITH
-year(y) AS ...`); one that casts to a type DuckDB does not have (`CLOB`, `NUMBER`), or compares by `COLLATE RTRIM`; one
-written as DuckDB does not read it (`FROM [name]` for `FROM "name"`), or reads as another join (`FROM a asof JOIN b`,
-where SQLite reads the table `a` under the name `asof`, and so with `positional`, `semi` or `anti`), or with a space of
-Unicode's in it, a no-break or an ideographic one say, and a `/* */` or a `$` before its query; and one that reads
-itself, or a view that is not taken, or is made of others more than 100 deep, or of more than 1,000. A column of a view
-written `[name]` is a list of one value to DuckDB, which answers it so, where SQLite answers the value.
+`CURRENT_TIMESTAMP` too, which SQLite gives in UTC and DuckDB in the time zone of the machine, or from a column called
+so, but where DuckDB leaves the whole view to SQLite, as for a comparison with a text column), has `glob` before a
+parenthesis (`glob('a*', name)` or `name GLOB ('a*')`, for `name GLOB 'a*'`), or has a name with columns in its `WITH`
+that is such a function's (`WITH year(y) AS ...`); one that casts to a type DuckDB does not have (`CLOB`, `NUMBER`), or
+compares by `COLLATE RTRIM`; one written as DuckDB does not read it (`FROM [name]` for `FROM "name"`), or reads as
+another join (`FROM a asof JOIN b`, where SQLite reads the table `a` under the name `asof`, and so with `positional`,
+`semi` or `anti`), or with a space of Unicode's in it, a no-break or an ideographic one say, and a `/* */` or a `$`
+before its query; and one that reads itself, or a view that is not taken, or is made of others more than 100 deep, or of
+more than 1,000. A column of a view written `[name]` is a list of one value to DuckDB, which answers it so, where SQLite
+answers the value.
 
 Over SQLite files alone each call is one transaction, so one string of statements writes to one file, and where one of
 them fails nothing of it is written. Refused there, whether a file has a view or not:

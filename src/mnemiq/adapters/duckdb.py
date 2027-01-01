@@ -2290,6 +2290,8 @@ def _bounded(con, setup: Sequence[str], sql: str, timeout_s: float | None, fetch
                         answer = fetch(_send(cursor, sql, checked, before_send, deadline, lock, wait_s, lock_waited,
                                              limits, locks, targets))
                         if locks is None or locks.read_whole(_Bounded(cursor, deadline, None, limits)):
+                            if locks is not None:
+                                locks.leave_nothing_to_the_commit(_Bounded(cursor, deadline, None, limits))
                             return answer
                         if not locks.may_read_again:
                             raise SourceStoppedAnswering("a table the statement read was being rewritten on the source "
