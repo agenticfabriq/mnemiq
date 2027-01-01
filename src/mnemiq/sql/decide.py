@@ -387,7 +387,7 @@ def decide(
     value as text, which declines more and never less, and moves no bound.
     """
     policy = policy or AccessPolicy()
-    # Every column each table has, its type and its schema: one map for the whole decision, which every check reads.
+    # Every column each table has, its type and its schema: one map, which every check of the statement reads.
     known = known_columns(visible, policy, registry, types)
     # M88: `visible` is the schema, and the shape check was guessing about the same names at
     # the same moment -- is a bare `claim_amount` the column or the whole row? Handing it the

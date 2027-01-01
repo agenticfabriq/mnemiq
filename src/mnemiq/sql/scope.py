@@ -1191,8 +1191,8 @@ def goes_by(entry: exp.Expression, qualifier: list[exp.Expression], dialect: str
     (measured on DuckDB 1.5 and PostgreSQL 16, which pass over each of these to the table further out; SQLite reads
     `main.t.x` from `claim AS t`). Every part is compared: a federation's table, written `fa.o`, has the schema its
     catalog is registered with (`KnownColumns.schemas`); a map made without them answers None where a name's schema would
-    decide, so every step of a decision is given the one map that has them. What nothing says of a table's name cannot be
-    told, a part that is a catalog the schema lists tables of aside."""
+    decide, so every check of the statement is given the one map that has them. What nothing says of a table's name cannot
+    be told, a part that is a catalog the schema lists tables of aside."""
     if not qualifier:
         return True
     if resolve_identifier(qualifier[-1], dialect) != entry_name(entry, dialect):
