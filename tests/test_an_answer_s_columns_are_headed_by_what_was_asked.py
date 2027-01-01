@@ -43,6 +43,11 @@ HEADED = {
     "a joined one's, by a star": (f"SELECT q.* FROM plain JOIN (SELECT id, {NEWEST} FROM plain) q ON q.id = plain.id",
                                   ["id", NEWEST], [(1, 10)]),
     "a WITH query's, by a star": (f"WITH q AS (SELECT {NEWEST}) SELECT * FROM q", [NEWEST], [(10,)]),
+    "a subquery over a WITH query": ("WITH w AS (SELECT amount AS a FROM orders) SELECT (SELECT max(a) FROM w), 1 FROM w",
+                                     ["(SELECT max(a) FROM w)", "1"], [(10, 1)]),
+    "over two of them, one in the other": (
+        "WITH w AS (SELECT amount AS a FROM orders), v AS (SELECT a + 1 AS a FROM w) SELECT EXISTS (SELECT 1 FROM v JOIN w ON true)",
+        ["EXISTS(SELECT 1 FROM v JOIN w ON TRUE)"], [(True,)]),
     "a derived table's, by a pattern": (f"SELECT COLUMNS('max') FROM (SELECT id, {NEWEST} FROM plain) q", [NEWEST], [(10,)]),
     "ordered by its words": (f"SELECT DISTINCT {NEWEST} + id FROM plain ORDER BY {NEWEST} + id", [f"{NEWEST} + id"], [(11,)]),
     "ordered by its place": (f"SELECT {NEWEST} FROM plain ORDER BY 1", [NEWEST], [(10,)]),
