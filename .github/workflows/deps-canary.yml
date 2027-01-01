@@ -16,8 +16,8 @@ jobs:
   fresh-within-bounds:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
       - run: uv venv && uv pip install -e ".[dev,ontology,oracle]"
       - run: uv pip freeze | grep -iE '^(sqlglot|mcp|pyjwt|duckdb|openai|pydantic|pyarrow)=='
       - run: .venv/bin/python -m pytest -m "not integration and not live_llm" -q
@@ -34,8 +34,8 @@ jobs:
       matrix:
         package: [sqlglot, mcp, pyjwt]
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: astral-sh/setup-uv@caf0cab7a618c569241d31dcd442f54681755d39 # v3.2.4
       - run: uv venv && uv pip install -e ".[dev,ontology,oracle]"
       # With its dependencies: mcp 2.x added `mcp-types`, and `--no-deps` left the import failing,
       # which read as a mnemiq incompatibility and was not one (M121).
