@@ -14,7 +14,7 @@ from mnemiq.execute.runner import run
 from mnemiq.sql.decide import decide
 from mnemiq.sql.headings import _taken_by, keep_words, name_by_words
 from mnemiq.sql.policy import AccessPolicy
-from mnemiq.sql.verdict import Approved
+from mnemiq.sql.verdict import Approved, Refusal, RefusalCode
 
 SCHEMA = {"orders": {"id", "amount", "region", "margin"}, "plain": {"id"}}
 TABLES = ["CREATE TABLE orders (id INTEGER, amount INTEGER, region VARCHAR, margin INTEGER)",
@@ -111,6 +111,24 @@ def test_a_masked_column_s_reading_is_headed_so(con, dialect):
     assert ([column[0] for column in got.description], got.fetchall()) == (["(SELECT margin FROM orders LIMIT 1)"], [(None,)])
 
 
+def test_the_words_are_in_the_caller_s_dialect():
+    sql = "SELECT CAST((SELECT margin FROM orders LIMIT 1) AS DOUBLE) FROM plain"
+    policy = AccessPolicy(masked={("orders", "margin")}, policy_schema=SCHEMA)
+    verdict = decide(sql, SCHEMA, None, policy=policy, dialect="duckdb", target="sqlite")
+    assert isinstance(verdict, Approved), verdict
+    column, = parse_one(verdict.target_sql, read="sqlite").expressions
+    assert column.alias == "CAST((SELECT margin FROM orders LIMIT 1) AS DOUBLE)" and "AS REAL)" in column.this.sql("sqlite")
+
+
+@pytest.mark.parametrize("item", [f"coalesce(*COLUMNS('a'), {NEWEST})", f"COLUMNS(* REPLACE ({NEWEST} AS id)) + 1",
+                                  f"COLUMNS('id') + {NEWEST}", "max(COLUMNS('id'))"])
+def test_a_pattern_inside_an_expression_is_no_output(item):
+    """DuckDB heads some of these by their text and some by the column matched, and `headings` names none of them."""
+    verdict = decide(f"SELECT {item} FROM plain", SCHEMA, None, policy=AccessPolicy(row_filters=FILTER, policy_schema=SCHEMA),
+                     dialect="duckdb", target="duckdb")
+    assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.SELECT_STAR, verdict
+
+
 def test_an_alias_the_decider_gives_is_in_no_heading():
     """Two sources hold a table of one name, and the decider gives the nearer an alias to tell them apart."""
     both = {"fa.o": {"id", "n"}, "fb.o": {"id", "n"}}
@@ -156,7 +174,7 @@ def test_on_oracle_a_name_is_one_oracle_takes():
     sent = parse_one(_decided(sql, policy, "oracle", schema).target_sql, read="oracle")
     names = [item.alias for item in sent.expressions]
     assert names[0] == "(SELECT max('AMOUNT') FROM ORDERS)" and names[4] == ""
-    assert names[1].startswith("(SELECT max(AMOUNT) FROM ORDERS WHERE") and names[3] == names[1][:126] + " 2"
+    assert names[1].startswith("(SELECT max(AMOUNT) FROM ORDERS WHERE") and names[3] == names[1][:123] + "... 2" and names[1].endswith("...")
     assert len(set(names)) == 5 and all(len(name.encode()) <= 128 and '"' not in name for name in names)
     words = "(SELECT max(AMOUNT) FROM ORDERS)"  # a name its caller gives another column is not given again
     beside = parse_one(_decided(f'SELECT ID AS "{words}", (SELECT MAX(AMOUNT) FROM ORDERS) FROM PLAIN', policy, "oracle",
@@ -168,19 +186,30 @@ def test_on_oracle_a_name_is_one_oracle_takes():
 
 
 def test_names_cut_alike_are_numbered_past_every_name_there():
-    words, cut = "a" * 200, "a" * 128
+    words, cut = "a" * 200, "a" * 125 + "..."
     assert _taken_by("oracle", words, set()) == cut
-    assert _taken_by("oracle", words, {cut}) == "a" * 126 + " 2"
-    assert _taken_by("oracle", words, {cut, "a" * 126 + " 2"}) == "a" * 126 + " 3"
-    assert _taken_by("oracle", "é" * 90, {"é" * 64}) == "é" * 63 + " 2"
+    assert _taken_by("oracle", words, {cut}) == "a" * 123 + "... 2"
+    assert _taken_by("oracle", words, {cut, "a" * 123 + "... 2"}) == "a" * 123 + "... 3"
+    assert _taken_by("oracle", "é" * 90, set()) == "é" * 62 + "..."
+    assert _taken_by("oracle", "é" * 90, {"é" * 62 + "..."}) == "é" * 61 + "... 2"
+    assert _taken_by("oracle", "a" * 128, set()) == "a" * 128 and _taken_by("oracle", "a", {"a"}) == "a 2"
+    assert _taken_by("oracle", "a" * 127, {"a" * 127}) == "a" * 123 + "... 2"
     assert _taken_by("duckdb", words, {words}) == words
-    assert _taken_by("mysql", words, set()) == "a" * 64
+    assert _taken_by("mysql", words, set()) == words and _taken_by("mysql", "é" * 256, set()) == "é" * 256
+    assert _taken_by("mysql", "é" * 257, set()) == "é" * 253 + "..."
 
 
 def test_an_expression_whose_words_were_not_kept_is_headed_by_its_place():
     tree = parse_one("SELECT id, (SELECT max(mnemiq_source.n) FROM o AS mnemiq_source), (SELECT 1) FROM p", read="duckdb")
     name_by_words(tree, "duckdb")
     assert [item.alias for item in tree.expressions] == ["", "column 2", ""]
+
+
+@pytest.mark.parametrize("engine", ["postgres", "postgresql", "PostgreSQL"])
+def test_postgresql_by_each_of_its_names_gets_none(engine):
+    tree = parse_one("SELECT (SELECT max(mnemiq_source.n) FROM o AS mnemiq_source) FROM p", read="postgres")
+    name_by_words(tree, engine)
+    assert tree.expressions[0].alias == ""
 
 
 def test_a_name_of_the_caller_s_own_is_none_of_the_decider_s():

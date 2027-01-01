@@ -10,6 +10,7 @@ import threading
 
 import sqlglot
 from sqlglot import exp
+from sqlglot.errors import OptimizeError
 from sqlglot.tokens import TokenType
 
 from mnemiq.sql.authz_guard import OCCURRENCE, POLICYS, oracle_bound, source_not_answering
@@ -91,14 +92,27 @@ def _known_to_a_filter(cols: set[str], policy_schema: dict[str, set[str]] | None
     return known
 
 
+def _names_bound(wrapped: exp.Expression, engine: str, table: str, schema: KnownColumns | None = None,
+                 **asked) -> dict[int, str] | None:
+    """`column_tables` of a row filter's text, `wrapped`, for every reader of one: None, which refuses the filter of
+    `table`, where the names of its queries cannot be bound, logged where two sources of one FROM go by one name."""
+    try:
+        return column_tables(wrapped, engine, schema, **asked)
+    except OptimizeError:
+        logger.warning("the row filter for %r has two sources in one FROM that go by the same name, so which one a "
+                       "name reads cannot be told; the filter is refused", table)
+        return None
+
+
 _NO_ONE_COLUMN = "cannot be tied to one column of a table it may read"
 
 
-def _not_read(node: exp.Expression, dialect: str, why: str) -> None:
-    """Log that a row filter is refused for the name `node`, and `why`. No way to write it instead is given: which one
-    keeps the filter's meaning is its author's to say, since inside a subquery a name alone is read from the subquery's
-    own table first. The caller is told only that the policy is not valid."""
-    logger.warning("a row filter reads %s, which %s; the filter is refused", node.sql(dialect=dialect), why)
+def _not_read(node: exp.Expression, dialect: str, table: str, why: str) -> None:
+    """Log that the row filter of `table` is refused for the name `node`, and `why`. No way to write it instead is given:
+    which one keeps the filter's meaning is its author's to say, since inside a subquery a name alone is read from the
+    subquery's own table first. The caller is told only that the policy is not valid."""
+    logger.warning("the row filter for %r reads %s, which %s; the filter is refused", table, node.sql(dialect=dialect),
+                   why)
 
 
 def _validate_filter(
@@ -109,6 +123,7 @@ def _validate_filter(
     *,
     executes_as: str | None = None,
     schemas: dict[str, str] | None = None,
+    table_name: str = "",
 ) -> exp.Expression | None:
     """Parse a row filter and confirm it can only speak about what it is entitled to; else None.
 
@@ -172,17 +187,19 @@ def _validate_filter(
         logger.warning("a row filter writes %s unquoted, whose reading on %s is not known here; the filter is refused: "
                        "write the name quoted, as it is stored", word, engine_name(executes_as or dialect))
         return None
-    resolved = column_tables(wrapped, executes_as or dialect, schema)
-    if resolved is None:
-        return None  # scopes unreadable -> the filter cannot be validated, so it is refused
+    resolved = _names_bound(wrapped, executes_as or dialect, table_name, schema)
+    if resolved is None or _names_bound(wrapped, executes_as or dialect, table_name) is None:
+        # Scopes unreadable -> the filter cannot be validated, so it is refused. Bound without the schema too, as
+        # `raising_conversion` reads it.
+        return None
 
     for table in base_tables(wrapped, executes_as or dialect):
         # `"pg.entitlement"` is not `pg.entitlement`, and a dotted key cannot
         dotted = any("." in part for part in (table.text("catalog"), table.text("db"), table.name))
         key = object_key(table)
         if dotted or (key != _SUBJECT and key not in schema):
-            return _not_read(exp.Table(**{part: table.args.get(part) for part in ("this", "db", "catalog")}), dialect,
-                             "is no table of the policy's schema")
+            named = exp.Table(**{part: table.args.get(part) for part in ("this", "db", "catalog")})
+            return _not_read(named, dialect, table_name, "is no table of the policy's schema")
 
     for node in wrapped.walk():
         if _parameter_in_another_case(node):
@@ -191,15 +208,16 @@ def _validate_filter(
         owner = resolved.get(id(column))
         if owner is None:
             if column.table:
-                return _not_read(column, dialect, _NO_ONE_COLUMN)  # qualified by something no scope here defines
+                # Qualified by something no scope here defines.
+                return _not_read(column, dialect, table_name, _NO_ONE_COLUMN)
             # Unqualified: the subquery's own tables, or a correlated reference to the row
             # being filtered. Fail-closed across both rather than resolving ambiguity.
             reachable = {c for t in base_tables(wrapped, executes_as or dialect)
                          for c in schema.get(object_key(t), ())}
             if column.name not in reachable:
-                return _not_read(column, dialect, _NO_ONE_COLUMN)
+                return _not_read(column, dialect, table_name, _NO_ONE_COLUMN)
         elif column.name not in schema.get(owner, set()):
-            return _not_read(column, dialect, _NO_ONE_COLUMN)
+            return _not_read(column, dialect, table_name, _NO_ONE_COLUMN)
     mark(expr, _AS_WRITTEN, _without_a_closing_semicolon(filt, dialect))
     return expr
 
@@ -2482,9 +2500,11 @@ def raising_conversion(filt: str, table: str, dialect: str, policy: AccessPolicy
     """
     engine = (executes_as or dialect).lower()
     wrapped = _parsed(filt, dialect, wrapped=True)
-    owners = column_tables(wrapped, engine) or {}
+    owners = _names_bound(wrapped, engine, table)
     # A name written with a schema is read from the table `_pinned_filter` ties it to, so its type is that column's.
-    in_full = column_tables(wrapped, engine, _known_to_a_filter(set(), policy.policy_schema, schemas)) or {}
+    in_full = _names_bound(wrapped, engine, table, _known_to_a_filter(set(), policy.policy_schema, schemas))
+    if owners is None or in_full is None:
+        return wrapped  # refused when it was validated; here too, as no type of its columns can be told
     owners |= {id(c): in_full.get(id(c)) for c in wrapped.find_all(exp.Column) if c.args.get("db") is not None}
 
     def types_of(key: str) -> dict[str, str]:
@@ -3019,7 +3039,7 @@ def _pinned_filter(filt: exp.Expression, cols: set[str], dialect: str, policy_sc
 
     placed_at: dict[int, tuple] = {}
     items: dict[int, tuple] = {}
-    resolved = column_tables(wrapped, engine, schema, placed=placed_at, items=items)
+    resolved = _names_bound(wrapped, engine, name, schema, placed=placed_at, items=items)
     if resolved is None:
         return unpinned("its names", "which cannot be bound to the sources of its queries")
     places = token_places(prefix + text, dialect)
@@ -3573,7 +3593,7 @@ def apply_row_and_mask(
                 return elsewhere, []
             filt = _validate_filter(
                 policy.row_filter_for(name), visible[name], dialect, policy.policy_schema,
-                executes_as=executes_as, schemas=schema.schemas,
+                executes_as=executes_as, schemas=schema.schemas, table_name=name,
             )
             if filt is None:
                 return _invalid_filter(name, executes_as or dialect), []
@@ -3932,7 +3952,7 @@ def apply_row_filters_to_write(
     if elsewhere is not None:
         return elsewhere, []
     predicate = _validate_filter(filt, visible.get(name, set()), dialect, policy.policy_schema,
-                                 executes_as=executes_as, schemas=known.schemas)
+                                 executes_as=executes_as, schemas=known.schemas, table_name=name)
     if predicate is None:
         return _invalid_filter(name, executes_as or dialect), []
     raising = raising_conversion(filt, name, dialect, policy, executes_as=executes_as, schemas=known.schemas)

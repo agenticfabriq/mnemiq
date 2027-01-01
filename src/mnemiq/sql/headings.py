@@ -3,7 +3,8 @@
 DuckDB, SQLite and Oracle head an unnamed expression by its text, and the text is the one that runs: a table the decider
 reads through a derived table of its own, or by an alias of its own, is written so in the heading. Such an expression
 is given what its caller wrote as its name: the expression as it was read, printed again, so spacing, the case of a
-function's name and a literal's form can differ from the caller's own text. PostgreSQL heads it by a short name of its
+function's name and a literal's form can differ from the caller's own text, and where the engine has a longest name it
+can be cut, and numbered (`_taken_by`). PostgreSQL heads it by a short name of its
 own (`max`, `exists`) and a VALUES list by its place (`col0`), and both stay; so does every heading the decider's names
 are not in."""
 from __future__ import annotations
@@ -14,7 +15,9 @@ from mnemiq.sql.marks import mark, marked
 
 _WORDS = "mnemiq_heading"
 _OWN = "mnemiq_"  # how every name the decider gives begins
-_LONGEST = {"oracle": 128, "mysql": 64}  # bytes of a name, where an engine has a longest one
+# The longest name an engine takes for an output column, and how it counts it: Oracle in bytes, MySQL in characters (its
+# manual's limit for a column's alias).
+_LONGEST = {"oracle": (128, lambda name: len(name.encode())), "mysql": (256, len)}
 
 
 def _own_names(node: exp.Expression) -> set[str]:
@@ -34,7 +37,8 @@ def _lists(tree: exp.Expression):
 
 def _unnamed(projection: exp.Expression) -> bool:
     """Whether an engine heads `projection` by its text: not one with a name, a column or a field of one, a star, or a
-    `COLUMNS(..)`, which DuckDB heads by each column it matches."""
+    `COLUMNS(..)`, which DuckDB heads by each column it matches. (It heads a few expressions holding one by their text;
+    the shape check refuses a `COLUMNS(..)` inside an expression, so none comes here.)"""
     item = projection.unnest()
     if isinstance(item, (exp.Alias, exp.Aliases, exp.Column, exp.Star)):
         return False
@@ -73,13 +77,18 @@ def name_by_words(tree: exp.Expression, engine: str) -> None:
 
 
 def _taken_by(engine: str, words: str, taken: set[str]) -> str:
-    """`words` as a name `engine` takes: where it has a longest one, without a double quote, cut to it, and numbered
-    where `taken` holds it, since two that differ past the cut would be one."""
-    longest = _LONGEST.get(engine)
-    if longest is None:
+    """`words` as a name `engine` takes. Where it has a longest one: with a single quote for each double one, ended in
+    `...` where it is cut, and numbered where `taken` holds it, since two that differ past the cut would be one."""
+    if engine not in _LONGEST:
         return words
-    words, number, name = words.replace('"', "'").encode(), 1, None
+    longest, size = _LONGEST[engine]
+    words, number, name = words.replace('"', "'"), 1, None
     while name is None or name in taken:
         end = f" {number}" if number > 1 else ""
-        name, number = words[:longest - len(end)].decode(errors="ignore") + end, number + 1
+        name, number = words + end, number + 1
+        if size(name) > longest:
+            kept = words[:longest - len(end) - 3]
+            while size(kept) + len(end) + 3 > longest:
+                kept = kept[:-1]
+            name = f"{kept}...{end}"
     return name

@@ -13,6 +13,7 @@ from mnemiq.authz.grants import GrantSet
 from mnemiq.sql.decide import decide
 from mnemiq.sql.decide_write import decide_write
 from mnemiq.sql.policy import AccessPolicy
+from mnemiq.sql.rls import raising_conversion
 from mnemiq.sql.verdict import Approved, ApprovedWrite, Refusal, RefusalCode
 
 SCHEMA = {f"{catalog}.{table}": {"id", "x"} for catalog in ("fa", "fb") for table in ("o", "t")}
@@ -135,11 +136,52 @@ def test_a_name_no_table_of_a_star_holds_is_the_filtered_row_s():
     ("t.x = 'fa'", "t.x", "cannot be tied to one column"),
     ("EXISTS (SELECT 1 FROM fa.o WHERE fa.o.id = t.id)", "t.id", "cannot be tied to one column"),
     ("EXISTS (SELECT 1 FROM (SELECT id + 1 AS k FROM fa.o) m WHERE m.k = 1)", "m.k", "cannot be tied to one column"),
-    ("EXISTS (SELECT 1 FROM fa.nosuch WHERE fa.nosuch.id = 1)", "fa.nosuch", "is no table of the policy's schema")],
-    ids=["a bare name", "a table's", "the filtered table's by its name", "the same in a subquery", "a computed one", "a table"])
+    ("EXISTS (SELECT 1 FROM fa.o a, fb.o b WHERE nope = 1)", "nope", "cannot be tied to one column"),
+    ("nope = 1", "nope", "cannot be tied to one column"),
+    ("EXISTS (SELECT 1 FROM fa.nosuch WHERE fa.nosuch.id = 1)", "fa.nosuch", "is no table of the policy's schema"),
+    ('EXISTS (SELECT 1 FROM "fa.o" WHERE id = 1)', '"fa.o"', "is no table of the policy's schema")],
+    ids=["a bare name", "a table's", "the filtered table's by its name", "the same in a subquery", "a computed one",
+         "a bare name beside two tables", "a misspelled column of its own", "a table", "a table's whole name in quotes"])
 def test_the_log_says_which_name_refuses_a_filter_and_why(text, name, why, caplog):
     """And no way to write it instead: one that runs can mean another thing."""
     verdict = _filtered(REGISTRIES[0], text)
     assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.INVALID_ROW_FILTER, verdict
     assert name not in verdict.message and text not in caplog.text and "write" not in caplog.text
-    assert f"a row filter reads {name}, which {why}" in caplog.text
+    assert f"the row filter for 'fa.t' reads {name}, which {why}" in caplog.text
+
+
+@pytest.mark.parametrize("text", [
+    "EXISTS (SELECT 1 FROM fa.o JOIN fb.o ON fa.o.id = fb.o.id)", "EXISTS (SELECT 1 FROM fa.o, fb.o WHERE fa.o.x = 'fa')",
+    "id IN (SELECT fa.o.id FROM fa.o JOIN fb.o USING (id))", "EXISTS (SELECT 1 FROM fa.o o JOIN fb.o o ON true WHERE id = 1)",
+    "EXISTS (SELECT 1 FROM fa.o a WHERE EXISTS (SELECT 1 FROM fb.o, fa.o WHERE a.id = 1 AND fb.o.id = 1))",
+    "CAST((SELECT fa.o.x FROM fa.o, fb.o LIMIT 1) AS BIGINT) > 0",
+    "EXISTS (SELECT 1 FROM (SELECT 1 AS k FROM fa.o, fb.o) q, fa.o z WHERE id = 1 AND z.x = 5)",
+    "EXISTS (SELECT 1 FROM (SELECT 1 AS k FROM fa.o, fb.o) q, fa.o z WHERE id = 1)"])
+@pytest.mark.parametrize("sql", ["SELECT id FROM fa.t", "DELETE FROM fa.t WHERE id = 1", "INSERT INTO fb.t SELECT id, x FROM fa.t"])
+def test_two_sources_of_one_name_in_one_from_refuse_a_filter(sql, text, caplog):
+    """As in a statement: which of the two a name reads cannot be told, by its full name either. In every reading of the
+    filter's text: a type that cannot be told from it refuses the filter too."""
+    policy = AccessPolicy(policy_schema=SCHEMA, row_filters={"fa.t": text},
+                          policy_types={table: {"id": "INTEGER", "x": "VARCHAR"} for table in SCHEMA})
+    asked = {"dialect": "duckdb", "target": "duckdb", "policy": policy, "registry": REGISTRIES[0]}
+    verdict = (decide(sql, SCHEMA, None, **asked) if sql.startswith("SELECT") else
+               decide_write(sql, SCHEMA, GrantSet(frozenset(SCHEMA), writable=frozenset(SCHEMA)), writes_enabled=True, **asked))
+    assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.INVALID_ROW_FILTER, verdict
+    assert verdict.message == "The row-access policy for 'fa.t' is not a valid predicate."
+    assert "the row filter for 'fa.t' has two sources in one FROM that go by the same name" in caplog.text
+
+
+def test_a_filter_whose_names_cannot_be_bound_is_one_that_can_fail():
+    """The check of its conversions answers so by itself, whatever was validated before."""
+    text = "EXISTS (SELECT 1 FROM (SELECT 1 AS k FROM fa.o, fb.o) q, fa.o z WHERE id = 1)"
+    policy = AccessPolicy(policy_schema=SCHEMA, policy_types={table: {"id": "INTEGER", "x": "VARCHAR"} for table in SCHEMA})
+    assert raising_conversion(text, "fa.t", "duckdb", policy, schemas=REGISTRIES[0]) is not None
+    assert raising_conversion(text.replace("fa.o, fb.o", "fa.o a, fb.o b"), "fa.t", "duckdb", policy,
+                              schemas=REGISTRIES[0]) is None
+
+
+def test_two_tables_of_one_name_in_one_from_are_read_by_an_alias_each():
+    con = _sources(REGISTRIES[0])
+    verdict = _filtered(REGISTRIES[0], "id IN (SELECT a.id FROM fa.o a JOIN fb.o b ON a.id = b.id WHERE b.x = 'fb')")
+    assert isinstance(verdict, Approved) and con.execute(verdict.target_sql).fetchall() == [(1,)], verdict
+    con.close()
