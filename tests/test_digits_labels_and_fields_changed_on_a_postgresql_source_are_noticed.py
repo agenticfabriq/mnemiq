@@ -1205,14 +1205,14 @@ def test_a_roles_own_type_duckdb_knows_by_name_is_decided_by_its_owner_however_w
 
 # ---- what DuckDB could not read right once it had read the catalogue again ------------------------------------------
 
-# Digits DuckDB's decimal holds, a scale of 0 to 18 where the precision is no more than 18 and to 38 where it is no more
-# than 38; those of a precision past 38, which it reads as a DOUBLE, whatever the scale; and those it does not hold, or
-# holds and gives as others: the type, and a value of it.
+# Digits DuckDB has a decimal for, a scale of 0 to the precision where that is no more than 38; those of a precision past
+# 38, which it reads as a DOUBLE, whatever the scale; and those it has none for: the type, and a value of it.
 HELD = {"numeric(38, 0)": "12", "numeric(38, 38)": "0.5", "numeric(18, 18)": "0.5", "numeric(19, 19)": "0.5",
-        "numeric(19, 38)": "0.00000000000000000001", "numeric(2, 5)": "0.00012", "numeric(39, -1)": "120",
-        "numeric(39, 39)": "0.5", "numeric(50, 10)": "1.5", "numeric": "1.5", "numeric(3, 12)": "0.000000000999",
-        "numeric(4, 13)": "0.0000000009999", "numeric(8, 14)": "0.00000099999999", "numeric(9, 13)": "0.0000999999999"}
-UNHELD = {"numeric(38, -1)": "120", "numeric(18, -1)": "120", "numeric(3, -2)": "12300", "numeric(38, 39)": "0.05",
+        "numeric(1, 1)": "0.5", "numeric(5, 5)": "0.5", "numeric(39, -1)": "120", "numeric(39, 39)": "0.5",
+        "numeric(50, 10)": "1.5", "numeric": "1.5"}
+UNHELD = {"numeric(1, 2)": "0.05", "numeric(2, 5)": "0.00012", "numeric(5, 6)": "0.05",
+          "numeric(9, 13)": "0.0000999999999", "numeric(19, 38)": "0.00000000000000000001", "numeric(37, 38)": "0.05",
+          "numeric(38, -1)": "120", "numeric(18, -1)": "120", "numeric(3, -2)": "12300", "numeric(38, 39)": "0.05",
           "numeric(18, 19)": "0.05", "numeric(10, 38)": "0", "numeric(4, 12)": "0.000000004096",
           "numeric(9, 14)": "0.00000276475115", "numeric(3, 16)": "0.0000000000000999",
           "numeric(4, 18)": "0.000000000000000012", "numeric(10, 19)": "0.0000000001"}
@@ -1248,8 +1248,8 @@ def _others_read(adapter, table: str) -> None:
 @pytest.mark.parametrize("array", [False, True], ids=["a column", "an array"])
 @pytest.mark.parametrize("kind", [*HELD, *UNHELD])
 def test_a_numeric_is_read_only_where_duckdb_holds_its_digits(worlds, kind, array):
-    """Whatever was recorded of it, changed or not: DuckDB read a numeric of digits it has no decimal for as another
-    number, or failed. A statement that does not read the column is answered, and so is one on another table."""
+    """Whatever was recorded of it, changed or not. A statement that does not read the column is answered, and so is one
+    on another table."""
     value, many = (HELD | UNHELD)[kind], "[]" if array else ""
     world = _world(worlds, Changed(kind + many, (f"'{{{value}}}'" if array else value,), (), ()))
     adapter, _ = _attached("single read-only", world.as_reader)
@@ -1264,8 +1264,8 @@ def test_a_numeric_is_read_only_where_duckdb_holds_its_digits(worlds, kind, arra
     assert adapter.execute("SELECT n FROM t_other") == [(7,)]
 
 
-# Digits DuckDB holds no decimal of, and a value of them: of the third and fourth, DuckDB cannot plan every write.
-WRITTEN = {"numeric(4, 12)": "0.000000000001", "numeric(9, 14)": "0.00000000000012",
+# Digits DuckDB holds no decimal of, and a value of them.
+WRITTEN = {"numeric(2, 5)": "0.00012", "numeric(4, 12)": "0.000000000001", "numeric(9, 14)": "0.00000000000012",
            "numeric(4, 18)": "0.0000000001", "numeric(10, 19)": "0.0000000001",
            "numeric(18, 20)": "0.00000000012345678901", "numeric(38, 39)": "0.05",
            "numeric(38, -2)": "12345.67", "numeric(5, -2)": "'45600'", "numeric(4, 12)[]": "[0.000000000001]"}
@@ -1402,33 +1402,28 @@ def test_a_numeric_made_one_of_digits_duckdb_does_not_hold_is_refused_and_read_o
     assert adapter.execute(f"SELECT c FROM {prefix}t_case") == [(Decimal("19.9900"),)]
 
 
-def test_a_numeric_of_a_scale_past_its_precision_is_read_as_the_source_has_it_or_refused(worlds):
-    """DuckDB cuts the power of ten it writes such a decimal out by: each value about a power of ten, about that power
-    cut to 16 and to 32 bits, and about each multiple of it."""
-    kinds = [(p, s) for p in range(1, 38) if p != 18 for s in range(p + 1, (18 if p < 18 else 38) + 1)]
-    about = [10 ** k for k in range(38)] + [m * (10 ** s % 2 ** bits) for bits in (16, 32) for s in (12, 14, 15, 18)
-                                            for m in (1, 2, 3)]
-    values = sorted({sign * (each + by) for each in about for by in (-1, 0, 1) for sign in (1, -1)})
-    world = worlds("".join(f"CREATE TABLE public.t_{p} (v numeric, {', '.join(f'c{s} numeric({p}, {s})' for q, s in kinds if q == p)});\n"
-                           for p in dict(kinds)))
+def test_a_numeric_is_read_as_the_source_has_it_to_the_scale_of_its_precision_and_refused_past_it(worlds):
+    """Every precision DuckDB's decimal has: of no scale, of one below the precision and of the precision, each value
+    about a power of ten; and every scale past it."""
+    held = {p: sorted({0, p - 1, p}) for p in range(1, 39)}
+    past = {p: range(p + 1, 40) for p in held}
+    values = sorted({sign * (10 ** k + by) for k in range(39) for by in (-1, 0, 1) for sign in (1, -1)})
+    columns = {p: ", ".join(f"c{s} numeric({p}, {s})" for s in (*held[p], *past[p])) for p in held}
+    world = worlds("".join(f"CREATE TABLE public.t_{p} (v numeric, {columns[p]});\n" for p in held))
     with psycopg.connect(world.as_maker, autocommit=True) as con:
-        for p in dict(kinds):
-            scales = [s for q, s in kinds if q == p]
-            with con.cursor().copy(f"COPY public.t_{p} FROM STDIN") as copy:
+        for p in held:
+            with con.cursor().copy(f"COPY public.t_{p} (v, {', '.join(f'c{s}' for s in held[p])}) FROM STDIN") as copy:
                 for value in values:
                     if abs(value) < 10 ** p:
-                        copy.write_row([value, *(f"{value}e-{s}" for s in scales)])
+                        copy.write_row([value, *(f"{value}e-{s}" for s in held[p])])
     adapter, _ = _attached("single read-only", world.as_reader)
-    refused = []
-    for p, s in kinds:
-        try:
-            rows = adapter.execute(f"SELECT CAST(c{s} AS varchar) FROM t_{p}")
-        except duckdb.PermissionException as exc:
-            assert NO_DECIMAL in str(exc)
-            refused.append((p, s))
-            continue
-        assert [Decimal(text) for text, in rows] == [value for value, in world.run(f"SELECT c{s} FROM t_{p}")], (p, s)
-    assert refused == [(p, s) for p in (1, 2, 3) for s in (16, 17, 18)] + [(4, 12), (4, 16), (4, 17), (4, 18), (9, 14)]
+    for p in held:
+        names = ", ".join(f"c{s}" for s in held[p])
+        read = adapter.execute(f"SELECT {names} FROM t_{p}")
+        assert len(read) >= 5 and read == world.run(f"SELECT {names} FROM t_{p}"), p
+        for s in past[p]:
+            with pytest.raises(duckdb.PermissionException, match=f'column "c{s}" of .*"t_{p}" is not read .*{NO_DECIMAL}'):
+                adapter.execute(f"SELECT c{s} FROM t_{p}")
 
 
 def test_two_numerics_duckdb_records_alike_have_no_catalogue_read_again(worlds):
@@ -1533,7 +1528,7 @@ CREATE TYPE public.scalars AS (b boolean, s smallint, i integer, l bigint, r rea
 _PT = "(1,high,\"a, b\",100,{0.00012})"
 VALUES = {
     "boolean": "true", "smallint": "1", "integer": "1", "bigint": "1", "real": "1.5", "double precision": "1.5",
-    "numeric": "1.5", "numeric(10, 2)": "1.5", "numeric(2, 5)": "0.00012", "numeric(38, 10)": "1.5",
+    "numeric": "1.5", "numeric(10, 2)": "1.5", "numeric(5, 5)": "0.00012", "numeric(38, 10)": "1.5",
     "numeric(50, 10)": "1.5", "text": "it''s", "varchar(5)": "ab", "char(3)": "ab", '"char"': "a", "bytea": r"\x00ff",
     "date": "2026-01-02", "time": "03:04:05.6", "timetz": "03:04:05+02", "timestamp(3)": "2026-01-02 03:04:05.678",
     "timestamptz": "2026-01-02 03:04:05+00", "interval": "1 mon 2 days", "uuid": "0" * 32, "oid": "7", "name": "n",
