@@ -23,7 +23,7 @@ import gzip
 import re
 import urllib.request
 import zlib
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from pathlib import Path
 
@@ -46,7 +46,8 @@ _USER_AGENT = f"mnemiq-extensions-fetch (DuckDB {duckdb.__version__})"
 _PLATFORM = re.compile(r"[a-z0-9_]+")
 
 
-def connect_duckdb(database: str = ":memory:", *, local_only: bool) -> duckdb.DuckDBPyConnection:
+def connect_duckdb(database: str = ":memory:", *, local_only: bool,
+                   settings: Mapping[str, object] | None = None) -> duckdb.DuckDBPyConnection:
     """Every DuckDB connection mnemiq opens. **Codex's review of M107**: auto-install was switched
     off only inside `load_extension`, so a connection that loads no extension -- a native DuckDB
     source -- kept it on, and model-written SQL needing a known extension (`read_csv` on a URL needs
@@ -62,9 +63,12 @@ def connect_duckdb(database: str = ":memory:", *, local_only: bool) -> duckdb.Du
     `sqlite_scanner` on an ordinary connection and is refused on a local-only one -- so a
     local-only query needing such an extension fails until it is loaded by name. Telling the two
     kinds apart per extension is not something DuckDB offers, and the network ones are the reason
-    for local-only."""
-    config = ({"autoinstall_known_extensions": False, "autoload_known_extensions": False}
-              if local_only else {})
+    for local-only.
+
+    `settings` are more of DuckDB's own, by name, that hold before anything is run on it."""
+    config = dict(settings or {})
+    if local_only:
+        config |= {"autoinstall_known_extensions": False, "autoload_known_extensions": False}
     return duckdb.connect(database, config=config)
 
 
@@ -88,8 +92,9 @@ def statement_cursor(con: duckdb.DuckDBPyConnection, setup: Sequence[str] = (), 
     before the cursor closes, by a statement of its own, whose failure is left there: rolling back as it closes, DuckDB
     ends the process where a source has ended the transaction's connection (DuckDB 1.5.4). A connection with a pooled
     source attached (PostgreSQL) asks for it: the source's connection is the transaction's, so a call holds one at a
-    time, its statements all on the same one, and the calls running at once bound the connections they hold. Without
-    one, each statement runs alone, at no cost of its own."""
+    time, its statements all on the same one, and the calls running at once bound the connections they hold. So
+    does one with SQLite files alone, for each file to be to the statement as it was when it was asked for its views.
+    Without one, each statement runs alone, at no cost of its own."""
     cursor = con.cursor()
     ended = not transaction
     try:
@@ -258,13 +263,25 @@ def fetch_extensions(out: Path, names: Iterable[str] = ALL_EXTENSIONS, *,
     return written
 
 
+# The two settings a locked configuration still takes. A call sets each on its own cursor, for itself alone
+# (`mnemiq.adapters.call_locks`), and neither lets a statement read anything it otherwise may not:
+#
+# * `pg_use_ctid_scan`: whether DuckDB reads a large PostgreSQL table in parts, each on a connection of its own. Open for a
+#   read that gives way to a change, which reads such a table on the call's connection. Who sets it otherwise has a read
+#   take more connections, or longer.
+# * `catalog_error_max_schemas`: in how many schemas DuckDB looks for a name like one it does not find, for its error's "Did
+#   you mean". Open for a look-up of a name that need not be there, for which DuckDB would open every source. Who raises it
+#   again has a source opened that need not be, and at most a name of its in an error that by default has one already.
+OPEN_SETTINGS = ("pg_use_ctid_scan", "catalog_error_max_schemas")
+
+
 def external_access_off(con: duckdb.DuckDBPyConnection) -> None:
     """Once a connection's sources are attached, for good: DuckDB reads and writes no file but the sources' and its own
     temporary ones by its own means for a statement (`COPY`, `IMPORT`, `read_csv`), finds no variable of the process by
-    a name, installs and loads no extension, keeps no secret, and takes no other temporary folder. It takes the place of
-    no check of a statement: which may be sent is for the deciders and any check right before it is sent, as before. The
-    sources are read, written and connected to as before, a file attached is read as it is now, and DuckDB still writes
-    what does not fit in memory to its own temporary folder (measured, DuckDB 1.5.4)."""
+    a name, installs and loads no extension, keeps no secret, and takes no other temporary folder. That is all it stops,
+    and takes the place of no check of a statement: which may be sent is for the deciders and the check right before it is
+    sent, as before. The sources are read, written and connected to as before, a file attached is read as it is now, and
+    DuckDB still writes what does not fit in memory to its own temporary folder (measured, DuckDB 1.5.4)."""
     for setting in ("python_enable_replacements", "autoinstall_known_extensions", "autoload_known_extensions",
                     "enable_external_access"):
         con.execute(f"SET GLOBAL {setting} = false")  # for each cursor of the connection too, which calls run on
@@ -278,10 +295,11 @@ def lock_configuration(con: duckdb.DuckDBPyConnection, *, local_only: bool) -> N
 
     Measured on DuckDB 1.5.4: after it 158 of the 160 settings refuse a `SET`, unlocking
     included; `schema` and `search_path` still take one, and `LOAD`, `ATTACH` and `USE` still run --
-    so the deciders' refusal of those stays the guard for them.
+    so the deciders' refusal of those stays the guard for them. `OPEN_SETTINGS` take one by our leave.
     The setting is the database's, not the connection's: it holds on every cursor of `con` too, which
     is where an adapter runs each statement (`statement_cursor`; measured).
     Last, because `load_extension` runs a `SET` of its own. Not the store's connection, which runs
     no model-written SQL."""
     if local_only:
+        con.execute(f"SET allowed_configs = {list(OPEN_SETTINGS)}")
         con.execute("SET lock_configuration = true")

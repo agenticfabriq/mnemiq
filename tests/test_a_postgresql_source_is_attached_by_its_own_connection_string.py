@@ -82,10 +82,11 @@ def recorded(monkeypatch):
 
 
 @pytest.mark.parametrize("read_only,mode", [(True, ", READ_ONLY"), (False, "")], ids=["read-only", "writable"])
-@pytest.mark.parametrize("limit,attaches", [(None, 1), (30, 2)], ids=["no limit", "attached again with the limit"])
-def test_a_postgresql_source_is_attached_without_a_table_of_secrets(recorded, read_only, mode, limit, attaches):
+@pytest.mark.parametrize("limit", [None, 30], ids=["no limit", "a limit"])
+def test_a_postgresql_source_is_attached_without_a_table_of_secrets(recorded, read_only, mode, limit):
+    """Nor when it is attached again, for how long its connections wait for a lock, and with the limit where there is one."""
     DuckDBAdapter.postgres("host=h dbname=d", read_only=read_only, statement_timeout_s=limit)
-    assert recorded.attached() == [f"(TYPE POSTGRES{mode}, {NO_TABLE}, {ONE_OF_ITS_OWN})"] * attaches
+    assert recorded.attached() == [f"(TYPE POSTGRES{mode}, {NO_TABLE}, {ONE_OF_ITS_OWN})"] * 2
 
 
 @pytest.mark.parametrize("read_only,mode", [(True, ", READ_ONLY"), (False, "")], ids=["read-only", "writable"])
@@ -95,7 +96,7 @@ def test_only_the_postgresql_sources_of_a_federation_are_attached_with_the_optio
                       SourceSpec(id="two", kind="postgres", target="host=h dbname=two", catalog="two", schema="public")],
                      read_only=read_only)
     assert recorded.attached() == [f"(TYPE SQLITE{mode})"] + [
-        f"(TYPE POSTGRES{mode}, {NO_TABLE}, {ONE_OF_ITS_OWN})"] * 2
+        f"(TYPE POSTGRES{mode}, {NO_TABLE}, {ONE_OF_ITS_OWN})"] * 4  # each twice
 
 
 @pytest.mark.parametrize("build,options", [(DuckDBAdapter.sqlite, "(TYPE SQLITE, READ_ONLY)"),

@@ -556,87 +556,257 @@ types read as they are, as above (not `json`, `jsonb` or the arrays of `text` an
 owner, and the other built-in types, types of trusted extensions, and a role's domain over a built-in type -- those
 refused where a role other than a superuser is a member of the superuser that owns them. DuckDB records each column's
 type when it first reads the source's catalogue; where it recorded a column of one of those enum or composite types, or
-of one of the built-in types it reads as they are, as another type, or one of a type it reads as text, most domains
-say, as anything else, or holds no record of a table the source holds under a name the statement reads,
-mnemiq has it read the catalogue again before the statement and checks once more, so such a column is read by the type
-the source had at that check. The same goes for three changes that leave a column its type: a `numeric` given other
-digits, in an array too, an enum given other labels, and a composite given other fields, by their names, their order,
-their number and the types DuckDB records them as. The table an `INSERT`, an `UPDATE` or an upsert writes values to is
-compared too, since DuckDB makes a value of the type it recorded before it sends it; a column a statement only writes is
-refused for nothing but the digits of a `numeric` (below). A statement that itself names a field just added or renamed, or
+of one of the built-in types it reads as they are, as another type, or one of a type it reads as text, most domains say,
+as anything else, or holds no record of a table the source holds under a name the statement reads, mnemiq has it read
+the catalogue again before the statement and checks once more, so such a column is read by the type the source had at
+that check. The same goes for three changes that leave a column its type: a `numeric` given other digits, in an array
+too, an enum given other labels, and a composite given other fields, by their names, their order, their number and the
+types DuckDB records them as. The table an `INSERT`, an `UPDATE` or an upsert writes values to is compared too, since
+DuckDB makes a value of the type it recorded before it sends it; a column a statement only writes is refused where
+DuckDB's record of it is not the source's even once the catalogue is read again, as where the table keeps changing, for
+the digits of a `numeric` (below), and for nothing else. A statement that itself names a field just added or renamed, or
 writes a constant that only the new type takes (an enum's new label, say), can fail in DuckDB before mnemiq compares
-anything, with DuckDB's own error, until another statement reads the column. The types are compared before each
-statement is sent, so run a migration that changes a column's type while mnemiq sends nothing, or restart mnemiq after
-it: it then reads the source's types afresh. Some columns DuckDB could not read right even from a fresh record, and a
-statement that reads one is refused, naming it: a `numeric` of digits DuckDB has no decimal for (a precision of 38 or
-less with a scale below 0 or above 38, or above 18 where the precision is 18 or less; a wider one is read as a double),
-or whose numbers it writes out by a power of ten cut short (`numeric(4,12)`, `numeric(9,14)`, and a scale above 15 with a
-precision of 4 or less); a composite of types more than 100 deep within one another; and a column whose type, or a
-field's, DuckDB takes for another. DuckDB looks a type up by its name in lower case, and takes a name that begins with an
-underscore for an array of the rest, so it can confuse two types. For each, read a view that converts the column. A write
-that gives such a `numeric` a value is refused too, naming it, or with DuckDB's own error for a constant, since DuckDB
-would write its numbers as others or fail; leave the column out, and the table's other columns are written. An `INSERT`
-that does not list its columns gives every column a value, and so does `DEFAULT VALUES`. Over some of those digits
-DuckDB cannot plan every statement: a scale above 18 with a precision of 18 or less, above 38 with one of 38 or less,
-or of 16 to 18 with one of 4 or less, as DuckDB records them (it records some scales below 0 as such a one). So before
-DuckDB plans a statement as it will run it, an `EXPLAIN` included, mnemiq has it plan the statement with its optimiser
-off, and refuses it there, naming the column, where it names one of such digits or gives it a value; where the
-statement does not spell the column (a `NATURAL JOIN`), it can name the table alone. That holds of a column a
-subquery's `*` names and the rest of the statement leaves out, too; a statement that names no such column is sent. DuckDB
-cannot plan every `ASOF JOIN` with its optimiser off, so mnemiq has it plan a plain `JOIN` of the same tables there, which
-names the same columns. Where DuckDB does not read the statement so (one that reads a column by the name DuckDB makes of
-the join's text), and for a `MERGE` with a `WHEN NOT MATCHED BY SOURCE`, which it cannot plan with its optimiser off either,
-the statement goes on to the plan it is run by where it names no table that has a column of such digits, and is refused,
-naming the column or the table, where it names one. In a
-federation, a write to a table that has such a column is not sent while any attached PostgreSQL source does not answer.
-Where the source has given the column other digits since DuckDB recorded it, DuckDB reads the catalogue again and the
-statement goes on. DuckDB itself raises an internal error for some comparisons of a `numeric` whose scale is past its
-precision with another `numeric` or a number of a fraction (`c > 0.5`): over digits it cannot plan over, mnemiq refuses
-the statement in the words above, or, where the source has other digits by now, once, saying to send it again; over the
-others (`numeric(4,12)`, and `numeric(2,5)`, which it reads) DuckDB's error is the answer.
-A column refused for its types'
-names can stay refused once they are told apart, until mnemiq is restarted. DuckDB's plan names a table without its
-schema, so mnemiq judges every table of a name the statement reads: a column of another schema's table of that name can
-have the statement refused. mnemiq has DuckDB read a source's catalogue again only while no call of the same
-adapter is between the check of a statement and DuckDB's start on the statement itself: each statement is checked and
-sent with a hold on DuckDB's record, kept until DuckDB has bound the statement and its first rows are ready -- for an
-aggregate, a sort, a write or a read that finds few rows, until it has run -- and such a read waits for every hold to
-end, holding back the calls that come after it; a call that must have the catalogue read again gives up its own hold
-first, then checks its statement from the start, alone until that check is done. A call has such a hold while it is set
-up too, and mnemiq's own reads of a source's catalogue have one. A statement other than a read, a write of rows or an
-`EXPLAIN` (a `CALL`, a DDL statement, a `SET`), and one that calls `pg_clear_cache`, is checked and sent alone the same
-way. A call waits for that no longer than its own time limit, or, without one, the statement time limit in all, as it
-waits to be let in; one still waiting then is answered as the source not answering, and its statement is not sent, and a
-call cut off at its own limit after waiting at least half of it, to be let in and for such holds together, is answered so
-too. Nor is a turn's statement after its first sent once the turn's budget runs out while it waits, and such a turn sends
-none of the check's statements either. A statement mnemiq cannot check this way is refused too: one whose plan cannot be
-read (a `CREATE TABLE ... AS` on the source, say, and its `EXPLAIN`), or the types of the columns it reads (of a table whose
-name holds a backslash, say), and an `EXPLAIN ANALYZE`.
-Where a source a write names, and reads no column of, by the names of its tables, does not answer the check, the write is
-sent with nothing compared, or refused, for a table there, a warning in the log says so, and what the others answer still
-counts; where it reads a column of that source, it is not sent. Each such source is waited for in turn, no longer than
-its statement time limit, or what is left of the call's own. Nothing is compared, or refused, for writing a table whose
-name no such statement can hold (one with a backslash, say) either. In a federation, only the attached sources that
-DuckDB's own record shows holding a table of a name the statement reads, and those a write names, are sent the check's
-statements; DuckDB's reading again is of every attached PostgreSQL source. Each statement of mnemiq's reads of a source's catalogue for the check is
-ended by the source once it has run what was left of the call's time limit as its read began, where that comes before the
-statement timeout the source was attached under: the source's own where it was tighter than the statement time limit, as
-read when mnemiq attached the source -- a role's, a database's, or an operator's own `-c statement_timeout` in the
-connection's options; otherwise the statement time limit, even where an operator's own option then sets a looser one or,
-where mnemiq could not read the source's limit, any other; and the call's time limit alone with no statement time limit
-set. The connection's own statement timeout holds for everything else the call sends. DuckDB's record of every PostgreSQL
-source holds that source's own system views and tables too (those of `information_schema` and `pg_catalog`), so a
-statement reading a table named like one of them, `columns` say, has the catalogue of every attached PostgreSQL source
-read. For each statement, the check sends each source it reads one catalogue statement, one more where a function the
-conversion of a column runs must be checked, and one more where a column it reads, or any column of a table it writes
-values to, is of an enum or a composite; where DuckDB's record is not the source's, it has DuckDB read the source's
-catalogue again, which takes longer the larger the catalogue, and then sends those statements once more (a type DuckDB
-records otherwise than the source has it even then, `line`, `lseg`, `path`, `box`, `polygon` and `circle` among them,
-costs two or three such readings when it is first met, and none after, for up to 1,000 such types at once); and in a call
-with a time limit of its own, one short `SET` right before each of its own catalogue statements (a second where the first
-was slow to come back) and one right after. The PostgreSQL adapter and Superset mode send no such cast and are unchanged.
-Which types DuckDB reads through a cast is how DuckDB 1.5.4, the release `uv.lock` pins, reads them, and a test holds it
-to that, so a DuckDB that reads them otherwise fails it.
+anything, with DuckDB's own error, until another statement reads the column. A column's type, a `numeric`'s digits with
+it, stays as it was compared until the statement has run, as a change of it waits (below); what an enum or a composite
+is made of does not, so change such a type while mnemiq sends nothing, or restart mnemiq after it: it then reads the
+source's types afresh. Some columns DuckDB could not read right even from a fresh record, and a statement that reads one
+is refused, naming it: a `numeric` of digits DuckDB has no decimal for (a precision of 38 or less with a scale below 0
+or above 38, or above 18 where the precision is 18 or less; a wider one is read as a double), or whose numbers it writes
+out by a power of ten cut short (`numeric(4,12)`, `numeric(9,14)`, and a scale above 15 with a precision of 4 or less);
+a composite of types more than 100 deep within one another; and a column whose type, or a field's, DuckDB takes for
+another. DuckDB looks a type up by its name in lower case, and takes a name that begins with an underscore for an array
+of the rest, so it can confuse two types. For each, read a view that converts the column. A write that gives such a
+`numeric` a value is refused too, naming it, or with DuckDB's own error for a constant, since DuckDB would write its
+numbers as others or fail; leave the column out, and the table's other columns are written. An `INSERT` that does not
+list its columns gives every column a value, and so does `DEFAULT VALUES`. Over some of those digits DuckDB cannot plan
+every statement: a scale above 18 with a precision of 18 or less, above 38 with one of 38 or less, or of 16 to 18 with
+one of 4 or less, as DuckDB records them (it records some scales below 0 as such a one). So before DuckDB plans a
+statement as it will run it, an `EXPLAIN` included, mnemiq has it plan the statement with its optimiser off, and refuses
+it there, naming the column, where it names one of such digits or gives it a value; where the statement does not spell
+the column (a `NATURAL JOIN`), it can name the table alone. That holds of a column a subquery's `*` names and the rest
+of the statement leaves out, too; a statement that names no such column is sent. DuckDB cannot plan every `ASOF JOIN`
+with its optimiser off, so mnemiq has it plan a plain `JOIN` of the same tables there, which names the same columns.
+Where DuckDB does not read the statement so (a type called `asof` before a `JOIN`, say), and for a `MERGE` with a `WHEN
+NOT MATCHED BY SOURCE`, which it cannot plan with its optimiser off either, the statement goes on to the plan it is run
+by where it names no table that has a column of such digits, the `MERGE` only as the first statement of its call, and is
+refused, naming the column or the table, where it names one. A name is looked for in the statement's strings too, so a
+value spelled as such a table's name has it refused. In a federation, a write to a table that has such a column is not
+sent while any attached PostgreSQL source does not answer. Where the source has given the column other digits since
+DuckDB recorded it, DuckDB reads the catalogue again and the statement goes on. DuckDB itself
+raises an internal error for some comparisons of a `numeric` whose scale is past its precision with another `numeric` or
+a number of a fraction (`c > 0.5`): over digits it cannot plan over, mnemiq refuses the statement in the words above,
+or, where the source has other digits by now, once, saying to send it again; over the others (`numeric(4,12)`, and
+`numeric(2,5)`, which it reads) DuckDB's error is the answer. A column refused for its types' names can stay refused
+once they are told apart, until mnemiq is restarted. DuckDB's plan names a table without its schema, so mnemiq judges
+every table of a name the statement reads: a column of another schema's table of that name can have the statement
+refused. mnemiq has DuckDB read a source's catalogue again only while no call of the same adapter is between the check
+of a statement and DuckDB's start on the statement itself: each statement is checked and sent with a hold on DuckDB's
+record, kept until DuckDB has bound the statement and its first rows are ready -- for an aggregate, a sort, a write or a
+read that finds few rows, until it has run -- and such a read waits for every hold to end, holding back the calls that
+come after it: so a write that waits for a row another session has changed, or for a table on which one makes an index,
+can hold up a call that has to have a source's catalogue read again, and those after it; a call that must have the
+catalogue read again gives up its own hold, and every lock it holds on a source, first; it has DuckDB make the new
+record, and compares it, while no other call has a hold, and then checks its statement from the start. A call has such a
+hold while it is set up too, and mnemiq's own reads of a source's catalogue have one. A statement other than a read, a
+write of rows or an `EXPLAIN` (a `CALL`, a DDL statement, a `SET`) is checked and sent alone the same way. A string of
+several statements is one hold, from the check of its first to the start of its last, and alone throughout where one of
+them has to be. A call waits for that no longer than its own time limit, or, without one, the statement time limit in
+all, as it waits to be let in; one still waiting then is answered as the source not answering, and its statement is not
+sent, and a call cut off at its own limit after waiting at least half of it, to be let in and for such holds together,
+is answered so too. Nor is a turn's statement after its first sent once the turn's budget runs out while it waits, and
+such a turn sends none of the check's statements either. A statement mnemiq cannot check this way is refused too: one
+whose plan cannot be read (a `CREATE TABLE ... AS` on the source or a `postgres_query`, say, and its `EXPLAIN`), or the
+types of the columns it reads (of a table whose name holds a backslash, say), and an `EXPLAIN ANALYZE`. Where a source a
+write names, and reads no column of, by the names of its tables, does not answer the check about the table written, the
+write is sent with nothing compared, or refused, for a table there, a warning in the log says so, and what the others
+answer still counts; where it reads a column of that source, it is not sent. Each such source is waited for in turn, no
+longer than its statement time limit, or what is left of the call's own. Nothing is compared, or refused, for writing a
+table whose name no such statement can hold (one with a backslash, say) either. In a federation, only the attached
+sources that DuckDB's own record shows holding a table of a name the statement reads, and those a write names, are sent
+the check's statements; DuckDB's reading again is of every attached PostgreSQL source. DuckDB opens every attached
+source for that record, though: while one of them cannot be reached, a statement that reads a table of another, a
+`count(*)` included, is not sent, and is answered as the source not answering. Each statement of mnemiq's reads of a
+source's catalogue for the check is ended by the source once it has run what was left of the call's time limit as its
+read began, where that comes before the statement timeout the source was attached under: the source's own where it was
+tighter than the statement time limit, as read when mnemiq attached the source -- a role's, a database's, or an
+operator's own `-c statement_timeout` in the connection's options; otherwise the statement time limit, even where an
+operator's own option then sets a looser one or, where mnemiq could not read the source's limit, any other; and the
+call's time limit alone with no statement time limit set. The connection's own statement timeout holds for everything
+else the call sends. DuckDB's record of every PostgreSQL source holds that source's own system views and tables too
+(those of `information_schema` and `pg_catalog`), so a statement reading a table named like one of them, `columns` say,
+has the catalogue of every attached PostgreSQL source read. For each statement, the check sends each source it reads one
+catalogue statement, one more where a function the conversion of a column runs must be checked, and one more where a
+column it reads, or any column of a table it writes values to, is of an enum or a composite; where DuckDB's record is
+not the source's, it has DuckDB read the source's catalogue again, which takes longer the larger the catalogue, and then
+sends those statements twice more, first with no lock held on a source and then under the call's locks (below; a later
+statement of a string is checked again where it stands, once), with one that shows whether the source is changed again
+before the next (a type DuckDB records otherwise than the source has it even then, `line`, `lseg`, `path`, `box`,
+`polygon` and `circle` among them, costs two or three such readings when it is first met, and none after, for up to
+1,000 such types at once); and in a call with a time limit of its own, one short `SET` right before each of its own
+catalogue statements (a second where the first was slow to come back) and one right after. The statement that takes the
+call's locks (below) comes first, and carries the `SET` of the read after it. The PostgreSQL adapter and Superset mode
+send no such cast and are unchanged. Which types DuckDB reads through a cast is how DuckDB 1.5.4, the release `uv.lock`
+pins, reads them, and a test holds it to that, so a DuckDB that reads them otherwise fails it. mnemiq needs DuckDB 1.5.4
+or a later 1.x: its checks rest on how that release reads and plans, and its tests have run on none older.
+
+**What mnemiq holds on a Postgres source while a statement sent through DuckDB is checked and run.** Before it checks a
+statement, a call takes the lock a read takes (`ACCESS SHARE`) on every table, view, materialized view and foreign table
+the statement could read, with a view's tables and a table's partitions and children, and on the table a statement sent
+alone writes values to, on its own connection, and keeps it until it ends. So what the check read of a table and its
+columns holds until the statement has run, and a statement that comes while a table it reads, itself or through a view,
+is being migrated waits for that and reads every row of the table as the migration left it. Ordinary reads and writes of
+other clients are not held up. A change that needs a table to itself -- `ALTER TABLE`, `DROP`, `TRUNCATE`, `REFRESH
+MATERIALIZED VIEW` -- waits for the calls reading that table to end, as it waits for any reader. This holds a table and
+its columns, and not what an enum or a composite type is made of: `ALTER TYPE` does not wait for a read of a column of
+the type. A read that runs while a type it reads is changed can fail, or give values under both the old labels and the
+new. Change such a type while nothing reads it, or read again after. Nor does it hold which tables stand beneath a
+parent once the read has begun: a child or a partition can be attached meanwhile (`INHERIT`, `CREATE TABLE ...
+INHERITS`, `ATTACH PARTITION` where there is no default partition), and the read can then have some of its rows and not
+the others. Attach one while nothing reads the parent, or read again after.
+
+A call waits half a second at a time for a table another session holds or waits for: then it gives back every lock it
+has, and asks again, until its own time limit, or, without one, the statement time limit, runs out. It is then answered
+as the source not answering, and its statement was not sent. Between two such waits it stands in no queue of the
+source's, and it needs all its tables at once: beside sessions that lock them with hardly a break, a read or a write can
+use up its time so. With neither (`enrich_statement_timeout_s` set to 0), it asks until the table is given; a
+`statement_timeout` or a `lock_timeout` of the source's own still ends that. A migration whose statements run each in a
+transaction of its own is waited for one after another: where the table was changed since DuckDB read the source's
+catalogue, the catalogue is read again and the statement checked again, each time it was, or another call had it read,
+for as long as the call may wait; where nothing limits that, a hundred times at most, and for 30 seconds, counted anew
+after each wait for the table. A call that gives up so is answered as the source not answering too, its statement not
+sent, and may be sent again. DuckDB reads a large table in parts, on connections of its own, and one of those waits half
+a second too: a change that arrives while a call reads such a table goes first, and the read is checked again and sent
+once more, each table then read whole on the call's own connection, which is slower on a large table; a write is never
+sent twice. Every connection to the source is opened with `lock_timeout` set to that half second, and a call's own
+connection is given the source's own `lock_timeout` back before anything else, for its own reads of the catalogue and
+for a write's wait for a row; one set tighter than half a second, by the role, the database or the connection's options,
+is what each wait lasts, and one set looser is how long a call waits for a table in all. The source is attached once
+more at start for this.
+
+Which tables a statement could read is taken from its text first, as widely as it could mean: the table in the schema the
+source is configured with, the one in `public`, and every table of the name in a schema whose name stands anywhere in
+the text, whatever the case of its letters; in a federation, in the sources whose names stand in it. Every table of the
+name, in every schema and source, where the text need not show which is read, as where a function is given a query or a
+table's name as a string (`query`, `query_table`). A table in a schema the connecting role may not use is not waited
+for; a statement that reads one, or writes to it, is refused.
+
+Right before a statement is sent, whatever it is but a plain `EXPLAIN` or a `CALL pg_clear_cache()`, which read no row,
+mnemiq has DuckDB plan the same text once more, an `ASOF JOIN` as a plain `JOIN` here too, in an empty database of its
+own, in memory, which has the held tables with no row in them, the source's schemas and types the text names, what it
+names in a SQLite file of a federation or in DuckDB's own memory, and nothing else: no other table of a source's, no
+file and no server. A statement that plans there, over the tables its own plan reads, is sent: one that reads a column
+by the name DuckDB makes of an `ASOF JOIN`'s text (`COLUMNS('ASOF')`) does not, and is refused. Where one does not, and
+the source has a table of a name in it that the call does not hold, every table of the name is locked, once, and the
+statement checked again; and else it is refused. What a call holds so are the relations whose rows its statement reads,
+with what stands beneath them, and those it writes; but not the table an `INSERT` writes in a string of several
+statements, nor one written in a source that does not answer the check about it (above), or does not let the role hold
+it or see that it is held, which the log says. A view of a SQLite file is checked before that (below).
+
+A name the source does not have is refused, as where its table was dropped or renamed since. The log says why; the
+model is given the reason to repair the statement only where no access policy is in force, and an answer says only that
+the source rejected the query, a write's too where its `EXPLAIN` is refused, before it. A write refused after that,
+right before it would be sent, is answered so: that mnemiq refused it, and that nothing was written. A name written
+with no schema has to be the table where such a name is looked up first, in the schema the source is configured with,
+since a call can hold a table and not the absence of one: a table that only a schema of the source's called `main` has
+is refused under its name alone, and read under its schema's. These are refused too, on every Postgres source read
+through DuckDB:
+
+- one of DuckDB's own views under its name alone, as `SHOW TABLES` and a `PRAGMA` over a table read them; a function of
+  its PostgreSQL scanner that sends the source a query or reads a table by another way (`postgres_query`,
+  `postgres_scan`), or that drops DuckDB's record of a source within another statement (`pg_clear_cache()`, which a
+  `CALL` by itself may do), and a setting of that scanner read as a value; a read of the source's own `pg_catalog` or
+  `information_schema`; and a file, named or given to `read_csv`, `read_parquet` or `read_json`;
+- a statement that makes a view or a macro of DuckDB's, an `EXPLAIN ANALYZE`, an `EXECUTE` and a `DROP INDEX`; and, in a
+  string of several statements, one that reads a temporary table made earlier in it, or that comes after a search path
+  one of whose schemas has no catalog (`main` alone, in a federation);
+- a query or a table's name given to a function as anything but one plain string in single quotes, or a name: put together
+  in the statement (`query('SELECT ' || ...)`), written `$$...$$` or `E'...'`, a list of names, or a query that gives
+  another as a string; and one that has the name of such a function in it, `query`, `query_table` or `histogram`, if only
+  as a part of a table's or a column's (`query_table('app.query_log')`). The aggregate `histogram` counts as one of them:
+  it is refused of anything but a column (`histogram(id + 1)`), and of a column so named (`histogram(query_id)`);
+- on a single source, a table outside the schema the source is configured with, `app."Orders"` say, whose name differs in
+  the case of its letters alone from that of one in that schema or in one called `main`; there and in a federation of one
+  PostgreSQL source, one in a schema called `main` whose name differs so from that of one in `public`, one whose name
+  differs so from that of one in any other schema, where a later statement of a string, or a query or a name given as a
+  string, names it, and one named with its catalog alone, beside one in `main` in such a federation, or in `public` on a
+  single source, which is read with its schema written. With two PostgreSQL sources in the federation each is read;
+- a statement too large to be planned in the 64 MB that empty database is given: tens of megabytes of values, say;
+- a function or a type of a DuckDB extension mnemiq does not load, `host()` and a cast to `INET` among them: a column of
+  a type DuckDB has none of its own for is read as the text PostgreSQL casts it to, an `inet`'s with its netmask
+  (`10.0.0.1/32`), and is compared with that text;
+- a column of a `numeric` DuckDB has no decimal for, or of a type it takes for another (above);
+- a table with a column of a composite type two of whose fields differ in the case of their letters alone, or that holds
+  one such, or of more than 165 types within one another, an array counted as one, whatever is read of it or written to
+  it;
+- beside a table of the name in a schema the role may not use, a statement whose plan, as DuckDB makes it before it
+  optimizes it, reads that one, though it would give no row of it (`WHERE false AND ...`); and where such a schema's
+  name is `public` but for the case of its letters, every statement over the table of that name in `public`.
+
+Once the sources of an adapter with a Postgres source, or of SQLite files alone, are attached, mnemiq turns DuckDB's
+external access off on its connection, for good, as it does over a DuckDB file that is not trusted (above). That stops
+DuckDB's own reading and writing of files for a statement (`COPY`, `IMPORT`, `read_csv`) and its installing and loading
+of extensions (`INSTALL`, `LOAD`), those DuckDB would load by itself among them: a cast to `INET` is refused.
+
+**What a view of a SQLite file may read.** A statement that reads a view of a SQLite file through DuckDB is checked by
+the view's text as by its own, and refused before anything is sent where the view is not taken: beside a PostgreSQL
+source, in a federation of SQLite files alone, and for a single SQLite file. Whatever the file's own list does not say
+is a table, an index or a trigger counts as a view. Not taken is a view whose text reads anything but tables and views
+of that file and values it gives itself: the file's own `sqlite_master`, `pragma_table_info` and a full-text table
+called as a function (`notes('word')`) are none of these; one that calls a function of DuckDB's that SQLite does not
+have (`current_setting`, `median`), has `glob` before a parenthesis (`glob('a*', name)` or `name GLOB ('a*')`, for `name
+GLOB 'a*'`), or has a name with columns in its `WITH` that is such a function's (`WITH year(y) AS ...`); one that casts
+to a type DuckDB does not have (`CLOB`, `NUMBER`), or compares by `COLLATE RTRIM`; one written as DuckDB does not read
+it (`FROM [name]` for `FROM "name"`), or reads as another join (`FROM a asof JOIN b`, where SQLite reads a table called
+`asof`, and the same with `positional`, `semi` or `anti`), or with a space of Unicode's in it, a no-break or an ideographic one say, and a
+`/* */` or a `$` before its query; and one that reads itself, or a view that is not taken, or is made of others more
+than 100 deep, or of more than 1,000. A column of a view written `[name]` is a list of one value to DuckDB, which
+answers it so, where SQLite answers the value.
+
+Over SQLite files alone each call is one transaction, so one string of statements writes to one file, and where one of
+them fails nothing of it is written. Refused there, whether a file has a view or not:
+
+- a statement that makes a view or a macro, in DuckDB's own memory or in a file, and a call of `sqlite_attach`, which
+  makes views of the tables of the file it is given;
+- one that begins or ends a transaction of its own (`BEGIN`, `COMMIT`, `ROLLBACK`);
+- an `EXPLAIN ANALYZE` of anything but a read or a write of rows;
+- one that gives a table function of DuckDB's, or a macro of its own that holds a query (`format_type`), anything but one
+  plain string, one plain name or nothing first, as what it may read or run would show nowhere (`query('SELECT ' ||
+  ...)`), and any call of `json_execute_serialized_sql` or of `json_serialize_plan`, beside a PostgreSQL source too, as
+  they run or plan a query they are given as text. This is not asked of `range`, `generate_series`, `unnest`,
+  `json_each`, `json_tree` and `glob`, nor of one whose name is that of a function of values too, such as `repeat`
+  and `histogram`, which are checked where a file has a view;
+- an `INSERT` that says `DEFAULT` for a column, or a `MERGE` with one, as DuckDB would work the default out by the
+  file's own text; beside a PostgreSQL source too, where it names a SQLite file. Leave the column out, and SQLite fills
+  it. (Where a default of the table calls a function DuckDB does not have, or not for such arguments, as
+  `datetime('now')` and `strftime('%Y', 'now')` do, every `INSERT` and `UPDATE` of that table through DuckDB fails,
+  whichever columns it gives.) An `INSERT` in one string with a statement that says `DEFAULT` for another reason, a
+  `CREATE TABLE` say, is refused with it: send the two apart.
+
+Any other statement is sent as it is, but for one that DuckDB does not say the tables of ahead, where a file has a view:
+a write to that file, or one that reads it; a read of a view of DuckDB's own under its name alone, as `SHOW TABLES`,
+`SHOW ALL TABLES` and a `DESCRIBE` of nothing are; a `PRAGMA`; and one that calls a function given a query or a table's
+name as a string. Those are checked as beside a PostgreSQL source, and what is refused there is refused here: such a
+view of DuckDB's own (`duckdb_tables`, `pg_class`) and `information_schema`, while the function `duckdb_tables()` is
+answered; an `EXPLAIN ANALYZE`; a `PIVOT` that does not list its values; and a temporary table read in the string that
+makes it. `USE` and `ANALYZE` fail there, as DuckDB explains neither, and a `CHECKPOINT` of a single file fails with a
+view or without.
+
+A write to a file that has a view can be answered `database is locked` while others keep writing to that file, most
+often where the file keeps a write-ahead log: nothing was written, and it can be sent again. While another process
+writes a file that keeps its journal beside it, a read of that file waits, a second at a time; after five seconds it is
+answered `database is locked` too, and can be sent again. A call holds the file while it checks the views it reads, so
+reads of a view that follow one another at once wait more often than reads of a table. Reads of a file that keeps a
+write-ahead log (`PRAGMA journal_mode = wal`) do not wait.
+
+The role needs nothing it does not need to read: `SELECT` on the whole table where it has it, and otherwise the same
+lock is taken through `USAGE` on the schema alone; so a table granted by columns, a materialized view and a foreign
+table are read as before. A string of several statements is one transaction, whose later statements read what its first
+did: one whose table was changed in between is refused, as is one DuckDB would have to read the source's catalogue again
+for while other calls of the adapter are under way; the string may be sent again.
+
+mnemiq reads a source with the rights of the role its connection string names, and nothing else on the source needs more
+for it. Grant that role `USAGE` on the schemas it reads and `SELECT` on their tables; the role that owns a schema mnemiq
+reads needs no `CREATE` on the database.
 
 **A source that cannot be connected to** is named in errors by where it is, never by its connection string:
 `<connection string withheld: host=… port=… dbname=…>` for a PostgreSQL DSN libpq's parser reads. A PostgreSQL DSN it

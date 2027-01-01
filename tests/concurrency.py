@@ -45,18 +45,15 @@ class Call:
 
 class Held:
     """A statement held in flight on `run`: it reads a named pipe, and DuckDB waits there until `release` writes one
-    row to it. Entered once the statement has opened the pipe, so it is running. `around` puts the pipe's read inside
-    a statement of the caller's, `{held}` marking where."""
+    row to it. Entered once the statement has opened the pipe, so it is running."""
 
-    def __init__(self, directory: Path, run: Callable[[str], object], around: str = "{held}") -> None:
+    def __init__(self, directory: Path, run: Callable[[str], object]) -> None:
         self._pipe = directory / f"held-{uuid.uuid4().hex[:8]}"
         os.mkfifo(self._pipe)
-        # Its columns given and nothing detected, so DuckDB opens the pipe only to run the read, never to plan it: a
-        # statement on an attached PostgreSQL source is planned before it is sent
-        # (`mnemiq.adapters.duckdb.check_projections`), and a read that sniffed its file would read the pipe then.
-        held = (f"SELECT v FROM read_csv('{self._pipe}', columns = {{'v': 'INTEGER'}}, header = false, "
-                "auto_detect = false)")
-        self._run, self._sql, self._fd = run, around.format(held=held), None
+        # Its columns given and nothing detected, so DuckDB opens the pipe only to run the read, never to plan it.
+        self._sql = (f"SELECT v FROM read_csv('{self._pipe}', columns = {{'v': 'INTEGER'}}, header = false, "
+                     "auto_detect = false)")
+        self._run, self._fd = run, None
         self.call: Call | None = None
 
     def __enter__(self) -> Held:

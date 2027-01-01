@@ -88,7 +88,7 @@ def test_a_federated_write_hands_the_check_to_the_call(monkeypatch):
                         lambda con, sql, timeout_s, setup=(), admission=None, before_send=None, checked=False,
                         targets=(): handed.update(before_send=before_send, checked=checked, targets=targets) or [])
     adapter = FederatedAdapter.__new__(FederatedAdapter)
-    adapter._con, adapter._admission, adapter._checked = object(), None, True
+    adapter._con, adapter._admission, adapter._checked = duckdb.connect(), None, True
     adapter.registry, adapter._postgres = {"claims": "public", "notes": "main"}, {"claims"}
     adapter.execute_write("UPDATE claims.public.claim SET status = 'open'", ["notes", "claims"], before_send=_refuse)
     # And the check of the write's projected columns, which a federation with a PostgreSQL source runs, with the

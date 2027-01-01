@@ -192,19 +192,21 @@ def _attach(monkeypatch, dsn, limit, options="-c app.tenant_id=42"):
 def test_attach_bounds_a_service_by_the_options_libpq_applied_for_it(monkeypatch):
     """The join: the service's options, as libpq applied them on a connection of its own (not the server's account of
     them, which hides a custom setting), reach the DSN with the search path, so the service is bounded as any DSN with
-    options: the bound first, then its own options verbatim, the custom setting included, then the path."""
+    options: the bound first, then its own options verbatim, the custom setting included, then the path, then how long
+    its connections wait for a lock."""
     attaches, options = _attach(monkeypatch, "service=prod", "0")
     assert len(attaches) == 3 and attaches[1] == "DETACH src", attaches
     assert options[-1] == ("-c statement_timeout=30000 -c app.tenant_id=42 "
-                           "-c search_path=pg_catalog,\\ pg_temp,\\ public"), options
+                           "-c search_path=pg_catalog,\\ pg_temp,\\ public -c lock_timeout=500"), options
 
 
 def test_a_service_bounded_by_its_own_options_raises_no_warning(monkeypatch, caplog):
     """The limit is read before the DSN is judged, so an operator who followed the warning --
     `-c statement_timeout=...` in the service -- stops seeing it."""
     with caplog.at_level(logging.WARNING, logger="mnemiq.adapters.duckdb"):
-        attaches, _ = _attach(monkeypatch, "service=prod", "30000")
-    assert len(attaches) == 1, attaches
+        attaches, options = _attach(monkeypatch, "service=prod", "30000")
+    # Attached again for the locks alone.
+    assert len(attaches) == 3 and "statement_timeout" not in options[-1], options
     assert not any("statement timeout" in r.getMessage() for r in caplog.records)
 
 
@@ -241,6 +243,11 @@ _SETTINGS = ("SELECT * FROM postgres_query('src', 'SELECT current_setting(''sear
              "current_setting(''statement_timeout'') AS st')")
 
 
+def _settings(adapter) -> list[tuple]:
+    """Asked as mnemiq asks the source, on a connection of the adapter's: no caller's statement may send it a query."""
+    return adapter._con.cursor().execute(_SETTINGS).fetchall()
+
+
 @pytest.mark.skipif(not os.getenv("MNEMIQ_PG_DSN"), reason="no Postgres configured")
 def test_a_live_service_keeps_every_setting_it_applies(tmp_path, monkeypatch):
     """Live: the measurement that found it, as a test. A service with a custom setting -- one
@@ -257,7 +264,7 @@ def test_a_live_service_keeps_every_setting_it_applies(tmp_path, monkeypatch):
     (tmp_path / "pg_service.conf").write_text("\n".join(lines) + "\n")
     monkeypatch.setenv("PGSERVICEFILE", str(tmp_path / "pg_service.conf"))
     adapter = DuckDBAdapter.postgres("service=live", statement_timeout_s=30)
-    assert adapter.execute(_SETTINGS) == [("pg_catalog, pg_temp, from_service", "42", "30s")]
+    assert _settings(adapter) == [("pg_catalog, pg_temp, from_service", "42", "30s")]
 
 
 @pytest.mark.skipif(not os.getenv("MNEMIQ_PG_DSN"), reason="no Postgres configured")
@@ -271,7 +278,7 @@ def test_a_live_dsn_keeps_its_custom_setting_and_gains_the_bound():
     params = conninfo_to_dict(os.environ["MNEMIQ_PG_DSN"])
     params["options"] = "-c search_path=from_dsn -c app.tenant_id=42"
     adapter = DuckDBAdapter.postgres(make_conninfo(**params), statement_timeout_s=30)
-    assert adapter.execute(_SETTINGS) == [("pg_catalog, pg_temp, from_dsn", "42", "30s")]
+    assert _settings(adapter) == [("pg_catalog, pg_temp, from_dsn", "42", "30s")]
 
 
 @pytest.mark.skipif(not os.getenv("MNEMIQ_PG_DSN"), reason="no Postgres configured")
@@ -295,7 +302,7 @@ def test_a_live_empty_options_suppresses_pgoptions_bounded_as_configured(empty, 
                f"{quote(params.get('password', ''), safe='')}@{params['host']}:"
                f"{params.get('port', 5432)}/{quote(params['dbname'], safe='')}?options=")
     monkeypatch.setenv("PGOPTIONS", "-c app.tenant_id=99")
-    unbounded = DuckDBAdapter.postgres(dsn).execute(_SETTINGS)
-    bounded = DuckDBAdapter.postgres(dsn, statement_timeout_s=30).execute(_SETTINGS)
+    unbounded = _settings(DuckDBAdapter.postgres(dsn))
+    bounded = _settings(DuckDBAdapter.postgres(dsn, statement_timeout_s=30))
     assert unbounded[0][1] is None and bounded[0][1] is None, (unbounded, bounded)
     assert bounded[0][2] == "30s"

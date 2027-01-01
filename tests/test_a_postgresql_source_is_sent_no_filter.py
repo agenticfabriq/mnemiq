@@ -27,6 +27,7 @@ server.
 from __future__ import annotations
 
 import datetime as dt
+import functools
 import json
 import re
 import sqlite3
@@ -39,6 +40,7 @@ import pytest
 from psycopg import sql as pgsql
 
 import mnemiq.adapters.duckdb as duckdb_module
+from mnemiq.adapters import pg_locks
 from mnemiq.adapters.duckdb import DuckDBAdapter, UnparseableDSN
 from mnemiq.adapters.federated import FederatedAdapter
 from mnemiq.config import SourceSpec
@@ -337,26 +339,56 @@ _CHANGES = {
 # more where the first came back slowly), and the source's own limit is given back right after it
 # (`TIME_LIMIT_RESTORED`), each sent through `postgres_execute` as written, after the BEGIN of the call's transaction
 # where it is the first statement sent on it.
-# Each is recognised by rebuilding it from what it asks, so no other statement passes for one.
+# Before them the call locks the relations its statement could read, for as long as it lasts (`mnemiq.adapters.pg_locks`):
+# its connection first told to wait for a lock as the source has it, then the locks, in one string with the bound of
+# the read that follows; and where a snapshot came first, a comparison of what the facts rest on with the source.
+# Each is recognised by rebuilding it from what it asks, so no other statement passes for one; those of `pg_locks`, by
+# being one it built (`_LOCKS_BUILT`).
 _CHECK_COPY = re.compile(r'COPY \(SELECT (?P<columns>"\w+"(?:, "\w+")*) FROM \((?P<inner>WITH RECURSIVE .*)\) AS '
                          r'__unnamed_subquery \) TO STDOUT \(FORMAT "binary"\);')
 _ASKED = re.compile(r"asked\(name\) AS \(VALUES (\(CAST\('(?:[^']|'')*' AS pg_catalog\.name\)\)"
                     r"(?:, \(CAST\('(?:[^']|'')*' AS pg_catalog\.name\)\))*)\)")
 _NAME = re.compile(r"CAST\('((?:[^']|'')*)' AS pg_catalog\.name\)")
 _FACTS = ('"schema_name", "table_name", "column_name", "uncast", "native_type", "type_modifier", "type_oid", '
-          '"of_an_array", "type_name", "element_name", "owners_trusted", "cast_target", "cast_function"')
+          '"of_an_array", "type_name", "element_name", "owners_trusted", "cast_target", "cast_function", "column_type", '
+          '"table_oid", "table_kind", "may_select", "may_use", "has_children"')
 _MADE_OF = '"made", "part_name", "part_type", "of_an_array", "type_name", "textual", "namespace"'
 _MADE_TYPE = re.compile(r", 0, CAST\((\d+) AS pg_catalog\.oid\)\)")
 _FUNCTION = re.compile(r"nt\.oid OPERATOR\(pg_catalog\.=\) CAST\((\d+) AS pg_catalog\.oid\)")
 _LEFT = re.compile(r"SET LOCAL statement_timeout = (\d+)")
 _IN_A_NEW_TRANSACTION = re.compile(rf"(?:{_BEGIN}; )?(?P<statement>.*)", re.DOTALL)
+_LOCKS_BUILT: set[str] = set()
+
+
+def _built(build):
+    """`build`, one of `pg_locks`'s functions giving a statement, each statement it gives kept (`_LOCKS_BUILT`)."""
+    @functools.wraps(build)
+    def building(*args, **kw) -> str:
+        statement = build(*args, **kw)
+        _LOCKS_BUILT.add(" ".join(statement.split()))
+        return statement
+
+    return building
+
+
+for _name in ("lock_timeout_statement", "first_lock_statement", "later_lock_statement", "children_statement",
+              "children_lock_statement", "relations_statement", "comparison_statement"):
+    setattr(pg_locks, _name, _built(getattr(pg_locks, _name)))
+_LOCKS_READ = re.compile(r'COPY \(SELECT "\w+"(?:, "\w+")* FROM \((?P<inner>.*)\) AS __unnamed_subquery \) TO STDOUT '
+                         r'\(FORMAT "binary"\);')
+_BOUNDED = re.compile(r"(?:SET LOCAL statement_timeout = \d+; )?(?P<statement>.*)", re.DOTALL)
 
 
 def _checks_own(statement: str) -> bool:
-    """Whether `statement` is one of the catalogue reads the check of a statement's projected columns sends, or one of
-    the statements bounding them, the first after the BEGIN of the call's transaction."""
+    """Whether `statement` is one of the catalogue reads the check of a statement's projected columns sends, one of
+    the statements bounding them, or one that takes or compares the call's locks, the first after the BEGIN of the
+    call's transaction."""
     from mnemiq.adapters import pg_projection
 
+    locks = _LOCKS_READ.fullmatch(statement)
+    if (locks["inner"] if locks else _BOUNDED.fullmatch(
+            _IN_A_NEW_TRANSACTION.fullmatch(statement)["statement"])["statement"]) in _LOCKS_BUILT:
+        return True
     found = _CHECK_COPY.fullmatch(statement)
     if not found:
         alone = _IN_A_NEW_TRANSACTION.fullmatch(statement)["statement"]
@@ -725,7 +757,8 @@ def _received(sent) -> dict[str, str]:
 
 
 def _pushes(adapter) -> bool:
-    (on,), = adapter.execute(f"SELECT current_setting('{SETTING}')")
+    """Asked as mnemiq asks it, on a connection of its own: a caller's statement may not read the scanner's settings."""
+    (on,), = adapter._con.cursor().execute(f"SELECT current_setting('{SETTING}')").fetchall()
     return on
 
 
@@ -783,8 +816,10 @@ def _writes_send_no_filter(adapter, prefix: str, catalogs: int | None = None) ->
     """The filtered UPDATE and DELETE the writable cases run: what the scanner sends for each scans tv with no
     predicate and makes that change of tv and no other, naming the rows it changes by ctid alone, in a transaction on
     each of the `catalogs` catalogs holding a tv -- by default the one source's, or both of a federation attaching one
-    database twice; the rows left are the ones they should leave."""
+    database twice; the rows left are the ones they should leave. A federation's first write to a source is set up in two
+    transactions there (`admitted_cursor`), so another goes before."""
     write = (lambda sql: adapter.execute_write(sql, ["fa"])) if prefix else adapter.execute
+    write(f"DELETE FROM {prefix}tv WHERE id = -1")
     for operation, statement in (("UPDATE", f"UPDATE {prefix}tv SET id = id + 10 WHERE vc = 'b'"),
                                  ("DELETE", f"DELETE FROM {prefix}tv WHERE vc < 'ab'")):
         _no_filter_sent(_statements(_sent(adapter._con, lambda s=statement: write(s))), {"tv"},

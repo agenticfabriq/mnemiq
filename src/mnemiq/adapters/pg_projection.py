@@ -53,6 +53,7 @@ from typing import NamedTuple
 
 from mnemiq.adapters.pg_functions import FIRST_NORMAL_OID, made_later, untrusted_among
 from mnemiq.adapters.pg_keys import EQ, GT, NE, oid_constant, quoted
+from mnemiq.adapters.pg_locks import RELATION_FACTS, Name, Relation
 
 # The fixed oid of `array_subscript_handler`, the subscript handler of every array type PostgreSQL makes for a type (14
 # on); a type holding an element of its own otherwise, `point` or `name`, has another.
@@ -122,7 +123,7 @@ def trusted_role(role: str) -> str:
 
 # The relation kinds DuckDB's scanner lists, and so may scan: a table, view, materialized view, foreign table or
 # partitioned table.
-_SCANNED_KINDS = "(" + " OR ".join(f"c.relkind {EQ} '{kind}'" for kind in "rvmfp") + ")"
+SCANNED_KINDS = "(" + " OR ".join(f"c.relkind {EQ} '{kind}'" for kind in "rvmfp") + ")"
 # What a cast from a column's type is looked up on, as a recursive common table expression over `cols` (rel, num, typ):
 # `reached`, each type met from the column's own by stripping a domain to its base, an array (or any type holding an
 # element) to its element, a range to its subtype, and a multirange to its range. A domain is passed through, never
@@ -203,12 +204,21 @@ _HOLDS_AN_ATTRIBUTE = (f"EXISTS (SELECT 1 FROM pg_catalog.pg_attribute AS fa "
                        "AND NOT fa.attisdropped)")
 
 
+_RELATION = ", ".join(name for name, _ in RELATION_FACTS)
+
+
+def _of(alias: str) -> str:
+    """`_RELATION`'s columns read of `alias`, as SQL."""
+    return ", ".join(f"{alias}.{name} AS {name}" for name, _ in RELATION_FACTS)
+
+
 def column_facts_statement(tables: Sequence[str]) -> str:
     """The statement reading, for every column of each relation DuckDB's scanner may read, in any schema, whose name
     is one of `tables` -- or, where one of them holds a line break, any name holding one, as DuckDB's plan cannot give
-    such a name whole (`mnemiq.adapters.duckdb._lines`) -- its schema, its table and its name, then what `ColumnFacts`
+    such a name whole (`mnemiq.adapters.pg_scanner._lines`) -- its schema, its table and its name, then what `ColumnFacts`
     holds: one row for each function made later that the conversion PostgreSQL resolves for its cast to each type the
-    scanner casts to runs (`_CONV`), with that type, or one row with none. A relation of a name asked is found
+    scanner casts to runs (`_CONV`), with that type, or one row with none; and last, in each row, the column's own type
+    and what `pg_locks.Relation` holds of its table. A relation of a name asked is found
     through PostgreSQL's index of relation names, each name a constant of type name; the scan of every relation for a
     line break is sent only where it is needed, since the planner's guess at what it finds made the whole statement
     costly enough to be compiled (JIT), 300 ms and more on a catalogue of 2,000 tables. Names are given as `quoted`
@@ -216,19 +226,20 @@ def column_facts_statement(tables: Sequence[str]) -> str:
     if not tables:
         raise ValueError("no table to read")
     names = ", ".join(f"(CAST({quoted(table)} AS pg_catalog.name))" for table in tables)
-    relation = ("SELECT c.oid, CAST(ns.nspname AS pg_catalog.text), CAST(c.relname AS pg_catalog.text) FROM {} "
-                f"JOIN pg_catalog.pg_namespace AS ns ON ns.oid {EQ} c.relnamespace WHERE {_SCANNED_KINDS}").format
+    relation = ("SELECT c.oid, CAST(ns.nspname AS pg_catalog.text), CAST(c.relname AS pg_catalog.text), "
+                + ", ".join(expression for _, expression in RELATION_FACTS) + " FROM {} "
+                f"JOIN pg_catalog.pg_namespace AS ns ON ns.oid {EQ} c.relnamespace WHERE {SCANNED_KINDS}").format
     key = "{0}.rel {1} {2}.rel AND {0}.num {1} {2}.num".format
     return (
         f"WITH RECURSIVE {TRUSTED_ROLES}, "
         f"asked(name) AS (VALUES {names}), "
-        "rels(oid, sch, tab) AS ("
+        f"rels(oid, sch, tab, {_RELATION}) AS ("
         + relation(f"asked JOIN pg_catalog.pg_class AS c ON c.relname {EQ} asked.name")
         + ("" if not any("\n" in table for table in tables) else " UNION " + relation("pg_catalog.pg_class AS c")
            + f" AND pg_catalog.strpos(CAST(c.relname AS pg_catalog.text), pg_catalog.chr(10)) {GT} 0")
         + "), "
-        "cols(rel, num, typ, mod, sch, tab, col) AS (SELECT att.attrelid, att.attnum, att.atttypid, att.atttypmod, "
-        "rels.sch, rels.tab, CAST(att.attname AS pg_catalog.text) FROM rels "
+        f"cols(rel, num, typ, mod, sch, tab, col, {_RELATION}) AS (SELECT att.attrelid, att.attnum, att.atttypid, "
+        f"att.atttypmod, rels.sch, rels.tab, CAST(att.attname AS pg_catalog.text), {_of('rels')} FROM rels "
         f"JOIN pg_catalog.pg_attribute AS att ON att.attrelid {EQ} rels.oid "
         f"WHERE att.attnum {GT} 0 AND NOT att.attisdropped), "
         f"{_REACHED}, {_CONVERTED}, "
@@ -262,7 +273,9 @@ def column_facts_statement(tables: Sequence[str]) -> str:
         "CAST(t.typname AS pg_catalog.text) AS type_name, CAST(el.typname AS pg_catalog.text) AS element_name, "
         "(SELECT tg.trusted FROM targets AS tg) AND NOT EXISTS (SELECT 1 FROM chain AS ch "
         f"WHERE {key('ch', EQ, 'cols')} AND NOT {trusted_role('ch.owner')}) AS owners_trusted, "
-        "CAST(k.top AS bigint) AS cast_target, CAST(k.fn AS bigint) AS cast_function "
+        "CAST(k.top AS bigint) AS cast_target, CAST(k.fn AS bigint) AS cast_function, "
+        # The column's own type, and what the relation is to the call's locks (`pg_locks.Relation`).
+        f"CAST(cols.typ AS bigint) AS column_type, {_of('cols')} "
         f"FROM cols JOIN pg_catalog.pg_type AS t ON t.oid {EQ} cols.typ "
         f"LEFT JOIN pg_catalog.pg_type AS el ON t.typtype {EQ} 'b' AND el.oid {EQ} t.typelem "
         f"AND CAST(t.typsubscript AS pg_catalog.oid) {EQ} {oid_constant(ARRAY_SUBSCRIPT_HANDLER)} "
@@ -320,7 +333,7 @@ def facts_from_rows(rows: Iterable[tuple]) -> dict[tuple[str, str, str], ColumnF
     seen: dict[tuple[str, str, str], dict] = {}
     functions: dict[tuple[str, str, str], set[tuple[int, int]]] = {}
     for (schema, table, column, uncast, native, modifier, type_oid, of_an_array, type_name, element_name,
-         owners_trusted, target, function) in rows:
+         owners_trusted, target, function, *_) in rows:
         key = (schema, table, column)
         mark = f"{_NATIVE}{int(native)}" if native is not None and uncast is None else uncast
         if mark is not None and not plainly_named(type_name, element_name):
@@ -332,6 +345,31 @@ def facts_from_rows(rows: Iterable[tuple]) -> dict[tuple[str, str, str], ColumnF
             functions.setdefault(key, set()).add((int(target), int(function)))
     return {key: ColumnFacts(found=True, cast_functions=frozenset(sorted(functions.get(key, ()))), **facts)
             for key, facts in seen.items()}
+
+
+def relations_of(rows: Iterable[tuple]) -> dict[Name, Relation]:
+    """Each relation `column_facts_statement`'s or `pg_locks.relations_statement`'s `rows` are of, by its schema and
+    name, as the last columns of each row have it. A schema the role may not use is one the source says it may not:
+    nothing else, no answer included, reads as that."""
+    found = {}
+    for row in rows:
+        oid, kind, may_select, may_use, has_children = row[-len(RELATION_FACTS):]
+        found[row[0], row[1]] = Relation(int(oid), kind, may_select is True, may_use is not False, has_children is True)
+    return found
+
+
+def types_of(rows: Iterable[tuple]) -> dict[tuple[str, str, str], int]:
+    """The oid of the type of each column `column_facts_statement`'s `rows` are of, by (schema, table, column)."""
+    return {(row[0], row[1], row[2]): int(row[-len(RELATION_FACTS) - 1]) for row in rows}
+
+
+def digits_of(rows: Iterable[tuple]) -> dict[tuple[str, str, str], str]:
+    """The type of each numeric column, or column of an array of them, `column_facts_statement`'s `rows` are of, by
+    (schema, table, column), as a statement on the source writes it, its precision and its scale with it."""
+    return {(schema, table, column): "pg_catalog.numeric" + (
+                f"({modifier - 4 >> 16 & 0xFFFF}, {((modifier - 4 & 0x7FF) ^ 0x400) - 0x400})" if modifier >= 0 else ""
+            ) + ("[]" if of_an_array else "")
+            for schema, table, column, _, _, modifier, type_oid, of_an_array, *_ in rows if type_oid == NUMERIC}
 
 
 # Why a column is not read (`refusal_reason`).

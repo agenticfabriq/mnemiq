@@ -29,14 +29,13 @@ def snap():
 
 
 def test_pipeline_covers_the_whole_source(snap):
-    adapter = _adapter()
     # One binding per table the SOURCE has, which is what "covers the whole source" means.
     # It was `== 29` against a catalogue that now reports 32.
     # FIRST, so an unseeded database says so. Reached with MNEMIQ_PG_DSN set and nothing
     # seeded -- a supported state, since `conftest._seed_acme` no-ops without the CSV
     # directory -- a later `0 > 0` fails with a bare AssertionError instead.
-    assert_acme_seeded(adapter)
-    tables = source_table_count(adapter)
+    assert_acme_seeded()
+    tables = source_table_count()
     assert len(snap.source_bindings) == tables
     assert len(snap.columns) > tables
     assert snap.relationships, "ACME has foreign keys"

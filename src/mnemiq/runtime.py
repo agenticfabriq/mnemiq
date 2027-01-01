@@ -19,7 +19,7 @@ from mnemiq.agent.modes import DEFAULT_MODE, MODES, Mode, build_agent, card_styl
 from mnemiq.agent.route import Router, StaticRouter, UnknownMode
 from mnemiq.assembly import build_components
 from mnemiq.adapters import place
-from mnemiq.adapters.base import NoConnectionInTime, SourceStoppedAnswering
+from mnemiq.adapters.base import NoConnectionInTime, SourceStoppedAnswering, StatementRefused
 from mnemiq.authz.grants import UNAVAILABLE, AuthzProvider, DenyAll, FileAuthzProvider, GrantSet
 from mnemiq.cache.store import L1Cache, NullCache, TwoTierCache
 from mnemiq.config import DEFAULT_RETRIEVAL_K, Settings
@@ -82,16 +82,21 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 # The refusal a write gets when it was not sent -- no connection to the source came free within the time it may
-# wait, or the one its setup opened was refused, or other calls on the source held it back until that time ran out --
-# so nothing of it ran.
+# wait, or the one its setup opened was refused, or other calls on the source, or a change to a table it reads, held it
+# back until that time ran out -- so nothing of it ran.
 WRITE_NOT_SENT = ("the source did not answer: no connection to it came free in time or could be opened, or other "
-                  "calls on it held the write back, so the write was not sent; it may be sent again")
+                  "calls on it or a change to a table held the write back, so the write was not sent; it may be sent "
+                  "again")
 # The refusal a write gets when the source stopped answering while it ran -- a connection its statement needed was
-# refused -- so its transaction was rolled back; but it had been sent, so what it set off outside the transaction may
-# have happened, and no retry is promised.
-WRITE_NOT_APPLIED = ("the source stopped answering while the write ran; its transaction was rolled back, so it was not "
-                     "applied, but anything it set off outside the transaction may have happened: check before "
-                     "sending it again")
+# refused -- or a table it read was rewritten there meanwhile, so its transaction was rolled back; but it had been sent,
+# so what it set off outside the transaction may have happened, and no retry is promised.
+WRITE_NOT_APPLIED = ("the source stopped answering while the write ran, or a table it read was rewritten there; its "
+                     "transaction was rolled back, so it was not applied, but anything it set off outside the "
+                     "transaction may have happened: check before sending it again")
+# The refusal a write gets that the adapter's own check of it stopped. It does not say what stopped it, which can name what
+# an access policy hides from the caller.
+WRITE_REFUSED_UNSENT = ("mnemiq refused the write before it was sent: its check of what the write reads and writes on the "
+                        "source did not pass, so nothing was written; the log says why")
 
 # The modes Superset mode does not offer. A deployment in that mode has no agent for them, and its router refuses them.
 _NOT_OFFERED_IN_SUPERSET_MODE = frozenset({"deep"})
@@ -1101,18 +1106,26 @@ class Runtime:
             logger.warning("an approved write was not sent, checked as it was about to be: %s", exc)
             return WriteResult(approved=False, refusal=SnapshotUnavailable.MESSAGE, target=None)
         except SourceStoppedAnswering:
-            # The source stopped answering while the write ran: its transaction was rolled back, so it is not the
-            # source's refusal; but it had been sent, so what it set off outside the transaction may have happened.
-            logger.warning("a write's source stopped answering while it ran; its transaction was rolled back")
+            # The source stopped answering while the write ran, or a table it read was rewritten there: its transaction
+            # was rolled back, so it is not the source's refusal; but it had been sent, so what it set off outside the
+            # transaction may have happened.
+            logger.warning("a write's source stopped answering, or a table it read was rewritten there, while it ran; "
+                           "its transaction was rolled back")
             return WriteResult(approved=False, refusal=WRITE_NOT_APPLIED, target=verdict.target,
                                plan_sql=verdict.plan_sql, target_sql=verdict.target_sql, asked_sql=verdict.asked_sql,
                                narrowed=getattr(verdict, "narrowed", None))
         except NoConnectionInTime:
             # No connection to the source came free within the time a write may wait, or the one its setup opened was
-            # refused, or other calls on the source held it back that long: nothing of it ran, so it is not the
+            # refused, or other calls or a change on the source held it back that long: nothing of it ran, so it is not the
             # source's refusal, and the same write may be sent again.
-            logger.warning("a write was not sent: no connection to the source in time, or other calls held it back")
+            logger.warning("a write was not sent: no connection to the source in time, or something on it held it back")
             return WriteResult(approved=False, refusal=WRITE_NOT_SENT, target=verdict.target,
+                               plan_sql=verdict.plan_sql, target_sql=verdict.target_sql, asked_sql=verdict.asked_sql,
+                               narrowed=getattr(verdict, "narrowed", None))
+        except StatementRefused as exc:
+            # Refused by the adapter's own check, not by the source. Why is for the log, as the source's words are below.
+            logger.warning("mnemiq refused a write before it was sent: %s", exc)
+            return WriteResult(approved=False, refusal=WRITE_REFUSED_UNSENT, target=verdict.target,
                                plan_sql=verdict.plan_sql, target_sql=verdict.target_sql, asked_sql=verdict.asked_sql,
                                narrowed=getattr(verdict, "narrowed", None))
         except Exception as exc:  # the read-only attach backstop rejects the write here

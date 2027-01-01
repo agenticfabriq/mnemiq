@@ -27,6 +27,7 @@ import socket
 import sqlite3
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -37,13 +38,13 @@ import psycopg
 import pytest
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
+from mnemiq.adapters import call_locks, pg_locks, pg_projection
 from mnemiq.adapters import duckdb as duckdb_module
-from mnemiq.adapters import pg_projection
-from mnemiq.adapters.base import QueryTimedOut, SourceNotReached
+from mnemiq.adapters.base import QueryCancelled, QueryTimedOut, SourceNotReached
 from mnemiq.adapters.duckdb import NoConnectionInTime
 from mnemiq.adapters.federated import FederatedAdapter, SourceSpec
 from tests.pg_server import server_dsn
-from tests.test_a_postgresql_source_is_sent_no_filter import (_CATALOGUE_BATCH, _CHECK_COPY, _LEFT, SHAPES,
+from tests.test_a_postgresql_source_is_sent_no_filter import (_CATALOGUE_BATCH, _CHECK_COPY, _FACTS, _LEFT, _MADE_OF, SHAPES,
                                                               _attached, _checks_own, _sent, _statements)
 from tests.test_a_postgresql_statement_is_decided_with_its_own_operators_and_casts import World
 
@@ -137,15 +138,25 @@ CHANGED = {
     "the fields of a composite an array in a composite holds": Changed(
         "public.holder", ("('high', ARRAY[('is a', 'is b')::public.inner_pair])",), _exchange("inner_pair"),
         ({"m": "high", "ps": [{"b": "is a", "a": "is b"}]},), HOLDER.replace("p public.inner_pair, ", "")),
+    "a column added to the table whose row type it is": Changed(
+        "public.other", ("(1, 'is b')",), ("ALTER TABLE public.other ADD COLUMN c integer",),
+        ({"a": 1, "b": "is b", "c": None},), "CREATE TABLE public.other (a integer, b text);\n"),
+}
+
+
+# A composite two of whose fields differ in case alone, of which DuckDB makes no table: no statement on a table with a
+# column of it is sent, as no lock can be shown to be held for it.
+APART_IN_CASE = {
     "two fields whose names differ in case alone exchanging them": Changed(
         "public.pair", ("('is a', 'is A')",), _exchange("pair", "a", '"A"'), ({"A": "is a", "a": "is A"},),
         'CREATE TYPE public.pair AS (a text, "A" text);\n'),
     "a field added to two whose names differ in case alone": Changed(
         "public.pair", ("('is a', 'is A')",), ("ALTER TYPE public.pair ADD ATTRIBUTE c integer",),
         ({"a": "is a", "A": "is A", "c": None},), 'CREATE TYPE public.pair AS (a text, "A" text);\n'),
-    "a column added to the table whose row type it is": Changed(
-        "public.other", ("(1, 'is b')",), ("ALTER TABLE public.other ADD COLUMN c integer",),
-        ({"a": 1, "b": "is b", "c": None},), "CREATE TABLE public.other (a integer, b text);\n"),
+    "a field added to a composite that holds such a one": Changed(
+        "public.holder", ("(1, ('is a', 'is A'))",), ("ALTER TYPE public.holder ADD ATTRIBUTE c integer",),
+        ({"n": 1, "p": {"a": "is a", "A": "is A"}, "c": None},),
+        'CREATE TYPE public.pair AS (a text, "A" text); CREATE TYPE public.holder AS (n integer, p public.pair);\n'),
 }
 
 
@@ -194,7 +205,13 @@ def _read(adapter, sql: str) -> tuple[list[tuple], int, int]:
         adapter.execute_write(sql, ["fa"]) if hasattr(adapter, "execute_write") and not sql.startswith("SELECT")
         else adapter.execute(sql))))
     return (answer[0], sum(_CATALOGUE_BATCH in statement for statement in sent),
-            sum(bool(_CHECK_COPY.fullmatch(statement)) for statement in sent))
+            sum(_asks_of_columns(statement) for statement in sent))
+
+
+def _asks_of_columns(statement: str) -> bool:
+    """Whether `statement` is one of the check's questions about columns and their types, and none of its locks'."""
+    return (found := _CHECK_COPY.fullmatch(statement)) is not None and found["columns"] in (
+        _FACTS, _MADE_OF, '"function_oid"')
 
 
 TWO_SHAPES = ["single read-only", "federated writable"]
@@ -219,6 +236,21 @@ def test_a_type_changed_under_its_oid_is_read_as_it_now_is(worlds, name, shape):
     assert read_again == (1 if shape.startswith("single") else 2)  # each source attached, once
     assert _read(adapter, sql)[:2] == (holds, 0)
     assert adapter.execute(f"SELECT n FROM {prefix}t_other") == [(7,)]
+
+
+@pytest.mark.parametrize("shape", TWO_SHAPES)
+@pytest.mark.parametrize("name", list(APART_IN_CASE))
+def test_a_table_with_a_composite_whose_fields_differ_in_case_alone_is_refused_whatever_is_read_of_it(worlds, name, shape):
+    case = APART_IN_CASE[name]
+    world = _world(worlds, case)
+    adapter, prefix = _attached(shape, world.as_reader)
+    for then in ((), case.then):
+        if then:
+            _change(world, then)
+        for column in ("c", "id"):
+            with pytest.raises(duckdb.PermissionException, match="two of whose fields differ in case alone"):
+                adapter.execute(f"SELECT {column} FROM {prefix}t_case")
+        assert adapter.execute(f"SELECT n FROM {prefix}t_other") == [(7,)]
 
 
 def _run(adapter, prefix: str, sql: str) -> None:
@@ -469,10 +501,70 @@ def test_a_write_is_sent_where_the_source_does_not_say_what_its_table_is(worlds,
     assert world.run("SELECT count(*) FROM public.t_case") == [(2,)]
 
 
+NOT_HELD = ("the source of catalog '{}' did not let the table a write writes be held until it has run, or did not say that it "
+            "is: the write is checked, and a change of the table can still come before it is sent")
+
+
+@pytest.mark.parametrize(("granted", "timeout_s"), [("INSERT", None), ("INSERT", 20), ("INSERT (id, c)", 20)])
+@pytest.mark.parametrize("refused", ["SELECT ON pg_catalog.pg_locks", "EXECUTE ON FUNCTION pg_catalog.pg_relation_filenode(regclass)",
+                                     "EXECUTE ON FUNCTION pg_catalog.pg_table_is_visible(oid)"],
+                         ids=["which locks it holds", "where a table's rows are", "something it does not ask"])
+@pytest.mark.parametrize("shape", WRITABLE)
+def test_a_write_is_checked_and_sent_where_the_source_does_not_say_that_its_table_is_held(worlds, caplog, shape, refused,
+                                                                                          granted, timeout_s):
+    """By a role that may insert alone, whose lock on the table comes after what the check read of it, to be compared under
+    that lock with what only some roles may be told. The check without the lock still notices what the table is made of."""
+    world = _world(worlds, MONEY)
+    with psycopg.connect(world.dsn, autocommit=True) as con:
+        con.execute(f'REVOKE ALL ON public.t_case FROM PUBLIC, "{world.reader}"; GRANT {granted} ON public.t_case TO "{world.reader}"')
+        con.execute(f"REVOKE {refused} FROM PUBLIC")
+    adapter, prefix = _attached(shape, world.as_reader, statement_timeout_s=20)
+    writes, sent, started = ("INSERT INTO {t} SELECT n, 1.25 FROM {o}", "INSERT INTO {t} SELECT 9, 1.25 FROM {o} LIMIT 1",
+                             "INSERT INTO {t} VALUES (2, 1.25)", "INSERT INTO {t} VALUES (2, 1.2345)"), [], time.monotonic()
+    for sql in writes:
+        if "1.2345" in sql:
+            _change(world, MONEY.then)
+        _send(adapter, prefix, sql.format(t=f"{prefix}t_case", o=f"{prefix}t_other"), timeout_s, lambda: sent.append(None))
+    assert len(sent) == len(writes) and time.monotonic() - started < 15
+    with psycopg.connect(world.as_maker) as con:
+        stored = con.execute("SELECT id, c::text FROM public.t_case ORDER BY id, c").fetchall()
+    assert stored == [
+        (1, "19.0000"), (2, "1.2345"), (2, "1.2500"), (7, "1.2500"), (9, "1.2500")]
+    said = {r.getMessage() for r in caplog.records if r.levelname == "WARNING"}
+    assert said == (set() if "visible" in refused else {NOT_HELD.format("fa" if prefix else "src")})
+
+
+@pytest.mark.parametrize("timeout_s", [None, 20])
+@pytest.mark.parametrize("asks", ["comparison_statement", "children_statement"], ids=["the comparison", "what stands beneath it"])
+@pytest.mark.parametrize("shape", WRITABLE)
+def test_a_write_is_checked_and_sent_where_the_source_takes_too_long_to_say_that_its_table_is_held(worlds, monkeypatch, caplog,
+                                                                                                   shape, asks, timeout_s):
+    """Its own statement timeout ends the question: that is asked once a call, and the write is checked without it."""
+    world, ask, asked = _world(worlds, MONEY, "CREATE TABLE public.t_below () INHERITS (public.t_case);"), getattr(pg_locks, asks), []
+    with psycopg.connect(world.dsn, autocommit=True) as con:
+        con.execute(f'REVOKE ALL ON public.t_case FROM PUBLIC, "{world.reader}"; GRANT INSERT ON public.t_case TO "{world.reader}"')
+    adapter, prefix = _attached(shape, world.as_reader, statement_timeout_s=1)
+    _send(adapter, prefix, f"INSERT INTO {prefix}t_case VALUES (2, 1.25)", timeout_s, None)
+    _change(world, MONEY.then)
+
+    def slow(*args, **more) -> str:
+        asked.append(None)
+        return f"SELECT * FROM ({ask(*args, **more)}) AS f WHERE (SELECT pg_catalog.pg_sleep(20)) IS NOT NULL"
+
+    monkeypatch.setattr(pg_locks, asks, slow)
+    for each in (3, 4):
+        _send(adapter, prefix, f"INSERT INTO {prefix}t_case VALUES ({each}, 1.2345)", timeout_s, None)
+    assert len(asked) == 2
+    assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == [NOT_HELD.format("fa" if prefix else "src")] * 2
+    with psycopg.connect(world.as_maker) as con:
+        assert con.execute("SELECT c::text FROM public.t_case WHERE id > 2").fetchall() == [("1.2345",)] * 2
+
+
 @pytest.mark.parametrize("read_before", [True, False])
 @pytest.mark.parametrize("sql", ["INSERT INTO {t} VALUES (2, 1.25)", "UPDATE {t} SET c = 1.25"])
 def test_a_write_is_sent_where_another_source_holding_a_table_of_its_name_is_not_reached(worlds, sql, read_before):
-    """The plan names the table alone; the write goes to one, and the check asks that one."""
+    """The plan names the table alone; the write goes to one, and the check asks that one. An UPDATE scans the table too,
+    and which source's that is DuckDB tells by its record of them all, for which it opens each: it is not sent."""
     world, other = _world(worlds, MONEY), _world(worlds, MONEY)
     adapter, prefix = _attached("federated writable", world.as_reader, other.as_reader)
     if read_before:
@@ -483,6 +575,11 @@ def test_a_write_is_sent_where_another_source_holding_a_table_of_its_name_is_not
                     (other.reader,))
     with pytest.raises(psycopg.OperationalError, match="not permitted to log in"):
         psycopg.connect(other.as_reader)
+    if sql.startswith("UPDATE"):
+        with pytest.raises(SourceNotReached, match="was not sent"):
+            adapter.execute_write(sql.format(t=f"{prefix}t_case"), ["fa"], 20)
+        assert world.run("SELECT c::text FROM public.t_case") == [("19.00",)]
+        return
     adapter.execute_write(sql.format(t=f"{prefix}t_case"), ["fa"], 20)
     assert world.run("SELECT c::text FROM public.t_case ORDER BY id DESC LIMIT 1") == [("1.25",)]
 
@@ -501,7 +598,7 @@ def test_a_read_the_source_does_not_answer_the_check_about_is_refused_and_asked_
     assert sum("pg_auth_members" in statement for statement in _statements(_sent(adapter._con, read))) == 1
 
 
-def test_a_write_to_a_table_dropped_on_the_source_fails_as_the_source_fails_it(worlds):
+def test_a_write_to_a_table_dropped_on_the_source_is_not_sent(worlds):
     """And nothing is read again for it: DuckDB's record of a table alone is not what the check is about."""
     world = _world(worlds, MONEY)
     adapter, _ = _attached("single writable", world.as_reader)
@@ -510,7 +607,7 @@ def test_a_write_to_a_table_dropped_on_the_source_fails_as_the_source_fails_it(w
         con.execute("DROP TABLE public.t_other")
 
     def write() -> None:
-        with pytest.raises(duckdb.Error, match='relation "public.t_other" does not exist'):
+        with pytest.raises(duckdb.PermissionException, match="the source has no such table as it names"):
             adapter.execute("INSERT INTO t_other VALUES (1)")
 
     assert not any(_CATALOGUE_BATCH in statement for statement in _statements(_sent(adapter._con, write)))
@@ -544,7 +641,7 @@ def test_no_statement_of_a_call_is_sent_twice_where_the_source_does_not_say_what
 
 @pytest.mark.parametrize("shape", WRITABLE)
 def test_no_statement_of_a_call_is_sent_twice_where_a_later_one_has_the_catalogue_read_again(worlds, shape):
-    """For a numeric's digits, for a type recorded otherwise than the source has it, and for the lock held alone."""
+    """For a numeric's digits, and for a type recorded otherwise than the source has it."""
     world = _world(worlds, DIGITS, "CREATE TABLE public.t_log (id integer);\n"
                    "CREATE TYPE public.v AS (no integer, v int2vector); CREATE TABLE public.t_v (vs public.v[]);\n"
                    "INSERT INTO public.t_v VALUES (ARRAY[ROW(7, '1')::public.v]);\n")
@@ -554,9 +651,9 @@ def test_no_statement_of_a_call_is_sent_twice_where_a_later_one_has_the_catalogu
     log, lock = f"INSERT INTO {prefix}t_log", duckdb_module._catalogue_lock(adapter._con)
     assert _send_all(adapter, (
         f"{log} VALUES (1)", f"{log} SELECT 2 FROM {prefix}t_case WHERE c = 19.99",
-        f"{log} SELECT 3 FROM {prefix}t_v WHERE vs[1].no = 7", f"{log} SELECT 4 FROM (SELECT count(*) FROM pg_clear_cache())")) == 1
+        f"{log} SELECT 3 FROM {prefix}t_v WHERE vs[1].no = 7")) == 1
     assert lock.generation == 3 and len(lock.as_new) == (2 if prefix else 1)  # as each source has it
-    assert world.run("SELECT id FROM public.t_log ORDER BY id") == [(1,), (2,), (3,), (4,)]
+    assert world.run("SELECT id FROM public.t_log ORDER BY id") == [(1,), (2,), (3,)]
 
 
 class _Silent:
@@ -616,7 +713,7 @@ def test_a_write_to_a_source_that_is_no_postgresql_one_is_asked_about_nowhere(wo
 
 
 @pytest.mark.parametrize("read_before", [True, False])
-@pytest.mark.parametrize("sql", ["INSERT INTO {t} VALUES (2, 1.2345)", "UPDATE {t} SET c = 1.2345"])
+@pytest.mark.parametrize("sql", ["INSERT INTO {t} VALUES (2, 1.2345)"])
 def test_a_write_waits_for_no_other_source_on_account_of_the_table_it_writes(worlds, sql, read_before):
     """One that holds a table of the written one's name, and has stopped answering: the plan names the table alone. The
     write's own source is asked, so the column's digits, changed since, are noticed."""
@@ -750,10 +847,11 @@ def _three(worlds) -> tuple[World, FederatedAdapter]:
     return world, adapter
 
 
+@pytest.mark.parametrize("timeout_s", [20, None], ids=["", "no limit of its own"])
 @pytest.mark.parametrize("always", [False, True], ids=["once", "each time"])
 @pytest.mark.parametrize("silent", [["fb"], ["fb", "fc"]], ids=["one", "two"])
 def test_a_source_that_does_not_answer_the_check_loses_its_own_comparison_and_no_other(worlds, monkeypatch, caplog,
-                                                                                        silent, always):
+                                                                                        silent, always, timeout_s):
     """The write takes rows, and no column, from two sources beside the one it writes, whose column's digits changed: it is
     begun again without each that does not answer, one fewer each time, and stored as the column now is, sent once."""
     world, adapter = _three(worlds)
@@ -768,24 +866,27 @@ def test_a_source_that_does_not_answer_the_check_loses_its_own_comparison_and_no
 
     monkeypatch.setattr(duckdb_module, "_column_facts", asks)
     write = "INSERT INTO fa.public.t_case SELECT 2, 1.2345 FROM fb.public.t_other, fc.public.t_other"
-    assert adapter.execute_write(write, ["fa", "fb", "fc"], 20, before_send=lambda: sent.append("sent")) == [(1,)]
+    assert adapter.execute_write(write, ["fa", "fb", "fc"], timeout_s, before_send=lambda: sent.append("sent")) == [(1,)]
     assert sent == ["sent"] and world.run("SELECT c::text FROM public.t_case WHERE id = 2") == [("1.2345",)]
-    # the last call of the check asked each that is left twice, before and after DuckDB read the catalogue again
-    rounds = [["fa", "fb"], ["fa", "fc", "fa", "fc"]] if silent == ["fb"] else [["fa", "fb"], ["fa", "fc"], ["fa", "fa"]]
+    # the last time each that is left is asked three times: before DuckDB read the catalogue again, after, and under the
+    # locks the call then takes
+    rounds = [["fa", "fb"], ["fa", "fc"] * 3] if silent == ["fb"] else [["fa", "fb"], ["fa", "fc"], ["fa"] * 3]
     assert asked == [catalog for each in rounds for catalog in each]
     assert [r.getMessage() for r in caplog.records if r.levelname == "WARNING"] == [
         NOT_COMPARED.format(c, "its statement timeout ended it") for c in silent]
 
 
 def test_a_call_begun_again_without_a_source_has_the_time_that_is_left_of_its_limit(worlds, monkeypatch):
-    """Two sources each take the check longer than half of it: the call ends at its limit, and nothing of it is sent."""
+    """Two sources each take the check longer than half of it: the call ends at its limit, as one whose time ran out and
+    not as one that waited for a table or for the record, and nothing of it is sent."""
     world, adapter = _three(worlds)
     due = [_unanswered_once(monkeypatch, "_column_facts", catalog) for catalog in ("fb", "fc")]
     sent, started = [], time.monotonic()
-    with pytest.raises((QueryTimedOut, NoConnectionInTime)):
+    with pytest.raises((QueryTimedOut, NoConnectionInTime)) as ended:
         adapter.execute_write("INSERT INTO fa.public.t_case SELECT 2, 1.2345 FROM fb.public.t_other, fc.public.t_other",
                               ["fa", "fb", "fc"], 1.6, before_send=lambda: sent.append("sent"))
     assert time.monotonic() - started < 5 and due == [[], []] and not sent
+    assert "was being changed on the source" not in str(ended.value)
     assert world.run("SELECT id FROM public.t_case") == [(1,)]
 
 
@@ -929,12 +1030,12 @@ def _ended_before_a_record_was_made(adapter, world: World, monkeypatch) -> None:
 
     def ended(hold, cursor) -> bool:
         read_again(hold, cursor)
-        raise duckdb.InterruptException("its time ran out")
+        raise duckdb.InterruptException("its time ran out")  # as it begins again, so what held it up is said
 
     read_again = duckdb_module._Hold.read_again
     with monkeypatch.context() as patched:
         patched.setattr(duckdb_module._Hold, "read_again", ended)
-        with pytest.raises(duckdb.InterruptException, match="its time ran out"):
+        with pytest.raises(NoConnectionInTime, match="its time ran out"):
             adapter.execute("SELECT n FROM t_other")
 
 
@@ -1019,11 +1120,11 @@ def test_what_a_failing_write_sees_of_before_a_change_is_not_what_another_call_r
 
 @pytest.mark.parametrize("timeout_s", [None, 20])
 def test_the_sources_time_limit_holds_for_a_call_that_began_its_transaction_again(worlds, timeout_s):
-    """Its first call is a write that waits for a lock another session keeps."""
+    """Its first call is a write that waits for a lock another session keeps, one the check's own of the table passes."""
     world, sent = _world(worlds, MONEY), []
     adapter, prefix = _attached("federated writable", world.as_reader, statement_timeout_s=1)
     with psycopg.connect(world.dsn) as holding:
-        holding.execute("LOCK TABLE public.t_case IN ACCESS EXCLUSIVE MODE")
+        holding.execute("LOCK TABLE public.t_case IN SHARE MODE")
         started = time.monotonic()
         with pytest.raises((duckdb.Error, QueryTimedOut), match="statement timeout|timed out"):
             adapter.execute_write(f"INSERT INTO {prefix}t_case VALUES (2, 1.25)", ["fa"], timeout_s,
@@ -1227,7 +1328,8 @@ def _refused(adapter, sql: str, why: str) -> None:
                            match=f'column "c" of .*"t_case" is not read through DuckDB: {why}'):
             adapter.execute(sql)
     sent = _statements(_sent(adapter._con, run))
-    assert not any(_CATALOGUE_BATCH in statement or '"t_case"' in statement for statement in sent), sent
+    assert not any(_CATALOGUE_BATCH in statement or '"t_case"' in statement and not _checks_own(statement)
+                   for statement in sent), sent
 
 
 def _failing(adapter, sql: str, error: type[duckdb.Error], why: str) -> int:
@@ -1319,8 +1421,8 @@ def test_a_write_that_gives_a_numeric_of_digits_duckdb_does_not_hold_a_value_is_
 
 @pytest.mark.parametrize("shape", WRITABLE)
 def test_a_writes_text_is_read_once_and_only_for_a_table_with_a_column_that_asks_it(worlds, monkeypatch, shape):
-    """However many such columns the table has, and however often the check starts again: here once more, for the digits of
-    the column written."""
+    """However many such columns the table has, and however often the check starts again: here twice more, for the digits of
+    the column written, without the call's locks and under them."""
     world = _world(worlds, MONEY, "CREATE TABLE public.t_four (id integer, c numeric(10, 2), d numeric(4, 12), "
                                   "e numeric(9, 14), f numeric(38, 39), g numeric(5, -2));\n")
     adapter, prefix = _attached(shape, world.as_reader)
@@ -1331,10 +1433,10 @@ def test_a_writes_text_is_read_once_and_only_for_a_table_with_a_column_that_asks
     monkeypatch.setattr(duckdb_module, "parse_one", lambda *args, **more: read.append(args) or parse(*args, **more))
     monkeypatch.setattr(duckdb_module, "_unreadable_columns", lambda *args: checks.append(args) or check(*args))
     _send(adapter, prefix, f"INSERT INTO {prefix}t_four (id, c) VALUES (1, 1.2345), (2, 5.4321)", None, None)
-    assert len(checks) == 2 and len(read) == 1
+    assert len(checks) == 3 and len(read) == 1
     assert world.run("SELECT id, c::text FROM public.t_four ORDER BY id") == [(1, "1.2345"), (2, "5.4321")]
     _send(adapter, prefix, f"INSERT INTO {prefix}t_case VALUES (2, 1.25)", None, None)
-    assert len(checks) == 3 and len(read) == 1
+    assert len(checks) == 4 and len(read) == 1
 
 
 @pytest.mark.parametrize("shape", WRITABLE)
@@ -1505,7 +1607,7 @@ CREATE TYPE public.pt AS (q integer, m public.mood, o public.odd, n numeric(3, -
 CREATE TYPE public.after AS (z integer); CREATE TYPE public.holds_after AS (a integer);
 CREATE TYPE public.made_after AS (z integer, m public.mood);
 ALTER TYPE public.holds_after ADD ATTRIBUTE s public.made_after;
-CREATE TYPE public.outer_pt AS (p public.pt, ps public.pt[], t text, "T" text, "a b" integer, "it's" integer);
+CREATE TYPE public.outer_pt AS (p public.pt, ps public.pt[], t text, "U" text, "a b" integer, "it's" integer);
 CREATE TYPE public.across AS (p early.pt, m early.mood, ps early.pt[]);
 CREATE TYPE unseen.mood AS ENUM ('u'); CREATE TYPE unseen.pt AS (m unseen.mood, p public.pt, e early.pt);
 CREATE TYPE public.of_unseen AS (p unseen.pt, m unseen.mood);
@@ -1735,7 +1837,7 @@ def test_a_column_made_one_of_a_domain_is_read_as_it_now_is(worlds):
     assert _read(adapter, "SELECT c FROM t_case")[:2] == (fresh, 1) and fresh == [("5",)]
 
 
-@pytest.mark.parametrize(("levels", "read"), [(99, True), (101, False), (600, False)])
+@pytest.mark.parametrize(("levels", "read"), [(99, True), (101, False)])
 def test_a_composite_of_types_within_one_another_is_read_to_a_depth_and_refused_by_name_past_it(worlds, levels, read):
     """And nothing is read again for it, and its table is read by its other columns, and written."""
     world = worlds("CREATE TYPE public.n_0 AS (v integer);\n" + "".join(
@@ -1749,6 +1851,24 @@ def test_a_composite_of_types_within_one_another_is_read_to_a_depth_and_refused_
         assert _failing(adapter, "SELECT c FROM t_case", duckdb.PermissionException, "more than 100 deep") == 0
     assert _read(adapter, "INSERT INTO t_case (id) VALUES (2)")[1] == 0
     assert adapter.execute("SELECT id FROM t_case") == [(1,), (2,)]
+
+
+@pytest.mark.parametrize(("levels", "of", "sent"), [
+    (165, "", True), (166, "", False), (600, "", False), (83, "[]", True), (84, "[]", False)])
+def test_a_table_with_a_composite_deeper_than_duckdb_makes_a_table_of_is_refused_whatever_is_read_of_it(worlds, levels, of,
+                                                                                                        sent):
+    """Which tables such a statement reads cannot be shown (`_Locks.account`). An array of a type counts as one more."""
+    world = worlds("CREATE TYPE public.n_0 AS (v integer);\n" + "".join(
+        f"CREATE TYPE public.n_{i} AS (v public.n_{i - 1}{of});\n" for i in range(1, levels))
+        + f"CREATE TABLE public.t_case (id integer, c public.n_{levels - 1}); CREATE TABLE public.t_other (n integer);\n")
+    adapter, _ = _attached("single read-only", world.as_reader)
+    for column, why in (("c", "more than 100 deep|makes no table with"), ("id", "a type DuckDB itself makes no table with")):
+        if sent and (column == "id" or levels < 100):
+            assert adapter.execute(f"SELECT {column} FROM t_case") == []
+            continue
+        with pytest.raises(duckdb.PermissionException, match=why):
+            adapter.execute(f"SELECT {column} FROM t_case")
+    assert adapter.execute("SELECT n FROM t_other") == []
 
 
 def test_a_field_of_an_enum_of_no_label_named_as_another_is_refused_and_nothing_read_again(worlds):
@@ -1979,14 +2099,14 @@ class _Records:
         self.records, self.live, self.wrong, self.made, self.readings = records, live or "s" * len(records), wrong, made, 0
         self.anothers, self._lock = anothers, duckdb_module._CatalogueLock()
 
-    def read_again(self, cursor) -> bool:
+    def read_again(self, cursor, at_once: bool = False) -> bool:
         self.readings += 1
         return self.anothers and self.readings == 1
 
-    def unreadable(self, cursor, statement, hold, targets, told) -> list:
+    def unreadable(self, cursor, statement, hold, targets, told, call) -> tuple[list, dict, Callable]:
         at = min(self.readings, len(self.records) - 1)
         return [duckdb_module._Stale("column c", (self.live[at],), self.records[at], True, self.wrong, self.made),
-                *self.beside]
+                *self.beside], {}, lambda: None
 
     def remembered(self) -> set[str]:
         """The records known to be how DuckDB records the type, of those it had."""
@@ -2113,6 +2233,240 @@ def test_a_call_that_finds_its_types_record_known_never_holds_the_catalogue_alon
         assert (True in held) is alone, held
 
 
+@pytest.mark.parametrize("shape", TWO_SHAPES)
+def test_calls_that_meet_a_type_recorded_otherwise_together_do_not_have_it_read_again_each(worlds, shape):
+    """Eight at once, while another session changes a table beside, one statement after another: the first of them has the
+    catalogue read again twice with no other between, and the others find the type known."""
+    world = _world(worlds, DIGITS, "CREATE TYPE public.v AS (no integer, v int2vector); CREATE TABLE public.t_v (vs public.v[]);\n"
+                   "INSERT INTO public.t_v VALUES (ARRAY[ROW(7, '1')::public.v]);\n")
+    adapter, prefix = _attached(shape, world.as_reader)
+    adapter.execute(f"SELECT n FROM {prefix}t_other")
+    lock, together, done = duckdb_module._catalogue_lock(adapter._con), threading.Barrier(9), threading.Event()
+    given, changes = [], []
+
+    def read() -> None:
+        together.wait(20)
+        try:
+            given.append(adapter.execute(f"SELECT vs[1].no FROM {prefix}t_v", 20))
+        except Exception as exc:  # noqa: BLE001 -- whatever it is, no answer
+            given.append(exc)
+
+    def change() -> None:
+        with psycopg.connect(world.as_maker, autocommit=True) as con:
+            together.wait(20)
+            while not done.is_set():
+                con.execute(f"ALTER TABLE public.t_case ALTER c TYPE numeric(12, {len(changes) % 5})")
+                changes.append(None)
+
+    readers, changer = [threading.Thread(target=read, daemon=True) for _ in range(8)], threading.Thread(target=change, daemon=True)
+    for each in (*readers, changer):
+        each.start()
+    for each in readers:
+        each.join(30)
+    done.set()
+    changer.join(10)
+    assert given == [[(7,)]] * 8 and changes and lock.generation <= 3, (given, lock.generation)
+    assert lock._owner is None and not lock._shared
+
+
+@pytest.mark.parametrize("write", [
+    "INSERT INTO {t} VALUES (2, 1.2345)", "INSERT INTO {t} SELECT 2, 1.2345", "UPDATE {t} SET c = 1.2345 WHERE id = 1",
+    "INSERT INTO {t} VALUES (1, 1.2345) ON CONFLICT (id) DO UPDATE SET c = excluded.c"],
+    ids=["an INSERT of values", "an INSERT of a query", "an UPDATE", "an upsert"])
+@pytest.mark.parametrize("shape", WRITABLE)
+def test_no_call_whose_transaction_is_older_than_a_change_makes_the_record_another_writes_by(worlds, monkeypatch, shape, write):
+    """The other has had the catalogue read again and begun its transaction again, before the change; it goes on as soon as
+    the record is dropped for the write, if it can. Each waits a second for the other at most, as one of them may be
+    waiting for the lock the other holds."""
+    world = _world(worlds, MONEY, "ALTER TABLE public.t_case ADD PRIMARY KEY (id); CREATE TABLE public.t_seen (x integer);\n"
+                   "INSERT INTO public.t_seen VALUES (1);\n")
+    adapter, prefix = _attached(shape, world.as_reader)
+    adapter.execute(f"SELECT count(c), (SELECT max(x) FROM {prefix}t_seen) FROM {prefix}t_case")
+    who, trace = threading.local(), []
+    begun, dropped, planned = (threading.Event() for _ in range(3))
+    begin_again, release, plan = call_locks._Locks.begin_again, duckdb_module._CatalogueLock.release, duckdb_module.projected_scans
+
+    def begins_again(self, *more) -> None:
+        begin_again(self, *more)
+        if getattr(who, "name", "") == "other" and not begun.is_set():
+            begun.set()
+            dropped.wait(1)
+
+    def released(self, exclusive) -> None:
+        release(self, exclusive)
+        if getattr(who, "name", "") == "writer" and exclusive and self._owner is None and not dropped.is_set():
+            dropped.set()
+            planned.wait(1)
+
+    def plans(*args, **more):
+        scans = plan(*args, **more)
+        if getattr(who, "name", "") == "other" and dropped.is_set():
+            planned.set()
+        return scans
+
+    monkeypatch.setattr(call_locks._Locks, "begin_again", begins_again)
+    monkeypatch.setattr(duckdb_module._CatalogueLock, "release", released)
+    monkeypatch.setattr(duckdb_module, "projected_scans", plans)
+
+    def run(name: str, call) -> threading.Thread:
+        def named() -> None:
+            who.name = name
+            trace.append((name, call()))
+        thread = threading.Thread(target=named, daemon=True)
+        thread.start()
+        return thread
+
+    with psycopg.connect(world.as_maker, autocommit=True) as con:
+        con.execute("ALTER TABLE public.t_seen ALTER x TYPE bigint")
+    other = run("other", lambda: adapter.execute(f"SELECT x FROM {prefix}t_seen", 20))
+    assert begun.wait(10)
+    _change(world, MONEY.then)
+    sql = write.format(t=f"{prefix}t_case")
+    writer = run("writer", lambda: adapter.execute_write(sql, ["fa"], 20) if prefix else adapter.execute(sql, 20))
+    for thread in (writer, other):
+        thread.join(30)
+    assert sorted(trace) == [("other", [(1,)]), ("writer", [(1,)])] and dropped.is_set()
+    assert world.run("SELECT count(*) FROM public.t_case WHERE c::text = '1.2345'") == [(1,)]
+
+
+@pytest.mark.parametrize("shape", WRITABLE)
+@pytest.mark.parametrize("sql", ["SELECT c FROM {t}", "INSERT INTO {t} VALUES (2, 1.2345)"], ids=["a read", "a write"])
+def test_a_cancel_while_the_new_record_is_compared_with_no_lock_on_the_source_is_the_calls_cancel(worlds, monkeypatch, shape, sql):
+    """As one is while the statement is checked under the call's locks: nothing is sent."""
+    world = _world(worlds, MONEY)
+    adapter, prefix = _attached(shape, world.as_reader)
+    adapter.execute(f"SELECT c FROM {prefix}t_case")
+    _change(world, MONEY.then)
+    lock, asks, slowed, cancelled, sent = (
+        duckdb_module._catalogue_lock(adapter._con), pg_projection.column_facts_statement, [], [], [])
+
+    def asked(tables) -> str:
+        if slowed or lock._owner is None:
+            return asks(tables)
+        slowed.append(None)
+        return f"SELECT * FROM ({asks(tables)}) AS f WHERE (SELECT pg_catalog.pg_sleep(20)) IS NOT NULL"
+
+    def cancels() -> None:
+        by = time.monotonic() + 20
+        with psycopg.connect(world.dsn, autocommit=True) as con:
+            while time.monotonic() < by and not cancelled:
+                cancelled.extend(con.execute("SELECT pg_catalog.pg_cancel_backend(pid) FROM pg_catalog.pg_stat_activity "
+                                             "WHERE usename = %s AND wait_event = 'PgSleep'", [world.reader]).fetchall())
+                time.sleep(0.01)
+
+    monkeypatch.setattr(pg_projection, "column_facts_statement", asked)
+    canceller = threading.Thread(target=cancels, daemon=True)
+    canceller.start()
+    with pytest.raises(QueryCancelled):
+        if prefix and sql.startswith("INSERT"):
+            adapter.execute_write(sql.format(t=f"{prefix}t_case"), ["fa"], 25, before_send=lambda: sent.append(None))
+        else:
+            adapter.execute_arrow(sql.format(t=f"{prefix}t_case"), 25, before_send=lambda: sent.append(None))
+    canceller.join(25)
+    assert slowed and cancelled == [(True,)] and not sent and lock._owner is None and not lock._shared
+    assert world.run("SELECT id, c::text FROM public.t_case") == [(1, "19.0000")]
+    assert adapter.execute(f"SELECT c FROM {prefix}t_case") == [(Decimal(19),)]
+
+
+@pytest.mark.parametrize("shape", ["single read-only", "federated read-only", "federated writable"])
+def test_a_source_that_refuses_a_connection_while_the_new_record_is_compared_is_not_reached(worlds, monkeypatch, shape):
+    """The statement was not sent, and may be sent again."""
+    world = _world(worlds, MONEY)
+    adapter, prefix = _attached(shape, world.as_reader)
+    adapter.execute(f"SELECT c FROM {prefix}t_case")
+    _change(world, MONEY.then)
+    read_anew, sent, refused = duckdb_module._read_anew, [], []
+
+    def refuses(*args) -> None:
+        with psycopg.connect(world.dsn, autocommit=True) as con:
+            con.execute(f"ALTER ROLE {world.reader} NOLOGIN")
+            con.execute("SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_stat_activity WHERE usename = %s",
+                        (world.reader,))
+        refused.append(None)
+        read_anew(*args)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(duckdb_module, "_read_anew", refuses)
+        with pytest.raises(SourceNotReached, match="was not sent"):
+            adapter.execute_arrow(f"SELECT c FROM {prefix}t_case", 20, before_send=lambda: sent.append(None))
+    assert refused and not sent
+    with psycopg.connect(world.dsn, autocommit=True) as con:
+        con.execute(f"ALTER ROLE {world.reader} LOGIN")
+    assert adapter.execute(f"SELECT c FROM {prefix}t_case") == [(Decimal(19),)]
+
+
+@pytest.mark.parametrize("shape", TWO_SHAPES)
+def test_the_sources_statement_timeout_while_the_new_record_is_compared_ends_the_call_there(worlds, monkeypatch, shape):
+    """As one does that had begun again, with nothing sent; and it is not waited for once more under the call's locks."""
+    world = _world(worlds, MONEY)
+    adapter, prefix = _attached(shape, world.as_reader, statement_timeout_s=1)
+    adapter.execute(f"SELECT c FROM {prefix}t_case")
+    _change(world, MONEY.then)
+    lock, asks, slowed, sent = duckdb_module._catalogue_lock(adapter._con), pg_projection.column_facts_statement, [], []
+
+    def asked(tables) -> str:
+        assert not slowed, "asked again"
+        if lock._owner is None:
+            return asks(tables)
+        slowed.append(None)
+        return f"SELECT * FROM ({asks(tables)}) AS f WHERE (SELECT pg_catalog.pg_sleep(20)) IS NOT NULL"
+
+    with monkeypatch.context() as patched:
+        patched.setattr(pg_projection, "column_facts_statement", asked)
+        with pytest.raises(NoConnectionInTime, match="was not sent; it may be sent again"):
+            adapter.execute_arrow(f"SELECT c FROM {prefix}t_case", 25, before_send=lambda: sent.append(None))
+    assert slowed and not sent and lock._owner is None and not lock._shared
+    assert adapter.execute(f"SELECT c FROM {prefix}t_case") == [(Decimal(19),)]
+
+
+# A type changed time and again: what it is made at the `i`th change, and what the column then holds.
+AGAIN = {
+    "an enum's label": (LABEL.kind, "'high'", MOOD, lambda i: (
+        f"ALTER TYPE public.mood RENAME VALUE '{f'n_{i - 1}' if i else 'high'}' TO 'n_{i}'",), lambda i: f"n_{i}"),
+    "a composite's field": (FIELDS.kind, FIELDS.values[0], PAIR, lambda i: (
+        f"ALTER TYPE public.pair RENAME ATTRIBUTE {f'n_{i - 1}' if i else 'a'} TO n_{i}",), lambda i: {f"n_{i}": "is a", "b": "is b"}),
+    "a numeric's digits": ("numeric(10, 2)", "19.99", "", lambda i: (
+        f"ALTER TABLE public.t_case ALTER c TYPE numeric({12 + i % 7}, {3 + i % 5})",), lambda i: Decimal("19.99")),
+}
+
+
+@pytest.mark.parametrize("shape", TWO_SHAPES)
+@pytest.mark.parametrize("name", list(AGAIN))
+@pytest.mark.parametrize("times", [1, 2, None], ids=["once", "twice", "without end"])
+def test_a_type_changed_again_once_its_record_is_read_and_before_the_call_has_its_locks_is_noticed(worlds, monkeypatch, times,
+                                                                                                   name, shape):
+    """The check under the locks finds DuckDB's record behind once more and the call goes round again: it answers by the last
+    change, or, where they do not end, is answered at its limit as the source not answering, with nothing sent."""
+    kind, value, made, then, holds = AGAIN[name]
+    world = _world(worlds, Changed(kind, (value,), (), (), made))
+    adapter, prefix = _attached(shape, world.as_reader)
+    sql, changes, sent = f"SELECT c FROM {prefix}t_case", [], []
+    adapter.execute(sql)
+    lock, begin_again = duckdb_module._catalogue_lock(adapter._con), call_locks._Locks.begin_again
+
+    def change() -> None:
+        _change(world, then(len(changes)))
+        changes.append(None)
+
+    def and_changed(self, *more) -> None:
+        before = lock.generation
+        begin_again(self, *more)
+        if lock.generation > before and (times is None or len(changes) <= times):
+            change()
+
+    monkeypatch.setattr(call_locks._Locks, "begin_again", and_changed)
+    change()
+    before, started = lock.generation, time.monotonic()
+    if times is None:
+        with pytest.raises(NoConnectionInTime, match="was not sent; it may be sent again"):
+            adapter.execute_arrow(sql, 3, before_send=lambda: sent.append(None))
+        assert not sent and len(changes) > 2 and time.monotonic() - started < 6
+    else:
+        rows = adapter.execute(sql, 20)
+        assert rows == [(holds(times),)] and lock.generation - before == times + 1 == len(changes)
+    assert lock._owner is None and not lock._shared
+
+
 def test_an_enum_duckdb_takes_for_a_type_it_knows_is_known_by_its_type_whichever_column_is_read_first(worlds):
     world = worlds("CREATE TYPE public.date AS ENUM ('mine');\n" + "".join(
         f"CREATE TABLE public.t_{i} (c public.date, d public.date);\n" for i in range(2)))
@@ -2127,8 +2481,8 @@ def test_a_record_of_no_enum_or_composite_is_refused_after_one_reading_and_never
     check = _Records("aaa", wrong=True, made=False)
     assert check.check(monkeypatch) == "refused" and check.readings == 1 and not check._lock.as_new
     check = _Records("abb")
-    check.beside = (duckdb_module._Stale("column n", ("s",), "x", False),)  # only written, and looked at three times
-    assert check.check(monkeypatch) == "let by" and check.remembered() == {"b"} and len(check._lock.as_new) == 1
+    check.beside = (duckdb_module._Stale("column n", ("s",), "x", False),)  # only written, and refused all the same
+    assert check.check(monkeypatch) == "refused" and check.readings == 1 and not check._lock.as_new
 
 
 @pytest.mark.parametrize("shape", TWO_SHAPES)
@@ -2248,10 +2602,28 @@ def test_what_a_type_is_made_of_is_asked_only_for_a_read_of_an_enum_or_a_composi
     # each under a bound of its own, what is left of the call's time, lifted right after it
     sent = _statements(_sent(adapter._con, lambda: adapter.execute(f"SELECT m FROM {kinds}", timeout_s=20)))
     own = [statement for statement in sent if _checks_own(statement)]
-    asks = [i for i, statement in enumerate(own) if _CHECK_COPY.fullmatch(statement)]
-    assert len(asks) == 2 * sources and len(own) == 3 * len(asks), sent
+    asks = [i for i, statement in enumerate(own) if _asks_of_columns(statement)]
+    # and before them the source's own wait for a lock, given back, and the call's locks, with the first one's bound
+    assert len(asks) == 2 * sources and len(own) == 3 * len(asks) + sources, sent
+    assert sum(_LEFT.search(statement) is not None for statement in own) == len(asks), sent
     for i in asks:
-        assert _LEFT.search(own[i - 1]) and own[i + 1] == pg_projection.TIME_LIMIT_RESTORED, sent
+        assert own[i + 1] == pg_projection.TIME_LIMIT_RESTORED, sent
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize("case", [LABEL, FIELDS], ids=["an enum", "a composite"])
+def test_what_a_type_is_made_of_is_asked_once_the_table_is_locked_and_on_that_connection(worlds, monkeypatch, case, shape):
+    """Asked where the connection that asks holds no lock on the table, it would answer nothing here, and the record would be
+    taken for another than the source's."""
+    world, made_of = _world(worlds, case), pg_projection.made_of_statement
+    adapter, prefix = _attached(shape, world.as_reader)
+    # Of a federation, both: a source the statement does not name is asked of its table of the name, and not locked.
+    sql = "SELECT a.c, b.c FROM fa.public.t_case a, fb.public.t_case b" if prefix else "SELECT c FROM t_case"
+    rows = adapter.execute(sql)
+    monkeypatch.setattr(pg_projection, "made_of_statement", lambda types: (
+        f"SELECT * FROM ({made_of(types)}) AS m WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_locks AS l WHERE l.granted AND "
+        "l.pid = pg_catalog.pg_backend_pid() AND l.relation = CAST('public.t_case' AS pg_catalog.regclass))"))
+    assert len(rows) == 1 and _read(adapter, sql)[:2] == (rows, 0)
 
 
 def test_a_column_the_reader_may_not_read_is_refused_by_the_source_and_the_others_are_read(worlds):
