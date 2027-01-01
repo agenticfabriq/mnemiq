@@ -614,7 +614,16 @@ def test_a_view_with_a_join_to_duckdb_that_sqlite_does_not_have_is_refused(tmp_p
 def test_a_statement_over_files_is_not_sent_once_its_time_has_run_out(tmp_path, kind, sql):
     """In `before_send`, while nothing of DuckDB's runs that the limit could end."""
     file = _file(tmp_path / "s.sqlite", "")
-    answer, error = _outcome(lambda: _alone(kind, file, read_only=False).execute_arrow(sql, 0.1, before_send=lambda: time.sleep(0.3)))
+    answer, error = _outcome(lambda: _alone(kind, file, read_only=False).execute_arrow(sql, 1, before_send=lambda: time.sleep(1.2)))
     assert answer is None and isinstance(error, duckdb.InterruptException) and "before its statement was sent" in str(error), (answer, error)
     with contextlib.closing(sqlite3.connect(file)) as made:
         assert made.execute("SELECT count(*) FROM x").fetchone() == (2,)
+
+
+def test_a_view_is_read_of_a_file_whatever_it_is_called(tmp_path):
+    """By a name mnemiq has for a schema of its own too, where such a view is made."""
+    file = _file(tmp_path / "s.sqlite", "CREATE VIEW v AS SELECT id FROM x; CREATE VIEW w AS SELECT current_user AS z FROM x; ")
+    adapter = FederatedAdapter([SourceSpec(id="it", kind="sqlite", target=file, catalog="not_called", schema="main")])
+    assert adapter.execute("SELECT count(*) FROM not_called.main.v") == [(2,)]
+    with pytest.raises(duckdb.PermissionException, match="could not be checked.*with no parenthesis"):
+        adapter.execute("SELECT z FROM not_called.main.w")

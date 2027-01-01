@@ -1134,9 +1134,9 @@ class _Locks:
         with closing(_opened(_own_names() - listed.keys(), settings)) as con:
             # DuckDB finds these before its own functions where a view says one's name alone, and behind any column.
             con.execute("; ".join([
-                f"ATTACH ':memory:' AS {_quoted(catalog)}", f"USE {_quoted(catalog)}", "CREATE SCHEMA not_called",
-                *_unreadable("MACRO", (f"not_called.{_quoted(name)}()" for name in sorted(_said_alone())))]))
-            path = f"{_quoted(catalog)}.main,{_quoted(catalog)}.not_called"
+                f"ATTACH ':memory:' AS {_quoted(catalog)}", f"USE {_quoted(catalog)}", f"CREATE SCHEMA {(none := f'{_quoted(catalog)}.not_called')}",
+                *_unreadable("MACRO", (f"{none}.{_quoted(name)}()" for name in sorted(_said_alone())))]))
+            path = f"{_quoted(catalog)}.main,{none}"
             with_none_called = f"SET search_path = {attach_literal(path)}"
             con.execute(with_none_called)
             for name in {of for found in reads_of.values() for of in found - views}:
@@ -1174,7 +1174,8 @@ class _Locks:
             raise _not_read(
                 f"the view {_written((catalog, 'main', listed[name][0]))} of a SQLite file could not be checked: it "
                 "names what is no table and no view of its file, reads itself, is made of views more than "
-                f"{_VIEWS_DEEP} deep or of more than {_VIEWS_MOST}, calls a function SQLite does not have, or is "
+                f"{_VIEWS_DEEP} deep or of more than {_VIEWS_MOST}, calls a function SQLite does not have, says one of "
+                "DuckDB's with no parenthesis (`current_user`, and `CURRENT_TIMESTAMP` where DuckDB works it out), or is "
                 "written as DuckDB does not read it, or not as SQLite does (`a asof JOIN b`)")
         return {(catalog, "main", listed[name][0]): made[name] for name in named}
 
@@ -1286,12 +1287,12 @@ class _Locks:
         return frozenset(self._older & set(every)), gone
 
     def is_written(self, table, catalog: str, schema: str, name: str) -> bool:
-        """Whether `table`, as the text of a write names it, is `name` in `schema` of `catalog`: one written alone is where such
-        a name is looked up first."""
+        """Whether `table`, as the text of a write names it, can be `name` in `schema` of `catalog`: one written alone is in any
+        schema such a name is looked up in, of which a string can set several, and one written with its catalog in any."""
         *within, last = (folded(part.name) for part in table.parts)
-        place = [folded(catalog), folded(schema)]
+        place, at = (folded(catalog), folded(schema)), [folded(part) for part in _read_back(self._path)]
         return last == folded(name) and (
-            set(within) <= set(place) if within else place == [folded(part) for part in _read_back(self._path)[:2]])
+            set(within) <= set(place) if within else place in zip(at[::2], at[1::2], strict=True))
 
     def _not_held(self, catalog: str) -> NoReturn:
         """Begin again, the table the statement writes in `catalog` checked there and not held: its source did not let it be

@@ -557,7 +557,8 @@ owner, and the other built-in types, types of trusted extensions, and a role's d
 refused where a role other than a superuser is a member of the superuser that owns them. DuckDB records each column's
 type when it first reads the source's catalogue; where it recorded a column of one of those enum or composite types, or
 of one of the built-in types it reads as they are, as another type, or one of a type it reads as text, most domains say,
-as anything else, or holds no record of a table the source holds under a name the statement reads, mnemiq has it read
+as anything else, or holds no record of a table the source holds under a name the statement reads, or none of a column
+of one, added or renamed since, mnemiq has it read
 the catalogue again before the statement and checks once more, so such a column is read by the type the source had at
 that check. The same goes for three changes that leave a column its type: a `numeric` given other digits, in an array
 too, an enum given other labels, and a composite given other fields, by their names, their order, their number and the
@@ -687,8 +688,8 @@ sent twice. Every connection to the source is opened with `lock_timeout` set to 
 connection is given the source's own `lock_timeout` back before anything else, for its own reads of the catalogue and
 for a write's wait for a row; one set tighter than half a second, by the role, the database or the connection's options,
 is what each wait lasts, and one set looser is how long a call waits for a table in all. A `statement_timeout` of the
-source's own that is tighter than that ends each such wait too, and the call asks again until its own limit. The source
-is attached once more at start for this.
+source's own that is tighter than that ends each such wait too, and the call asks again until its own limit; a later
+statement of a string is ended by it, and the string with it. The source is attached once more at start for this.
 
 Which tables a statement could read is taken from its text first, as widely as it could mean: the table in the schema the
 source is configured with, the one in `public`, and every table of the name in a schema whose name stands anywhere in

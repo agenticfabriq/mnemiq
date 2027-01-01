@@ -2841,6 +2841,34 @@ def test_a_write_that_reads_another_table_of_the_name_is_refused_for_the_one_it_
     assert _run(world.dsn, "SELECT n FROM old.t_case ORDER BY id") == [(2,), (3,)]
 
 
+@pytest.mark.parametrize("sql", ["UPDATE {t} SET n = 9 WHERE id = 1", "DELETE FROM {t} WHERE id = 1"])
+@pytest.mark.parametrize("named", ["t_old", "src.t_old"], ids=["alone", "with its catalog"])
+@pytest.mark.parametrize("path", ["src.public,src.old", "memory.main,src.old", "src.old"])
+def test_a_write_to_a_table_found_anywhere_on_the_path_a_string_sets_is_refused_as_it_is_there(worlds, path, named, sql):
+    other = ("CREATE SCHEMA old; GRANT USAGE ON SCHEMA old TO {reader}; CREATE TABLE old.t_old (id int, n int); INSERT INTO old.t_old "
+             "VALUES (1, 1); CREATE TABLE old.t_child () INHERITS (old.t_old); INSERT INTO old.t_child VALUES (71, 71); "
+             "GRANT SELECT, UPDATE, DELETE ON old.t_old TO {reader};")
+    world = worlds(OWN_DIGITS, other)
+    adapter, prefix = _attached("single writable", world.as_reader, statement_timeout_s=10)
+    answer, error = _write(adapter, prefix, f"SET search_path = '{path}'; {sql.format(t=named)}")
+    assert answer is None and "other tables inherit from" in str(error), (answer, error)
+    assert _run(world.dsn, "SELECT id, n FROM old.t_old ORDER BY id") == [(1, 1), (71, 71)]
+
+
+@pytest.mark.parametrize("shape", ["single writable", "federated writable"])
+def test_a_truncate_is_refused_as_a_delete_of_its_table_is(worlds, shape):
+    """DuckDB has one for the other. A table that was a parent once is emptied."""
+    world = worlds(OWN_DIGITS, "GRANT TRUNCATE ON public.t_case TO {reader};")
+    adapter, prefix = _attached(shape, world.as_reader, statement_timeout_s=10)
+    _run(world.as_maker, PARENT)
+    answer, error = _write(adapter, prefix, f"TRUNCATE {prefix}t_case")
+    assert answer is None and "other tables inherit from" in str(error), (answer, error)
+    assert _run(world.dsn, "SELECT count(*) FROM public.t_case") == [(5,)]
+    _run(world.as_maker, "DROP TABLE public.t_child")
+    assert _write(adapter, prefix, f"TRUNCATE {prefix}t_case")[1] is None
+    assert _run(world.dsn, "SELECT count(*) FROM public.t_case") == [(0,)]
+
+
 @pytest.mark.parametrize("shape", ["single writable", "federated writable"])
 @pytest.mark.parametrize("change", ["ADD COLUMN z int DEFAULT {}", "DROP COLUMN {0}, ADD COLUMN z int DEFAULT {1}", "RENAME COLUMN {0} TO z"],
                          ids=["added", "added as another is dropped", "renamed"])

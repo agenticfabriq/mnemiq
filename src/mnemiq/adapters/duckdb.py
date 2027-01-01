@@ -1134,7 +1134,7 @@ def _still_written_so(cursor, statement: str, relations: Mapping[str, Mapping], 
             if facts.kind == "r" and not facts.has_children and not facts.has_rules:
                 continue
             ast = parse_one(statement, read="duckdb")
-            if not locks.is_written(ast.this.find(exp.Table), catalog, schema, name):
+            if not locks.is_written((ast.this or ast).find(exp.Table), catalog, schema, name):  # a TRUNCATE has no `this`
                 continue
             with _as_the_calls("the table it writes"), cursor.bounded(catalog):
                 now = postgres_target_facts(cursor, catalog, schema, [name])
