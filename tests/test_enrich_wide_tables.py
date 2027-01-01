@@ -39,7 +39,7 @@ class _Model:
         self.prompts.append(user)
         names = _ASKED.findall(user.split("The table's other columns")[0])
         documented = names[self._skip:]  # a model that skips some of what it was asked
-        reply = json.dumps({"columns": [{"name": n, "description": f"about {n}"}
+        reply = json.dumps({"columns": [{"name": n, "description": f"about {n}", "pii_level": "none"}
                                         for n in documented]})
         cut = len(self.prompts) in self._cut or self._cut_columns.intersection(names)
         return reply[: len(reply) // 2] if cut else reply

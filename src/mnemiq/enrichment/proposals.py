@@ -5,10 +5,9 @@ import re
 
 from pydantic import BaseModel, Field
 
-# The pii_level vocabulary is owned by the contract, beside the field it validates; imported
-# here (and re-exported for prompts.py) so the enrichment prompt and the authz clearance check
-# read one set (M40).
-from mnemiq.contract import PII_LEVELS
+# The pii_level vocabulary is owned by the contract, beside the field it validates, so the enrichment
+# prompt, a reply's reading and the authz clearance check read one set (M40).
+from mnemiq.contract.semantic import known_pii_level
 
 SEMANTIC_TYPES: tuple[str, ...] = (
     "identifier",
@@ -132,7 +131,7 @@ def parse_annotation(raw: str, table: str, allowed: dict[str, set[str]]) -> Tabl
                 name=name,
                 description=_clean_text(item.get("description"), _MAX_DESCRIPTION),
                 semantic_type=_in_vocabulary(item.get("semantic_type"), SEMANTIC_TYPES),
-                pii_level=_in_vocabulary(item.get("pii_level"), PII_LEVELS),
+                pii_level=known_pii_level(item.get("pii_level")),
                 code_meanings=meanings,
             )
         )

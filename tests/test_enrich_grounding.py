@@ -149,7 +149,10 @@ def test_end_to_end_card_shows_grounded_and_dictionary_meanings(tmp_path):
 
     snap = enrich_structural(adapter, "shop")
     snap = ground_codes(adapter, snap, load_dictionary(str(dpath)))
-    snap = enrich_semantic(snap, FakeEnricher({}))  # no LLM meanings
+    # The model gives each column its level and no meaning.
+    levels = {table: json.dumps({"columns": [{"name": c.name, "pii_level": "none"} for c in snap.columns
+                                             if c.object_id == table]}) for table in ("film", "language")}
+    snap = enrich_semantic(snap, FakeEnricher(levels))
     cards = {c.object_id: c.text for c in build_cards(snap)}
 
     assert "L = Live" in cards["film"]        # correlated (status -> status_name)

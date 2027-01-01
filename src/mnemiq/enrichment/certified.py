@@ -10,7 +10,7 @@ import os
 import re
 import urllib.error
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Collection, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -20,7 +20,7 @@ from pydantic import ValidationError
 from mnemiq.config import CERTIFIED_RECORDS_PATH, shown_url_setting, verity_url_problem
 from mnemiq.contract import PII_LEVELS, CertifiedRecord, CodedValue, Column, Job, Snapshot
 from mnemiq.contract.records import PAYLOAD_ID_TYPES, PAYLOAD_TYPES, RecordIdsDiffer, ids_agree, shown_id
-from mnemiq.contract.semantic import CertifiedRef, Relationship
+from mnemiq.contract.semantic import CertifiedRef, Relationship, known_pii_level
 from mnemiq import verity_http
 from mnemiq.enrichment.verity_auth import access_token
 from mnemiq.ontology.records import ConceptScheme
@@ -543,9 +543,11 @@ def apply_certified_set(snapshot: Snapshot, certified: CertifiedSet
             status="refused",
             checkpoints=list(certified.skipped),
         )]}, deep=True)
-    # Keyed as `apply_certified` lays a column record, on its payload's id, the last record for a column winning.
-    protected = {r.payload.id: stated_meaning(r.payload) for r in certified.records
-                 if r.envelope.object_type == "column"}
+    # Keyed as `apply_certified` lays a column record, on its payload's id, the last record for a column winning. A
+    # level is the record's to keep from the model only where the record names who certified it: the model is asked for
+    # any other, and its answer is read beside the record's (`enrich_semantic`).
+    protected = {r.payload.id: stated_meaning(r.payload) - (frozenset() if _is_attested(r) else {"pii_level"})
+                 for r in certified.records if r.envelope.object_type == "column"}
     return snapshot, protected
 
 
@@ -1161,7 +1163,7 @@ def _is_attested(record: CertifiedRecord) -> bool:
     return (
         provenance is not None
         and provenance.status == "certified"
-        and bool(provenance.certifier)
+        and bool((provenance.certifier or "").strip())
     )
 
 
@@ -1224,9 +1226,9 @@ _MEANING_AS_STATED = ("description", "semantic_type", "names", "code_scheme")
 def stated_meaning(record: Column) -> frozenset[str]:
     """The meaning fields a certified column record STATES: each its payload carried (`model_fields_set`), a
     `pii_level` only when not null (M42: null is no statement of a level). `apply_certified` lays these, and
-    `enrich_semantic` leaves them as laid. A stated level is kept from the model even where the overlay did not lay it as
-    stated: a downgrade refused (M1) keeps the column's own, and an unrecognised level reads as the most sensitive
-    (M41)."""
+    `enrich_semantic` leaves them as laid, but for a level whose record names no certifier, which the model is still
+    asked for (`apply_certified_set`). A level may not be laid as stated: a downgrade refused (M1) keeps the column's
+    own, and an unrecognised level reads as the most sensitive (M41)."""
     carried = record.model_fields_set
     return frozenset(field for field in (*_MEANING_AS_STATED, "coded_values", "pii_level")
                      if field in carried and (field != "pii_level" or record.pii_level is not None))
@@ -1251,6 +1253,21 @@ def _laid_id(record: CertifiedRecord) -> str:
     return record.payload.id if record.envelope.object_type in PAYLOAD_ID_TYPES else record.envelope.object_id
 
 
+def warn_of_a_refused_downgrade(column_id: str, needs: Collection[str], stated: str) -> None:
+    logger.warning(
+        "refusing to lower pii_level on %r from %r to %r: the certified record names no "
+        "certifier, and this field decides who reads the column and whether its values are kept",
+        column_id, "/".join(sorted(needs)), stated,
+    )
+
+
+def refused_downgrade_job(source_id: str, column_ids: Iterable[str]) -> Job:
+    """The run's record of the columns a certified record naming no certifier would have opened, whether that was seen
+    as the record was laid or as the model answered after it (`enrich_semantic`)."""
+    return Job(id="certified:pii_downgrade_refused", source_id=source_id, kind="certified_pii_downgrade_refused",
+               status="refused", checkpoints=sorted(column_ids))
+
+
 def apply_certified(snapshot: Snapshot, records: list[CertifiedRecord]) -> Snapshot:
     """Overlay certified MEANING onto locally-profiled STRUCTURE.
 
@@ -1264,9 +1281,9 @@ def apply_certified(snapshot: Snapshot, records: list[CertifiedRecord]) -> Snaps
 
     **`pii_level` is trusted only from an attested record (M1).** An unattested one may still supply
     description, semantic_type, names, coded_values and code_scheme, and may still *raise* sensitivity --
-    it simply cannot move a column OUT of `SENSITIVE_PII`, because that is the set
-    `semantic.values._qualifies` gates value harvesting on. The rule is set membership against that
-    same set rather than an ordering over the level strings, so the check and the gate cannot drift.
+    it takes away nothing the column needs (`Column.own_pii_levels`), which is what the access policy
+    enforces and what keeps the column's values out of the index (`semantic.values._qualifies`). Levels
+    are compared as a set, never ordered, so the check and the gates cannot drift.
 
     A list holding a record whose envelope and payload name different objects is refused whole
     (`CertifiedSetRefused`) before anything is laid, however the record was built.
@@ -1323,45 +1340,38 @@ def apply_certified(snapshot: Snapshot, records: list[CertifiedRecord]) -> Snaps
         # None is the value every consumer reads as harmless -- so absent and null are one case.
         stated = cert.model_fields_set
         states_level = cert.pii_level is not None
-        pii_level = cert.pii_level if states_level else col.pii_level
-        # M41. `Column.pii_level` is `str | None` and this is the one producer that does not clamp
-        # to the vocabulary (enrichment parses through `_in_vocabulary`), so an unrecognised value
-        # used to land on the column -- and `_qualifies` gates harvesting on
-        # `pii_level not in SENSITIVE_PII`, which anything unrecognised passes. That fails OPEN:
-        # "personal", "sensitive", a typo'd "pii " all read as sensitive to a human and as
-        # harvestable to the code. The value is recorded here and SUBSTITUTED BELOW, after M1.
-        unrecognised = states_level and pii_level not in PII_LEVELS
-        if unrecognised:
+        stated_level = known_pii_level(cert.pii_level)
+        pii_level = stated_level if states_level else col.pii_level
+        # M41. A record can state a level outside the vocabulary: "personal", "sensitive". Laid as
+        # stated it would be a word no clearance names, and dropped it would read as nothing said.
+        # The value is recorded and read as the most sensitive.
+        if states_level and stated_level is None:
             logger.warning(
                 "unrecognised pii_level %r on %r (not one of %s) -- an unrecognised level must "
                 "not be read as non-sensitive",
-                pii_level, col.id, "/".join(PII_LEVELS),
+                cert.pii_level, col.id, "/".join(PII_LEVELS),
             )
             unrecognised_levels.append(col.id)
-        if (
-            not attested.get(col.id, False)
-            and col.pii_level in SENSITIVE_PII
-            and pii_level not in SENSITIVE_PII
-        ):
-            logger.warning(
-                "refusing to lower pii_level on %r from %r to %r: the certified record names no "
-                "certifier, and this field gates value harvesting",
-                col.id, col.pii_level, pii_level,
-            )
+            pii_level = _MOST_SENSITIVE
+        # M1. A record that names its certifier decides the level, and settles what was unsettled. One that names none
+        # only adds to what reading the column takes: the column's own level and the unsettled ones stay, and another
+        # sensitive one is asked for beside them (`unsettled_pii_levels`). It never replaces one, `phi` with `pii`
+        # included: `pii_clearance` grants on the exact level, so a role cleared for `pii` and not `phi` would then
+        # read a health column raw. Its `none` is laid only where nothing says otherwise yet, and the model is still
+        # asked (`apply_certified_set`): a column enrichment left unclassified stays so.
+        unsettled = col.unsettled_pii_levels
+        needs = col.own_pii_levels()
+        if states_level and attested.get(col.id, False):
+            unsettled = []
+        elif states_level and pii_level in SENSITIVE_PII:
+            if needs:
+                unsettled = sorted((needs | {pii_level}) - {col.pii_level})
+                pii_level = col.pii_level
+        elif states_level and needs:
+            warn_of_a_refused_downgrade(col.id, needs, pii_level)
             refused_downgrades.append(col.id)
             pii_level = col.pii_level
-        elif unrecognised:
-            # Substituting BEFORE the check above inverted the check's own predicate and was a
-            # REGRESSION, caught in review: `"personal" not in SENSITIVE_PII` refuses, but the
-            # substituted `"pii"` does not, so an UNATTESTED record could walk a column phi -> pii.
-            # The harvest gate cannot see that (both are sensitive) and authorization can:
-            # `pii_clearance` grants on the exact level, so a pii-cleared, non-phi-cleared role
-            # then read a phi column raw. M1 therefore judges what the record actually SAID, and
-            # the substitution only applies where M1 let the value through. Refusing the whole
-            # record was rejected for M1's stated reason: the danger is one field, and dropping
-            # meaning over it degrades enrichment.
-            pii_level = _MOST_SENSITIVE
-        update = {"pii_level": pii_level}
+        update = {"pii_level": pii_level, "unsettled_pii_levels": unsettled}
         if "coded_values" in stated:
             update["coded_values"] = coded
         update.update({field: getattr(cert, field) for field in _MEANING_AS_STATED
@@ -1371,20 +1381,23 @@ def apply_certified(snapshot: Snapshot, records: list[CertifiedRecord]) -> Snaps
         # which it leaves. A level is named only where the record's was laid: not where a downgrade
         # was refused, nor where an unrecognised level was read as the most sensitive.
         update["certified_fields"] = sorted(
-            field for field in stated_meaning(cert) if field != "pii_level" or pii_level == cert.pii_level)
+            field for field in stated_meaning(cert)
+            if field != "pii_level" or (stated_level is not None and pii_level == stated_level))
         new_cols.append(col.model_copy(update=update))
 
     # M135. A certified dimension's `pii_level`, read as a column's (M41): an unrecognised level
     # is recorded beside the columns' and read as `_MOST_SENSITIVE`, never as nothing.
     dimensions = []
     for dim in by_type.get("dimension", []):
-        if dim.pii_level is not None and dim.pii_level not in PII_LEVELS:
-            logger.warning(
-                "unrecognised pii_level %r on dimension %r (not one of %s) -- read as %r",
-                dim.pii_level, dim.id, "/".join(PII_LEVELS), _MOST_SENSITIVE,
-            )
-            unrecognised_levels.append(f"dimension:{dim.id}")
-            dim = dim.model_copy(update={"pii_level": _MOST_SENSITIVE})
+        if dim.pii_level is not None:
+            level = known_pii_level(dim.pii_level)
+            if level is None:
+                logger.warning(
+                    "unrecognised pii_level %r on dimension %r (not one of %s) -- read as %r",
+                    dim.pii_level, dim.id, "/".join(PII_LEVELS), _MOST_SENSITIVE,
+                )
+                unrecognised_levels.append(f"dimension:{dim.id}")
+            dim = dim.model_copy(update={"pii_level": level or _MOST_SENSITIVE})
         dimensions.append(dim)
     if dimensions:
         by_type["dimension"] = dimensions
@@ -1410,15 +1423,7 @@ def apply_certified(snapshot: Snapshot, records: list[CertifiedRecord]) -> Snaps
             )
         )
     if refused_downgrades:
-        new_jobs.append(
-            Job(
-                id="certified:pii_downgrade_refused",
-                source_id=snapshot.source_id,
-                kind="certified_pii_downgrade_refused",
-                status="refused",
-                checkpoints=sorted(refused_downgrades),
-            )
-        )
+        new_jobs.append(refused_downgrade_job(snapshot.source_id, refused_downgrades))
     if refused:
         new_jobs.append(
             Job(
