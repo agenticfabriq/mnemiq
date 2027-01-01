@@ -40,6 +40,7 @@ from mnemiq.sql.fanout_check import KeyFacts, check_fanout
 from mnemiq.sql.guard import (MAX_ROWS, NULL_ORDER_WRITTEN, ROW_CAP, WROTE_LIMIT, check_shape,
                               live_columns_for_bare_words, niladic_names, qualify_bound)
 from mnemiq.sql.identifiers import read_names_as_the_server
+from mnemiq.sql.headings import keep_words, name_by_words
 from mnemiq.sql.lambdas import check_lambdas, check_rendered, check_words
 from mnemiq.sql.lint import lint
 from mnemiq.sql.marks import carry, marked, parse_one
@@ -413,6 +414,7 @@ def decide(
                                      policy=policy, registry=registry)
         if isinstance(shaped, Refusal):
             return shaped
+    keep_words(shaped, dialect)  # each unnamed output's own words, which its column is headed by (`headings`)
     checked = _checked(shaped, sql, visible, adapter, dialect, target, policy, registry, views, repair_hints,
                        known=known, as_written=as_written_tree if oracle else None)
     if isinstance(checked, Refusal):
@@ -555,6 +557,7 @@ def decide(
     # Federation: 'catalog.table' -> 'catalog.schema.table' so DuckDB resolves it. No-op single-source.
     expand_tables(shaped, registry or {})
     expand_tables(asked, registry or {})
+    name_by_words(shaped, target)
 
     # The statement as asked first, then the governed plan: a rewrite the target cannot print where
     # the statement prints is the policy's refusal, not the model's. Each is rendered for the target
