@@ -1,10 +1,10 @@
 """A statement over a PostgreSQL numeric of digits DuckDB cannot plan over is refused, naming the column, before DuckDB
 plans it as it would run; and one that names no such column is sent.
 
-DuckDB cannot plan every statement over a numeric whose scale is past the powers of ten it holds for the precision, a
-numeric(10,19) say, or whose power is 0 once cut to 16 bits, a numeric(4,18). So the check each statement passes before it
-is sent (`mnemiq.adapters.duckdb.check_projections`) has DuckDB plan it with its optimiser off first, reads from that plan
-which columns it names, and from DuckDB's record of their tables which digits they have.
+DuckDB has no decimal whose scale is past its precision, a numeric(2,5) say, and cannot plan every statement over a column
+it records so. So the check each statement passes before it is sent (`mnemiq.adapters.duckdb.check_projections`) has
+DuckDB plan it with its optimiser off first, reads from that plan which columns it names, and from DuckDB's record of
+their tables which digits they have.
 
 The statements run on the server MNEMIQ_TEST_PG_KEYS_DSN names, through mnemiq's own adapters, most in a process of their
 own. Without the server they skip, or fail where MNEMIQ_TEST_PG_KEYS_REQUIRED is 1 (`tests/pg_server.py`).
@@ -22,6 +22,7 @@ import subprocess
 import sys
 import time
 import types
+from decimal import Decimal
 from pathlib import Path
 
 import duckdb
@@ -36,6 +37,7 @@ from mnemiq.adapters.duckdb import DuckDBAdapter
 from mnemiq.adapters.federated import FederatedAdapter, SourceSpec
 from mnemiq.catalog import ColumnInfo, TableInfo
 from mnemiq.contract.semantic import Column, Snapshot
+from mnemiq.enrichment.pipeline import enrich_structural, profile_outcome
 from mnemiq.enrichment.profiling import profile_table
 from mnemiq.execute.runner import StatementWithheld
 from mnemiq.semantic.values import harvest_values
@@ -49,17 +51,17 @@ from tests.test_digits_labels_and_fields_changed_on_a_postgresql_source_are_noti
 
 __all__ = ["worlds"]  # the fixture
 
-# Digits DuckDB cannot plan over: a scale of 16 to 18 at a precision of 4 or less, whose power of ten is 0 in 16 bits; a
-# scale past 18 at a precision of 18 or less, and past 38 at one of 38 or less; and a scale below 0 DuckDB records as one
-# of these.
-KINDS = ["numeric(4, 18)", "numeric(3, 16)", "numeric(4, 19)", "numeric(1, 20)", "numeric(10, 19)", "numeric(18, 19)",
-         "numeric(38, 39)", "numeric(4, -238)", "numeric(4, 18)[]"]
+# Digits DuckDB cannot plan over: a scale past the precision, and a scale below 0 DuckDB records as one.
+KINDS = ["numeric(2, 5)", "numeric(37, 38)", "numeric(2, 5)[]", "numeric(4, 18)", "numeric(3, 16)", "numeric(4, 19)",
+         "numeric(1, 20)", "numeric(10, 19)", "numeric(18, 19)", "numeric(38, 39)", "numeric(4, -238)",
+         "numeric(4, 18)[]"]
 NOT_READ = 'column "c" of "{}"."public"."t_case" is not read through DuckDB: DuckDB holds no decimal of its precision'
 NOT_WRITTEN = NOT_READ.replace("is not read", "is not written")
 
 # What reads the column, in a filter, beside a constant, or through a star: `{c}`, or an array's element.
 NAMES_IT = (
-    "SELECT c FROM {t}", "SELECT id FROM {t} WHERE {c} > {v}", "SELECT id FROM {t} WHERE {c} IN ({v}, {w})",
+    "SELECT c FROM {t}", "SELECT * FROM {t}", "SELECT {c} + 0.5 AS x FROM {t}", "SELECT id FROM {t} ORDER BY {c}",
+    "SELECT id FROM {t} WHERE {c} > {v}", "SELECT id FROM {t} WHERE {c} IN ({v}, {w})",
     "SELECT CASE WHEN id = 1 THEN {c} ELSE {v} END AS x FROM {t}", "SELECT coalesce({c}, {v}) AS x FROM {t}",
     "SELECT {c} FROM {t} UNION ALL SELECT {v}", "FROM {t} AS x(id, b, n) WHERE {b} > {v}", "SELECT x.id FROM {t} x WHERE x.{c} > {v}",
     "WITH x AS (SELECT * FROM {t}) SELECT id FROM x WHERE {c} > {v}", "SELECT id FROM (SELECT * FROM {t}) x",
@@ -137,8 +139,9 @@ def _with(sql: str, kind: str, v: str = "'0.5'", w: str = "'0.25'") -> str:
     return sql.replace("{c}", f"c{element}").replace("{b}", f"b{element}").replace("{v}", v).replace("{w}", w)
 
 
-# Each kind through a single source, and two of them through a federation.
-EACH = [(kind, WRITABLE[0]) for kind in KINDS] + [(kind, WRITABLE[1]) for kind in ("numeric(4, 18)", "numeric(10, 19)")]
+# Each kind through a single source, and three of them through a federation.
+EACH = [(kind, WRITABLE[0]) for kind in KINDS] + [(kind, WRITABLE[1]) for kind in ("numeric(2, 5)", "numeric(4, 18)",
+                                                                                   "numeric(10, 19)")]
 
 
 @pytest.mark.parametrize(("kind", "shape"), EACH)
@@ -217,10 +220,10 @@ def test_a_column_made_one_duckdb_can_plan_over_is_used_once_duckdb_has_read_the
 
 @pytest.mark.parametrize("shape", WRITABLE)
 def test_a_column_made_one_duckdb_can_plan_over_and_not_read_is_refused_only_where_it_is_used(worlds, shape):
-    """Digits DuckDB holds no decimal of still, a numeric(4,12): its record is read again, and what leaves the column out
-    of the plan it runs is answered, as for an adapter attached since."""
+    """Digits DuckDB holds no decimal of still, a numeric(4,-254), which it records as a DECIMAL(4,2): its record is read
+    again, and what leaves the column out of the plan it runs is answered, as for an adapter attached since."""
     world, left_out = _tables(worlds, "numeric(4, 18)"), "SELECT id FROM (SELECT * FROM {t}) x"
-    answers = _alone(world, shape, ("execute", left_out), ("maker", "ALTER TABLE public.t_case ALTER c TYPE numeric(4, 12)"),
+    answers = _alone(world, shape, ("execute", left_out), ("maker", "ALTER TABLE public.t_case ALTER c TYPE numeric(4, -254)"),
                      ("execute", left_out), ("execute", "SELECT c FROM {t}"))
     assert "holds no decimal" in answers[0][1] and answers[2] == (2, [[1]])
     assert answers[3][0] == 1 and "holds no decimal" in answers[3][1]
@@ -267,8 +270,8 @@ def test_the_table_of_the_schema_the_statement_names_decides(worlds, shape):
         assert not planned and f'column "c" of "{catalog}"."other"."t_case" is not read through DuckDB' in answer
 
 
-# Statements DuckDB fails to plan by an error of its own, its optimiser off too: over a numeric(4,18), what compares it
-# with another numeric or a number of a fraction. The last spells no name of the column.
+# Statements DuckDB fails to plan by an error of its own, its optimiser off too: what compares such a column with another
+# numeric or a number of a fraction. The last spells no name of the column.
 INTERNAL = ("SELECT id FROM {t} WHERE c > 0.5", "SELECT id FROM {t} WHERE c IN (SELECT c FROM {m})", "SELECT x.id FROM {t} x JOIN {m} y USING (c)",
             "SELECT c FROM {t} UNION ALL SELECT c FROM {m}", "UPDATE {t} SET n = 9 WHERE c = 0.5",
             "SELECT x.id FROM {t} x NATURAL JOIN {m} y")
@@ -277,10 +280,11 @@ MONEY = "CREATE TABLE public.t_money (id integer, c numeric(10, 2)); INSERT INTO
 
 
 @pytest.mark.parametrize("shape", WRITABLE)
-def test_what_duckdb_fails_to_plan_by_an_error_of_its_own_is_refused_in_mnemiqs_words(worlds, shape):
+@pytest.mark.parametrize("kind", ["numeric(4, 18)", "numeric(4, 12)", "numeric(2, 5)"])
+def test_what_duckdb_fails_to_plan_by_an_error_of_its_own_is_refused_in_mnemiqs_words(worlds, kind, shape):
     """Naming the column, or the table alone where the statement does not spell the column; the call sends nothing of it,
     and the adapter answers on."""
-    world = _tables(worlds, "numeric(4, 18)", MONEY)
+    world = _tables(worlds, kind, MONEY)
     adapter, prefix = _attached(shape, world.as_reader)
     catalog = prefix.split(".")[0] or "src"
     for i, sql in enumerate(INTERNAL):
@@ -514,13 +518,52 @@ def test_a_column_recorded_so_still_once_the_catalogue_was_read_again_is_refused
     assert world.run("SELECT c::text FROM public.t_case") == [("0.0000",)]
 
 
-def test_enrichment_measures_the_other_columns_of_the_table_and_reads_no_value_of_this_one(worlds):
-    adapter, _ = _attached("single read-only", _tables(worlds, "numeric(4, 18)").as_reader)
+@pytest.mark.parametrize("kind", ["numeric(4, 18)", "numeric(2, 5)"])
+def test_enrichment_measures_the_other_columns_of_the_table_and_reads_no_value_of_this_one(worlds, kind):
+    adapter, _ = _attached("single read-only", _tables(worlds, kind).as_reader)
     table = TableInfo("t_case", [ColumnInfo("id", "integer"), ColumnInfo("c", "decimal(4,18)"), ColumnInfo("n", "integer")])
     stats = {each.column: (each.row_count, each.distinct_count) for each in profile_table(adapter, table)}
     assert stats == {"id": (1, 1), "c": (1, None), "n": (1, 1)}
     columns = [Column(id=f"t_case.{name}", object_id="t_case", name=name, data_type="text", distinct_count=1) for name in ("c", "n")]
     assert harvest_values(adapter, Snapshot(source_id="s", version="1", created_at="", columns=columns)) == [("t_case", "n", "3")]
+
+
+def test_enrichment_of_a_source_with_such_a_column_ends_with_every_table_and_names_the_column_once(worlds):
+    """Listed with the type DuckDB records it by, with no count of its own beside those of its table's others. A
+    federation's sources are each enriched so, alone."""
+    adapter, _ = _attached("single read-only", _tables(worlds, "numeric(2, 5)").as_reader)
+    snapshot = enrich_structural(adapter, "s")
+    columns = {each.id: (each.data_type, each.row_count, each.distinct_count) for each in snapshot.columns}
+    assert {name: found for name, found in columns.items() if name.startswith("t_")} == {
+        "t_case.id": ("INTEGER", 1, 1), "t_case.c": ("DECIMAL(2,5)", 1, None), "t_case.n": ("INTEGER", 1, 1),
+        "t_ids.id": ("INTEGER", 1, 1), "t_rows.c": ("INTEGER", 1, 1)}
+    assert [job.id for job in snapshot.jobs if job.status != "done"] == ["profile:t_case.c"]
+    outcome, said = profile_outcome(snapshot)
+    assert outcome == "unmeasured" and said.count("t_case.c (") == 1 and said.count("holds no decimal") == 1
+
+
+@pytest.mark.parametrize("shape", WRITABLE)
+def test_a_composites_field_and_a_column_converted_as_the_settings_page_says_are_read_as_the_source_has_them(worlds, shape):
+    """DuckDB records a composite's field of any digits as a DOUBLE, and a domain as text: neither is such a decimal, nor
+    refused as one. A column is converted in a view, or itself, to its own scale and a precision above it; one of a scale
+    below 0 to scale 0."""
+    more = ("CREATE TYPE public.pair AS (a numeric(2, 5), b numeric(2, 5)[]); CREATE DOMAIN public.small AS numeric(2, 5);\n"
+            "CREATE TABLE public.t_kinds (id integer, p public.pair, d public.small, c numeric(2, 5), e numeric(3, -2));\n"
+            "INSERT INTO public.t_kinds VALUES (1, ROW(0.00099, ARRAY[0.00099]), 0.00099, 0.00099, 99900);\n"
+            "CREATE VIEW public.t_view AS SELECT id, c::numeric(6, 5) AS c, e::numeric(5, 0) AS e FROM public.t_kinds;\n")
+    world = _tables(worlds, "numeric(2, 5)", more)
+    adapter, prefix = _attached(shape, world.as_reader)
+    kinds, view, whole = f"{prefix}t_kinds", f"{prefix}t_view", [(1, Decimal("0.00099"), Decimal(99900))]
+    assert adapter.execute(f"SELECT p.a, p.b[1], p.a > '0.5', p.b[1] + 0.5, d FROM {kinds}") == [
+        (0.00099, 0.00099, False, 0.50099, "0.00099")]
+    alike = ("c = '0.00099'", "c < '1'", "c < 1", "CAST(c AS text) = '0.00099'", "CAST(c AS text) LIKE '0.%'", "c + 0.5 > 0.5",
+             "e = '99900'", "CAST(e AS text) = '99900'")
+    assert [adapter.execute(f"SELECT * FROM {view} WHERE {each}") for each in alike] == [whole] * len(alike)
+    with pytest.raises(duckdb.PermissionException, match='column "c" of'):
+        adapter.execute(f"SELECT c FROM {kinds}")
+    with psycopg.connect(world.dsn, autocommit=True) as con:  # and the column itself, once given that precision
+        con.execute("DROP VIEW public.t_view; ALTER TABLE public.t_kinds ALTER c TYPE numeric(6, 5), ALTER e TYPE numeric(5, 0)")
+    assert [adapter.execute(f"SELECT id, c, e FROM {kinds} WHERE {each}") for each in alike] == [whole] * len(alike)
 
 
 def test_the_statement_itself_is_planned_with_duckdbs_optimiser_on(worlds):
@@ -619,21 +662,25 @@ def test_a_source_that_is_no_postgresql_one_is_planned_once(tmp_path, monkeypatc
 
 
 def test_the_digits_duckdb_cannot_plan_over_are_none_mnemiq_reads():
-    """Each recorded type, and whether DuckDB can plan over it. None it cannot is a reading `numeric_reading` gives."""
+    """Each recorded type, and whether DuckDB can plan over it: the scale is no more than the precision. None it cannot is
+    a reading `numeric_reading` gives, and each it can is one."""
     unsafe = {(p, s) for p in range(1, 39) for s in range(256) if pg_projection.unplannable(f"DECIMAL({p},{s})")}
-    assert unsafe == {(p, s) for p in range(1, 39) for s in range(256)
-                      if s > (18 if p <= 18 else 38) or (p <= 4 and s in (16, 17, 18))}
-    for precision, scale in unsafe:
-        assert scale > 1000 or pg_projection.numeric_reading((precision << 16 | scale) + 4) is None, (precision, scale)
-    assert pg_projection.unplannable("DECIMAL(4,18)[][]")
+    assert unsafe == {(p, s) for p in range(1, 39) for s in range(256) if s > p}
+    for precision, scale in ((p, s) for p in range(1, 39) for s in range(256)):
+        reading = pg_projection.numeric_reading((precision << 16 | scale) + 4)
+        assert (reading is None) is ((precision, scale) in unsafe), (precision, scale)
+    assert pg_projection.unplannable("DECIMAL(4,18)[][]") and pg_projection.unplannable("DECIMAL(5,6)[]")
     # The same of a column as the source has it, by the record DuckDB would make of it: none of another type's.
-    for (precision, scale), now in {(4, 18): True, (4, -238): True, (10, 19): True, (5, -2): True, (4, 12): False, (4, 274): True,
-                                    (4, 268): False, (10, 2): False, (50, 40): False, (39, 39): False}.items():
+    for (precision, scale), now in {(4, 18): True, (4, -238): True, (10, 19): True, (5, -2): True, (4, 12): True,
+                                    (1, 2): True, (5, 6): True, (37, 38): True, (4, 274): True, (4, 268): True,
+                                    (4, 260): False, (4, -254): False, (5, 5): False, (1, 1): False, (38, 38): False,
+                                    (10, 2): False, (50, 40): False, (39, 39): False}.items():
         facts = pg_projection.ColumnFacts(found=True, uncast="builtin:1700", modifier=(precision << 16 | scale & 0x7FF) + 4)
         assert pg_projection.unplannable_now(facts) is now, (precision, scale)
         assert not pg_projection.unplannable_now(dataclasses.replace(facts, uncast="enum"))
     assert not pg_projection.unplannable_now(pg_projection.ColumnFacts(found=False))
-    for kind in ("DOUBLE", "VARCHAR", "INTEGER[]", "ENUM('DECIMAL(4,18)')", 'STRUCT("DECIMAL(4,18)" DOUBLE)', "DECIMAL(10,2)[]"):
+    for kind in ("DOUBLE", "VARCHAR", "INTEGER[]", "ENUM('DECIMAL(4,18)')", 'STRUCT("DECIMAL(4,18)" DOUBLE)', "DECIMAL(10,2)[]",
+                 "DECIMAL(5,5)"):
         assert not pg_projection.unplannable(kind), kind
 
 
