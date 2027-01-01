@@ -13,7 +13,8 @@ it can be read in, so the nearest with a possible reading decides: where it has 
 only one in reach, or reads the same column as each further out. What counts less there: a column a table may have that
 the policy's schema does not list in full, and an output alias of the SELECT, beside a source that goes by a longer
 qualifier, or for an alias by any, and has the column (DuckDB reads the longest that fits, whatever its fields, and a
-column before an alias; measured on 1.5).
+column before an alias; measured on 1.5). A name is refused too where a source in reach goes by its first part and it is
+read by that part as a schema or a catalog, or by a part after its column.
 
 A name of two parts whose first names a source in reach that may have the second is left to the binding of every
 qualified name (`scope.column_tables`), and to its rule for a nearer column of that name (`scope.fields_as_members`)."""
@@ -97,8 +98,9 @@ def settle(ast: exp.Expression, dialect: str | None, columns) -> set[int] | Refu
         beside = [other for other in level if other is not read and not (read.placed and read.split >= other.weak)]
         further = [other for level in levels[near + 1:] for other in level if other.possible]
         # What the binding would read instead: a column of the name that holds no fields, nearer or beside; or a source in
-        # reach that the column, or a field before the last, is also the name of.
-        fields = parts[read.split:] if star is not None else parts[read.split:-1]
+        # reach that the column, or a field before the last, is also the name of, or the table's schema or catalog, where
+        # the name begins with it.
+        fields = parts[:1] * (read.split > 1) + (parts[read.split:] if star is not None else parts[read.split:-1])
         taken = any(not other.possible and other.split == read.split for level in levels[:near + 1] for other in level)
         named = next((part for part in fields if any(
             reader.goes_by(source, [part]) for level in sources for source in level)), None)

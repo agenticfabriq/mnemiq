@@ -660,6 +660,44 @@ def test_a_name_that_names_a_source_further_along_is_refused_whatever_is_granted
     assert isinstance(verdict, Refusal) and verdict.repairable and verdict.subject == "o", verdict
 
 
+# Each in a statement where a source in reach is called as the name's first part: beside, further out, further in, a WITH
+# query, a derived table, and a write's own.
+LED = ["SELECT {name}.id FROM fa.o, fb.s AS {first}", "SELECT {name}.id FROM fa.o JOIN fb.s AS {first} ON {name}.id = {first}.id",
+       "SELECT (SELECT max({name}.id) FROM fa.o) FROM fb.s AS {first}", "SELECT (SELECT {name}.id FROM fb.s AS {first} LIMIT 1) FROM fa.o",
+       "WITH {first} AS (SELECT 1 AS id) SELECT {name}.id FROM fa.o, {first}", "SELECT {name}.id FROM fa.o, (SELECT 1 AS id) {first}",
+       "UPDATE fa.o SET n = 'x' FROM fb.s AS {first} WHERE {name}.id = {first}.id", "DELETE FROM fa.o USING fb.s AS {first} WHERE {name}.id = 1",
+       "DELETE FROM fa.o WHERE EXISTS (SELECT 1 FROM fb.s AS {first} WHERE {name}.id = {first}.id)",
+       "INSERT INTO fb.s (id) SELECT {name}.id FROM fa.o, fb.s AS {first}"]
+
+
+def _decided_by_all(sql):
+    if sql.startswith(("SELECT", "WITH")):
+        return _federated(sql)
+    return decide_write(sql, BOTH, GrantSet(frozenset(BOTH), writable=frozenset(BOTH)), policy=AccessPolicy(policy_schema=BOTH),
+                        dialect="duckdb", target="duckdb", writes_enabled=True, registry=REGISTRY, types=TYPES)
+
+
+@pytest.mark.parametrize("name", ["fa.o", "fa.main.o", "main.o"])
+@pytest.mark.parametrize("form", LED)
+def test_a_name_that_begins_with_another_source_s_is_refused(form, name):
+    """Its schema or its catalog is also the name of a source, so a reader of the statement can take it for either."""
+    verdict = _decided_by_all(form.format(name=name, first=name.split(".")[0]))
+    assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.UNKNOWN_COLUMN, verdict
+    assert verdict.subject == name.split(".")[0] and "Give its source an alias" in verdict.message
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT fa.main.o.id, main.id FROM fa.o, fa.t AS main WHERE main.id = fa.main.o.id",
+    "SELECT fa.o.id, (SELECT max(fa.id) FROM fb.s AS fa) FROM fa.o",
+    "SELECT a.id, fa.id FROM fa.o a, fb.s AS fa WHERE fa.id = a.id"])
+def test_a_source_called_as_another_part_or_out_of_reach_changes_nothing(federations, sql):
+    verdict = _federated(sql)
+    assert isinstance(verdict, Approved), verdict
+    words = re.sub(r"\b(FROM|,) (fa|fb)\.(o|s|t)\b", r"\1 \2.main.\3", sql)
+    for con in federations:
+        assert _rows(con, verdict.target_sql) == _rows(con, words) != [], verdict.target_sql
+
+
 @pytest.mark.parametrize("sql", ["UPDATE fa.t SET ssn = fa.other.o.ssn FROM fb.s WHERE t.id = fb.s.id",
                                  "SELECT fa.other.o.ssn FROM fa.t, fb.s", "SELECT s.fa.o.ssn FROM fb.s",
                                  "SELECT x.fa.o.ssn FROM fb.s AS x"])
