@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import threading
@@ -305,13 +306,84 @@ def _retrieve_examples(con, embedding, allowed: set[str], k: int = 5, *,
     return out
 
 
-def examples_held(snapshot, *, corrections: bool) -> frozenset[tuple[str, str]] | None:
-    """`snapshot`'s corrections, or its other examples, as the (question, SQL) an index is read by; None without one. Apart,
-    though each has its own index: a correction since retired can be word for word an example still held, and the index of
-    an earlier snapshot would then show it as one a person approves."""
+def examples_shown(snapshot, grants: GrantSet) -> list[Example]:
+    """`snapshot`'s examples whose words this identity may be shown, in order. What their SQL reads is asked apart
+    (`_reads_only_raw`), of every example.
+
+    A question a person certified has its words by that person's choice, and is among them. One the model wrote can name
+    anything on the card it was written from, its table's whole, and nothing records what it names. So it is among them
+    only for an identity that reads all that went into that card: every column of its table and of each table its SQL
+    reads, raw; and each table joined to it, either way, granted, with the join's columns read raw, since a card names
+    them. That is the rule for a fact with no dependencies recorded (`_scoped_facts`), the join's columns added. What
+    the card said is read from the snapshot, which holds it still: `enrich --add` keeps no question whose table's card
+    has lost something (`with_questions_of_cards_kept`).
+
+    A join can lead to a table the snapshot does not hold, another source's, and that one takes a grant from everybody.
+
+    Where the rest cannot be told, only for an identity from whom nothing in the snapshot is withheld: a database comment on
+    its table or a column of it can name anything there is (`build_cards`, `comments_shown`), a merged federated snapshot
+    holds no joins (`known_relationships`), nor does one whose joins could not be read, and one that holds certified
+    examples unmarked cannot say which are the model's (`feedback.lay.unmarked_certified`)."""
+    if all(example.source for example in snapshot.examples):
+        return list(snapshot.examples)
+    from mnemiq.feedback.lay import unmarked_certified
+
+    # Folded as `_scoped_facts` folds a name to match it, ASCII letters alone: a join or a table spelled in another case
+    # is every table it could be, and each has to be readable.
+    fold = ascii_lower
+    tables: dict[str, set[str]] = {}
+    for binding in snapshot.source_bindings:  # a table is one there is though its columns were not read
+        tables.setdefault(fold(binding.object_id), set()).add(binding.object_id)
+    hidden: set[tuple[str, str]] = set()
+    held: set[tuple[str, str]] = set()
+    for column in snapshot.columns:
+        table = fold(column.object_id)
+        tables.setdefault(table, set()).add(column.object_id)
+        held.add((table, fold(column.name)))
+        if not read_raw(column, grants):
+            hidden.add((table, fold(column.name)))
+    granted = {table for table, spelled in tables.items() if spelled <= set(grants.objects)}
+    nothing_withheld = not hidden and granted == set(tables)
+    relationships = known_relationships(snapshot)
+    unread = any(job.id == "infer:relationships" and job.status == "failed" for job in snapshot.jobs)
+    untold = relationships is None or unread or unmarked_certified(snapshot)
+
+    whole = granted - {table for table, _name in hidden}
+    commented = {fold(column.object_id) for column in snapshot.columns if column.comment}
+    commented |= {fold(binding.object_id) for binding in snapshot.source_bindings if binding.comment}
+    # The tables with a join, either way, to a table not granted or by a column not read raw. A join can lead `outside`, to
+    # a table of another source that this snapshot holds no column of: that one has to be granted, by its name, to
+    # somebody from whom nothing here is withheld too, and nobody else can be told to read the column it joins by.
+    open_columns = held - hidden
+    outside: set[str] = set()
+    past_a_join: set[str] = set()
+    for relationship in relationships or ():
+        ends = [(fold(relationship.from_), relationship.from_, {fold(key.left) for key in relationship.join_keys}),
+                (fold(relationship.to), relationship.to, {fold(key.right) for key in relationship.join_keys})]
+        for (table, _, _), (other, named, keys) in (ends, ends[::-1]):
+            if other not in tables:
+                (past_a_join if named in grants.objects else outside).add(table)
+            elif other not in granted or not all((other, key) in open_columns for key in keys):
+                past_a_join.add(table)
+
+    def readable(example: Example) -> bool:
+        own = fold(example.object_id)
+        return own not in outside and (nothing_withheld or (
+            not untold and own not in commented and own not in past_a_join
+            and {own, *(fold(table) for table in example.tables)} <= whole))
+
+    return [example for example in snapshot.examples if example.source or readable(example)]
+
+
+def examples_held(snapshot, grants: GrantSet, *, corrections: bool) -> frozenset[tuple[str, str]] | None:
+    """`snapshot`'s corrections, or those of its other examples this identity may be shown (`examples_shown`), as the
+    (question, SQL) an index is read by; None without one. Apart, though each has its own index: a correction since retired
+    can be word for word an example still held, and the index of an earlier snapshot would then show it as one a person
+    approves."""
     if snapshot is None:
         return None
-    return frozenset((e.question, e.sql) for e in (snapshot.corrections if corrections else snapshot.examples))
+    return frozenset((e.question, e.sql)
+                     for e in (snapshot.corrections if corrections else examples_shown(snapshot, grants)))
 
 
 def without_its_own_correction(snapshot, case_id: str | None, question: str):
@@ -323,6 +395,7 @@ def without_its_own_correction(snapshot, case_id: str | None, question: str):
     return snapshot if len(kept) == len(snapshot.corrections) else snapshot.model_copy(update={"corrections": kept})
 
 
+@functools.lru_cache(maxsize=4096)
 def _reads_only_raw(sql: str, not_raw: frozenset[tuple[str, str]]) -> bool:
     """Does an example's SQL read no column in `not_raw`? Asked of `check_cls`, the decider's own
     column resolution, so an alias, a CTE or an unqualified name resolves as it would on a real
@@ -331,7 +404,10 @@ def _reads_only_raw(sql: str, not_raw: frozenset[tuple[str, str]]) -> bool:
     added there with its own dialect would land here -- while feedback capture stores the
     SQL an operator wrote, in any spelling. One neither parser reads is withheld, since what it
     reads cannot be checked, and logged, since an operator would otherwise see only examples
-    missing from the prompts of identities with something withheld."""
+    missing from the prompts of identities with something withheld.
+
+    Kept by its arguments, which are all it reads: the opening screen asks it of every example until it has enough to
+    offer, and parsing is what it costs."""
     if not not_raw:
         return True
     import sqlglot
@@ -600,7 +676,10 @@ def retrieve(
     packet.certified_metrics = certified_metric_ids(snapshot) if snapshot is not None else frozenset()
     packet.certified_dimensions = certified_dimension_ids(snapshot) if snapshot is not None else frozenset()
     packet.dimensions = select_dimensions(table_ids, dimensions, grants, columns=columns)
-    not_raw = frozenset((c.object_id, c.name) for c in columns if not read_raw(c, grants))
+    # The served snapshot's columns where there is one, as its examples are its own: `columns` left out by a caller would
+    # read as no column hidden.
+    not_raw = frozenset((c.object_id, c.name) for c in (columns if snapshot is None else snapshot.columns)
+                        if not read_raw(c, grants))
     # With a snapshot, an example qualifies only on granted tables the snapshot holds (M274): an example on a table it no
     # longer holds would pass the column check, which has no columns of that table to deny, and show its SQL. Every
     # table the example reads is checked against this set, its own included.
@@ -608,10 +687,10 @@ def retrieve(
     if withheld is not None:
         eligible = {table for table in eligible if not withheld(table)}
     packet.examples = _retrieve_examples(con, embedding, eligible, k=k, not_raw=not_raw,
-                                         held=examples_held(snapshot, corrections=False))
+                                         held=examples_held(snapshot, grants, corrections=False))
     if corrections_min_similarity is not None:
         packet.corrections = _retrieve_examples(con, embedding, eligible, k=MAX_CORRECTIONS, not_raw=not_raw,
-                                                held=examples_held(snapshot, corrections=True), table="correction",
+                                                held=examples_held(snapshot, grants, corrections=True), table="correction",
                                                 at_least=corrections_min_similarity)
     if ontology_index is not None and packet.cards:
         packet.concepts = _resolve_concepts(

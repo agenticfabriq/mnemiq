@@ -11,6 +11,7 @@ from sqlglot.errors import SqlglotError
 from mnemiq.config import SourceSpec
 from mnemiq.contract import Example, Snapshot
 from mnemiq.semantic.withheld import lookup_sources
+from mnemiq.sql.identifiers import ascii_lower
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +42,13 @@ def _composite_version(pairs: list[tuple[SourceSpec, Snapshot]]) -> str:
 def _say_left_out(source_id: str, _version: str, catalog: str, which: str) -> None:
     logger.warning("an example of source %s is left out of the federation, its SQL not readable to name its tables after %s: "
                    "%s", source_id, catalog, which)
+
+
+@cache  # as above
+def _say_joined_outside(source_id: str, _version: str, catalog: str, count: int, tables: str) -> None:
+    logger.warning("%d example question(s) the model wrote about %s of source %s are left out of the federation as %s: a join "
+                   "recorded for the table leads to one the source does not hold, and a federation holds no joins to ask "
+                   "a grant by", count, tables, source_id, catalog)
 
 
 def _sql_named_in(catalog: str, example: Example) -> str | None:
@@ -78,6 +86,7 @@ def merge_snapshots(pairs: list[tuple[SourceSpec, Snapshot]]) -> FederatedSnapsh
     columns, table_facts, examples, corrections, bindings, definitions = [], [], [], [], [], []
     views, jobs = [], []
     lookups: dict[str, list[str | None]] = {}
+    fold = ascii_lower  # as `semantic.retrieval.examples_shown` matches a join's tables
     for spec, snap in pairs:
         cat = spec.catalog
         for table, joined in lookup_sources(snap).items():
@@ -95,7 +104,18 @@ def merge_snapshots(pairs: list[tuple[SourceSpec, Snapshot]]) -> FederatedSnapsh
                 "reads": {text: [qualify_object_id(cat, dep) for dep in deps]
                           for text, deps in tf.reads.items()},
             }))
+        # A certified join can lead to a table this source does not hold, and a card names it. A question the model wrote
+        # from such a card takes a grant on that table (`semantic.retrieval.examples_shown`), which the merge, holding no
+        # joins, could not ask. So it is left out here, where its joins are.
+        here = {fold(held.object_id) for held in (*snap.source_bindings, *snap.columns)}
+        joined_outside = {fold(one) for r in snap.relationships for one, other in ((r.from_, r.to), (r.to, r.from_))
+                          if fold(other) not in here}
+        beyond = [e.object_id for e in snap.examples if not e.source and fold(e.object_id) in joined_outside]
+        if beyond:
+            _say_joined_outside(snap.source_id, snap.version, cat, len(beyond), ", ".join(sorted(set(beyond))))
         for n, e in enumerate(snap.examples, 1):
+            if not e.source and fold(e.object_id) in joined_outside:
+                continue
             # One enrichment wrote is merged as it always was: an index built before holds its question and SQL as they
             # were, and shows only what matches them.
             if (merged := _qualified(spec, snap, e, f"a certified one reading {', '.join(e.tables)} (example {n})") if e.source else _owned(cat, e)) is not None:

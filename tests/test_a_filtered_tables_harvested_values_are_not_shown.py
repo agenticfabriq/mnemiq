@@ -373,8 +373,13 @@ def test_only_a_row_filter_withholds_what_another_identity_with_the_same_grant_i
             assert word not in _card(cards, ORDERS), (door, word)
     TestClient(build_app(runtime, _identity(PAIR_RULED))).post("/v1/ask", json={"question": "how many items?"})
     prompt = _writer_prompts(model)
-    for word in [*_harvested_words(ITEMS), HARVESTED[ITEMS]["fact"], HARVESTED[ITEMS]["question"]]:
+    for word in [*_harvested_words(ITEMS), HARVESTED[ITEMS]["fact"]]:
         assert word in prompt, word
+    # Nor is the question the model wrote about ITEMS, to either identity and for no filter: it was written from a card
+    # that names SUPPLIERS, which neither is granted (`examples_shown`).
+    TestClient(build_app(runtime, _identity(PAIR))).post("/v1/ask", json={"question": "how many items?"})
+    for asked in (prompt, _writer_prompts(model)):
+        assert HARVESTED[ITEMS]["question"] not in asked
     for word in [*_harvested_words(ORDERS), HARVESTED[ORDERS]["fact"], HARVESTED[ORDERS]["question"]]:
         assert word not in prompt, word
 
@@ -1269,7 +1274,10 @@ def test_examples_reading_a_table_a_request_may_not_be_shown_never_fill_the_cut(
     one, the three nearest read ORDERS: the identity filtering ORDERS, and the one not granted it, are offered the
     example reading ITEMS alone, where before none was left them. The identity granted and filtering nothing is offered
     the nearest, as before."""
-    snapshot = _snapshot().model_copy(update={"examples": [*JOINING, ALONE]})
+    # Without the database's comments: a question written from a card that carries one is shown to nobody who is not
+    # granted every table, whatever it reads (`examples_shown`), and it is the cut that is asked about here.
+    columns = [column.model_copy(update={"comment": None}) for column in _snapshot().columns]
+    snapshot = _snapshot().model_copy(update={"columns": columns, "examples": [*JOINING, ALONE]})
     policy = {"roles": {**POLICY["roles"], NO_ORDERS: {"read": [ITEMS, SUPPLIERS]}}}
     runtime = build_runtime(_deployment(tmp_path, model, snapshot, policy=policy, retrieval_k=1))
     offered = {}
