@@ -214,6 +214,7 @@ def suggest_bindings(adapter, snapshot: Snapshot, records: OntologyRecords,
                      sentinels: frozenset[str] = DEFAULT_SENTINELS) -> list[BindingSuggestion]:
     """Reviewable binding candidates for unbound columns: near-misses (relaxed thresholds) and the
     ambiguous >1-strict-match case the auto-binder deliberately declines. Never mutates the snapshot.
+    A column that takes clearance to read is not probed: a suggestion carries its values into a file.
     Run AFTER bind_schemes -- already-bound columns carry a code_scheme and are skipped."""
     if not records.schemes:
         return []  # nothing to suggest, so nothing to probe (see bind_schemes)
@@ -224,6 +225,8 @@ def suggest_bindings(adapter, snapshot: Snapshot, records: OntologyRecords,
     out: list[BindingSuggestion] = []
     for column in snapshot.columns:
         if column.code_scheme is not None or is_key_like(column.name) or is_sensitive_name(column.name):
+            continue
+        if column.pii_levels():
             continue
         values = _observed(adapter, snapshot, column)
         if not values:

@@ -40,7 +40,7 @@ class _Model:
         if self._fail_after is not None and n > self._fail_after:
             raise RuntimeError("the endpoint is down")
         names = _ASKED.findall(user.split("The table's other columns")[0])
-        return json.dumps({"columns": [{"name": n, "description": f"about {n}"} for n in names]})
+        return json.dumps({"columns": [{"name": n, "description": f"about {n}", "pii_level": "none"} for n in names]})
 
 
 def _facts(prefix: str, n: int) -> list[ColumnFacts]:
@@ -228,7 +228,7 @@ def test_reusing_an_interrupted_enricher_does_not_resume_the_old_run():
             if old:
                 return ""  # empty: a running chunk would retry and split if it could
             names = _ASKED.findall(user.split("The table's other columns")[0])
-            return json.dumps({"columns": [{"name": n, "description": f"about {n}"} for n in names]})
+            return json.dumps({"columns": [{"name": n, "description": f"about {n}", "pii_level": "none"} for n in names]})
 
     model = Blocking()
     enricher = LLMEnricher(model)

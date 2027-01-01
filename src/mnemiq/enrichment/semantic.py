@@ -3,11 +3,14 @@ from __future__ import annotations
 from collections.abc import Collection, Mapping
 
 from mnemiq.contract import Column, Job, Snapshot
+from mnemiq.enrichment.certified import refused_downgrade_job, warn_of_a_refused_downgrade
 from mnemiq.enrichment.enricher import Enricher
 from mnemiq.enrichment.observed import settle_observed_values
 from mnemiq.enrichment.pipeline import content_version
 from mnemiq.enrichment.prompts import ColumnFacts
 from mnemiq.enrichment.proposals import ColumnAnnotation
+from mnemiq.semantic.values import SENSITIVE_PII
+from mnemiq.superset.settings import SUPERSET_ORACLE_JOB, SUPERSET_SOURCE_JOB
 
 # What the model writes on a column (`_annotated`): a column whose certified record states all three is owed nothing.
 _MODEL_WRITES = frozenset({"description", "semantic_type", "pii_level"})
@@ -45,17 +48,43 @@ def _annotated(column: Column, annotation: ColumnAnnotation, kept: Collection[st
     grounded from data or the operator dictionary in ground_codes, or left bare).
 
     A field in `kept`, one a certified record states, stays as the column holds it, and the model writes only the
-    others."""
+    others. Its level is written with what a record laid on the column adds to it (`_level`)."""
     written: dict[str, object] = {field: getattr(annotation, field)
-                                  for field in ("description", "semantic_type", "pii_level") if field not in kept}
+                                  for field in ("description", "semantic_type") if field not in kept}
+    if "pii_level" not in kept:
+        written |= _level(column, annotation.pii_level)
     # Grounded meanings and their provenance are preserved; annotation.code_meanings is ignored. Which of them stay is
     # decided once every column has its level (`settle_observed_values`).
 
     # The fields a certified record stated (`certified_fields`) name what the column holds: every one written here is
-    # the model's now, so it is no longer named.
+    # the model's now, so it is no longer named, but for a record's level the column still holds.
     certified = (None if column.certified_fields is None
-                 else [field for field in column.certified_fields if field not in written])
+                 else [field for field in column.certified_fields
+                       if field not in written or (field == "pii_level" and written[field] == column.pii_level)])
     return column.model_copy(update={**written, "certified_fields": certified})
+
+
+def _level(column: Column, answer: str | None) -> dict[str, object]:
+    """The level fields of `column` once the model has been asked for its level and gave `answer`.
+
+    No answer is not `none`: the column has no level, and reading it takes every one. What the column takes already
+    stays, whatever the answer. On a table just profiled that is what a certified record naming no reviewer laid (one
+    that names its reviewer keeps the model's level out), which can make a column need more, and never less."""
+    needs = column.own_pii_levels() | (SENSITIVE_PII if answer is None else {answer} - {"none"})
+    if answer is None:
+        level = None
+    else:
+        level = answer if answer in needs or not needs else column.pii_level
+    return {"pii_level": level, "unsettled_pii_levels": sorted(needs - {level})}
+
+
+def _unanswered(column: Column, kept: Collection[str]) -> Column:
+    """`column` where the model gave it no answer at all: skipped twice, or its table's call failed or was not sent."""
+    if "pii_level" in kept:
+        return column
+    certified = (None if column.certified_fields is None
+                 else [field for field in column.certified_fields if field != "pii_level"])
+    return column.model_copy(update={**_level(column, None), "certified_fields": certified})
 
 
 def enrich_semantic(
@@ -95,6 +124,8 @@ def enrich_semantic(
             fk_map[(rel.from_, jk.left)] = f"{rel.to}.{jk.right}"
 
     annotated: dict[str, Column] = {}
+    unanswered_for: dict[str, Column] = {}
+    refused: list[str] = []
     jobs: list[Job] = []
     requests: list[tuple[str, list, str]] = []
     for table, columns in by_table.items():
@@ -108,6 +139,22 @@ def enrich_semantic(
 
     for (table, columns), (annotation, failed_call) in zip(by_table.items(),
                                                            _annotated_tables(enricher, requests, concurrency)):
+        by_name = {a.name: a for a in annotation.columns} if annotation is not None else {}
+        for column in columns:
+            kept = protected.get(column.id, ())
+            if column.name in by_name:
+                # Certified meaning is authoritative for each field a record states; the model writes the rest.
+                annotated[column.id] = _annotated(column, by_name[column.name], kept)
+            else:
+                unanswered_for[column.id] = _unanswered(column, kept)
+            now = annotated.get(column.id) or unanswered_for[column.id]
+            if column.pii_level == "none" and "pii_level" not in kept and now.own_pii_levels() and (
+                    "pii_level" in (column.certified_fields or ())):
+                # Laid by a record that names no certifier, before the model was asked.
+                warn_of_a_refused_downgrade(column.id, now.own_pii_levels(), "none")
+                refused.append(column.id)
+        # The columns no level came for, by name on the table's job: read by nobody not cleared for every level.
+        unclassified = [c.name for c in columns if (annotated.get(c.id) or unanswered_for[c.id]).unclassified]
 
         if annotation is None or not annotation.columns:
             # The cause on the job (M112): an undescribed table used to be a bare `failed` that
@@ -120,15 +167,11 @@ def enrich_semantic(
                     status="failed",
                     detail=failed_call or "; ".join(annotation.failures if annotation else [])
                     or "no column was described",
+                    checkpoints=unclassified,
                 )
             )
             continue
 
-        by_name = {a.name: a for a in annotation.columns}
-        for column in columns:
-            if column.name in by_name:
-                # Certified meaning is authoritative for each field a record states; the model writes the rest.
-                annotated[column.id] = _annotated(column, by_name[column.name], protected.get(column.id, ()))
         # Done, but possibly only partly: a chunk can fail, or the model can skip columns it was
         # asked about. A column is owed what the model writes and no certified record states
         # (`_MODEL_WRITES`); one whose record states all of it is owed nothing. Descriptions are
@@ -159,19 +202,21 @@ def enrich_semantic(
                 kind="semantic",
                 status="done",
                 detail=partial,
+                checkpoints=unclassified,
             )
         )
 
+    if refused:
+        jobs.append(refused_downgrade_job(snapshot.source_id, refused))
     enriched = snapshot.model_copy(
         update={
-            "columns": [annotated.get(c.id) or c for c in snapshot.columns],
+            "columns": [annotated.get(c.id) or unanswered_for[c.id] for c in snapshot.columns],
             "jobs": [*snapshot.jobs, *jobs],
         },
         deep=True,
     )
-    # Every column, answered or not: one the model gave no answer for (skipped, or its table failed) is left with the
-    # level and type the profile and its records gave it, and a record's personal level is not undone by the model's
-    # silence.
+    # Every column, answered or not: one the model gave no answer for (skipped, or its table failed) is read as needing
+    # every level unless a record naming its reviewer states one, so the values read from it are taken out too.
     enriched = settle_observed_values(enriched, protected)
     enriched.version = content_version(enriched)
     return enriched
@@ -215,3 +260,30 @@ def semantic_warnings(snapshot: Snapshot) -> list[str]:
         lines.append(f"WARNING: {len(partial)} table(s) were only PARTLY described: "
                      f"{', '.join(sorted(partial))}")
     return lines
+
+
+def unclassified_warning(snapshot: Snapshot) -> str | None:
+    """What `mnemiq enrich` says of the columns no personal-data level came for: which they are, who reads them, and
+    how to have them classified. Read from the columns, so one certified since is no longer named."""
+    by_table: dict[str, list[Column]] = {}
+    for column in snapshot.columns:
+        by_table.setdefault(column.object_id, []).append(column)
+    named, count = [], 0
+    for table, columns in sorted(by_table.items()):
+        left = [c.name for c in columns if c.unclassified]
+        if left:
+            count += len(left)
+            named.append(f"{table} ({'every column' if len(left) == len(columns) else ', '.join(left)})")
+    if not named:
+        return None
+    made_for = {job.id for job in snapshot.jobs}
+    only = "list only those tables under the source's `tables`, run `mnemiq enrich --add{}`, then list them all again"
+    if SUPERSET_SOURCE_JOB in made_for:
+        who, again = "", "run `mnemiq enrich` again"
+    elif SUPERSET_ORACLE_JOB in made_for:
+        who, again = "", only.format(" --for-superset")
+    else:
+        who, again = "only a role cleared for both pii and phi can read them", only.format("")
+    who = who or "none is hidden, since Superset decides who reads what, but no value read from them is kept"
+    return (f"WARNING: {count} column(s) have no personal-data level: the model gave none, or its call failed. So {who}: "
+            f"{', '.join(named)}. To have them classified, {again}. Where the model cannot tell, certify the level first")
