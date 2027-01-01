@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import threading
@@ -313,7 +314,9 @@ def examples_shown(snapshot, grants: GrantSet) -> list[Example]:
     anything on the card it was written from, its table's whole, and nothing records what it names. So it is among them
     only for an identity that reads all that went into that card: every column of its table and of each table its SQL
     reads, raw; and each table joined to it, either way, granted, with the join's columns read raw, since a card names
-    them. That is the rule for a fact with no dependencies recorded (`_scoped_facts`), the join's columns added.
+    them. That is the rule for a fact with no dependencies recorded (`_scoped_facts`), the join's columns added. What
+    the card said is read from the snapshot, which holds it still: `enrich --add` keeps no question whose table's card
+    has lost something (`with_questions_of_cards_kept`).
 
     Where that cannot be told, only for an identity from whom nothing in the snapshot is withheld: a database comment on
     its table or a column of it can name anything there is (`build_cards`, `comments_shown`), a merged federated snapshot
@@ -336,29 +339,35 @@ def examples_shown(snapshot, grants: GrantSet) -> list[Example]:
         if not read_raw(column, grants):
             hidden.add((table, fold(column.name)))
     granted = {table for table, spelled in tables.items() if spelled <= set(grants.objects)}
+    nothing_withheld = not hidden and granted == set(tables)
     relationships = known_relationships(snapshot)
     unread = any(job.id == "infer:relationships" and job.status == "failed" for job in snapshot.jobs)
-    if not hidden and granted == set(tables):
-        return list(snapshot.examples)
     if relationships is None or unread or unmarked_certified(snapshot):
-        return [example for example in snapshot.examples if example.source]
+        return [example for example in snapshot.examples if example.source or nothing_withheld]
 
     whole = granted - {table for table, _name in hidden}
     commented = {fold(column.object_id) for column in snapshot.columns if column.comment}
     commented |= {fold(binding.object_id) for binding in snapshot.source_bindings if binding.comment}
-    # The tables with a join, either way, to a table not granted or by a column not read raw, the snapshot's own included.
+    # The tables with a join, either way, to a table not granted or by a column not read raw. A join can lead `outside`, to
+    # a table of another source that this snapshot holds no column of: that one has to be granted, by its name, to
+    # somebody from whom nothing here is withheld too, and nobody else can be told to read the column it joins by.
+    open_columns = held - hidden
+    outside: set[str] = set()
     past_a_join: set[str] = set()
     for relationship in relationships:
-        ends = [(fold(relationship.from_), {fold(key.left) for key in relationship.join_keys}),
-                (fold(relationship.to), {fold(key.right) for key in relationship.join_keys})]
-        for (table, _keys), (other, keys) in (ends, ends[::-1]):
-            if other not in granted or any((other, key) in hidden or (other, key) not in held for key in keys):
+        ends = [(fold(relationship.from_), relationship.from_, {fold(key.left) for key in relationship.join_keys}),
+                (fold(relationship.to), relationship.to, {fold(key.right) for key in relationship.join_keys})]
+        for (table, _, _), (other, named, keys) in (ends, ends[::-1]):
+            if other not in tables:
+                (past_a_join if named in grants.objects else outside).add(table)
+            elif other not in granted or not all((other, key) in open_columns for key in keys):
                 past_a_join.add(table)
 
     def readable(example: Example) -> bool:
         own = fold(example.object_id)
-        return (own not in commented and own not in past_a_join
-                and {own, *(fold(table) for table in example.tables)} <= whole)
+        return own not in outside and (nothing_withheld or (
+            own not in commented and own not in past_a_join
+            and {own, *(fold(table) for table in example.tables)} <= whole))
 
     return [example for example in snapshot.examples if example.source or readable(example)]
 
@@ -383,6 +392,7 @@ def without_its_own_correction(snapshot, case_id: str | None, question: str):
     return snapshot if len(kept) == len(snapshot.corrections) else snapshot.model_copy(update={"corrections": kept})
 
 
+@functools.lru_cache(maxsize=4096)
 def _reads_only_raw(sql: str, not_raw: frozenset[tuple[str, str]]) -> bool:
     """Does an example's SQL read no column in `not_raw`? Asked of `check_cls`, the decider's own
     column resolution, so an alias, a CTE or an unqualified name resolves as it would on a real
@@ -391,7 +401,10 @@ def _reads_only_raw(sql: str, not_raw: frozenset[tuple[str, str]]) -> bool:
     added there with its own dialect would land here -- while feedback capture stores the
     SQL an operator wrote, in any spelling. One neither parser reads is withheld, since what it
     reads cannot be checked, and logged, since an operator would otherwise see only examples
-    missing from the prompts of identities with something withheld."""
+    missing from the prompts of identities with something withheld.
+
+    Kept by its arguments, which are all it reads: the opening screen asks it of every example until it has enough to
+    offer, and parsing is what it costs."""
     if not not_raw:
         return True
     import sqlglot
@@ -660,7 +673,10 @@ def retrieve(
     packet.certified_metrics = certified_metric_ids(snapshot) if snapshot is not None else frozenset()
     packet.certified_dimensions = certified_dimension_ids(snapshot) if snapshot is not None else frozenset()
     packet.dimensions = select_dimensions(table_ids, dimensions, grants, columns=columns)
-    not_raw = frozenset((c.object_id, c.name) for c in columns if not read_raw(c, grants))
+    # The served snapshot's columns where there is one, as its examples are its own: `columns` left out by a caller would
+    # read as no column hidden.
+    not_raw = frozenset((c.object_id, c.name) for c in (columns if snapshot is None else snapshot.columns)
+                        if not read_raw(c, grants))
     # With a snapshot, an example qualifies only on granted tables the snapshot holds (M274): an example on a table it no
     # longer holds would pass the column check, which has no columns of that table to deny, and show its SQL. Every
     # table the example reads is checked against this set, its own included.

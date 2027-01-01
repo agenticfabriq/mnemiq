@@ -73,31 +73,20 @@ def _grants(*tables, cleared=(), masked=()) -> GrantSet:
     return GrantSet(frozenset(tables or TABLES), pii_clearance=frozenset(cleared), pii_mask=frozenset(masked))
 
 
-_INDEXES: dict = {}
+EMBEDDER = FakeEmbedder(dim=8)  # short vectors: which question is most alike is not asked here, and long ones take seconds
 
 
 def _indexed(snapshot: Snapshot):
-    """A store holding `snapshot`'s index. One is made for each set of examples and tables, since an index is built for
-    nobody in particular and costs seconds: who is asking, and what the columns are, is read from the snapshot."""
-    key = (frozenset(c.object_id for c in snapshot.columns), tuple(
-        (type(e), e.question, e.sql, tuple(e.tables), e.object_id) for e in (*snapshot.examples, *snapshot.corrections)))
-    if key not in _INDEXES:
-        _INDEXES[key] = init_store(":memory:")
-        build_indexes(_INDEXES[key], snapshot, FakeEmbedder())
-    return _INDEXES[key]
-
-
-@pytest.fixture(scope="module", autouse=True)
-def _close_the_indexes():
-    yield
-    while _INDEXES:
-        _INDEXES.popitem()[1].close()
+    """A store holding `snapshot`'s index, built for nobody in particular as `mnemiq build` builds it."""
+    con = init_store(":memory:")
+    build_indexes(con, snapshot, EMBEDDER)
+    return con
 
 
 def _shown(snapshot: Snapshot, grants: GrantSet) -> tuple[set[str], set[str]]:
     """The questions of `snapshot`'s own that the opening screen offers, and that the prompt carries."""
     con = _indexed(snapshot)
-    packet = retrieve(con, "anything", WHO, FixedGrants(grants), FakeEmbedder(), k=50, snapshot=snapshot,
+    packet = retrieve(con, "anything", WHO, FixedGrants(grants), EMBEDDER, k=50, snapshot=snapshot,
                       columns=snapshot.columns, withheld=None, corrections_min_similarity=-1.0)
     own = {e.question for e in (*snapshot.examples, *snapshot.corrections)}
     offered = compose_starters(snapshot, grants, build_access_policy(snapshot, grants), limit=50)
@@ -201,6 +190,46 @@ def test_a_join_to_a_table_the_snapshot_does_not_hold_cannot_be_read_as_granted(
     joins = [*RELATIONSHIPS, _joins("patient", "id", "gone", "patient_id")]
     who = _grants(*TABLES, cleared=["phi"])
     assert _shown(_snapshot(NAMES, relationships=joins), who) == (set(), set())
+
+
+def test_a_join_to_a_table_outside_the_snapshot_is_asked_of_everybody():
+    """A certified join can lead to another source's table. Its name is on the card, and someone granted every table here
+    and cleared for every column may not be granted that one: their own card leaves the join out."""
+    joins = [*RELATIONSHIPS, _joins("patient", "id", "gone", "patient_id")]
+    everything = _grants(cleared=["pii", "phi"])
+    assert _shown(_snapshot(NAMES, WARDS, relationships=joins), everything) == ({WARDS.question},) * 2
+    granted = _grants(*TABLES, "gone", cleared=["pii", "phi"])
+    assert _shown(_snapshot(NAMES, WARDS, relationships=joins), granted) == ({NAMES.question, WARDS.question},) * 2
+    # Nobody here knows the level of the column it joins by, so that takes someone from whom nothing here is withheld.
+    partly = _grants(*TABLES, "gone", cleared=["phi"])
+    assert _shown(_snapshot(NAMES, WARDS, relationships=joins), partly) == ({WARDS.question},) * 2
+    # A comment elsewhere is still shown to someone from whom nothing in the snapshot is withheld.
+    columns = [c.model_copy(update={"comment": "x"}) if c.id == "ward.name" else c for c in COLUMNS]
+    assert _shown(_snapshot(WARDS, relationships=joins, columns=columns), everything) == ({WARDS.question},) * 2
+
+
+@pytest.mark.parametrize("source", [None, "certified", "correction"])
+def test_the_prompt_asks_the_snapshot_which_columns_are_hidden(source):
+    """A caller that hands retrieval the snapshot and not its columns again is not one with no hidden column."""
+    snapshot = _snapshot(_as(READS, source))
+    packet = retrieve(_indexed(snapshot), "anything", WHO, FixedGrants(_grants()), EMBEDDER, k=50,
+                      snapshot=snapshot, withheld=None, corrections_min_similarity=-1.0)
+    assert (packet.examples, packet.corrections) == ([], [])
+
+
+def test_sql_already_judged_for_someone_is_not_parsed_again():
+    """The opening screen looks past every question it may not offer, so on a large snapshot it reads the SQL of many.
+    The answer is the SQL's and the hidden columns' alone."""
+    from mnemiq.semantic.retrieval import _reads_only_raw
+
+    many = [_example(f"How many have each diagnosis ({i})?", f"SELECT diagnosis, {i} AS n FROM patient", source="certified")
+            for i in range(50)]
+    snapshot, who = _snapshot(*many), _grants()
+    policy = build_access_policy(snapshot, who)
+    assert compose_starters(snapshot, who, policy) == []
+    before = _reads_only_raw.cache_info().misses
+    assert compose_starters(snapshot, _grants(), policy) == [] and _reads_only_raw.cache_info().misses == before
+    assert compose_starters(snapshot, _grants(cleared=["phi"]), policy, limit=1) == [many[0].question], "asked per person"
 
 
 def test_a_join_by_a_column_the_snapshot_does_not_hold_cannot_be_read_as_readable():
@@ -314,7 +343,7 @@ def test_withheld_questions_take_no_place_in_the_prompt_either():
     many = [_example(f"How many patients are there, whatever their diagnosis ({i})?", "SELECT COUNT(*) AS n FROM patient")
             for i in range(12)]  # more than the nine the cut keeps
     snapshot = _snapshot(*many, WARDS)
-    packet = retrieve(_indexed(snapshot), many[0].question, WHO, FixedGrants(_grants()), FakeEmbedder(), k=3, snapshot=snapshot,
+    packet = retrieve(_indexed(snapshot), many[0].question, WHO, FixedGrants(_grants()), EMBEDDER, k=3, snapshot=snapshot,
                       columns=snapshot.columns, withheld=None)
     assert [e.question for e in packet.examples] == [WARDS.question]
 

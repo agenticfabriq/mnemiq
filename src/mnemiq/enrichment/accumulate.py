@@ -33,8 +33,10 @@ logger = logging.getLogger(__name__)
 #                  `object_id`; a view need not be bound as a table)
 #   union          views: in the merge, as per_table with discovery done only if both runs' was; then discovered again
 #                  over the union by the caller (`union_views`), since a run discovers views only within its subset
-#   examples       a kept example survives only if it reads no table the run enriched again; a person's own are then laid
-#                  again over the merge by the caller (`feedback.lay`), the corrections with them
+#   examples       a kept example survives only if it reads no table the run enriched again, its own included; then, of
+#                  the model's, those whose table's card still says all it said (`with_questions_of_cards_kept`, by the
+#                  caller); a person's own are laid again over the merge by the caller (`feedback.lay`), the corrections
+#                  with them
 #   jobs           a per-table job (`profile:*`, `facts:<t>`) goes with its table; source-level jobs are the run's,
 #                  except the partitions and view-discovery jobs, which keep the weaker of the two runs', and the
 #                  `superset:oracle` job, kept only where both runs carry it for one Oracle service and schema
@@ -148,6 +150,7 @@ def merge_run(kept: Snapshot, run: Snapshot) -> tuple[Snapshot, list[str]]:
     merged snapshot and the tables whose profile failed in this run but which `kept` still holds: those keep their
     earlier entries and job, so the caller warns about them rather than reporting them excluded."""
     from mnemiq.feedback.lay import unmarked_certified
+    from mnemiq.semantic.withheld import reads
 
     run_tables = {b.object_id for b in run.source_bindings}
     kept_tables = {b.object_id for b in kept.source_bindings}
@@ -161,9 +164,6 @@ def merge_run(kept: Snapshot, run: Snapshot) -> tuple[Snapshot, list[str]]:
         replaced = run_tables | {entry.object_id for entry in getattr(run, field)}
         update[field] = ([entry for entry in getattr(kept, field) if entry.object_id not in replaced]
                          + list(getattr(run, field)))
-
-    def reads(example) -> set[str]:
-        return set(example.tables or [example.object_id])
 
     held = kept.examples
     if unmarked_certified(kept):  # so none that does not say whose it is, is kept
@@ -247,26 +247,28 @@ def union_relationships(union_adapter, snapshot: Snapshot, *,
                               detail=_listed(failures))
 
 
-def without_questions_of_lost_joins(snapshot: Snapshot, *written_under: Snapshot) -> Snapshot:
-    """--add: `snapshot`, the merged one with its joins and overlays final, without the model's examples whose table had
-    a join it holds no more in one of `written_under`, the snapshots those examples were written under.
+def with_questions_of_cards_kept(snapshot: Snapshot, kept: Snapshot, ran: Snapshot) -> Snapshot:
+    """--add: `snapshot`, the merged one with its joins and overlays final, without the model's examples whose table's
+    card no longer says all it said when they were written: `ran`'s for one this run wrote, `kept`'s for another.
 
-    Such a question was written from its table's card, which named the joined table and the columns of the join, and who
-    may be shown it is read from the joins the snapshot holds (`semantic.retrieval.examples_shown`). With the join gone,
-    dropped at the source or the pass that reads joins having failed, nothing there says what the question can name. An
-    example dropped costs what a later run writes again; one a person certified stays, as its words were chosen."""
-    def joined(held: Snapshot) -> dict[str, set[tuple[str, frozenset[tuple[str, str]]]]]:
-        by_table: dict[str, set[tuple[str, frozenset[tuple[str, str]]]]] = {}
-        for relationship in held.relationships:
-            one, other = relationship.from_.casefold(), relationship.to.casefold()
-            keys = [(key.left.casefold(), key.right.casefold()) for key in relationship.join_keys]
-            by_table.setdefault(one, set()).add((other, frozenset(keys)))
-            by_table.setdefault(other, set()).add((one, frozenset((right, left) for left, right in keys)))
-        return by_table
+    Such a question was written from that card whole and can name or quote anything on it, and who may be shown it is
+    read from the snapshot (`semantic.retrieval.examples_shown`). That holds only of what the snapshot still says. What
+    a merge can take off a card, or change, is a join (dropped at the source, or the pass that reads joins failed), a
+    code's name (its column found personal since), a certified meaning. A card that says more, as a later batch's join
+    and the names it gives make it, says what it said.
+    An example dropped costs what a later run writes again; one a person certified stays, as its words were chosen."""
+    if all(example.source for example in snapshot.examples):
+        return snapshot
+    from mnemiq.semantic.cards import card_says
 
-    now = joined(snapshot)
-    lost = {table for held in written_under for table, joins in joined(held).items() if joins - now.get(table, set())}
-    examples = [e for e in snapshot.examples if e.source or e.object_id.casefold() not in lost]
+    now, before, this_run = card_says(snapshot), card_says(kept), card_says(ran)
+    fresh = {(example.object_id, example.question, example.sql) for example in ran.examples}
+
+    def still_said(example) -> bool:
+        written = this_run if (example.object_id, example.question, example.sql) in fresh else before
+        return example.object_id in written and written[example.object_id] <= now.get(example.object_id, set())
+
+    examples = [example for example in snapshot.examples if example.source or still_said(example)]
     return snapshot if len(examples) == len(snapshot.examples) else snapshot.model_copy(update={"examples": examples})
 
 

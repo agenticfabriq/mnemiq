@@ -228,6 +228,35 @@ def build_cards(snapshot: Snapshot, policy: AccessPolicy | None = None,
     return cards
 
 
+def card_says(snapshot: Snapshot) -> dict[str, set[tuple[str, ...]]]:
+    """What each table's unscoped card says, as `build_cards` writes it, in pieces: each name, value, sentence and join
+    that a text written from the card could repeat. Two cards are compared by it (`enrichment.accumulate`), since their
+    lines cannot be: a code that gains its name changes the line of a column that says all it said.
+
+    A level, a type and a count are on a card and are not here. None is a name or a value, and who may read a column is
+    asked of its level as it is. What `build_cards` comes to write beside these belongs here too."""
+    says: dict[str, set[tuple[str, ...]]] = {binding.object_id: set() for binding in snapshot.source_bindings}
+    for binding in snapshot.source_bindings:
+        if binding.comment:
+            says[binding.object_id].add(("comment", binding.comment))
+    for column in snapshot.columns:
+        name, of = column.name, says.setdefault(column.object_id, set())
+        of.add(("column", name))
+        of.update(("called", name, called) for called in business_names(column))
+        of.update((kind, name, text) for kind, text in (
+            ("comment", column.comment), ("description", column.description),
+            ("scheme", column.code_scheme.label if column.code_scheme else None)) if text)
+        for value in column.coded_values:
+            of.add(("code", name, value.code))
+            if value.meaning:
+                of.add(("meaning", name, value.code, value.meaning))
+    for relationship in snapshot.relationships:
+        of = says.setdefault(relationship.from_, set())
+        of.add(("joins", relationship.to))
+        of.update(("key", relationship.to, key.left, key.right) for key in relationship.join_keys)
+    return says
+
+
 def _render_ddl(table: str, cols: list[tuple[str, str, str]], rels: list[str]) -> str:
     """The same card, spelled as `CREATE TABLE`, from the structured columns.
 

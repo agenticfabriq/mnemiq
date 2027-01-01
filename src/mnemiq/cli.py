@@ -810,7 +810,7 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
         from mnemiq.adapters.resolve import adapter_for
         from mnemiq.enrichment.accumulate import (
             ground_across_subsets, merge_run, reapply_overlays, union_relationships, union_spec, union_views,
-            views_spec, without_questions_of_lost_joins,
+            views_spec, with_questions_of_cards_kept,
         )
 
         ran = snap
@@ -845,7 +845,7 @@ def _cmd_enrich(settings: Settings, add: bool = False, for_superset: bool = Fals
         except MetricsFileError as exc:
             print(f"enrich failed: {exc}", file=sys.stderr)
             return 1
-        snap = without_questions_of_lost_joins(snap, kept, ran)
+        snap = with_questions_of_cards_kept(snap, kept, ran)
         snap.version = content_version(snap)
 
     # The values the value index will hold, read before the time limit's record and the save: a cut among them is the

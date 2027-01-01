@@ -304,8 +304,9 @@ anything when the store holds no snapshot of the source, or when the source no l
 table the snapshot holds, and before any model call when the ontology changed since. A table whose
 profile fails in an `--add` run keeps its earlier
 enrichment, and enrich says so. Worked examples written for an earlier batch predate the later
-tables, so none spans batches until those tables are enriched again. To serve the result, list
-every table enriched under `"tables"`, or none.
+tables, so none spans batches until those tables are enriched again; and one is kept only while its
+table's card still says all it said when it was written, which a join lost since is enough to undo.
+To serve the result, list every table enriched under `"tables"`, or none.
 
 **Checking table search.** On a few tables every table reaches the prompt; on hundreds, each
 question's retrieval picks `MNEMIQ_RETRIEVAL_K` of them (24 by default), and a question whose

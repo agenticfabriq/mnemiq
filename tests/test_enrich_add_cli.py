@@ -411,43 +411,70 @@ def test_a_dictionary_override_of_a_lookup_code_survives_an_unrelated_add(shop, 
 
 
 @pytest.mark.parametrize("lost", ["the pass failed", "the key was dropped", "neither"])
-def test_a_kept_question_goes_with_a_join_its_card_named(shop, monkeypatch, lost):
+@pytest.mark.parametrize("wrote", ["an earlier run", "this run"])
+def test_a_question_goes_with_a_join_its_card_named(shop, monkeypatch, lost, wrote):
     """A question the model wrote can name anything its table's card held, the tables joined to it among them, and who
-    may see it is read from the joins the snapshot holds (`examples_shown`). One kept by --add was written from an
-    earlier card: where a join that card named is not in the merged snapshot, nothing there says what it can name."""
+    may see it is read from the snapshot (`examples_shown`). Where the merged snapshot's card no longer says all that
+    the card it was written from did, nothing there says what it can name."""
     from mnemiq.contract import Example
     from mnemiq.enrichment import accumulate
 
-    def written(snap, *args, **kwargs):
+    def writes(snap, *args, **kwargs):
         own = [Example(question=f"about {b.object_id}", sql=f"SELECT 1 FROM {b.object_id}", tables=[b.object_id],
                        object_id=b.object_id) for b in snap.source_bindings]
         certified = Example(question="certified", sql="SELECT 1 FROM orders", tables=["orders"], object_id="orders",
                             source="certified")
         return snap.model_copy(update={"examples": [*own, certified]})
 
-    monkeypatch.setattr("mnemiq.enrichment.examples.enrich_examples", written)
     monkeypatch.setattr("mnemiq.feedback.commands.lay_certified", lambda snapshot, *args: snapshot)
     _path, settings, _runs = shop
 
-    def run(tables, add=False):
+    def run(tables, *, add=False, writing=True):
+        monkeypatch.setattr("mnemiq.enrichment.examples.enrich_examples", writes if writing else lambda snap, *a, **k: snap)
         assert _cmd_enrich(settings(tables).model_copy(update={"enrich_examples": True}), add=add) == 0
         return _latest(settings(tables))
 
-    first = run(["orders", "customers"])
-    assert ("orders", "customers") in [(r.from_, r.to) for r in first.relationships], "the control: a join to lose"
+    joined, other = ["orders", "customers"], ["product"]
+    first = run(joined) if wrote == "an earlier run" else run(other)
     real = accumulate.union_relationships
 
     def joins(adapter, snapshot, **kwargs):
         found, job = real(adapter, snapshot, **kwargs)
         if lost == "neither":
             return found, job
-        status = "failed" if lost == "the pass failed" else "done"
-        return [], job.model_copy(update={"status": status})
+        return [], job.model_copy(update={"status": "failed" if lost == "the pass failed" else "done"})
 
     monkeypatch.setattr(accumulate, "union_relationships", joins)
-    monkeypatch.setattr("mnemiq.enrichment.examples.enrich_examples", lambda snap, *a, **k: snap)
-    merged = run(["product"], add=True)
+    merged = run(other, add=True, writing=False) if wrote == "an earlier run" else run(joined, add=True)
     kept = {e.question for e in merged.examples}
-    assert {"about orders", "about customers"} & kept == (
-        {"about orders", "about customers"} if lost == "neither" else set())
-    assert "certified" in kept, "a person chose its words, whatever joins there are"
+    about = {"about orders", "about customers"}
+    assert {b.object_id for b in first.source_bindings} < {b.object_id for b in merged.source_bindings}, "the control"
+    assert about & kept == (about if lost == "neither" else {"about customers"})
+    assert "certified" in kept, "a person chose its words, whatever the card says"
+    if wrote == "this run":
+        assert "about product" in kept, "its card says what it said"
+
+
+@pytest.mark.parametrize("first,second", [("status", "tickets"), ("tickets", "status")])
+def test_a_question_stays_when_a_later_batch_names_its_tables_codes(shop, monkeypatch, first, second):
+    """Batches enriched one at a time: once both tables are in, the ticket's status codes are named across their join, on
+    the line of a column its card held already. That card says more than it did, and no question about it goes."""
+    from mnemiq.contract import Example
+
+    def writes(snap, *args, **kwargs):
+        return snap.model_copy(update={"examples": [
+            Example(question=f"about {b.object_id}", sql=f"SELECT 1 FROM {b.object_id}", tables=[b.object_id],
+                    object_id=b.object_id) for b in snap.source_bindings]})
+
+    monkeypatch.setattr("mnemiq.enrichment.examples.enrich_examples", writes)
+    path, settings, _runs = shop
+    con = sqlite3.connect(path)
+    con.executescript(LOOKUP)
+    con.commit()
+    con.close()
+    for tables, add in (([first], False), ([second], True), ([second], True)):
+        assert _cmd_enrich(settings(tables).model_copy(update={"enrich_examples": True}), add=add) == 0
+    merged = _latest(settings([second]))
+    column = next(c for c in merged.columns if c.id == "tickets.status_id")
+    assert {cv.meaning for cv in column.coded_values} >= {"Open", "Closed"}, "the control: a later batch named them"
+    assert {e.question for e in merged.examples} == {"about tickets", "about status"}

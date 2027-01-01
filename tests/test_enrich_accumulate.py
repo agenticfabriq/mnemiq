@@ -382,3 +382,108 @@ def test_a_per_table_job_of_any_kind_goes_with_its_table_and_source_jobs_stay_th
     merged, _ = merge_run(kept, run)
     assert ("newkind:a.b", "done") in [(j.id, j.status) for j in merged.jobs], "a.b stays, so its job does"
     assert [(j.id, j.status) for j in merged.jobs if j.id == "infer:relationships"] == [("infer:relationships", "done")]
+
+
+# --- a question the model wrote, and the card it was written from ------------------------------------------------------
+
+
+def _with_card(**changes) -> Snapshot:
+    """A claim with its handler, as a run leaves them: the handler's name grounds the claim's code across the join."""
+    from mnemiq.contract import CodedValue, JoinKey, Relationship
+
+    labels = changes.pop("labels", "Ada Example")
+    to = changes.pop("to", "handler")
+    columns = [
+        Column(id="claim.handler_id", object_id="claim", name="handler_id", data_type="int", pii_level="none",
+               coded_values=[CodedValue(code="1", meaning=labels, source="lookup")] if labels else [],
+               comment=changes.pop("comment", None)),
+        Column(id="handler.id", object_id="handler", name="id", data_type="int", pii_level="none"),
+        Column(id="handler.name", object_id="handler", name="name", data_type="text", pii_level="none"),
+    ]
+    joins = [] if to is None else [Relationship(id="r", from_="claim", to=to, cardinality="many_to_one",
+                                                join_keys=[JoinKey(left="handler_id", right=changes.pop("key", "id"))])]
+    return Snapshot(version="v", source_id="s", created_at="t", columns=columns, relationships=joins, **changes)
+
+
+def _question(text: str = "How many claims?", owner: str = "claim", **more) -> Example:
+    return Example(question=text, sql=f"SELECT COUNT(*) FROM {owner}", object_id=owner, **{"tables": [owner], **more})
+
+
+@pytest.mark.parametrize("now", [
+    {"labels": None}, {"labels": "Bo Example"}, {"comment": None}, {"to": None}, {"to": "Handler"}, {"key": "ID"}, {"to": "gone"},
+], ids=["a label went", "a label changed", "its comment went", "its join went", "another table", "another key", "a table gone"])
+def test_a_kept_question_goes_where_its_card_no_longer_says_what_it_said(now):
+    """Who may see it is read from the card as it is, so what it may have quoted has to be there still: a label of a
+    column found personal since, a comment taken off the table, a join to a table spelled otherwise."""
+    from mnemiq.enrichment.accumulate import with_questions_of_cards_kept
+
+    was = {"comment": "As the handler table says.", "labels": "Ada Example", "to": "handler"}
+    asked, certified = _question(), _question("Certified?", source="certified")
+    kept = _with_card(**was, examples=[asked, certified])
+    ran = Snapshot(version="v", source_id="s", created_at="t")
+    same = _with_card(**was, examples=[asked, certified])
+    assert with_questions_of_cards_kept(same, kept, ran).examples == [asked, certified], "the control"
+    merged = _with_card(**(was | now), examples=[asked, certified])
+    assert with_questions_of_cards_kept(merged, kept, ran).examples == [certified]
+
+
+@pytest.mark.parametrize("was", [{"to": None}, {"labels": None}, {"comment": None}, {"named": False}],
+                         ids=["a join more", "a code more", "a comment more", "a code's name more"])
+def test_a_card_that_says_more_keeps_its_questions(was):
+    """A table added since brings a join, and the names of the codes that lead to it, on the column's own line: what
+    the card said before it says still."""
+    from mnemiq.contract import CodedValue
+    from mnemiq.enrichment.accumulate import with_questions_of_cards_kept
+
+    named = was.pop("named", True)
+    now = {"comment": "As the handler table says."}
+    kept = _with_card(**(now | was), examples=[_question()])
+    if not named:
+        kept = kept.model_copy(update={"columns": [
+            c.model_copy(update={"coded_values": [CodedValue(code=v.code) for v in c.coded_values]}) for c in kept.columns]})
+    merged = _with_card(**now, examples=[_question()])
+    assert with_questions_of_cards_kept(merged, kept, Snapshot(version="v", source_id="s", created_at="t")).examples == [_question()]
+
+
+def test_what_a_card_says_is_counted_piece_by_piece_and_none_is_left_out():
+    """`card_says` is compared in place of the card, so every name, value and sentence `build_cards` puts on one has to be
+    among its pieces. Each string below is one no other field holds."""
+    from mnemiq.contract import CodedValue, JoinKey, Relationship
+    from mnemiq.contract.semantic import CodeScheme
+    from mnemiq.semantic.cards import build_cards, card_says
+
+    column = Column(id="Tbl.Colname", object_id="Tbl", name="Colname", data_type="Dtype", semantic_type="Stype",
+                    description="Description", comment="Colcomment", names=["Calledone", "Calledtwo"], pii_level="pii",
+                    coded_values=[CodedValue(code="Codeone", meaning="Meaning"), CodedValue(code="Codetwo")],
+                    code_scheme=CodeScheme(id="sid", label="Schemelabel"), row_count=3, distinct_count=2, null_count=0)
+    snapshot = Snapshot(
+        version="v", source_id="s", created_at="t", columns=[column],
+        source_bindings=[SourceBinding(id="b", source_id="s", object_id="Tbl", source_object="Tbl", binding_type="table",
+                                       comment="Tblcomment")],
+        relationships=[Relationship(id="r", from_="Tbl", to="Joined", cardinality="Cardinality",
+                                    join_keys=[JoinKey(left="Leftkey", right="Rightkey"), JoinKey(left="Lefttwo", right="Righttwo")])])
+    (card,) = build_cards(snapshot)
+    said = {word for piece in card_says(snapshot)["Tbl"] for word in piece}
+    import re
+    on_it = set(re.findall(r"[A-Z][a-z]+", card.text))
+    # Which columns hold what kind of thing is no name and no value: who may read one is asked of its level as it is.
+    assert on_it - said == {"Dtype", "Stype", "Cardinality", "Tbl", "Codes", "Values"}, card.text
+    assert {"Meaning", "Codetwo", "Calledtwo", "Schemelabel", "Tblcomment", "Colcomment", "Description", "Righttwo"} <= on_it
+
+
+def test_each_question_is_asked_of_the_card_it_was_written_from():
+    """The table was enriched again after its join was dropped: the earlier run's question goes, and the one this run
+    wrote from the new card stays."""
+    from mnemiq.enrichment.accumulate import with_questions_of_cards_kept
+
+    old, new = _question("Written from the old card?"), _question("Written from the new one?")
+    kept, ran = _with_card(examples=[old]), _with_card(to=None, labels=None, examples=[new])
+    merged = _with_card(to=None, labels=None, examples=[old, new])
+    assert with_questions_of_cards_kept(merged, kept, ran).examples == [new]
+
+
+def test_a_question_written_from_a_table_enriched_again_is_not_kept_whatever_its_sql_reads():
+    kept = _snap({"a": "x", "b": "y"})
+    kept = kept.model_copy(update={"examples": [_question("About a?", "a", tables=["b"]), _question("About b?", "b")]})
+    merged, _ = merge_run(kept, _snap({"a": "z"}))
+    assert [e.question for e in merged.examples] == ["About b?"]
