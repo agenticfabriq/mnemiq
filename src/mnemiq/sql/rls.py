@@ -79,6 +79,18 @@ def _parsed(filt: str, dialect: str, wrapped: bool = False) -> exp.Expression:
     return as_duckdb_reads(parse_one(text, read=dialect))
 
 
+def _known_to_a_filter(cols: set[str], policy_schema: dict[str, set[str]] | None,
+                       schemas: dict[str, str] | None) -> KnownColumns:
+    """The map of columns a row filter's text is bound with: the policy's schema, which is every column of the
+    snapshot's, so its tables are listed in full: one lacking a name under a derived star does not have it, as the
+    deciders read it (M215); the filtered row's own `cols`; and the schema each source of a federation is registered
+    with (`schemas`), so a name written with one is read from the table the engine reads."""
+    known = KnownColumns(policy_schema or {})
+    known.complete, known.schemas = frozenset(known), schemas or {}
+    known[_SUBJECT] = set(cols)
+    return known
+
+
 def _validate_filter(
     filt: str,
     cols: set[str],
@@ -86,6 +98,7 @@ def _validate_filter(
     policy_schema: dict[str, set[str]] | None = None,
     *,
     executes_as: str | None = None,
+    schemas: dict[str, str] | None = None,
 ) -> exp.Expression | None:
     """Parse a row filter and confirm it can only speak about what it is entitled to; else None.
 
@@ -124,11 +137,7 @@ def _validate_filter(
         # check below, so a filter naming it would read whatever table happens to carry that
         # name. Unspellable by convention is not unspellable.
         return None
-    # The policy's schema is every column of the snapshot's, so its tables are listed in full: one
-    # lacking a name under a derived star does not have it, as the deciders read it (M215).
-    schema = KnownColumns(policy_schema or {})
-    schema.complete = frozenset(schema)
-    schema[_SUBJECT] = set(cols)
+    schema = _known_to_a_filter(cols, policy_schema, schemas)
     try:
         wrapped = _parsed(filt, dialect, wrapped=True)
     except Exception:
@@ -171,6 +180,9 @@ def _validate_filter(
         owner = resolved.get(id(column))
         if owner is None:
             if column.table:
+                logger.warning("a row filter reads %s, and no table of its own queries goes by that name; the filter "
+                               "is refused: write the column by its table's name, or by an alias",
+                               column.sql(dialect=dialect))
                 return None  # qualified by something no scope here defines
             # Unqualified: the subquery's own tables, or a correlated reference to the row
             # being filtered. Fail-closed across both rather than resolving ambiguity.
@@ -2445,8 +2457,8 @@ def _converts_a_text_column(node: exp.Expression, type_of, engine: str) -> bool:
     return text and other
 
 
-def raising_conversion(filt: str, table: str, dialect: str, policy: AccessPolicy, *,
-                       executes_as: str | None = None) -> exp.Expression | None:
+def raising_conversion(filt: str, table: str, dialect: str, policy: AccessPolicy, *, executes_as: str | None = None,
+                       schemas: dict[str, str] | None = None) -> exp.Expression | None:
     """The first conversion in `table`'s row filter that can raise on a row's value, else None.
 
     For a filter `_validate_filter` accepted. Two rules, by the shape. An explicit conversion
@@ -2463,6 +2475,9 @@ def raising_conversion(filt: str, table: str, dialect: str, policy: AccessPolicy
     engine = (executes_as or dialect).lower()
     wrapped = _parsed(filt, dialect, wrapped=True)
     owners = column_tables(wrapped, engine) or {}
+    # A name written with a schema is read from the table `_pinned_filter` ties it to, so its type is that column's.
+    in_full = column_tables(wrapped, engine, _known_to_a_filter(set(), policy.policy_schema, schemas)) or {}
+    owners |= {id(c): in_full.get(id(c)) for c in wrapped.find_all(exp.Column) if c.args.get("db") is not None}
 
     def types_of(key: str) -> dict[str, str]:
         key = table if key == _SUBJECT else key
@@ -2962,8 +2977,8 @@ def _withs_apart(withs: list[exp.With], reads: list[tuple[exp.Table, exp.CTE]], 
 
 
 def _pinned_filter(filt: exp.Expression, cols: set[str], dialect: str, policy_schema: dict[str, set[str]] | None,
-                   executes_as: str | None, pin: exp.Identifier, taken: set[str],
-                   name: str) -> exp.Expression | Refusal:
+                   executes_as: str | None, pin: exp.Identifier, taken: set[str], name: str,
+                   schemas: dict[str, str] | None = None) -> exp.Expression | Refusal:
     """`filt`, a validated row filter (`_validate_filter`), with every name it reads tied to the one source it was
     validated against: each source of its own queries' FROM, a table, a WITH query's name or a derived table, is
     given a pin of its own (`_pin`), as an alias where it has none and in place of the alias where it has one, each
@@ -2980,9 +2995,7 @@ def _pinned_filter(filt: exp.Expression, cols: set[str], dialect: str, policy_sc
     text = marked(filt, _AS_WRITTEN)
     prefix = f"SELECT 1 FROM {_SUBJECT} WHERE "
     wrapped = _parsed(text, dialect, wrapped=True)
-    schema = KnownColumns(policy_schema or {})
-    schema.complete = frozenset(schema)
-    schema[_SUBJECT] = set(cols)
+    schema = _known_to_a_filter(cols, policy_schema, schemas)
     engine = executes_as or dialect
 
     def unpinned(word: str, why: str) -> Refusal:
@@ -2997,7 +3010,8 @@ def _pinned_filter(filt: exp.Expression, cols: set[str], dialect: str, policy_sc
         )
 
     placed_at: dict[int, tuple] = {}
-    resolved = column_tables(wrapped, engine, schema, placed=placed_at)
+    items: dict[int, tuple] = {}
+    resolved = column_tables(wrapped, engine, schema, placed=placed_at, items=items)
     if resolved is None:
         return unpinned("its names", "which cannot be bound to the sources of its queries")
     places = token_places(prefix + text, dialect)
@@ -3008,7 +3022,7 @@ def _pinned_filter(filt: exp.Expression, cols: set[str], dialect: str, policy_sc
         return identifier.sql(dialect=dialect)
 
     # The source each written qualifier names, read before any alias is changed.
-    written = {id(column): _written_source(column, dialect) for column in where.find_all(exp.Column)
+    written = {id(column): _entry_read(column, items) for column in where.find_all(exp.Column)
                if column.table and not isinstance(column.this, exp.Star)}
     subject = wrapped.args["from_"].this
     # Each source of the filter's queries' FROM, by its pin: a table or a WITH query read by name, a derived table.
@@ -3114,27 +3128,6 @@ def _pinned_filter(filt: exp.Expression, cols: set[str], dialect: str, policy_sc
         return unpinned("its text as pinned", "which reads back otherwise")
     mark(pinned, _AS_WRITTEN, pinned_text)
     return pinned
-
-
-def _written_source(column: exp.Column, dialect: str) -> exp.Expression | None:
-    """The FROM item of the nearest query around `column` that goes by its qualifier, as the engine resolves names: by
-    its alias, or by its table's own name, with the schema written where the qualifier writes one."""
-    qualifier = resolve_identifier(column.args.get("table"), dialect)
-    schema = resolve_identifier(column.args.get("db"), dialect)
-    query = column.find_ancestor(exp.Select)
-    while query is not None:
-        items = [query.args["from_"].this] if query.args.get("from_") else []
-        items += [join.this for join in query.args.get("joins") or ()]
-        for item in items:
-            alias = item.args.get("alias")
-            if alias is not None and alias.this is not None:
-                if schema is None and resolve_identifier(alias.this, dialect) == qualifier:
-                    return item
-            elif isinstance(item, exp.Table) and resolve_identifier(item.this, dialect) == qualifier and (
-                    schema is None or resolve_identifier(item.args.get("db"), dialect) in (None, schema)):
-                return item
-        query = query.find_ancestor(exp.Select)
-    return None
 
 
 def _rows_only(ast: exp.Expression) -> str:
@@ -3572,12 +3565,12 @@ def apply_row_and_mask(
                 return elsewhere, []
             filt = _validate_filter(
                 policy.row_filter_for(name), visible[name], dialect, policy.policy_schema,
-                executes_as=executes_as,
+                executes_as=executes_as, schemas=schema.schemas,
             )
             if filt is None:
                 return _invalid_filter(name, executes_as or dialect), []
             raising = raising_conversion(policy.row_filter_for(name), name, dialect, policy,
-                                         executes_as=executes_as)
+                                         executes_as=executes_as, schemas=schema.schemas)
             if raising is not None:
                 return _raising_refusal(raising, name, (executes_as or dialect).lower()), []
             lost = _lost_names(policy.row_filter_for(name), name, dialect)
@@ -3594,7 +3587,8 @@ def apply_row_and_mask(
         # The table is read by a pin of its own, and each name the filter reads by its source (`_pinned_filter`).
         pin = _pin(taken, engine)
         if filt is not None:
-            filt = _pinned_filter(filt, visible[name], dialect, policy.policy_schema, executes_as, pin, taken, name)
+            filt = _pinned_filter(filt, visible[name], dialect, policy.policy_schema, executes_as, pin, taken, name,
+                                  schema.schemas)
             if isinstance(filt, Refusal):
                 return filt, []
         derived = _derived_table(
@@ -3930,10 +3924,10 @@ def apply_row_filters_to_write(
     if elsewhere is not None:
         return elsewhere, []
     predicate = _validate_filter(filt, visible.get(name, set()), dialect, policy.policy_schema,
-                                 executes_as=executes_as)
+                                 executes_as=executes_as, schemas=known.schemas)
     if predicate is None:
         return _invalid_filter(name, executes_as or dialect), []
-    raising = raising_conversion(filt, name, dialect, policy, executes_as=executes_as)
+    raising = raising_conversion(filt, name, dialect, policy, executes_as=executes_as, schemas=known.schemas)
     if raising is not None:
         return _raising_refusal(raising, name, (executes_as or dialect).lower()), []
     lost = _lost_names(filt, name, dialect)
@@ -3963,7 +3957,7 @@ def apply_row_filters_to_write(
     taken = _pins_taken(ast, policy, known, dialect)
     pin = _pin(taken, engine)
     pinned = _pinned_filter(predicate, visible.get(name, set()), dialect, policy.policy_schema, executes_as, pin,
-                            taken, name)
+                            taken, name, known.schemas)
     if isinstance(pinned, Refusal):
         return pinned, []
     keyed, ctes = _keyed_to_the_filtered_rows(ast.args.get("where").this, target, name, visible.get(name, set()),
