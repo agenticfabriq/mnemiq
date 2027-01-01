@@ -951,6 +951,7 @@ def test_a_name_there_is_no_table_of_is_no_variable_of_this_process(monkeypatch,
     """DuckDB reads one of the code that calls it by its name, where it may: either setting alone keeps it from that."""
     assert {"enable_external_access", "python_enable_replacements"} <= {name for name, on in call_locks._APART.items() if on is False}
     monkeypatch.setattr(call_locks, "_APART", {name: on for name, on in call_locks._APART.items() if name != without})
+    monkeypatch.setattr(call_locks, "_LOOKS", call_locks._Looks())  # none opened as it was before, and none left for others
     monkeypatch.setattr(call_locks, "a_frame", duckdb.sql("SELECT 1 AS id").arrow().read_all(), raising=False)
     with pytest.raises(duckdb.CatalogException):
         _over("SELECT * FROM a_frame", T)

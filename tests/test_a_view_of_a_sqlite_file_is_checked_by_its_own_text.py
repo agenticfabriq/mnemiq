@@ -519,8 +519,8 @@ def test_a_view_with_one_query_to_sqlite_and_another_to_duckdb_is_refused(worlds
         assert how == "StatementNotSent" and "of a SQLite file could not be checked" in said, (how, said[:200])
 
 
-# A table called `asof`, `positional`, `semi` or `anti` to SQLite, which joins it to another, and a join of its own to DuckDB;
-# and what it reads as SQLite does.
+# A table under the name `asof`, `positional`, `semi` or `anti` to SQLite, which joins it to another, and a join of its own to
+# DuckDB; and what it reads as SQLite does.
 JOINED = {"v": ("note", "(SELECT * FROM x) asof JOIN y ON amount >= y.id", [("n",), ("n",)]), "p": ("note", "x positional JOIN y", [("n",), ("n",)]),
           "s": ("x2", "(SELECT id, 1 AS x2 FROM y) semi JOIN x ON amount > 0", [(1,), (1,)]),
           "a": ("x2", "(SELECT id, 1 AS x2 FROM y) anti JOIN x ON amount > 0", [(1,), (1,)])}
@@ -713,3 +713,31 @@ def test_a_file_a_statement_does_not_name_costs_it_nothing(worlds, tmp_path, how
     finally:
         if holding is not None:
             holding.communicate(b"")
+
+
+# What a name alone is to DuckDB where no column has it: one of its functions, as SQLite's own three are, which DuckDB gives by
+# the machine's own time. A view DuckDB does not make itself is SQLite's to answer.
+SAID_ALONE = {
+    "SELECT current_user AS z FROM y": None, 'SELECT "current_user" AS z FROM y': None, "SELECT id FROM y WHERE note <> session_user": None,
+    "SELECT current_schema AS z FROM y": None, "SELECT max(localtime) AS z FROM y": None, "SELECT user AS z FROM y": None,
+    "SELECT CURRENT_DATE AS z FROM y": None, "SELECT CURRENT_TIME AS z": None, "SELECT CURRENT_TIMESTAMP || '' AS z FROM y": None,
+    "SELECT user AS z FROM (SELECT who AS user FROM x)": [("lite",), ("more",)], "SELECT who AS user FROM x ORDER BY user": [("lite",), ("more",)],
+    "WITH c(user) AS (SELECT who FROM x) SELECT max(user) AS z FROM c": [("more",)], "SELECT id + 1 AS z FROM x": [(2,), (3,)],
+    "SELECT who AS z FROM x WHERE made < CURRENT_DATE AND made < CURRENT_TIMESTAMP": [("lite",), ("more",)]}
+
+
+@pytest.mark.parametrize("body", list(SAID_ALONE))
+def test_a_view_that_says_a_function_of_duckdbs_with_no_parenthesis_is_refused(worlds, tmp_path, caplog, body):  # noqa: F811
+    adapter = _beside(_claims(worlds), _file(tmp_path / "s.sqlite", f"CREATE VIEW v AS {body}"))
+    with caplog.at_level(logging.INFO):
+        answer, error = _read(adapter, "", "SELECT * FROM lite.main.v")
+    if SAID_ALONE[body] is None:
+        assert _refused_for(error) and "it says a function of DuckDB's with no parenthesis" in caplog.text, (answer, error)
+    else:
+        assert error is None and sorted(answer) == SAID_ALONE[body], error
+
+
+def test_a_column_called_as_such_a_function_is_read(worlds, tmp_path):  # noqa: F811
+    file = _file(tmp_path / "s.sqlite", 'CREATE TABLE z (id INTEGER, "user" TEXT, localtime TEXT); INSERT INTO z VALUES (1, \'ann\', \'noon\'); '
+                 "CREATE VIEW v AS SELECT z.user, localtime, (SELECT max(user) FROM z) AS m FROM z JOIN x ON user <> who WHERE x.id = 1")
+    assert _read(_beside(_claims(worlds), file), "", "SELECT * FROM lite.main.v") == ([("ann", "noon", "ann")], None)

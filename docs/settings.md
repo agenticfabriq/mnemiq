@@ -761,14 +761,16 @@ source, in a federation of SQLite files alone, and for a single SQLite file. Wha
 is a table, an index or a trigger counts as a view. Not taken is a view whose text reads anything but tables and views
 of that file and values it gives itself: the file's own `sqlite_master`, `pragma_table_info` and a full-text table
 called as a function (`notes('word')`) are none of these; one that calls a function of DuckDB's that SQLite does not
-have (`current_setting`, `median`), has `glob` before a parenthesis (`glob('a*', name)` or `name GLOB ('a*')`, for `name
-GLOB 'a*'`), or has a name with columns in its `WITH` that is such a function's (`WITH year(y) AS ...`); one that casts
-to a type DuckDB does not have (`CLOB`, `NUMBER`), or compares by `COLLATE RTRIM`; one written as DuckDB does not read
-it (`FROM [name]` for `FROM "name"`), or reads as another join (`FROM a asof JOIN b`, where SQLite reads a table called
-`asof`, and the same with `positional`, `semi` or `anti`), or with a space of Unicode's in it, a no-break or an ideographic one say, and a
-`/* */` or a `$` before its query; and one that reads itself, or a view that is not taken, or is made of others more
-than 100 deep, or of more than 1,000. A column of a view written `[name]` is a list of one value to DuckDB, which
-answers it so, where SQLite answers the value.
+have (`current_setting`, `median`), or says one with no parenthesis (`current_user`; `CURRENT_DATE`, `CURRENT_TIME` and
+`CURRENT_TIMESTAMP` too, which SQLite gives in UTC and DuckDB in the time zone of the machine, but where DuckDB leaves
+the whole view to SQLite, as for a comparison with a text column), has `glob` before a parenthesis (`glob('a*', name)`
+or `name GLOB ('a*')`, for `name GLOB 'a*'`), or has a name with columns in its `WITH` that is such a function's (`WITH
+year(y) AS ...`); one that casts to a type DuckDB does not have (`CLOB`, `NUMBER`), or compares by `COLLATE RTRIM`; one
+written as DuckDB does not read it (`FROM [name]` for `FROM "name"`), or reads as another join (`FROM a asof JOIN b`,
+where SQLite reads the table `a` under the name `asof`, and so with `positional`, `semi` or `anti`), or with a space of
+Unicode's in it, a no-break or an ideographic one say, and a `/* */` or a `$` before its query; and one that reads
+itself, or a view that is not taken, or is made of others more than 100 deep, or of more than 1,000. A column of a view
+written `[name]` is a list of one value to DuckDB, which answers it so, where SQLite answers the value.
 
 Over SQLite files alone each call is one transaction, so one string of statements writes to one file, and where one of
 them fails nothing of it is written. Refused there, whether a file has a view or not:

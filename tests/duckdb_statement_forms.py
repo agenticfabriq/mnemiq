@@ -3,6 +3,11 @@ of rows, a second table of the same name standing there: `FORMS`, by the place, 
 parser for completions carries and which of the expressions, queries and tables of the rule it is. In `WITHOUT` are the places
 where DuckDB plans no such statement, and in `REFUSED` one mnemiq refuses whatever it reads.
 
+To make the three again for another release of DuckDB: read the text of its grammar (`Rule <- ...`) out of its `autocomplete`
+extension, follow the rules from `SelectStatement`, `InsertStatement`, `UpdateStatement`, `DeleteStatement` and
+`MergeIntoStatement`, and take each place in those where an expression, a query or a table stands, numbered as it comes in
+its rule. `tests/test_pg_locks.py` tells where DuckDB plans one of `WITHOUT` by now.
+
 `{p}` stands before the first table, `{c}` for the catalog of the second, `{t}` for the second table, `{e}` for an
 expression reading it and `{q}` for a query of it.
 

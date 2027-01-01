@@ -400,6 +400,7 @@ _DIGITS = re.compile(r"DECIMAL\((\d+),(\d+)\)")
 # The one database that stays in it, called as no source is, and a table of it that is gone.
 _LOOKS_OWN = "mnemiq's looks"
 _GONE = f"{_quoted(_LOOKS_OWN)}.main.gone"
+_SAYS_GONE = "Table with name gone does not exist"
 
 # What DuckDB raises of a type it makes none of its own by, which is left out: two fields of a composite differ in case
 # alone, say, or `main` has one of DuckDB's own by the name.
@@ -446,6 +447,16 @@ class _Looks:
 
 
 _LOOKS = _Looks()
+
+
+@cache
+def _said_alone() -> frozenset[str]:
+    """The functions of DuckDB's that take nothing, some of which a name alone stands for (`current_user`, `localtime`), but
+    those a view of a SQLite file may call (`_A_VIEW_CALLS`)."""
+    with closing(connect_duckdb(local_only=True, settings=_APART)) as con:
+        return frozenset(name for (name,) in con.execute(
+            "SELECT function_name FROM system.main.duckdb_functions() WHERE system.main.len(parameters) = 0 "
+            "AND varargs IS NULL AND function_type IN ('scalar', 'macro')").fetchall()) - _A_VIEW_CALLS
 
 
 @cache
@@ -506,8 +517,8 @@ def _made_there(cursor, catalog: str, schema: str) -> bool:
 
 
 def _unreadable(kind: str, names: Iterable[str]) -> list[str]:
-    """The statements that make a view by each of `names` that cannot be read, over a table that is gone."""
-    return [f"CREATE TABLE {_GONE} (id INTEGER)", *(f"CREATE {kind} {name} AS FROM {_GONE}" for name in names),
+    """The statements that make a view, or a macro, by each of `names` that cannot be read, over a table that is gone."""
+    return [f"CREATE TABLE {_GONE} (id INTEGER)", *(f"CREATE {kind} {name} AS (FROM {_GONE})" for name in names),
             f"DROP TABLE {_GONE}"]
 
 
@@ -1121,7 +1132,13 @@ class _Locks:
                     left += found & views
         settings = cursor.execute(_READ_BY).fetchall()
         with closing(_opened(_own_names() - listed.keys(), settings)) as con:
-            con.execute(f"ATTACH ':memory:' AS {_quoted(catalog)}; USE {_quoted(catalog)}")
+            # DuckDB finds these before its own functions where a view says one's name alone, and behind any column.
+            con.execute("; ".join([
+                f"ATTACH ':memory:' AS {_quoted(catalog)}", f"USE {_quoted(catalog)}", "CREATE SCHEMA not_called",
+                *_unreadable("MACRO", (f"not_called.{_quoted(name)}()" for name in sorted(_said_alone())))]))
+            path = f"{_quoted(catalog)}.main,{_quoted(catalog)}.not_called"
+            with_none_called = f"SET search_path = {attach_literal(path)}"
+            con.execute(with_none_called)
             for name in {of for found in reads_of.values() for of in found - views}:
                 table = (catalog, "main", listed[name][0])
                 if columns := _recorded_types(cursor, *table):
@@ -1133,6 +1150,11 @@ class _Locks:
                     self._waiting.ahead()  # no interrupt stops DuckDB as it plans
                     view = (catalog, "main", listed[name][0])
                     columns, reads, why[name] = _view_made(con, view, listed[name][2])
+                    if columns is None and _SAYS_GONE in why[name]:  # refused where DuckDB makes it with its own
+                        con.execute(f"USE {_quoted(catalog)}")
+                        called, _, said = _view_made(con, view, listed[name][2])
+                        con.execute(with_none_called)
+                        why[name] = said if called is None else "it says a function of DuckDB's with no parenthesis"
                     others = reads_of[name] & views
                     whole = columns is None and _FOR_SQLITE.match(why[name]) is not None and others <= made.keys()
                     beneath = [size.get(of, (0, 0)) for of in (others if whole else reads)]

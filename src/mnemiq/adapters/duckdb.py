@@ -1224,8 +1224,9 @@ def _unreadable_columns(cursor, statement: str, hold, targets: Sequence[str], to
                         stale.append(_Stale(where, (catalog, schema, name), None, True))
                     continue
                 found = list(kinds) if columns is None else _projected(kinds, columns)
-                there = {pg_locks.folded(column) for *table_of, column in live[catalog] if table_of == [schema, name]}
-                if columns is not None and not there <= set(map(pg_locks.folded, kinds)):  # one added since, or renamed
+                there = [pg_locks.folded(column) for *table_of, column in live[catalog] if table_of == [schema, name]]
+                # one added since, or renamed
+                if columns is not None and (len(there) > len(kinds) or not set(there) <= set(map(pg_locks.folded, kinds))):
                     where = f"the source's table {_quoted(catalog)}.{_quoted(schema)}.{_quoted(name)}"
                     stale.append(_Stale(where, (catalog, schema, name), None, True))
                 if found is not None:

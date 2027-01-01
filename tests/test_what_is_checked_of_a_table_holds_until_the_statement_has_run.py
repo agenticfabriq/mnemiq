@@ -2870,7 +2870,19 @@ def test_a_table_with_two_columns_whose_names_differ_in_case_alone_is_read_as_it
     world = worlds('CREATE TABLE public.t_case (id int, a int, "A" int); INSERT INTO public.t_case VALUES (1, 2, 3);')
     adapter, _ = _attached("single read-only", world.as_reader)
     assert adapter.execute("SELECT id, a FROM t_case") == [(1, 2)]
-    monkeypatch.setattr(call_locks._Locks, "reads_record_again", lambda *of: pytest.fail("read again"))
+    with monkeypatch.context() as patched:
+        patched.setattr(call_locks._Locks, "reads_record_again", lambda *of: pytest.fail("read again"))
+        assert adapter.execute("SELECT id, a FROM t_case") == [(1, 2)]
+
+
+def test_a_column_added_whose_name_differs_from_anothers_in_case_alone_is_not_left_out(worlds):
+    """A star that would read it is refused, as it is where both were there before; and the others are read."""
+    world = worlds("CREATE TABLE public.t_case (id int, a int); INSERT INTO public.t_case VALUES (1, 2);")
+    adapter, _ = _attached("single read-only", world.as_reader)
+    assert adapter.execute("SELECT * FROM t_case") == [(1, 2)]
+    _run(world.as_maker, 'ALTER TABLE public.t_case ADD COLUMN "A" int DEFAULT 9')
+    with pytest.raises(duckdb.PermissionException, match='"A_1"'):
+        adapter.execute("SELECT * FROM t_case")
     assert adapter.execute("SELECT id, a FROM t_case") == [(1, 2)]
 
 
