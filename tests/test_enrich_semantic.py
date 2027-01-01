@@ -171,8 +171,9 @@ def test_grounded_meanings_survive_the_llm_pass(tmp_path):
     adapter = SQLiteAdapter(str(path))
     snap = ground_codes(adapter, enrich_structural(adapter, "t"))
     # the LLM tries to (re)assign code meanings AND a description
-    reply = json.dumps({"columns": [{"name": "status", "description": "row status",
-                                     "code_meanings": {"A": "Apple", "B": "Banana"}}]})
+    reply = json.dumps({"columns": [{"name": "status", "description": "row status", "pii_level": "none",
+                                     "code_meanings": {"A": "Apple", "B": "Banana"}},
+                                    {"name": "status_name", "pii_level": "none"}]})
     out = enrich_semantic(snap, FakeEnricher({"t": reply}))
 
     status = next(c for c in out.columns if c.id == "t.status")

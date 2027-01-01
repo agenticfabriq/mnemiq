@@ -587,15 +587,19 @@ records with a scale above the precision (it records most scales below 0 as one)
 it will run it, an `EXPLAIN` included, mnemiq has it plan the statement with its optimiser off, and refuses it there,
 naming the column, where it names such a column or gives it a value; where the statement does not spell the column (a
 `NATURAL JOIN`), it can name the table alone. That holds of a column a subquery's `*` names and the rest of the
-statement leaves out, too; a statement that names no such column is sent. In a federation, a write to a table that has
-such a column is not sent while any attached PostgreSQL source does not answer. Where the source has given the column
-other digits since DuckDB recorded it, DuckDB reads the catalogue again and the statement goes on. Some statements over
-such a column DuckDB fails to plan by an internal error: mnemiq refuses each in the words above, or, where the source
-has other digits by now, once, saying to send it again. A column refused for its types' names can stay refused once they
-are told apart, until mnemiq is restarted. DuckDB's plan names a table without its schema, so mnemiq judges every table
-of a name the statement reads: a column of a table of that name in another schema, or in another attached source, can
-have the statement refused, and one in another schema can have enrichment leave the statement's own table out of the
-model.
+statement leaves out, too; a statement that names no such column is sent. DuckDB cannot plan every `ASOF JOIN` with its
+optimiser off, so mnemiq has it plan a plain `JOIN` of the same tables there, which names the same columns. Where DuckDB
+does not read the statement so (one that reads a column by the name DuckDB makes of the join's text), and for a `MERGE`
+with a `WHEN NOT MATCHED BY SOURCE`, which it cannot plan with its optimiser off either, the statement goes on to the
+plan it is run by where it names no table that has such a column, and is refused, naming the column or the table, where
+it names one. In a federation, a write to a table that has such a column is not sent while any attached PostgreSQL
+source does not answer. Where the source has given the column other digits since DuckDB recorded it, DuckDB reads the
+catalogue again and the statement goes on. Some statements over such a column DuckDB fails to plan by an internal error:
+mnemiq refuses each in the words above, or, where the source has other digits by now, once, saying to send it again. A
+column refused for its types' names can stay refused once they are told apart, until mnemiq is restarted. DuckDB's plan
+names a table without its schema, so mnemiq judges every table of a name the statement reads: a column of a table of
+that name in another schema, or in another attached source, can have the statement refused, and one in another schema
+can have enrichment leave the statement's own table out of the model.
 mnemiq has DuckDB read a source's catalogue again only while no call of the same
 adapter is between the check of a statement and DuckDB's start on the statement itself: each statement is checked and
 sent with a hold on DuckDB's record, kept until DuckDB has bound the statement and its first rows are ready -- for an

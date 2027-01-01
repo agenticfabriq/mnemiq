@@ -15,11 +15,10 @@ from mnemiq.semantic.textmatch import similarity
 from mnemiq.sql.quoting import named
 from mnemiq.store.bootstrap import store_cursor
 
-# Personal-data levels the semantic pass assigns -- never indexed; the deterministic first line is
-# is_sensitive_name. The levels that keep a column out of the value index. Public because
-# `enrichment.certified` gates on the same set when deciding whether an unattested record may lower
-# a level (M1), and `enrichment.observed` when deciding which observed values a snapshot keeps --
-# one set, so they cannot drift apart.
+# The levels that take clearance among those the semantic pass assigns: what an unclassified column is read as needing,
+# and what a certified level is compared with. The gates that keep a column's values out (the value index here, what
+# `enrichment.observed` settles) ask for any level at all, as the access policy does, so a level an older snapshot holds
+# counts too. The first line is is_sensitive_name, which reads no level.
 SENSITIVE_PII = frozenset({"pii", "phi"})
 
 # Longer than this, a value is a document, not a code (M139: BEAVER's nova keeps JSON of up to 2,975
@@ -122,7 +121,7 @@ def _qualifies(column, max_distinct: int) -> bool:
         and _is_string_type(column.data_type)
         and not is_key_like(column.name)
         and not is_sensitive_name(column.name)
-        and not column.pii_levels() & SENSITIVE_PII
+        and not column.pii_levels()
     )
 
 
@@ -254,7 +253,7 @@ def sensitive_columns(snapshot: Snapshot) -> list[tuple[str, str]]:
     """(object, column) of each column `snapshot` classifies sensitive, by name or by its personal-data level: the
     columns no value generation may hold."""
     return [(column.object_id, column.name) for column in snapshot.columns
-            if is_sensitive_name(column.name) or column.pii_levels() & SENSITIVE_PII]
+            if is_sensitive_name(column.name) or column.pii_levels()]
 
 
 def save_with_values(con: duckdb.DuckDBPyConnection, snapshot: Snapshot, rows, *, also=lambda: None) -> SavedValues:

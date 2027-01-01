@@ -164,13 +164,14 @@ def test_a_label_only_its_certified_dimension_makes_personal_gives_no_names(tmp_
 @pytest.mark.parametrize("script,coded,label", [(SIBLING, "claim.handler", "claim.handler_name"),
                                                 (LOOKUP, "claim.handler_id", "handler.name")], ids=["sibling", "lookup"])
 def test_a_label_nothing_classified_is_read_as_the_access_policy_reads_it(tmp_path, script, coded, label):
-    # The model gave no answer for it: whoever may read its table reads it raw, and the names read from it stay.
+    # The model gave no answer for it: only someone cleared for every level reads it, and no name read from it stays.
     profiled = _profiled(tmp_path, script)
     out = enrich_semantic(profiled, _Model(silent=(label,)))
     assert _column(out, label).pii_level is None, "the control"
     table, name = label.split(".")
-    assert (table, name) not in build_access_policy(out, GrantSet(frozenset({table}))).denied
-    assert _codes(out, coded) == _codes(profiled, coded)
+    assert (table, name) in build_access_policy(out, GrantSet(frozenset({table}))).denied
+    assert [meaning for _code, meaning, *_ in _codes(profiled, coded) if meaning], "the control: names were read"
+    assert not [meaning for _code, meaning, *_ in _codes(out, coded) if meaning]
 
 
 def test_another_personal_label_beside_the_one_read_costs_nothing(tmp_path):
@@ -328,7 +329,7 @@ def test_a_column_only_its_certified_dimension_makes_personal_keeps_no_value(tmp
     laid, stated = apply_certified_set(_profiled(tmp_path, VISIT), CertifiedSet([_personal_dimension("visit", "result")]))
     out = enrich_semantic(laid, model, protected=stated)
     result = _column(out, "visit.result")
-    assert result.pii_level != "pii" and result.pii_levels() == {"pii"}, "the control: the dimension alone says so"
+    assert result.pii_level != "pii" and result.dimension_pii_levels == ["pii"], "the control: the dimension alone says so"
     assert (result.coded_values, result.unique_within) == ([], None)
     assert _held(out, ("Positive", "Negative")) == []
 

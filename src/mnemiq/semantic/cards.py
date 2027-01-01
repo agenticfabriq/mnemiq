@@ -41,6 +41,14 @@ def render_facts_block(tf) -> str:
     return "\n".join(lines)
 
 
+def _levels_shown(column: Column) -> list[str]:
+    """The personal-data levels a card gives a column. One nothing classified is called that: it takes every level's
+    clearance to read, and is not said to hold health data, or anything else, for it."""
+    if column.unclassified:
+        return [*sorted(level for level in set(column.dimension_pii_levels) if level != "none"), "unclassified"]
+    return sorted(column.pii_levels())
+
+
 def business_names(column: Column) -> list[str]:
     """What a company's own data dictionary calls `column`, as its card shows them and the fitter reads them: each as
     written, less the blanks around it, each run of space inside it one space, and a blank one left out, since the
@@ -147,7 +155,7 @@ def build_cards(snapshot: Snapshot, policy: AccessPolicy | None = None,
             parts = [f"- {column.name} ({column.data_type or 'unknown'}"]
             if column.semantic_type:
                 parts.append(f", {column.semantic_type}")
-            for level in sorted(column.pii_levels()):
+            for level in _levels_shown(column):
                 parts.append(f", {level}")
             parts.append(")")
 
@@ -200,7 +208,7 @@ def build_cards(snapshot: Snapshot, policy: AccessPolicy | None = None,
             # cards form labels `(text, identifier, high)` reached a ddl-style generator
             # with no PII marker at all.
             annotations = ", ".join(
-                a for a in (column.semantic_type, *sorted(column.pii_levels())) if a)
+                a for a in (column.semantic_type, *_levels_shown(column)) if a)
             prose = line[len("".join(parts)):].strip()
             ddl.append((column.name, column.data_type or "text",
                         "; ".join(x for x in (annotations, prose) if x)))

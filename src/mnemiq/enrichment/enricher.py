@@ -7,6 +7,8 @@ from typing import Protocol
 
 from mnemiq.enrichment.prompts import (
     ColumnFacts,
+    levels_system_prompt,
+    levels_user_prompt,
     render_table_facts,
     sanitize,
     system_prompt,
@@ -15,6 +17,7 @@ from mnemiq.enrichment.prompts import (
 from mnemiq.enrichment.proposals import (
     CUT_OFF,
     EMPTY,
+    ColumnAnnotation,
     TableAnnotation,
     diagnose_reply,
     parse_annotation,
@@ -211,10 +214,32 @@ class LLMEnricher:
                     why = f"the reply could not be read: {type(exc).__name__}"
                 continue
             if annotation.columns:
-                return annotation.columns, "", ""
+                return self._with_levels(table, chunk, annotation.columns, stop), "", ""
             if not _size_failure(why, True):  # once an attempt shows a size failure, it stays
                 why = diagnose_reply(raw, allowed)
         return [], why, ("" if replied else why)
+
+
+    def _with_levels(self, table: str, chunk: list[ColumnFacts], columns: list[ColumnAnnotation],
+                     stop: threading.Event | None) -> list[ColumnAnnotation]:
+        """`columns`, the chunk's reply, with the levels it left out asked for once more: of each column it gave none
+        for, skipped ones included, and nothing but the level. Asked once, and never twice: a column still without one
+        is read as unclassified, which `enrich_semantic` records."""
+        levels = {column.name: column.pii_level for column in columns}
+        missing = [facts for facts in chunk if levels.get(facts.name) is None]
+        if not missing or (stop is not None and stop.is_set()):
+            return columns
+        try:
+            raw = self._client.complete(levels_system_prompt(), levels_user_prompt(render_table_facts(table, missing)),
+                                        max_tokens=self._max_tokens)
+            answered = {column.name: column.pii_level
+                        for column in parse_annotation(raw, table, _allowed(missing)).columns if column.pii_level}
+        except Exception:  # noqa: BLE001 -- what the first reply said is kept; the columns stay without a level
+            return columns
+        given = [column.model_copy(update={"pii_level": answered[column.name]}) if column.name in answered else column
+                 for column in columns]
+        return given + [ColumnAnnotation(name=name, pii_level=level) for name, level in answered.items()
+                        if name not in levels]
 
 
 def _size_failure(why: str, empty_split: bool) -> bool:
