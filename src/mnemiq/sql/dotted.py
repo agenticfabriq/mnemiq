@@ -14,7 +14,7 @@ only one in reach, or reads the same column as each further out. What counts les
 the policy's schema does not list in full, and an output alias of the SELECT, beside a source that goes by a longer
 qualifier, or for an alias by any, and has the column (DuckDB reads the longest that fits, whatever its fields, and a
 column before an alias; measured on 1.5). A name is refused too where a source in reach goes by its first part and it is
-read by that part as a schema or a catalog, or by a part after its column.
+read by that part as a schema or a catalog, its own table among them (`claim.claim.id`), or by a part after its column.
 
 A name of two parts whose first names a source in reach that may have the second is left to the binding of every
 qualified name (`scope.column_tables`), and to its rule for a nearer column of that name (`scope.fields_as_members`)."""

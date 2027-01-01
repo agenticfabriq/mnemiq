@@ -686,6 +686,15 @@ def test_a_name_that_begins_with_another_source_s_is_refused(form, name):
     assert verdict.subject == name.split(".")[0] and "Give its source an alias" in verdict.message
 
 
+@pytest.mark.parametrize("name", ["claim.claim", "claim.main.claim"])
+def test_a_name_that_begins_with_its_own_table_s_is_refused_too(name):
+    """A table called as its catalog: by an alias, or by its own name alone, its columns are read."""
+    verdict = _one(f"SELECT {name}.id FROM claim")
+    assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.UNKNOWN_COLUMN and verdict.subject == "claim", verdict
+    for sql in ("SELECT claim.id FROM claim", "SELECT c.id FROM claim c"):
+        assert isinstance(_one(sql), Approved), sql
+
+
 @pytest.mark.parametrize("sql", [
     "SELECT fa.main.o.id, main.id FROM fa.o, fa.t AS main WHERE main.id = fa.main.o.id",
     "SELECT fa.o.id, (SELECT max(fa.id) FROM fb.s AS fa) FROM fa.o",
