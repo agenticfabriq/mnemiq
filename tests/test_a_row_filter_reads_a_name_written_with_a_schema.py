@@ -127,3 +127,19 @@ def test_a_name_no_table_of_a_star_holds_is_the_filtered_row_s():
     assert isinstance(verdict, Approved), verdict
     assert con.execute(verdict.target_sql).fetchall() == [(1,)] == con.execute(f"SELECT id FROM claim WHERE {text}").fetchall()
     con.close()
+
+
+@pytest.mark.parametrize("text, name, why", [
+    ("EXISTS (SELECT 1 FROM fa.o WHERE nope = 1)", "nope", "cannot be tied to one column"),
+    ("EXISTS (SELECT 1 FROM fa.o WHERE fa.o.nope = 1)", "fa.o.nope", "cannot be tied to one column"),
+    ("t.x = 'fa'", "t.x", "cannot be tied to one column"),
+    ("EXISTS (SELECT 1 FROM fa.o WHERE fa.o.id = t.id)", "t.id", "cannot be tied to one column"),
+    ("EXISTS (SELECT 1 FROM (SELECT id + 1 AS k FROM fa.o) m WHERE m.k = 1)", "m.k", "cannot be tied to one column"),
+    ("EXISTS (SELECT 1 FROM fa.nosuch WHERE fa.nosuch.id = 1)", "fa.nosuch", "is no table of the policy's schema")],
+    ids=["a bare name", "a table's", "the filtered table's by its name", "the same in a subquery", "a computed one", "a table"])
+def test_the_log_says_which_name_refuses_a_filter_and_why(text, name, why, caplog):
+    """And no way to write it instead: one that runs can mean another thing."""
+    verdict = _filtered(REGISTRIES[0], text)
+    assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.INVALID_ROW_FILTER, verdict
+    assert name not in verdict.message and text not in caplog.text and "write" not in caplog.text
+    assert f"a row filter reads {name}, which {why}" in caplog.text

@@ -91,6 +91,16 @@ def _known_to_a_filter(cols: set[str], policy_schema: dict[str, set[str]] | None
     return known
 
 
+_NO_ONE_COLUMN = "cannot be tied to one column of a table it may read"
+
+
+def _not_read(node: exp.Expression, dialect: str, why: str) -> None:
+    """Log that a row filter is refused for the name `node`, and `why`. No way to write it instead is given: which one
+    keeps the filter's meaning is its author's to say, since inside a subquery a name alone is read from the subquery's
+    own table first. The caller is told only that the policy is not valid."""
+    logger.warning("a row filter reads %s, which %s; the filter is refused", node.sql(dialect=dialect), why)
+
+
 def _validate_filter(
     filt: str,
     cols: set[str],
@@ -167,11 +177,12 @@ def _validate_filter(
         return None  # scopes unreadable -> the filter cannot be validated, so it is refused
 
     for table in base_tables(wrapped, executes_as or dialect):
-        if any("." in part for part in (table.text("catalog"), table.text("db"), table.name)):
-            return None  # `"pg.entitlement"` is not `pg.entitlement`, and a dotted key cannot
+        # `"pg.entitlement"` is not `pg.entitlement`, and a dotted key cannot
+        dotted = any("." in part for part in (table.text("catalog"), table.text("db"), table.name))
         key = object_key(table)
-        if key != _SUBJECT and key not in schema:
-            return None  # a table the policy author has not got
+        if dotted or (key != _SUBJECT and key not in schema):
+            return _not_read(exp.Table(**{part: table.args.get(part) for part in ("this", "db", "catalog")}), dialect,
+                             "is no table of the policy's schema")
 
     for node in wrapped.walk():
         if _parameter_in_another_case(node):
@@ -180,18 +191,15 @@ def _validate_filter(
         owner = resolved.get(id(column))
         if owner is None:
             if column.table:
-                logger.warning("a row filter reads %s, and no table of its own queries goes by that name; the filter "
-                               "is refused: write the column by its table's name, or by an alias",
-                               column.sql(dialect=dialect))
-                return None  # qualified by something no scope here defines
+                return _not_read(column, dialect, _NO_ONE_COLUMN)  # qualified by something no scope here defines
             # Unqualified: the subquery's own tables, or a correlated reference to the row
             # being filtered. Fail-closed across both rather than resolving ambiguity.
             reachable = {c for t in base_tables(wrapped, executes_as or dialect)
                          for c in schema.get(object_key(t), ())}
             if column.name not in reachable:
-                return None
+                return _not_read(column, dialect, _NO_ONE_COLUMN)
         elif column.name not in schema.get(owner, set()):
-            return None
+            return _not_read(column, dialect, _NO_ONE_COLUMN)
     mark(expr, _AS_WRITTEN, _without_a_closing_semicolon(filt, dialect))
     return expr
 
