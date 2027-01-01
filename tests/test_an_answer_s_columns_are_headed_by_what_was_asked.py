@@ -149,6 +149,39 @@ def test_an_alias_the_decider_gives_is_in_no_heading():
     con.close()
 
 
+FIELDS = {
+    "its last part": ("SELECT o.holder.n, o.holder.deep.m, holder.n, {found} FROM fb.o", ["n", "m", "n"], (7, 8, 7)),
+    "in parentheses": ("SELECT (o.holder.n), {found} FROM fb.o", ["n"], (7,)),
+    "parentheses in it": ("SELECT (o.holder).n, (o.holder).deep.m + 1, {found} FROM fb.o", ["(o.holder).n", "(o.holder).deep.m + 1"],
+                          (7, 9)),
+    "read by it from a derived table": ("SELECT d.n, {found} FROM (SELECT o.id, o.holder.n FROM fa.o WHERE EXISTS "
+                                        "(SELECT 1 FROM fb.o WHERE fb.o.id = fa.o.id)) d, fb.o", ["n"], (7,)),
+    "read by it from a WITH query": ("WITH d AS (SELECT o.holder.n, {found} FROM fb.o) SELECT d.n, true FROM d", ["n"], (7,)),
+}
+
+
+@pytest.mark.parametrize("rules", [{}, {"row_filters": {"fa.o": "id > 0"}}, {"row_filters": {"fb.o": "id > 0"}}],
+                         ids=["no rule", "a filter on one", "a filter on the other"])
+@pytest.mark.parametrize("sql, headings, row", FIELDS.values(), ids=FIELDS)
+def test_a_field_of_a_column_is_headed_by(sql, headings, row, rules):
+    """Where two sources hold a table of one name, and the decider gives one of them an alias."""
+    kind = "STRUCT(n INTEGER, deep STRUCT(m INTEGER))"
+    both = {"fa.o": {"id", "holder"}, "fb.o": {"id", "holder"}}
+    types = {table: {"id": "INTEGER", "holder": kind} for table in both}
+    found = "EXISTS (SELECT 1 FROM fa.o WHERE fa.o.id = fb.o.id) AS found"
+    verdict = _decided(sql.format(found=found), AccessPolicy(policy_schema=both, policy_types=types, **rules), schema=both,
+                       registry={"fa": "main", "fb": "main"}, types=types)
+    con = duckdb.connect()
+    con.execute("ATTACH ':memory:' AS fa; ATTACH ':memory:' AS fb")
+    for catalog in ("fa", "fb"):
+        con.execute(f"CREATE TABLE {catalog}.main.o (id INTEGER, holder {kind})")
+        con.execute(f"INSERT INTO {catalog}.main.o VALUES (1, {{'n': 7, 'deep': {{'m': 8}}}})")
+    got = con.execute(verdict.target_sql)
+    assert "mnemiq_alias" in verdict.target_sql
+    assert [column[0] for column in got.description][:-1] == headings and got.fetchall() == [(*row, True)], verdict.target_sql
+    con.close()
+
+
 @pytest.mark.parametrize("sql", [f"SELECT {NEWEST}", "SELECT amount + 1, max(amount) OVER () FROM orders",
                                  f"SELECT * FROM (SELECT {NEWEST}) q"])
 def test_a_statement_no_rule_changes_is_sent_as_before(sql):
@@ -237,7 +270,8 @@ def test_a_pattern_further_in_is_part_of_the_words():
 
 
 @pytest.mark.parametrize("item", ["COLUMNS('a')", "COLUMNS('a') + (SELECT 1 FROM o AS mnemiq_source)", "q.*", "mnemiq_source.n",
-                                  "(mnemiq_source.n)"])
+                                  "(mnemiq_source.n)", "mnemiq_source.holder.n", "(mnemiq_source.holder.deep.m)",
+                                  "mnemiq_source.holder.*"])
 def test_a_column_or_a_pattern_keeps_its_heading(item):
     tree = parse_one(f"SELECT {item} FROM q", read="duckdb")
     name_by_words(tree, "duckdb")

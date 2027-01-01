@@ -36,10 +36,13 @@ def _lists(tree: exp.Expression):
 
 
 def _unnamed(projection: exp.Expression) -> bool:
-    """Whether an engine heads `projection` by its text: not one with a name, a column or a field of one, a star, or a
+    """Whether an engine heads `projection` by its text: not one with a name, a column, a field of one written as a path
+    (`o.holder.n`, which DuckDB heads by its last part, and `(o.holder).n` by its text; measured on 1.5), a star, or a
     `COLUMNS(..)`, which DuckDB heads by each column it matches. (It heads a few expressions holding one by their text;
     the shape check refuses a `COLUMNS(..)` inside an expression, so none comes here.)"""
     item = projection.unnest()
+    while isinstance(item, exp.Dot):
+        item = item.this
     if isinstance(item, (exp.Alias, exp.Aliases, exp.Column, exp.Star)):
         return False
     return not any(found.find_ancestor(exp.Query) is projection.find_ancestor(exp.Query)
