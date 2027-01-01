@@ -208,6 +208,30 @@ def test_a_join_to_a_table_outside_the_snapshot_is_asked_of_everybody():
     assert _shown(_snapshot(WARDS, relationships=joins, columns=columns), everything) == ({WARDS.question},) * 2
 
 
+@pytest.mark.parametrize("why", ["the joins could not be read", "certified examples are unmarked", "sources are merged"])
+def test_a_join_outside_is_asked_where_the_other_joins_are_not_known(why):
+    """A certified join is laid after the pass that reads joins, so one can be there though that pass failed."""
+    more = {"the joins could not be read": {"jobs": [Job(id="infer:relationships", source_id="s", kind="join", status="failed")]},
+            "certified examples are unmarked": {"certified_refs": [CertifiedRef(object_type="example", object_id="x", version_hash="h")]},
+            "sources are merged": {}}[why]
+    snapshot = _snapshot(NAMES, WARDS, relationships=[*RELATIONSHIPS, _joins("patient", "id", "gone", "patient_id")], **more)
+    tables = list(TABLES)
+    if why == "sources are merged":
+        snapshot, tables = _merged(snapshot), [f"cat.{t}" for t in TABLES]
+    assert _shown(snapshot, _grants(*tables, cleared=["pii", "phi"])) == ({WARDS.question},) * 2
+
+
+def test_a_table_known_by_its_binding_alone_counts_as_one_there_is():
+    """Its columns may not have been read. Its comment and its name are held all the same, and another table's comment can
+    name it, so someone not granted it is not someone from whom nothing is withheld."""
+    snapshot = _snapshot(WARDS)
+    bindings = [*(b.model_copy(update={"comment": "See audit."}) if b.object_id == "ward" else b for b in snapshot.source_bindings),
+                SourceBinding(id="audit", source_id="s", object_id="audit", source_object="audit", binding_type="table")]
+    snapshot = snapshot.model_copy(update={"source_bindings": bindings})
+    assert _shown(snapshot, _grants(cleared=["pii", "phi"])) == (set(), set())
+    assert _shown(snapshot, _grants(*TABLES, "audit", cleared=["pii", "phi"])) == ({WARDS.question},) * 2
+
+
 @pytest.mark.parametrize("source", [None, "certified", "correction"])
 def test_the_prompt_asks_the_snapshot_which_columns_are_hidden(source):
     """A caller that hands retrieval the snapshot and not its columns again is not one with no hidden column."""

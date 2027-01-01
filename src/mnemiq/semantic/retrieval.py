@@ -318,7 +318,9 @@ def examples_shown(snapshot, grants: GrantSet) -> list[Example]:
     the card said is read from the snapshot, which holds it still: `enrich --add` keeps no question whose table's card
     has lost something (`with_questions_of_cards_kept`).
 
-    Where that cannot be told, only for an identity from whom nothing in the snapshot is withheld: a database comment on
+    A join can lead to a table the snapshot does not hold, another source's, and that one takes a grant from everybody.
+
+    Where the rest cannot be told, only for an identity from whom nothing in the snapshot is withheld: a database comment on
     its table or a column of it can name anything there is (`build_cards`, `comments_shown`), a merged federated snapshot
     holds no joins (`known_relationships`), nor does one whose joins could not be read, and one that holds certified
     examples unmarked cannot say which are the model's (`feedback.lay.unmarked_certified`)."""
@@ -330,6 +332,8 @@ def examples_shown(snapshot, grants: GrantSet) -> list[Example]:
     # is every table it could be, and each has to be readable.
     fold = ascii_lower
     tables: dict[str, set[str]] = {}
+    for binding in snapshot.source_bindings:  # a table is one there is though its columns were not read
+        tables.setdefault(fold(binding.object_id), set()).add(binding.object_id)
     hidden: set[tuple[str, str]] = set()
     held: set[tuple[str, str]] = set()
     for column in snapshot.columns:
@@ -342,8 +346,7 @@ def examples_shown(snapshot, grants: GrantSet) -> list[Example]:
     nothing_withheld = not hidden and granted == set(tables)
     relationships = known_relationships(snapshot)
     unread = any(job.id == "infer:relationships" and job.status == "failed" for job in snapshot.jobs)
-    if relationships is None or unread or unmarked_certified(snapshot):
-        return [example for example in snapshot.examples if example.source or nothing_withheld]
+    untold = relationships is None or unread or unmarked_certified(snapshot)
 
     whole = granted - {table for table, _name in hidden}
     commented = {fold(column.object_id) for column in snapshot.columns if column.comment}
@@ -354,7 +357,7 @@ def examples_shown(snapshot, grants: GrantSet) -> list[Example]:
     open_columns = held - hidden
     outside: set[str] = set()
     past_a_join: set[str] = set()
-    for relationship in relationships:
+    for relationship in relationships or ():
         ends = [(fold(relationship.from_), relationship.from_, {fold(key.left) for key in relationship.join_keys}),
                 (fold(relationship.to), relationship.to, {fold(key.right) for key in relationship.join_keys})]
         for (table, _, _), (other, named, keys) in (ends, ends[::-1]):
@@ -366,7 +369,7 @@ def examples_shown(snapshot, grants: GrantSet) -> list[Example]:
     def readable(example: Example) -> bool:
         own = fold(example.object_id)
         return own not in outside and (nothing_withheld or (
-            own not in commented and own not in past_a_join
+            not untold and own not in commented and own not in past_a_join
             and {own, *(fold(table) for table in example.tables)} <= whole))
 
     return [example for example in snapshot.examples if example.source or readable(example)]
