@@ -347,33 +347,22 @@ DEEPEST = 100  # how many types within one another `made_reason` compares: it ca
 
 def numeric_reading(modifier: int) -> str | None:
     """How DuckDB 1.5.4 records a numeric of the type modifier `modifier`, by which it reads what PostgreSQL sends: a
-    DOUBLE for one of no digits or of a precision past 38, else a DECIMAL of its digits; None where it has no decimal
-    that holds them, a scale below 0, past 38, or past 18 where the precision is not, and where it writes some of their
-    values out as others. By the record it then makes, it reads a value as another number, or fails (measured on
-    PostgreSQL 16).
-
-    It writes a decimal out by the power of ten of its scale, cut to the unsigned integer it stores the decimal in: 16
-    bits to a precision of 4, 32 to one of 9. Cut to no more than a value the decimal holds, as for `numeric(4,12)` and
-    `numeric(9,14)`, it gives that value as another; cut to 0, as for `numeric(3,16)`, it is no power to write one by.
-    (Measured: every value of a precision to 4, and past it those about each power of ten and each multiple of the power
-    cut.)"""
+    DOUBLE for one of no digits or of a precision past 38, else a DECIMAL of its digits; None where it has no decimal of
+    them, a scale below 0 or past the precision, which DuckDB lets no statement declare. By the record it then makes, it
+    reads a value as another number, or fails (measured on PostgreSQL 16)."""
     precision, scale = (modifier - 4) >> 16, (modifier - 4) & 0x7FF  # 11 bits, in which a scale below 0 is past 1,000
     if modifier < 0 or precision > 38:
         return "DOUBLE"
-    if scale > (18 if precision <= 18 else 38):
-        return None
-    power = 10 ** scale % 2 ** (16 if precision <= 4 else 32 if precision <= 9 else 128)
-    return f"DECIMAL({precision},{scale})" if power >= 10 ** min(precision, scale) else None
+    return f"DECIMAL({precision},{scale})" if scale <= precision else None
 
 
 def unplannable(duckdb_type: str) -> bool:
-    """Whether DuckDB cannot plan every statement over a column it records as `duckdb_type` (DuckDB 1.5.4, on x86-64): a
-    decimal, or a list of one, whose scale is past the last power of ten it holds for the precision, or whose power is 0
-    once cut to 16 bits. `numeric_reading` gives none of these. The record's digits are read, not the source's, whose
-    scale below 0 DuckDB records as another one: a numeric(4,-238) as a DECIMAL(4,18)."""
+    """Whether DuckDB cannot plan every statement over a column it records as `duckdb_type` (DuckDB 1.5.4): a decimal, or
+    a list of one, whose scale is past its precision. `numeric_reading` gives none of these. The record's digits are read,
+    not the source's, whose scale below 0 DuckDB records as another one: a numeric(4,-238) as a DECIMAL(4,18)."""
     digits = re.match(r"DECIMAL\((\d+),(\d+)\)", duckdb_type)
     precision, scale = map(int, digits.groups()) if digits else (0, 0)
-    return scale > (18 if precision <= 18 else 38) or precision <= 4 and scale > 15
+    return scale > precision
 
 
 def reads_uncast(duckdb_type: str, uncast: str, of_an_array: bool, modifier: int = -1) -> bool:
