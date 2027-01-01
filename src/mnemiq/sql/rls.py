@@ -2921,14 +2921,14 @@ def _pins_taken(ast: exp.Expression, policy: AccessPolicy, schema: dict[str, set
 
 def _taken_by_oracle(withs: list[exp.With], named: dict[int, exp.CTE], engine: str | None) -> exp.Table | None:
     """On Oracle, the first name one of the statement's WITH queries reads that is its own or a later one's of its
-    clause, where RECURSIVE is not written: Oracle takes it for that query, which recurses or is refused (ORA-32031),
-    and the decider for a table (`scope.cte_bindings`, whose answer `named` is)."""
+    clause: Oracle takes it for that query, which recurses or is refused (ORA-32031), and the decider for a table, but
+    for its own name in a recursion written RECURSIVE (`scope.cte_bindings`, whose answer `named` is)."""
     for clause in withs if (engine or "").lower() == "oracle" else ():
-        for at, cte in enumerate(clause.expressions if not clause.args.get("recursive") else ()):
+        for at, cte in enumerate(clause.expressions):
             names = {resolve_name(query, engine) for query in clause.expressions[at:]}
-            inner = {id(query) for query in cte.this.find_all(exp.CTE)}
+            itself_or_inner = {id(query) for query in cte.find_all(exp.CTE)}
             for table in cte.this.find_all(exp.Table):
-                if not table.db and resolve_name(table, engine) in names and id(named.get(id(table))) not in inner:
+                if resolve_name(table, engine) in names and id(named.get(id(table))) not in itself_or_inner:
                     return table
     return None
 

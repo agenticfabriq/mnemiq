@@ -41,15 +41,16 @@ def test_a_governed_cte_decided_for_an_unmodelled_engine_is_refused(target):
     assert not verdict.repairable  # a deployment setting: the model cannot write its way past it
 
 
-@pytest.mark.parametrize("target", ["duckdb", "oracle"])
-def test_the_engines_the_rule_holds_for_are_decided_as_before(target):
+@pytest.mark.parametrize("target,sql", [
+    ("duckdb", FORWARD), ("oracle", "WITH foo AS (SELECT amount FROM claim) SELECT amount FROM foo")])
+def test_the_engines_the_rule_holds_for_are_decided_as_before(target, sql):
     """Decided, not only spared POLICY_TARGET_UNSUPPORTED: spelled as the engine stores the tables (M223),
     since on oracle a lowercase claim names another table, and the UNKNOWN_TABLE that came back passed a
     check for any code but that one (Codex, reviewing M285)."""
     schema = columns_stored(keyed(SCHEMA, target, "claim", "scratch"), target)  # and columns, as Oracle reads them
     policy = policy_columns_stored(AccessPolicy(row_filters=keyed({"claim": "amount > 10"}, target, "claim"),
                                                 policy_schema=schema), target, "amount")
-    verdict = decide(as_stored(FORWARD, target, "claim"), schema, dialect=target, target=target, policy=policy)
+    verdict = decide(as_stored(sql, target, "claim"), schema, dialect=target, target=target, policy=policy)
     assert not isinstance(verdict, Refusal), verdict
 
 

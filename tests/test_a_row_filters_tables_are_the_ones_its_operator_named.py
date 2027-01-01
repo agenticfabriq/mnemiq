@@ -440,9 +440,12 @@ def test_on_oracle_a_row_filter_s_tables_are_none_of_the_statement_s_with_querie
     ("WITH W AS (SELECT ID FROM PLAIN) SELECT o.ID FROM ORDERS o JOIN (WITH W AS (SELECT ID FROM W) SELECT ID FROM W) x "
      "ON x.ID = o.ID", "W"),
     ("WITH B AS (SELECT ID FROM ORDERS), ORDERS AS (SELECT A AS ID FROM PLAIN) SELECT B.ID FROM B", "ORDERS"),
+    ("WITH RECURSIVE PLAIN (ID, A) AS (SELECT p.ID, p.A FROM PLAIN p UNION ALL SELECT ID + 1, A FROM PLAIN WHERE ID < 9) "
+     "SELECT o.ID, PLAIN.A FROM ORDERS o JOIN PLAIN ON PLAIN.ID = o.ID", "PLAIN"),
+    ("WITH RECURSIVE B AS (SELECT ID FROM ORDERS), ORDERS AS (SELECT A AS ID FROM PLAIN) SELECT B.ID FROM B", "ORDERS"),
 ])
 def test_on_oracle_a_name_it_takes_for_a_with_query_is_refused_under_a_row_filter(sql, name):
-    """A WITH query's own name inside it, with no RECURSIVE written, or a later one's."""
+    """A WITH query's own name inside it, or a later one's, whether RECURSIVE is written or not."""
     visible = {t: ORACLE[t] for t in ("ORDERS", "PLAIN")}
     verdict = decide(sql, visible, dialect="oracle", target="oracle",
                      policy=AccessPolicy(row_filters={"ORDERS": "AMOUNT > 0"}, policy_schema=ORACLE))
@@ -450,6 +453,13 @@ def test_on_oracle_a_name_it_takes_for_a_with_query_is_refused_under_a_row_filte
     assert repr(name) in verdict.message and verdict.repairable, verdict
     plain = decide(sql, visible, dialect="oracle", target="oracle", policy=AccessPolicy(policy_schema=ORACLE))
     assert isinstance(plain, Approved) and "MNEMIQ" not in plain.target_sql, plain  # with no row filter, as before
+
+
+def test_on_oracle_a_recursion_written_recursive_is_decided_as_before():
+    sql = "WITH RECURSIVE T (ID) AS (SELECT ID FROM ORDERS UNION ALL SELECT ID + 1 FROM T WHERE ID < 9) SELECT ID FROM T"
+    verdict = decide(sql, {"ORDERS": ORACLE["ORDERS"]}, dialect="oracle", target="oracle",
+                     policy=AccessPolicy(row_filters={"ORDERS": "AMOUNT > 0"}, policy_schema=ORACLE))
+    assert isinstance(verdict, Approved), verdict
 
 
 def test_on_oracle_a_with_query_holding_another_of_its_name_is_read_as_written():

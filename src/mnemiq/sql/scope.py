@@ -457,9 +457,9 @@ def _missed_reads(ast: exp.Expression, walked: list[exp.Table], dialect: str | N
 # later sibling never. Postgres binds a later sibling under RECURSIVE and SQLite always, so there
 # the policy rewrite would wrap a CTE's output as if it were the table -- measured on Postgres 16,
 # `[40]` for `[1, 40]`. Oracle is on the list by measurement, not by modelling: it takes a CTE's own name inside it, and a
-# later sibling's, for that CTE. Under a row filter such a statement is refused (`rls._taken_by_oracle`); under a mask
-# alone Oracle refuses a forward reference (ORA-32031) and rejects a rewritten self-reference (ORA-32042), so a mismatch
-# there errors rather than answers (mnemiq-internal, 2026-10-14-m150-oracle-forward-cte-binding).
+# later sibling's, for that CTE. Under a row filter such a statement is refused (`rls._taken_by_oracle`). Under a mask
+# alone Oracle refuses a forward reference (ORA-32031) and a self-reference the mask's rewrite changed (ORA-32042), and
+# answers, as it was written, one the rewrite left alone (mnemiq-internal, 2026-10-14-m150-oracle-forward-cte-binding).
 POLICY_TARGETS = frozenset({"duckdb", "oracle"})
 
 
