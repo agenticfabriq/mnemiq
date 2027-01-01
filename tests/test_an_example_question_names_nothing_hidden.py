@@ -23,7 +23,7 @@ from mnemiq.cli import _cmd_build, _cmd_enrich
 from mnemiq.config import Settings
 from mnemiq.contract import (
     ApprovedCorrection, Column, Example, IdentityContext, JoinKey, Relationship, Snapshot, SourceBinding)
-from mnemiq.contract.semantic import CertifiedRef
+from mnemiq.contract.semantic import CertifiedRef, Job
 from mnemiq.llm.embeddings import FakeEmbedder
 from mnemiq.runtime import build_runtime
 from mnemiq.semantic.retrieval import retrieve
@@ -203,6 +203,12 @@ def test_a_join_to_a_table_the_snapshot_does_not_hold_cannot_be_read_as_granted(
     assert _shown(_snapshot(NAMES, relationships=joins), who) == (set(), set())
 
 
+def test_a_join_by_a_column_the_snapshot_does_not_hold_cannot_be_read_as_readable():
+    joins = [_joins("patient", "ward_id", "ward", "code")]
+    assert _shown(_snapshot(NAMES, relationships=joins), _grants(cleared=["phi"])) == (set(), set())
+    assert _shown(_snapshot(NAMES, relationships=joins), _grants(cleared=["pii", "phi"])) == ({NAMES.question},) * 2
+
+
 def test_the_table_it_was_written_from_counts_though_its_sql_reads_another():
     """Written from `patient`'s card, answered from `ward` alone: its words are still `patient`'s."""
     other = _example("How many wards take patients, whatever their diagnosis?", "SELECT COUNT(*) AS n FROM ward", ["ward"],
@@ -256,6 +262,28 @@ def test_a_merged_snapshot_holds_no_joins_so_something_hidden_hides_it():
     certified = next(e.question for e in merged.examples if e.source)
     assert _shown(merged, _grants(*tables)) == ({certified},) * 2
     assert _shown(merged, _grants(*tables, cleared=["pii", "phi"])) == ({certified, WARDS.question},) * 2
+
+
+def test_joins_that_could_not_be_read_are_not_joins_there_are_none_of():
+    """The pass that reads the joins can fail, and the snapshot then holds none (`infer:relationships`, failed)."""
+    failed = Job(id="infer:relationships", source_id="s", kind="join", status="failed")
+    snapshot = _snapshot(WARDS, relationships=[], jobs=[failed])
+    assert _shown(snapshot, _grants()) == (set(), set())
+    assert _shown(snapshot, _grants(cleared=["pii", "phi"])) == ({WARDS.question},) * 2
+    read = _snapshot(WARDS, relationships=[], jobs=[failed.model_copy(update={"status": "done"})])
+    assert _shown(read, _grants()) == ({WARDS.question},) * 2
+
+
+def test_a_row_filter_that_takes_out_every_certified_question_leaves_the_models_as_they_were():
+    """What a request is shown of a snapshot leaves out an example reading a filtered table. With no certified one left,
+    the snapshot must not read as one from before certified examples were marked."""
+    from mnemiq.semantic.withheld import filtered_scoped
+
+    claims = _example("How many claims are there?", "SELECT COUNT(*) AS n FROM claim", ["claim"], source="certified")
+    snapshot = _snapshot(WARDS, claims, certified_refs=[CertifiedRef(object_type="example", object_id="x", version_hash="h")],
+                         jobs=[Job(id="discover:views", source_id="s", kind="discover", status="done")])
+    who = GrantSet(frozenset(TABLES), row_filters={"claim": "id > 0"})
+    assert _shown(filtered_scoped(snapshot, who, shown=True), who) == ({WARDS.question},) * 2
 
 
 def test_certified_questions_laid_before_any_was_marked_are_held_as_the_models():

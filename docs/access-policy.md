@@ -55,7 +55,7 @@ An identity holding several roles may read every table any of them grants. Two r
 **An example question is shown only to someone who may read what it could name.** A snapshot can hold questions with the SQL that answers each, certified in Verity or written by the model (`MNEMIQ_ENRICH_EXAMPLES`). The opening screen offers a few, and the model is shown those most like the question asked. In both places:
 
 - A question whose SQL reads a column someone may not read raw is not shown to them.
-- One the model wrote can name anything it was shown about its table. So it is shown only to someone who reads every column of that table and of each table its SQL reads, and who is granted every table joined to it and reads the columns of those joins. Where its table carries a database comment, or several sources are served as one, it is shown only to someone from whom nothing is withheld.
+- One the model wrote can name anything it was shown about its table. So it is shown only to someone who reads every column of that table and of each table its SQL reads, and who is granted every table joined to it and reads the columns of those joins. Where its table carries a database comment, the joins could not be read, or several sources are served as one, it is shown only to someone from whom nothing is withheld.
 - One a person certified, and a correction a person approved, is held to its SQL. Whoever certifies a question chooses its words for everyone who may read what it reads.
 
 In Superset mode no column is hidden by its level, since Superset decides who reads what. There `--add` needs `--for-superset` for an Oracle source, and is not available for one enriched through Superset: run `mnemiq enrich` again.

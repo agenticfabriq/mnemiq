@@ -247,6 +247,29 @@ def union_relationships(union_adapter, snapshot: Snapshot, *,
                               detail=_listed(failures))
 
 
+def without_questions_of_lost_joins(snapshot: Snapshot, *written_under: Snapshot) -> Snapshot:
+    """--add: `snapshot`, the merged one with its joins and overlays final, without the model's examples whose table had
+    a join it holds no more in one of `written_under`, the snapshots those examples were written under.
+
+    Such a question was written from its table's card, which named the joined table and the columns of the join, and who
+    may be shown it is read from the joins the snapshot holds (`semantic.retrieval.examples_shown`). With the join gone,
+    dropped at the source or the pass that reads joins having failed, nothing there says what the question can name. An
+    example dropped costs what a later run writes again; one a person certified stays, as its words were chosen."""
+    def joined(held: Snapshot) -> dict[str, set[tuple[str, frozenset[tuple[str, str]]]]]:
+        by_table: dict[str, set[tuple[str, frozenset[tuple[str, str]]]]] = {}
+        for relationship in held.relationships:
+            one, other = relationship.from_.casefold(), relationship.to.casefold()
+            keys = [(key.left.casefold(), key.right.casefold()) for key in relationship.join_keys]
+            by_table.setdefault(one, set()).add((other, frozenset(keys)))
+            by_table.setdefault(other, set()).add((one, frozenset((right, left) for left, right in keys)))
+        return by_table
+
+    now = joined(snapshot)
+    lost = {table for held in written_under for table, joins in joined(held).items() if joins - now.get(table, set())}
+    examples = [e for e in snapshot.examples if e.source or e.object_id.casefold() not in lost]
+    return snapshot if len(examples) == len(snapshot.examples) else snapshot.model_copy(update={"examples": examples})
+
+
 def views_spec(spec: SourceSpec, kept: Snapshot, snapshot: Snapshot) -> SourceSpec:
     """`spec` scoped for discovering views again under --add: every table `snapshot` binds, every view either snapshot
     already knows (a view need not be bound as a table), and the current manifest's own patterns, so the views this run

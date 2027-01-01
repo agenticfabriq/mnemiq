@@ -408,3 +408,46 @@ def test_a_dictionary_override_of_a_lookup_code_survives_an_unrelated_add(shop, 
     assert _cmd_enrich(with_dictionary(settings(["states", "tasks"]))) == 0
     assert _cmd_enrich(with_dictionary(settings(["customers"])), add=True) == 0
     assert _coded(settings(["customers"]), "tasks.state") == _coded(union, "tasks.state")
+
+
+@pytest.mark.parametrize("lost", ["the pass failed", "the key was dropped", "neither"])
+def test_a_kept_question_goes_with_a_join_its_card_named(shop, monkeypatch, lost):
+    """A question the model wrote can name anything its table's card held, the tables joined to it among them, and who
+    may see it is read from the joins the snapshot holds (`examples_shown`). One kept by --add was written from an
+    earlier card: where a join that card named is not in the merged snapshot, nothing there says what it can name."""
+    from mnemiq.contract import Example
+    from mnemiq.enrichment import accumulate
+
+    def written(snap, *args, **kwargs):
+        own = [Example(question=f"about {b.object_id}", sql=f"SELECT 1 FROM {b.object_id}", tables=[b.object_id],
+                       object_id=b.object_id) for b in snap.source_bindings]
+        certified = Example(question="certified", sql="SELECT 1 FROM orders", tables=["orders"], object_id="orders",
+                            source="certified")
+        return snap.model_copy(update={"examples": [*own, certified]})
+
+    monkeypatch.setattr("mnemiq.enrichment.examples.enrich_examples", written)
+    monkeypatch.setattr("mnemiq.feedback.commands.lay_certified", lambda snapshot, *args: snapshot)
+    _path, settings, _runs = shop
+
+    def run(tables, add=False):
+        assert _cmd_enrich(settings(tables).model_copy(update={"enrich_examples": True}), add=add) == 0
+        return _latest(settings(tables))
+
+    first = run(["orders", "customers"])
+    assert ("orders", "customers") in [(r.from_, r.to) for r in first.relationships], "the control: a join to lose"
+    real = accumulate.union_relationships
+
+    def joins(adapter, snapshot, **kwargs):
+        found, job = real(adapter, snapshot, **kwargs)
+        if lost == "neither":
+            return found, job
+        status = "failed" if lost == "the pass failed" else "done"
+        return [], job.model_copy(update={"status": status})
+
+    monkeypatch.setattr(accumulate, "union_relationships", joins)
+    monkeypatch.setattr("mnemiq.enrichment.examples.enrich_examples", lambda snap, *a, **k: snap)
+    merged = run(["product"], add=True)
+    kept = {e.question for e in merged.examples}
+    assert {"about orders", "about customers"} & kept == (
+        {"about orders", "about customers"} if lost == "neither" else set())
+    assert "certified" in kept, "a person chose its words, whatever joins there are"

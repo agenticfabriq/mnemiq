@@ -317,8 +317,8 @@ def examples_shown(snapshot, grants: GrantSet) -> list[Example]:
 
     Where that cannot be told, only for an identity from whom nothing in the snapshot is withheld: a database comment on
     its table or a column of it can name anything there is (`build_cards`, `comments_shown`), a merged federated snapshot
-    holds no joins (`known_relationships`), and one that holds certified examples unmarked cannot say which are the
-    model's (`feedback.lay.unmarked_certified`)."""
+    holds no joins (`known_relationships`), nor does one whose joins could not be read, and one that holds certified
+    examples unmarked cannot say which are the model's (`feedback.lay.unmarked_certified`)."""
     if all(example.source for example in snapshot.examples):
         return list(snapshot.examples)
     from mnemiq.feedback.lay import unmarked_certified
@@ -337,9 +337,10 @@ def examples_shown(snapshot, grants: GrantSet) -> list[Example]:
             hidden.add((table, fold(column.name)))
     granted = {table for table, spelled in tables.items() if spelled <= set(grants.objects)}
     relationships = known_relationships(snapshot)
+    unread = any(job.id == "infer:relationships" and job.status == "failed" for job in snapshot.jobs)
     if not hidden and granted == set(tables):
         return list(snapshot.examples)
-    if relationships is None or unmarked_certified(snapshot):
+    if relationships is None or unread or unmarked_certified(snapshot):
         return [example for example in snapshot.examples if example.source]
 
     whole = granted - {table for table, _name in hidden}
