@@ -131,11 +131,11 @@ _WHY = {
 }
 _WHY_RULED = {
     "insert": ("has an INSERT rule, and this deployment writes it through DuckDB, which adds rows by COPY, and COPY "
-               "applies no rule: an INSERT or an upsert can add other rows than PostgreSQL's own INSERT adds. An "
-               "UPDATE or a DELETE that its table's kind allows is accepted."),
-    "update": ("has an UPDATE rule, and PostgreSQL refuses an upsert on such a table, where through DuckDB one would "
-               "run: an upsert (ON CONFLICT, INSERT OR REPLACE, INSERT OR IGNORE) is refused. An UPDATE, a DELETE or "
-               "a plain INSERT that its table's kind allows is accepted."),
+               "applies no rule: an INSERT, an upsert or a MERGE can add other rows than PostgreSQL's own INSERT adds. "
+               "An UPDATE or a DELETE that its table's kind allows is accepted."),
+    "update": ("has an UPDATE rule, and PostgreSQL refuses an upsert or a MERGE on such a table, where through DuckDB one "
+               "would run: an upsert (ON CONFLICT, INSERT OR REPLACE, INSERT OR IGNORE) or a MERGE is refused. An UPDATE, "
+               "a DELETE or a plain INSERT that its table's kind allows is accepted."),
 }
 
 

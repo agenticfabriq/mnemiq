@@ -1992,13 +1992,16 @@ def test_a_table_read_for_one_that_is_there_already_is_held_as_the_statement_is_
 
 
 @pytest.mark.parametrize("shape", SHAPES)
-def test_a_table_is_read_whatever_digits_its_numerics_have(worlds, shape):
-    """PostgreSQL lets a numeric have more digits after its point than in all; DuckDB reads one, and makes no table with it.
-    A column of a scale it does not read, which no statement here reads, is no reason to refuse one."""
-    world = worlds("CREATE TABLE t_case (v numeric(2,5), l numeric(2,5)[], n numeric(3,-2)); INSERT INTO t_case VALUES (0.00012, '{0.00012}', 12300);")
+def test_a_table_is_read_whatever_digits_the_numerics_have_that_a_statement_leaves_out(worlds, shape):
+    """DuckDB makes no table with a numeric of a scale below 0 or past its precision. A statement that uses one is refused by its
+    name, and that its table has one is no reason to refuse another."""
+    world = worlds("CREATE TABLE t_case (id int, v numeric(2,5), l numeric(2,5)[], n numeric(3,-2)); INSERT INTO t_case VALUES (7, 0.00012, '{0.00012}', 12300);")
     adapter, prefix = _attached(shape, world.as_reader)
-    assert _read(adapter, prefix, "SELECT v, l FROM {p}t_case") == ([(Decimal("0.00012"), [Decimal("0.00012")])], None)
-    assert _read(adapter, prefix, "SELECT count(*), count(l) FROM {p}t_case") == ([(1, 1)], None)
+    assert _read(adapter, prefix, "SELECT id FROM {p}t_case WHERE id > 1") == ([(7,)], None)
+    assert _read(adapter, prefix, "SELECT count(*) FROM {p}t_case") == ([(1,)], None)
+    for column in ("v", "l", "n"):
+        answer, error = _read(adapter, prefix, f"SELECT {column} FROM {{p}}t_case")
+        assert answer is None and f'column "{column}" of' in str(error) and "holds no decimal of its precision and scale" in str(error), (answer, error)
 
 
 TYPED = """CREATE TYPE public.mood AS ENUM ('a', 'it''s'); CREATE TYPE public."Pair" AS (x numeric(2,5), y public.mood);
@@ -2937,7 +2940,7 @@ def test_a_merge_is_refused_where_an_upsert_is(worlds, shape):
     assert _write(adapter, prefix, merge)[1] is None
     _run(world.as_maker, RULE + "; DELETE FROM public.t_case WHERE id = 9")
     answer, error = _write(adapter, prefix, merge)
-    assert answer is None and "has an INSERT rule" in str(error), (answer, error)
+    assert answer is None and "has an INSERT rule" in str(error) and "a MERGE" in str(error), (answer, error)
     assert _run(world.dsn, "SELECT count(*) FROM public.t_case") == [(3,)]
 
 
