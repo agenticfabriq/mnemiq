@@ -35,6 +35,7 @@ from mnemiq.sql.authz_guard import (
 )
 from mnemiq.sql.cls import check_cls
 from mnemiq.sql.day_bounds import close_day_bounds
+from mnemiq.sql.dotted import settle
 from mnemiq.sql.fanout_check import KeyFacts, check_fanout
 from mnemiq.sql.guard import (MAX_ROWS, NULL_ORDER_WRITTEN, ROW_CAP, WROTE_LIMIT, check_shape,
                               live_columns_for_bare_words, niladic_names, qualify_bound)
@@ -46,7 +47,7 @@ from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.prove import prove_governed
 from mnemiq.sql.qualify import expand_tables, object_key
 from mnemiq.sql.lineage import lineage_for
-from mnemiq.sql.scope import (base_tables, check_policy_target, fields_as_members, known_columns,
+from mnemiq.sql.scope import (KnownColumns, base_tables, check_policy_target, fields_as_members, known_columns,
                               scope_resolved)
 from mnemiq.sql.reading import UNSUPPORTED_RAISES, _types_as_written, rendered_for, same_tree, unprintable
 from mnemiq.sql.rls import (apply_row_and_mask, as_written, check_filter_targets, unplaceable_policy,
@@ -77,13 +78,13 @@ _SHAPE_MARKS = (ROW_CAP, WROTE_LIMIT, NULL_ORDER_WRITTEN)
 
 
 def _refused_access(tree: exp.Expression, visible: dict[str, set[str]], policy: AccessPolicy,
-                    registry: dict[str, str] | None) -> Refusal | None:
+                    registry: dict[str, str] | None, columns) -> Refusal | None:
     """`tree`, a statement as written for Oracle, refused for what it may not read, in the order `_checked` reaches
     each: a table the grant does not hold (`check_tables`), then a column the policy denies, or masks where it is not
     a bare projection (`check_cls`). For a refusal reached before those checks, so a table or column the request may
     not read is still the refusal returned."""
     return (check_tables(tree, visible, "oracle", registry)
-            or check_cls(tree, policy, "oracle", columns=known_columns(visible, policy)))
+            or check_cls(tree, policy, "oracle", columns=columns))
 
 
 def _as_oracle_receives(shaped: exp.Expression, columns, sql: str, dialect: str, *, visible: dict[str, set[str]],
@@ -101,7 +102,7 @@ def _as_oracle_receives(shaped: exp.Expression, columns, sql: str, dialect: str,
     rendering = shaped.copy() if (dialect or "").lower() == "oracle" else _types_as_written(shaped.copy(), dialect)
     untruncatable = oracle_truncations(rendering, sql, dialect)
     if untruncatable is not None:
-        return _refused_access(shaped, visible, policy, registry) or untruncatable
+        return _refused_access(shaped, visible, policy, registry, columns) or untruncatable
     try:
         text = rendering.sql(dialect="oracle", comments=False, **UNSUPPORTED_RAISES)
     except (ValueError, sqlglot.errors.SqlglotError) as exc:
@@ -188,7 +189,7 @@ def _without_computed(locatable, computed_columns, target: str | None = None) ->
 
 def _checked(shaped: exp.Expression, sql: str, visible: dict[str, set[str]], adapter, dialect: str, target: str,
              policy: AccessPolicy, registry: dict[str, str] | None, views: dict[str, ViewDefinition] | None,
-             repair_hints: bool, *, rendered: bool = False, facts: SourceFacts | None = None,
+             repair_hints: bool, *, known: KnownColumns, rendered: bool = False, facts: SourceFacts | None = None,
              as_written: exp.Expression | None = None) -> SourceFacts | Refusal:
     """Every check that binds the statement's names and holds each read to the grant and the policy, in order, on
     the tree `check_shape` returned: the first refusal, or what the checks read from the source. `decide` asks it of
@@ -204,12 +205,16 @@ def _checked(shaped: exp.Expression, sql: str, visible: dict[str, set[str]], ada
     oracle = target.lower() == "oracle"
     # A name inside a lambda the engine binds as a column is held to the column rules below; a name the engine may
     # bind otherwise, or a lambda the target does not run as one, is refused (`lambdas`).
-    lambdas = check_lambdas(shaped, target, known_columns(visible, policy))
+    lambdas = check_lambdas(shaped, target, known)
     if lambdas is not None:
         return lambdas
     # M165: `c.secret.status` reads a field of `secret`, and every check below reads columns, so
     # the reference is made a field access over `secret` before any of them runs.
-    ambiguous = fields_as_members(shaped, target, known_columns(visible, policy))
+    # Every dotted name is read as DuckDB reads it first, by its flat parts (`dotted.settle`).
+    settled = settle(shaped, target, known)
+    if isinstance(settled, Refusal):
+        return check_tables(shaped, visible, target, registry) or check_unmodelled_source(shaped) or settled
+    ambiguous = fields_as_members(shaped, target, known, settled)
     if ambiguous is not None:
         return ambiguous
     # M194/M225: a bare `current_date` where a table the statement reads has a column so named reads
@@ -223,7 +228,7 @@ def _checked(shaped: exp.Expression, sql: str, visible: dict[str, set[str]], ada
         return Refusal(code=RefusalCode.AMBIGUOUS_NILADIC_NAME,
                        message="This engine could not confirm which column a name in the query reads. Try again, "
                                "or name the column with its table.")
-    named = niladic_names(shaped, known_columns(visible, policy), dialect, target, live=live,  # advice in the model's dialect
+    named = niladic_names(shaped, known, dialect, target, live=live,  # advice in the model's dialect
                           printed=sql if rendered else None, visible=visible, registry=registry)
     if named is not None:
         return named
@@ -232,11 +237,11 @@ def _checked(shaped: exp.Expression, sql: str, visible: dict[str, set[str]], ada
     if unsupported is not None:
         return unsupported
 
-    refusal = check_access(shaped, visible, target, columns=known_columns(visible, policy),
+    refusal = check_access(shaped, visible, target, columns=known,
                            registry=registry, as_received=oracle)
     if refusal is None and oracle and as_written is not None:
         # The statement as written is held to the shared binding too, where Oracle's printer changed its shape.
-        refusal = check_bound_as_written(as_written, known_columns(visible, policy), target)
+        refusal = check_bound_as_written(as_written, known, target)
     if refusal is not None:
         # The words only, never the verdict: a date part the writer wrote as another dialect's unit is named as one
         # (`date_units`), where the plain refusal calls it a column no table has.
@@ -284,12 +289,12 @@ def _checked(shaped: exp.Expression, sql: str, visible: dict[str, set[str]], ada
     # Third shape of the same thing, after `count(*)` reaching `count_star` and `id + 1`
     # reaching a macro named `+`, and answered the same way: ask the source, do not enumerate.
     computed_columns = facts.computed_columns if facts is not None else opaque_columns(adapter, functions)
-    computed = check_opaque_columns(shaped, computed_columns, target, columns=known_columns(visible, policy))
+    computed = check_opaque_columns(shaped, computed_columns, target, columns=known)
     if computed is not None:
         return computed
 
     cls = check_cls(shaped, policy, target,  # column deny / mask-in-predicate
-                    columns=known_columns(visible, policy))
+                    columns=known)
     if cls is not None:
         return cls
 
@@ -304,7 +309,8 @@ def _checked(shaped: exp.Expression, sql: str, visible: dict[str, set[str]], ada
 
 
 def decide_as_rendered(asked: exp.Expression, dialect: str, target: str, visible: dict[str, set[str]],
-                       policy: AccessPolicy, *, adapter=None, registry: dict[str, str] | None = None,
+                       policy: AccessPolicy, *, known: KnownColumns | None = None, adapter=None,
+                       registry: dict[str, str] | None = None,
                        views: dict[str, ViewDefinition] | None = None, max_rows: int = MAX_ROWS,
                        narrowed=(), facts: SourceFacts | None = None) -> Refusal | None:
     """The statement as rendered for `target`, decided again: `asked`, the tree `decide` decided, rendered as the
@@ -320,7 +326,7 @@ def decide_as_rendered(asked: exp.Expression, dialect: str, target: str, visible
     again. Where the policy rewrites nothing, that is the text sent, less its row cap. Where it does, the text sent is
     the rewrite's, which `decide` holds to the statement decided after this: each name bound as decided
     (`check_oracle_sent`), and every read of a governed table the rewrite's own (`as_sent.outside_the_rewrite`)."""
-    columns = known_columns(visible, policy)
+    columns = known = known if known is not None else known_columns(visible, policy, registry)
     if target.lower() == "oracle":
         uncapped = asked.copy()
         uncapped.set("limit", None)
@@ -337,7 +343,7 @@ def decide_as_rendered(asked: exp.Expression, dialect: str, target: str, visible
     if isinstance(back, Refusal):
         return as_rendered(back, target)
     checked = _checked(back, text, visible, adapter, target, target, policy, registry, views, repair_hints=False,
-                       rendered=True, facts=facts)
+                       known=known, rendered=True, facts=facts)
     if isinstance(checked, Refusal):
         return as_rendered(checked, target)
     unplaceable = unplaceable_policy(back, policy, target)
@@ -381,6 +387,8 @@ def decide(
     value as text, which declines more and never less, and moves no bound.
     """
     policy = policy or AccessPolicy()
+    # Every column each table has, its type and its schema: one map for the whole decision, which every check reads.
+    known = known_columns(visible, policy, registry, types)
     # M88: `visible` is the schema, and the shape check was guessing about the same names at
     # the same moment -- is a bare `claim_amount` the column or the whole row? Handing it the
     # map two lines before `check_access` gets it turns three findings' worth of fail-closed
@@ -388,7 +396,7 @@ def decide(
     # schema with the grant's (`known_columns`), not the grant's alone: a name two tables hold is
     # the engine's ambiguity whether or not this caller may read both.
     shaped = check_shape(sql, dialect=dialect, max_rows=max_rows, executes_as=target,
-                         columns=known_columns(visible, policy))
+                         columns=known)
     if isinstance(shaped, Refusal):
         return shaped
     row_cap = marked(shaped, ROW_CAP)  # read now: the rewrites below build new trees
@@ -398,15 +406,15 @@ def decide(
     oracle = target.lower() == "oracle"
     as_written_tree = shaped
     if oracle:
-        lambdas = check_lambdas(shaped, target, known_columns(visible, policy))
+        lambdas = check_lambdas(shaped, target, known)
         if lambdas is not None:
             return lambdas
-        shaped = _as_oracle_receives(shaped, known_columns(visible, policy), sql, dialect, visible=visible,
+        shaped = _as_oracle_receives(shaped, known, sql, dialect, visible=visible,
                                      policy=policy, registry=registry)
         if isinstance(shaped, Refusal):
             return shaped
     checked = _checked(shaped, sql, visible, adapter, dialect, target, policy, registry, views, repair_hints,
-                       as_written=as_written_tree if oracle else None)
+                       known=known, as_written=as_written_tree if oracle else None)
     if isinstance(checked, Refusal):
         return checked
     live, called, functions, computed_columns = checked.live, checked.called, checked.functions, checked.computed_columns
@@ -516,7 +524,7 @@ def decide(
     # Each bare name read from one source is sent qualified by it, so the engine reads it from that source or
     # from none (`qualify_bound`): the statement as asked, the policy's rewrite and the decision of the
     # statement as rendered all read it so.
-    unpinned = qualify_bound(shaped, target, known_columns(visible, policy), types)
+    unpinned = qualify_bound(shaped, target, known, types)
     if unpinned is not None:
         return unpinned
 
@@ -530,15 +538,16 @@ def decide(
         return unplaceable
     if oracle:
         # Every rewrite below is held to what each name of the statement binds to here (`check_oracle_sent`).
-        mark_decided(shaped, known_columns(visible, policy))
+        mark_decided(shaped, known)
     if not policy.empty:
         shaped, narrowed = apply_row_and_mask(shaped, policy, visible, dialect=dialect,
-                                              executes_as=target, live=live, computed=computed_columns, reads=reads)
+                                              executes_as=target, live=live, computed=computed_columns, reads=reads,
+                                              known=known)
         if isinstance(shaped, Refusal):
             return shaped
     # The statement as rendered for the engine is decided again, and approved only where it reads what this
     # decision approved (`decide_as_rendered`).
-    again = decide_as_rendered(asked, dialect, target, visible, policy, adapter=adapter, registry=registry,
+    again = decide_as_rendered(asked, dialect, target, visible, policy, known=known, adapter=adapter, registry=registry,
                                views=views, max_rows=max_rows, narrowed=narrowed, facts=checked)
     if again is not None:
         return again
@@ -551,7 +560,7 @@ def decide(
     # the statement prints is the policy's refusal, not the model's. Each is rendered for the target
     # from its tree; the plan in the dialect it was read in is what a caller is shown, never run.
     asked_plan = asked.sql(dialect=dialect)
-    asked_sql = (_sent_as_decided(asked, known_columns(visible, policy), policys=False) if oracle
+    asked_sql = (_sent_as_decided(asked, known, policys=False) if oracle
                  else _render_target(asked, dialect, target))
     if isinstance(asked_sql, Refusal):
         return asked_sql
@@ -564,10 +573,10 @@ def decide(
     plan_sql = held.sql(dialect=dialect)
     if oracle:
         # The statement as it is sent, bound again: what the rewrite added reads only granted columns, unmasked.
-        resent = (check_oracle_sent(held, asked, visible, policy, known_columns(visible, policy), written,
+        resent = (check_oracle_sent(held, asked, visible, policy, known, written,
                                     policys=not policy.empty, computed=computed_columns)
                   or _calls_as_decided(held, asked, policys=not policy.empty))
-        target_sql = resent or _sent_as_decided(held, known_columns(visible, policy), policys=not policy.empty)
+        target_sql = resent or _sent_as_decided(held, known, policys=not policy.empty)
     else:
         target_sql = (asked_sql if asked_plan == plan_sql
                       else _render_target(held, dialect, target, policys=True))
@@ -580,7 +589,7 @@ def decide(
         return outside
     # The printer writes some calls for the target with a lambda the statement did not hold: the statement that runs
     # is held to the same rules as one that wrote it (`lambdas.check_rendered`).
-    rendered = check_rendered(target_sql, target, known_columns(visible, policy))
+    rendered = check_rendered(target_sql, target, known)
     if rendered is not None:
         return rendered
     try:

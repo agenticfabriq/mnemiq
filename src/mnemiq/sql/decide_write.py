@@ -33,6 +33,7 @@ from mnemiq.sql.functions import (
 )
 from mnemiq.sql.cls import check_cls, check_written_cls
 from mnemiq.sql.date_trunc import oracle_truncations
+from mnemiq.sql.dotted import settle
 from mnemiq.sql.guard import (LiveColumnsUnavailable, a_table_clause_not_literal, bound_by_position,
                                lacked_by_the_engine, live_columns_for_bare_words, live_written_columns,
                                misgrouped_set_chain, niladic_names, qualify_bound, unnamed_read)
@@ -43,8 +44,8 @@ from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.prove import prove_governed, source_did_not_answer
 from mnemiq.sql.qualify import expand_tables, object_key
 from mnemiq.sql.reading import as_duckdb_reads, dotted_map_keys, rendered_for, unprintable
-from mnemiq.sql.scope import (base_tables, check_policy_target, fields_as_members, insert_columns, insert_target,
-                              known_columns)
+from mnemiq.sql.scope import (KnownColumns, base_tables, check_policy_target, fields_as_members, insert_columns,
+                              insert_target, known_columns)
 from mnemiq.sql.rls import (apply_row_filters_to_write, as_written, check_filter_targets,
                             check_filtered_insert, unplaceable_policy, with_filters_held)
 from mnemiq.sql.verdict import ApprovedWrite, Refusal, RefusalCode
@@ -381,10 +382,10 @@ def check_write_shape(sql: str, dialect: str = "duckdb", executes_as: str | None
 
 
 def _write_cls(shaped: exp.Expression, policy: AccessPolicy, visible: dict[str, set[str]],
-               target: str, registry: dict[str, str] | None) -> Refusal | None:
+               target: str, registry: dict[str, str] | None, columns: KnownColumns) -> Refusal | None:
     """`check_cls` for a write, which needs RAW access: a masked column is treated as denied for writes. The columns an
     INSERT writes name no column node, and are held to it as an UPDATE's SET target is (`check_written_cls`)."""
-    held, columns = AccessPolicy(denied=policy.denied | policy.masked), known_columns(visible, policy)
+    held = AccessPolicy(denied=policy.denied | policy.masked)
     return (check_cls(shaped, held, target, columns=columns)
             or check_written_cls(shaped, held, target, columns, visible=visible, registry=registry))
 
@@ -414,12 +415,13 @@ def _written_table(shaped: exp.Expression, grants: GrantSet, target: str,
 
 
 def _refused_access(shaped: exp.Expression, visible: dict[str, set[str]], grants: GrantSet, policy: AccessPolicy,
-                    target: str, registry: dict[str, str] | None) -> Refusal | None:
+                    target: str, registry: dict[str, str] | None, known: KnownColumns) -> Refusal | None:
     """The write as written refused for what it may not read or write, in the order `_checked_write` reaches each: a
     table it reads that the grant does not hold (`check_tables`), a column the policy denies or masks
     (`_write_cls`), and a table the write grant does not hold (`_written_table`). For a refusal reached before those
     checks, so a table or column the request may not read is still the refusal returned."""
-    refused = check_tables(shaped, visible, target, registry) or _write_cls(shaped, policy, visible, target, registry)
+    refused = (check_tables(shaped, visible, target, registry)
+               or _write_cls(shaped, policy, visible, target, registry, known))
     if refused is not None:
         return refused
     written = _written_table(shaped, grants, target, registry)
@@ -440,8 +442,8 @@ def _renamed_on_oracle(sql: str, dialect: str, sent: str) -> Refusal | None:
 
 def _checked_write(shaped: exp.Expression, sql: str, visible: dict[str, set[str]], grants: GrantSet,
                    policy: AccessPolicy, adapter, dialect: str, target: str,
-                   views: dict[str, ViewDefinition] | None, registry: dict[str, str] | None, *, rendered: bool = False,
-                   facts: SourceFacts | None = None):
+                   views: dict[str, ViewDefinition] | None, registry: dict[str, str] | None, *,
+                   known: KnownColumns, rendered: bool = False, facts: SourceFacts | None = None):
     """Every check that binds the write's names, holds each read to the grant and the policy and the target to the
     write grant, in order, on the tree `check_write_shape` returned: the first refusal, or the table written and what
     the checks read from the source. `decide_write` asks it of the write as written and of the write as rendered for
@@ -449,10 +451,13 @@ def _checked_write(shaped: exp.Expression, sql: str, visible: dict[str, set[str]
     the policy's rewrite; the text that runs is read back separately, `as_sent.outside_the_rewrite`), the words the
     engine binds and the calls it is asked for are read off it, and the source is read again only where `facts`, what
     the first decision read from it, do not answer."""
-    lambdas = check_lambdas(shaped, target, known_columns(visible, policy))  # a name inside a lambda, as on the read side
+    lambdas = check_lambdas(shaped, target, known)  # a name inside a lambda, as on the read side
     if lambdas is not None:
         return lambdas
-    ambiguous = fields_as_members(shaped, target, known_columns(visible, policy))  # M165, M167
+    settled = settle(shaped, target, known)  # as on the read side
+    if isinstance(settled, Refusal):
+        return check_tables(shaped, visible, target, registry) or check_unmodelled_source(shaped) or settled
+    ambiguous = fields_as_members(shaped, target, known, settled)  # M165, M167
     if ambiguous is not None:
         return ambiguous
     # M194/M225: a word that reads as a column, checked against the live table too where present, as on
@@ -464,7 +469,7 @@ def _checked_write(shaped: exp.Expression, sql: str, visible: dict[str, set[str]
         return Refusal(code=RefusalCode.AMBIGUOUS_NILADIC_NAME,
                        message="This engine could not confirm which column a name in the statement reads. Try "
                                "again, or name the column with its table.")
-    named = niladic_names(shaped, known_columns(visible, policy), dialect, target, live=live,  # M194
+    named = niladic_names(shaped, known, dialect, target, live=live,  # M194
                           printed=sql if rendered else None, visible=visible, registry=registry)
     if named is not None:
         return named
@@ -476,7 +481,7 @@ def _checked_write(shaped: exp.Expression, sql: str, visible: dict[str, set[str]
         return unsupported
 
     refusal = check_access(shaped, visible, target,  # every referenced table readable, cols exist
-                           columns=known_columns(visible, policy), registry=registry)
+                           columns=known, registry=registry)
     if refusal is not None:
         return refusal
     # A bare word read as a column, as on the read side; the rendering's words are no words the writer wrote.
@@ -531,7 +536,7 @@ def _checked_write(shaped: exp.Expression, sql: str, visible: dict[str, set[str]
     # expression returned into a table the caller may read forever (M100, the M30 shape).
     computed_columns = facts.computed_columns if facts is not None else opaque_columns(adapter, functions)
     computed = check_opaque_columns(shaped, computed_columns, target,
-                                    columns=known_columns(visible, policy))
+                                    columns=known)
     if computed is not None:
         return computed
 
@@ -554,11 +559,11 @@ def _checked_write(shaped: exp.Expression, sql: str, visible: dict[str, set[str]
             logger.warning("Which columns %r holds could not be read; an INSERT writing every column of it is refused: "
                            "%s", object_key(node), exc)
             return written_columns_unread(object_key(node), None)
-    unwritable = check_written_columns(shaped, visible, target, columns=known_columns(visible, policy),
+    unwritable = check_written_columns(shaped, visible, target, columns=known,
                                        registry=registry, live=written)
     if unwritable is not None:
         return unwritable
-    write_cls = _write_cls(shaped, policy, visible, target, registry)
+    write_cls = _write_cls(shaped, policy, visible, target, registry, known)
     if write_cls is not None:
         return write_cls
 
@@ -593,7 +598,7 @@ def _checked_write(shaped: exp.Expression, sql: str, visible: dict[str, set[str]
 
 
 def decide_write_as_rendered(asked: exp.Expression, dialect: str, target: str, visible: dict[str, set[str]],
-                             grants: GrantSet, policy: AccessPolicy, *, written: str | None, adapter=None,
+                             grants: GrantSet, policy: AccessPolicy, *, known: KnownColumns, written: str | None, adapter=None,
                              registry: dict[str, str] | None = None,
                              views: dict[str, ViewDefinition] | None = None, narrowed=(),
                              facts: SourceFacts | None = None) -> Refusal | None:
@@ -603,7 +608,7 @@ def decide_write_as_rendered(asked: exp.Expression, dialect: str, target: str, v
     `written` (the table the write as written writes), or where it reads what `asked` does not read or what the
     policy's rewrite of `asked` (`narrowed`) does not cover. `facts` are what the decision of `asked` read from the
     source, read again here. The decision made here renders nothing again."""
-    columns = known_columns(visible, policy)
+    columns = known
     try:
         text = read_back(asked, dialect, target)
     except (ValueError, sqlglot.errors.SqlglotError) as exc:
@@ -612,7 +617,7 @@ def decide_write_as_rendered(asked: exp.Expression, dialect: str, target: str, v
     if isinstance(back, Refusal):
         return as_rendered(back, target)
     checked = _checked_write(back, text, visible, grants, policy, adapter, target, target, views, registry,
-                             rendered=True, facts=facts)
+                             known=known, rendered=True, facts=facts)
     if isinstance(checked, Refusal):
         return as_rendered(checked, target)
     elsewhere = written_elsewhere(written, checked[0], target)
@@ -689,6 +694,7 @@ def decide_write(
     shaped = check_write_shape(sql, dialect=dialect, executes_as=target, columns=visible)
     if isinstance(shaped, Refusal):
         return shaped
+    known = known_columns(visible, policy, registry, types)  # one map for the whole decision, as `decide` makes it
     if target.lower() == "oracle":
         # Each date truncation another dialect writes is made Oracle's TRUNC by the format meaning its unit, or the
         # write refused (`date_trunc`), as a read is where it is rendered for Oracle (`decide._as_oracle_receives`):
@@ -696,8 +702,8 @@ def decide_write(
         # write may not read or write is refused first (`_refused_access`).
         untruncatable = oracle_truncations(shaped, sql, dialect)
         if untruncatable is not None:
-            return _refused_access(shaped, visible, grants, policy, target, registry) or untruncatable
-    checked = _checked_write(shaped, sql, visible, grants, policy, adapter, dialect, target, views, registry)
+            return _refused_access(shaped, visible, grants, policy, target, registry, known) or untruncatable
+    checked = _checked_write(shaped, sql, visible, grants, policy, adapter, dialect, target, views, registry, known=known)
     if isinstance(checked, Refusal):
         return checked
     tgt, facts = checked
@@ -739,20 +745,20 @@ def decide_write(
         return unplaceable
     # Each bare name of a query in the write read from one source is sent qualified by it, as on the read path
     # (`qualify_bound`).
-    unpinned = qualify_bound(shaped, target, known_columns(visible, policy), types)
+    unpinned = qualify_bound(shaped, target, known, types)
     if unpinned is not None:
         return unpinned
     asked = shaped.copy()  # M51: the write as asked, before the row-filter rewrite
     reads: list = []  # each read the rewrite puts in, by its pin (`as_sent.outside_the_rewrite`)
     governed, narrowed = apply_row_filters_to_write(
-        shaped, policy, visible, _target_node(shaped), dialect, executes_as=target, live=live, reads=reads)
+        shaped, policy, visible, _target_node(shaped), dialect, executes_as=target, live=live, reads=reads, known=known)
     if isinstance(governed, Refusal):
         return governed
     shaped = governed
     # The write as rendered for the engine is decided again, and approved only where it reads what this decision
     # approved and writes the table it writes (`decide_write_as_rendered`).
-    again = decide_write_as_rendered(asked, dialect, target, visible, grants, policy, written=tgt, adapter=adapter,
-                                     registry=registry, views=views, narrowed=narrowed, facts=facts)
+    again = decide_write_as_rendered(asked, dialect, target, visible, grants, policy, known=known, written=tgt,
+                                     adapter=adapter, registry=registry, views=views, narrowed=narrowed, facts=facts)
     if again is not None:
         return again
     # Federation: 'catalog.table' -> 'catalog.schema.table', as `decide` does, so the write runs in
@@ -786,7 +792,7 @@ def decide_write(
         outside = outside_the_rewrite(target_sql, target, policy, narrowed, registry, reads=reads,
                                      visible=visible)
         # A lambda the printer writes for the target is held to the rules as on the read side (`lambdas.check_rendered`).
-        rendered = outside or check_rendered(target_sql, target, known_columns(visible, policy))
+        rendered = outside or check_rendered(target_sql, target, known)
         plan_sql, target_sql = as_written(plan_sql, written, dialect), as_written(target_sql, written, target)
     except (ValueError, sqlglot.errors.SqlglotError) as exc:
         return unprintable(target, exc, policys=True, tree=shaped)
