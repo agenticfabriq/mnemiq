@@ -44,6 +44,13 @@ def _say_left_out(source_id: str, _version: str, catalog: str, which: str) -> No
                    "%s", source_id, catalog, which)
 
 
+@cache  # as above
+def _say_joined_outside(source_id: str, _version: str, catalog: str, count: int, tables: str) -> None:
+    logger.warning("%d example question(s) the model wrote about %s of source %s are left out of the federation as %s: a join "
+                   "recorded for the table leads to one the source does not hold, and a federation holds no joins to ask "
+                   "a grant by", count, tables, source_id, catalog)
+
+
 def _sql_named_in(catalog: str, example: Example) -> str | None:
     """`example`'s SQL with each table it reads named as SQL here must name it, after its catalog: bare, the decider
     refuses it, so shown so it would teach the writer SQL that does not run. None where it cannot be read to name them."""
@@ -103,6 +110,9 @@ def merge_snapshots(pairs: list[tuple[SourceSpec, Snapshot]]) -> FederatedSnapsh
         here = {fold(held.object_id) for held in (*snap.source_bindings, *snap.columns)}
         joined_outside = {fold(one) for r in snap.relationships for one, other in ((r.from_, r.to), (r.to, r.from_))
                           if fold(other) not in here}
+        beyond = [e.object_id for e in snap.examples if not e.source and fold(e.object_id) in joined_outside]
+        if beyond:
+            _say_joined_outside(snap.source_id, snap.version, cat, len(beyond), ", ".join(sorted(set(beyond))))
         for n, e in enumerate(snap.examples, 1):
             if not e.source and fold(e.object_id) in joined_outside:
                 continue

@@ -221,6 +221,24 @@ def test_a_join_outside_is_asked_where_the_other_joins_are_not_known(why):
     assert _shown(snapshot, _grants(*tables, cleared=["pii", "phi"])) == ({WARDS.question},) * 2
 
 
+@pytest.mark.parametrize("join", [_joins("patient", "id", "gone", "patient_id"), _joins("gone", "patient_id", "patient", "id"),
+                                  _joins("PATIENT", "ID", "gone", "patient_id")], ids=["out", "in", "spelled in another case"])
+def test_a_merge_leaves_out_the_models_questions_of_a_join_outside_and_says_so(join, caplog):
+    """Whoever asks, since the merge cannot say which table it was; a certified one stays, as its words were chosen."""
+    from mnemiq.semantic import federation
+
+    federation._say_joined_outside.cache_clear()
+    certified = _example("Certified?", "SELECT COUNT(*) AS n FROM patient", source="certified")
+    with caplog.at_level("WARNING"):
+        merged = _merged(_snapshot(NAMES, WARDS, certified, relationships=[*RELATIONSHIPS, join]))
+    assert {e.question for e in merged.examples} == {WARDS.question, certified.question}
+    (said,) = [r.getMessage() for r in caplog.records if "left out" in r.getMessage()]
+    assert "1 example question(s)" in said and "patient" in said
+    caplog.clear()
+    assert len(_merged(_snapshot(NAMES, WARDS, certified)).examples) == 3, "the control: joins inside the source"
+    assert not [r for r in caplog.records if "left out" in r.getMessage()]
+
+
 def test_a_table_known_by_its_binding_alone_counts_as_one_there_is():
     """Its columns may not have been read. Its comment and its name are held all the same, and another table's comment can
     name it, so someone not granted it is not someone from whom nothing is withheld."""
