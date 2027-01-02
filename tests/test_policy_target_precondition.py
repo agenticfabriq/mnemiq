@@ -4,8 +4,8 @@ The scope rule models DuckDB: a WITH's earlier siblings are in scope, the CTE it
 RECURSIVE, a later sibling never. Postgres binds a later sibling under RECURSIVE and SQLite always,
 so there the row-policy rewrite would wrap a CTE's literal rows as if they were the table --
 measured on Postgres 16, `[40]` for `[1, 40]`. Production always decides as the adapter's dialect
-(duckdb, or oracle, which rejects the two shapes measured to differ -- a forward reference and a
-rewritten self-reference), so this was latent; the
+(duckdb, or oracle, where the two shapes measured to differ -- a forward reference and a
+self-reference -- are refused), so this was latent; the
 owner's decision (2026-10-14) was to make the precondition a check rather than leave it to stay so.
 """
 
@@ -41,15 +41,16 @@ def test_a_governed_cte_decided_for_an_unmodelled_engine_is_refused(target):
     assert not verdict.repairable  # a deployment setting: the model cannot write its way past it
 
 
-@pytest.mark.parametrize("target", ["duckdb", "oracle"])
-def test_the_engines_the_rule_holds_for_are_decided_as_before(target):
+@pytest.mark.parametrize("target,sql", [
+    ("duckdb", FORWARD), ("oracle", "WITH foo AS (SELECT amount FROM claim) SELECT amount FROM foo")])
+def test_the_engines_the_rule_holds_for_are_decided_as_before(target, sql):
     """Decided, not only spared POLICY_TARGET_UNSUPPORTED: spelled as the engine stores the tables (M223),
     since on oracle a lowercase claim names another table, and the UNKNOWN_TABLE that came back passed a
     check for any code but that one (Codex, reviewing M285)."""
     schema = columns_stored(keyed(SCHEMA, target, "claim", "scratch"), target)  # and columns, as Oracle reads them
     policy = policy_columns_stored(AccessPolicy(row_filters=keyed({"claim": "amount > 10"}, target, "claim"),
                                                 policy_schema=schema), target, "amount")
-    verdict = decide(as_stored(FORWARD, target, "claim"), schema, dialect=target, target=target, policy=policy)
+    verdict = decide(as_stored(sql, target, "claim"), schema, dialect=target, target=target, policy=policy)
     assert not isinstance(verdict, Refusal), verdict
 
 
@@ -74,9 +75,9 @@ def test_the_write_decider_refuses_it_too():
     assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.POLICY_TARGET_UNSUPPORTED
 
 
-# The shapes where Oracle's binding of a CTE name is known to differ from the rule's, by the error Oracle gives,
-# and the control. Written with the table as Oracle stores it unquoted: the deciders decide a reference only where
-# it is spelled as the table is listed (M223), so a lowercase key and spelling refused every statement, the control
+# The shapes where Oracle's binding of a CTE name is known to differ from the rule's, by the error Oracle gives once a
+# policy's derived table is in them, and the control. Written with the table as Oracle stores it unquoted: the deciders
+# decide a reference only where it is spelled as the table is listed (M223), so a lowercase key and spelling refused every statement, the control
 # included, and the live test below failed for a month unseen (M285).
 M150_CASES = {
     "ORA-32031": "WITH foo AS (SELECT amount FROM m150_claim), m150_claim (amount) AS "
@@ -94,13 +95,40 @@ def _decide_on_oracle(sql: str):
     return decide(as_stored(sql, "oracle", "m150_claim"), schema, dialect="oracle", target="oracle", policy=policy)
 
 
-def test_both_oracle_shapes_and_the_control_reach_oracle_under_the_row_filter():
-    """The decider's half of the live test below, which CI cannot run: nothing here stops them, so what
-    Oracle does with them is Oracle's to say."""
-    for sql in (*M150_CASES.values(), M150_CONTROL):
+def test_both_oracle_shapes_are_refused_under_the_row_filter_and_the_control_is_not():
+    """A row filter names a statement's CTEs apart from its tables (`rls._withs_apart`), so Oracle would no longer
+    reject the two shapes: the decider refuses them, with the name to change."""
+    for sql in M150_CASES.values():
         verdict = _decide_on_oracle(sql)
+        assert isinstance(verdict, Refusal) and verdict.code is RefusalCode.UNMODELLED_SOURCE, (sql, verdict)
+        assert verdict.subject == "M150_CLAIM" and verdict.repairable, verdict
+    verdict = _decide_on_oracle(M150_CONTROL)
+    assert not isinstance(verdict, Refusal), verdict
+    assert "AMOUNT > 10" in verdict.target_sql, "the row filter applied"
+
+
+# Under a mask alone no CTE is named apart, and both shapes reach Oracle, which rejects them: the self-reference with the
+# masked column projected bare, which the mask allows.
+MASKED_CASES = {
+    "ORA-32031": "WITH FOO AS (SELECT AMOUNT FROM M150_CLAIM), M150_CLAIM (AMOUNT) AS "
+                 "(SELECT 1 UNION ALL SELECT 40) SELECT AMOUNT FROM FOO",
+    "ORA-32042": "WITH M150_CLAIM (AMOUNT, LVL) AS (SELECT 1, 1 UNION ALL SELECT AMOUNT, LVL + 1 FROM M150_CLAIM "
+                 "WHERE LVL < 3) SELECT AMOUNT FROM M150_CLAIM",
+}
+
+
+def _masked_on_oracle(sql: str):
+    schema = {"M150_CLAIM": {"AMOUNT", "LVL"}}
+    return decide(sql, schema, dialect="oracle", target="oracle",
+                  policy=AccessPolicy(masked={("M150_CLAIM", "AMOUNT")}, policy_schema=schema))
+
+
+def test_both_oracle_shapes_reach_oracle_under_a_mask_alone():
+    """The decider's half of the live test below, which CI cannot run."""
+    for sql in MASKED_CASES.values():
+        verdict = _masked_on_oracle(sql)
         assert not isinstance(verdict, Refusal), (sql, verdict)
-        assert "AMOUNT > 10" in verdict.target_sql, "the row filter applied"
+        assert "NULL AS AMOUNT" in verdict.target_sql and "MNEMIQ_WITH" not in verdict.target_sql, verdict.target_sql
 
 
 ORACLE_DSN = os.environ.get("MNEMIQ_ORACLE_TEST_DSN")
@@ -108,11 +136,11 @@ ORACLE_DSN = os.environ.get("MNEMIQ_ORACLE_TEST_DSN")
 
 @pytest.mark.integration
 @pytest.mark.skipif(not ORACLE_DSN, reason="set MNEMIQ_ORACLE_TEST_DSN to run against Oracle")
-def test_oracle_rejects_a_forward_reference_and_a_rewritten_self_reference():
-    """Why Oracle is on POLICY_TARGETS, for the two shapes where its binding of a CTE name is known
-    to differ from the rule's: decided as oracle under a row filter, both reach Oracle -- the
-    decider does not stop them -- and Oracle rejects each (23ai, which takes SELECT without FROM
-    dual). Other shapes are not enumerated here."""
+def test_oracle_takes_a_forward_reference_and_a_self_reference_for_the_cte():
+    """Why the two shapes are refused under a row filter, and may reach Oracle under a mask alone. As written, Oracle
+    takes the name for the CTE, a forward reference to its error and a self-reference to its recursion, where the rule
+    reads the table; with a mask's derived table in them, it rejects both (23ai, which takes SELECT without FROM dual).
+    Other shapes are not enumerated here."""
     oracledb = pytest.importorskip("oracledb")
     con = oracledb.connect(user=os.environ.get("MNEMIQ_ORACLE_TEST_USER", "appuser"),
                            password=os.environ.get("MNEMIQ_ORACLE_TEST_PASSWORD", "apppw"),
@@ -123,15 +151,20 @@ def test_oracle_rejects_a_forward_reference_and_a_rewritten_self_reference():
             cur.execute("DROP TABLE m150_claim PURGE")
         except oracledb.DatabaseError:
             pass
-        cur.execute("CREATE TABLE m150_claim (amount NUMBER)")
+        cur.execute("CREATE TABLE m150_claim (amount NUMBER, lvl NUMBER)")
         try:
-            cur.execute("INSERT INTO m150_claim VALUES (5)")
-            cur.execute("INSERT INTO m150_claim VALUES (20)")
-            for error, sql in M150_CASES.items():
-                verdict = _decide_on_oracle(sql)
-                assert not isinstance(verdict, Refusal), (sql, verdict)
+            cur.execute("INSERT INTO m150_claim VALUES (5, 1)")
+            cur.execute("INSERT INTO m150_claim VALUES (20, 1)")
+            with pytest.raises(oracledb.DatabaseError, match="ORA-32031"):
+                cur.execute(M150_CASES["ORA-32031"])
+            cur.execute(M150_CASES["ORA-32042"])
+            assert sorted(r[0] for r in cur.fetchall()) == [1, 2, 3]  # the table holds 5 and 20
+            # Its own name with no UNION and no column list: the error is reported of Oracle, and not yet run here.
+            with pytest.raises(oracledb.DatabaseError, match="ORA-32039"):
+                cur.execute("WITH m150_claim AS (SELECT amount FROM m150_claim) SELECT amount FROM m150_claim")
+            for error, sql in MASKED_CASES.items():
                 with pytest.raises(oracledb.DatabaseError, match=error):
-                    cur.execute(verdict.target_sql)
+                    cur.execute(_masked_on_oracle(sql).target_sql)
             # The control: with no CTE named like the table, the policy applies and rows come back.
             verdict = _decide_on_oracle(M150_CONTROL)
             assert not isinstance(verdict, Refusal), verdict

@@ -452,10 +452,17 @@ def test_a_with_over_the_view_of_its_name_is_refused_for_the_view_once_it_is_nam
         assert (refused.message, refused.repairable) == (said, name == "v")
 
 
-def test_under_a_policy_the_model_is_asked_for_another_name_too(folder):
+def test_under_a_mask_the_model_is_asked_for_another_name_too(folder):
     adapter = _adapter(_file(folder, "CREATE VIEW recent AS SELECT id FROM claim"))
-    refused = _decide("WITH recent AS (SELECT id, amount FROM claim) SELECT amount FROM recent", adapter, policy=AccessPolicy(row_filters={"claim": "id < 3"}))
+    refused = _decide("WITH recent AS (SELECT id, amount FROM claim) SELECT amount FROM recent", adapter, policy=AccessPolicy(masked={("claim", "amount")}))
     assert (refused.message, refused.repairable) == (_name_otherwise("'recent'"), True)
+
+
+def test_under_a_row_filter_the_with_is_read_whatever_its_name(folder):
+    """A row filter is applied with the WITH sent under a name of its own (`rls._withs_apart`), so it is told from the view."""
+    adapter = _adapter(_file(folder, "CREATE VIEW recent AS SELECT id + 100 AS id FROM claim"))
+    read = _decide("WITH recent AS (SELECT id FROM claim) SELECT id FROM recent", adapter, policy=AccessPolicy(row_filters={"claim": "id < 3"}))
+    assert sorted(adapter.execute(read.target_sql)) == sorted(adapter.execute("SELECT id FROM claim WHERE id < 3")) != []
 
 
 def test_a_question_whose_with_has_a_views_name_is_answered_once_the_model_names_it_otherwise(folder, monkeypatch):
