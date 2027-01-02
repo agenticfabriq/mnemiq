@@ -9,6 +9,7 @@ plain value rather than a fixture and has no reason to live in a fixture file.
 
 import os
 
+import psycopg
 import pytest
 
 
@@ -66,28 +67,25 @@ requires_acme = pytest.mark.skipif(
 # introspected at all is a question about the engine, recorded rather than changed here.
 ACME_MIN_TABLES = 29
 
-# `'mnemiq%'`, NOT `'mnemiq\_%'`. Measured through this adapter: the underscore form returns
-# 32 and the plain form 29, so the backslash was read as a literal and the exclusion silently
-# did not happen. A backslash is not a LIKE escape without an ESCAPE clause here; whether any
-# given engine treats it as one is exactly the assumption that made this wrong, so the
-# predicate avoids needing to know. Nothing in ACME begins with "mnemiq".
+# `'mnemiq%'`, NOT `'mnemiq\_%'`, which one engine reads as an escaped underscore and another as a
+# backslash: the plain form needs no knowing which. Nothing in ACME begins with "mnemiq".
 _NOT_ENGINE = "table_name NOT LIKE 'mnemiq%'"
 _PUBLIC = "SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public'"
 
 
-def source_table_count(adapter) -> int:
-    """Every table in the attached catalogue's `public` schema, engine bookkeeping included.
-
-    SINGLE-ATTACH ONLY. The adapter's own reads also filter `table_catalog`, and this does
-    not: `DuckDBPostgresAdapter` attaches exactly one catalog so the two agree, but
-    `FederatedAdapter` attaches one per source into one connection, where this would sum
-    them. Every caller here is the single-source adapter; a federated caller would need the
-    catalogue name passed in.
-    """
-    return adapter.execute(_PUBLIC)[0][0]
+def _counted(query: str) -> int:
+    """Asked of the source on a connection of its own, as the role the adapter connects as: an adapter
+    sends no statement that reads the source's catalogue."""
+    with psycopg.connect(acme_dsn()) as con:
+        return con.execute(query).fetchone()[0]
 
 
-def assert_acme_seeded(adapter) -> None:
+def source_table_count() -> int:
+    """Every table in the source's `public` schema, engine bookkeeping included."""
+    return _counted(_PUBLIC)
+
+
+def assert_acme_seeded() -> None:
     """A FLOOR on ACME's own tables, which asking the source alone cannot give.
 
     Comparing a snapshot to the catalogue only proves they agree: a half-seeded ACME agrees
@@ -95,5 +93,5 @@ def assert_acme_seeded(adapter) -> None:
     engine's three tables -- counting all 32 pads it by exactly three, so a fixture missing
     three ACME tables would still clear a floor of 29, absorbing the case it exists to catch.
     """
-    n = adapter.execute(f"{_PUBLIC} AND {_NOT_ENGINE}")[0][0]
+    n = _counted(f"{_PUBLIC} AND {_NOT_ENGINE}")
     assert n >= ACME_MIN_TABLES, f"ACME looks unseeded: {n} of its tables present"

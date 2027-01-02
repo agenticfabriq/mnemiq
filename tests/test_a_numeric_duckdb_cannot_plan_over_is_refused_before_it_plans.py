@@ -73,7 +73,8 @@ NAMES_NONE = (
 
 
 # Sends each of the statements given through an adapter of its own, and says of each what came of it and how often the
-# check had DuckDB plan it as it would run.
+# check had DuckDB plan it as it would run: more than once where the call began again, its record or its locks to be had
+# first.
 _SENDER = """
 import json, sys
 import psycopg
@@ -92,9 +93,12 @@ for door, sql in asked["statements"]:
             with psycopg.connect(asked["maker"], autocommit=True) as con:
                 con.execute(sql)
             answer = "ran"
+        elif door == "own":
+            adapter._con.execute(sql)
+            answer = "ran"
         elif door == "prove":
             refused = prove(adapter, sql)
-            answer = f"PermissionException: {refused.source_detail}" if refused else "proven"
+            answer = f"StatementNotSent: {refused.source_detail}" if refused else "proven"
         elif door == "execute_arrow":
             answer = [list(row.values()) for row in adapter.execute_arrow(sql).to_pylist()]
         else:
@@ -106,8 +110,9 @@ for door, sql in asked["statements"]:
 
 
 def _alone(world, shape: str, *statements: tuple[str, str]) -> list[tuple[int, object]]:
-    """How often the check had DuckDB plan each of `statements` (the adapter's method, or `maker` for the source's own; the statement) as it
-    would run, and what came of it, all sent by one adapter of `shape` in a process of its own."""
+    """How often the check had DuckDB plan each of `statements` (the adapter's method, `maker` for one of the source's own, or
+    `own` for one sent on the adapter's connection to DuckDB; the statement) as it would run, and what came of it, all
+    sent by one adapter of `shape` in a process of its own."""
     root = Path(__file__).resolve().parents[1]
     path = os.pathsep.join([str(root), str(Path(mnemiq.__file__).resolve().parents[1])])
     asked = {"shape": shape, "reader": world.as_reader, "maker": world.as_maker, "statements": statements}
@@ -151,7 +156,7 @@ def test_a_statement_that_names_the_column_is_refused_by_its_name_before_duckdb_
     asked = [("execute" if sql.startswith(("SELECT", "WITH", "FROM")) else write, sql) for sql in reads]
     asked += [("execute_arrow", sql) for sql in reads if sql.startswith("SELECT")] + [("prove", sql) for sql in reads]
     wrong = [(sql, answer) for (_, sql), answer in zip(asked, _alone(world, shape, *asked), strict=True)
-             if answer[0] or NOT_READ.format(catalog) not in str(answer[1]) or "PermissionException" not in answer[1]]
+             if answer[0] or NOT_READ.format(catalog) not in str(answer[1]) or "StatementNotSent" not in answer[1]]
     assert not wrong, wrong[0]
     # A write by the methods a read is sent by too, and one of several statements, whose table is not compared.
     asked = [(door, sql) for sql in gives for door in dict.fromkeys((write, "execute", "prove"))]
@@ -208,7 +213,8 @@ def test_a_column_made_one_duckdb_can_plan_over_is_used_once_duckdb_has_read_the
     door = door if door != "write" else "execute" if shape.startswith("single") else "execute_write"
     answers = _alone(world, shape, ("execute", "SELECT id FROM {t} WHERE c > '0.5'"),
                      ("maker", "ALTER TABLE public.t_case ALTER c TYPE numeric(12, 4) USING 19.99"), (door, sql))
-    assert "holds no decimal" in answers[0][1] and answers[1:] == [(0, "ran"), (int(door != "prove"), answer)]
+    # Checked twice where it is sent: with no lock held on the source, and under the call's locks.
+    assert "holds no decimal" in answers[0][1] and answers[1:] == [(0, "ran"), (2 * (door != "prove"), answer)]
     assert world.run("SELECT c::text FROM public.t_case") == [(holds,)]
 
 
@@ -219,7 +225,7 @@ def test_a_column_made_one_duckdb_can_plan_over_and_not_read_is_refused_only_whe
     world, left_out = _tables(worlds, "numeric(4, 18)"), "SELECT id FROM (SELECT * FROM {t}) x"
     answers = _alone(world, shape, ("execute", left_out), ("maker", "ALTER TABLE public.t_case ALTER c TYPE numeric(4, -254)"),
                      ("execute", left_out), ("execute", "SELECT c FROM {t}"))
-    assert "holds no decimal" in answers[0][1] and answers[2] == (1, [[1]])
+    assert "holds no decimal" in answers[0][1] and answers[2] == (2, [[1]])
     assert answers[3][0] == 1 and "holds no decimal" in answers[3][1]
 
 
@@ -258,7 +264,8 @@ def test_the_table_of_the_schema_the_statement_names_decides(worlds, shape):
         "fa.other.t_case", 'fa.OTHER."T_CASE"', "fa /* public */ . other . /* . */ t_case"]
     answers = _alone(world, shape, *[("execute", f"SELECT id FROM (SELECT * FROM {name}) x") for name in here + there],
                      ("execute", f"SELECT x.id FROM {here[0]} x JOIN (SELECT * FROM {there[0]}) y ON x.id = y.id"))
-    assert answers[:len(here)] == [(1, [[1]])] * len(here)
+    first = 1 if single else 2  # DuckDB reads the sources' catalogues in the first call of a federation, before its locks
+    assert answers[:len(here)] == [(first, [[1]])] + [(1, [[1]])] * (len(here) - 1)
     for planned, answer in answers[len(here):]:
         assert not planned and f'column "c" of "{catalog}"."other"."t_case" is not read through DuckDB' in answer
 
@@ -319,7 +326,10 @@ def test_a_refusal_asks_the_source_for_the_columns_types_alone_within_the_calls_
 
     asked = [query for query in _statements(_sent(adapter._con, refused)) if _CATALOGUE_BATCH not in query
              and query not in ("COMMIT", "ROLLBACK", _BEGIN_WRITABLE)]
-    assert len(asked) == 1 and _CHECK_COPY.fullmatch(asked[0]), asked
+    # Beside it, how long a statement of the call's own waits for a lock, as the source has it, first in each transaction.
+    own = [query for query in asked if query.removeprefix(f"{_BEGIN_WRITABLE}; ") == "SET LOCAL lock_timeout = 0"]
+    asked = [query for query in asked if query not in own]
+    assert own and len(asked) == 1 and _CHECK_COPY.fullmatch(asked[0]), (own, asked)
     with psycopg.connect(world.dsn) as holder:  # held until this block ends
         holder.execute("LOCK TABLE pg_catalog.pg_range IN ACCESS EXCLUSIVE MODE")
         started = time.monotonic()
@@ -376,7 +386,8 @@ def test_an_error_of_duckdbs_own_over_an_old_record_has_the_catalogue_read_again
     sql, now = "SELECT id FROM {t} WHERE c > 0.5", "ALTER TABLE public.t_case ALTER c TYPE numeric(12, 4) USING 19.99"
     answers = _alone(world, shape, ("execute", "SELECT id FROM {t}"), ("maker", now), ("execute", sql), ("execute", sql))
     assert 'record of column "c" of' in answers[2][1] and "Send the statement again" in answers[2][1] and not answers[2][0]
-    assert answers[3] == (1, [[1]])
+    # The federation's record is made again in that call, before its locks.
+    assert answers[3] == (1 if shape.startswith("single") else 2, [[1]])
 
 
 def test_an_error_of_duckdbs_own_over_no_such_column_goes_on_as_it_is(worlds, monkeypatch):
@@ -410,14 +421,15 @@ def test_a_table_the_source_no_longer_holds_is_planned_over_by_no_record_of_it(w
 
 
 def test_a_table_the_text_does_not_spell_is_found_in_duckdbs_record_whole(worlds):
-    """One read through a view of DuckDB's own, which a caller of the adapter can make."""
+    """One read through a view of DuckDB's own, which no statement sent through the adapter makes. Over such a view none is
+    sent, whichever columns it has."""
     world = _tables(worlds, "numeric(4, 18)")
-    answers = _alone(world, "single writable", ("execute", "CREATE VIEW memory.main.v AS SELECT id, n FROM src.public.t_case"),
+    answers = _alone(world, "single writable", ("own", "CREATE VIEW memory.main.v AS SELECT id, n FROM src.public.t_case"),
                      ("execute", "SELECT id FROM memory.main.v WHERE n > 1"),
-                     ("execute", "CREATE VIEW memory.main.w AS SELECT * FROM src.public.t_case"),
+                     ("own", "CREATE VIEW memory.main.w AS SELECT * FROM src.public.t_case"),
                      ("execute", "SELECT id FROM memory.main.w WHERE c > '0.5'"),
                      ("execute", "SELECT w.id FROM memory.main.w JOIN t_ids USING (id) WHERE w.c > '0.5'"))
-    assert answers[1] == (1, [[1]])
+    assert answers[1][0] and "the source has no such table as it names" in answers[1][1]
     for planned, answer in answers[3:]:  # beside a table the text does spell, too
         assert not planned and NOT_READ.format("src") in answer
 

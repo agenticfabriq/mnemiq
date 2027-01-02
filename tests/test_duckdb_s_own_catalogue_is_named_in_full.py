@@ -224,12 +224,15 @@ def test_a_listing_reads_no_row_of_a_postgresql_source(worlds, shape):
 def test_a_listing_of_columns_sends_a_postgresql_source_no_query_of_its_catalogue(worlds, shape):
     """DuckDB holds the source's tables from the adapter's making, and a listing of their columns runs outside the
     source's schema, where DuckDB asks the source for no name of its own; nor do the lists of functions. DuckDB's log of
-    what it asks a source then holds nothing: what its pool sends to check and to clear a connection is not in it."""
+    what it asks a source then holds nothing but how long the call's connection waits for a lock, in a transaction begun
+    and ended: what its pool sends to check and to clear a connection is not in it."""
+    alone = re.compile(r"\{'query': '?(?:BEGIN[^;]*;\nSET LOCAL lock_timeout = 0|COMMIT|ROLLBACK)'?, 'duration_ms': \d+\}")
     adapter, _prefix = _attached(shape, worlds("CREATE TABLE public.own (id integer);\n").as_reader)
     answers: list[list] = []
     for call in (adapter.list_columns, lambda: adapter.table_columns("own"), adapter.user_functions,
                  adapter.builtin_functions, adapter.reachable_user_functions):
-        assert _sent_to_the_source(adapter, lambda call=call: answers.append(call())) == []
+        sent = _sent_to_the_source(adapter, lambda call=call: answers.append(call()))
+        assert [statement for statement in sent if not alone.fullmatch(statement)] == [], sent
     assert ("own", "id", "INTEGER") in answers[0] and answers[1] == [("own", "id", "INTEGER")]
 
 
@@ -361,8 +364,8 @@ CALLS = {
 OTHERWISE = {"postgres", "duckdb", "sqlite", "functions_cover_view_bodies", "dialect", "why_not_reported"}
 # What a statement that is no query may begin with: none of them reads DuckDB's catalogue.
 NO_QUERY = ("ATTACH", "DETACH", "USE", "SET", "RESET", "BEGIN", "COMMIT", "ROLLBACK", "INSTALL", "LOAD",
-            "CALL PG_CLEAR_CACHE()", "CREATE TEMPORARY SECRET", "DROP SECRET", "PRAGMA DISABLE_OPTIMIZER",
-            "PRAGMA ENABLE_OPTIMIZER")
+            "CALL PG_CLEAR_CACHE()", "CALL POSTGRES_EXECUTE('", "CREATE TEMPORARY SECRET", "DROP SECRET",
+            "PRAGMA DISABLE_OPTIMIZER", "PRAGMA ENABLE_OPTIMIZER")
 VIEWS = {name for name, in CATALOGUE.execute(
     "SELECT view_name FROM system.main.duckdb_views() WHERE internal").fetchall()}
 OF_ROWS = {name for name, in CATALOGUE.execute(
@@ -411,10 +414,11 @@ def not_in_full(statement: str, every_function: bool) -> list[str]:
 
 
 def reads_the_catalogue(statement: str) -> set[str]:
-    """The functions of DuckDB's catalogue `statement` reads, whatever their names are written with, but for its list of
-    the databases attached, which a call's own check reads on the cursor the call runs on: it looks no name up."""
+    """The functions of DuckDB's catalogue `statement` reads, whatever their names are written with, but for its lists of
+    the databases attached and of their schemas, which a call's own check reads on the cursor the call runs on: they look
+    no name up."""
     return {part["function_name"].lower() for part in _parts(statement) or () if "function_name" in part
-            and part["function_name"].lower() in OWN - {"duckdb_databases"}}
+            and part["function_name"].lower() in OWN - {"duckdb_databases", "duckdb_schemas"}}
 
 
 @pytest.mark.parametrize("statement", [

@@ -124,7 +124,7 @@ def test_a_merge_of_a_table_with_a_numeric_duckdb_cannot_plan_over_is_refused_by
                                      for door in ("prove", _door(shape))])
     for i, (planned, answer) in enumerate(answers):
         named = 'column "c" of "' if i < 2 else 'a column of "'
-        assert not planned and answer.startswith("PermissionException") and named in answer, answer
+        assert not planned and answer.startswith("StatementNotSent") and named in answer, answer
         assert '"public"."t_case" is not read through DuckDB' in answer and "Stack Trace" not in answer
     assert world.run("SELECT id, c, n FROM public.t_case") == [(1, 0, 3)]
 
@@ -175,7 +175,7 @@ def test_a_numeric_duckdb_cannot_plan_over_is_refused_by_name_through_an_asof_jo
     answers = _alone(_tables(worlds, DIGITS), shape, *[(door if "INSERT" in sql else "execute", _over(sql, shape))
                                                       for sql in (*NAMES_IT, *NAMES_NONE)])
     for sql, (planned, answer) in zip(NAMES_IT, answers, strict=False):
-        assert planned == sql.startswith("SELECT 1;") and answer.startswith("PermissionException"), (sql, planned, answer)
+        assert planned == sql.startswith("SELECT 1;") and answer.startswith("StatementNotSent"), (sql, planned, answer)
         column = "a column of" if "NATURAL" in sql else 'column "c" of'
         assert f'{column} "{"src" if shape.startswith("single") else "fa"}"."public"."t_case" is not ' in answer, (sql, answer)
     assert [answer for _, answer in answers[len(NAMES_IT):]] == [[[1]], [[1]]]
@@ -187,15 +187,17 @@ BY_ITS_NAME = "SELECT COLUMNS('ASOF') FROM (SELECT EXISTS (FROM (SELECT * FROM {
 
 
 @pytest.mark.parametrize("shape", WRITABLE)
-def test_a_statement_that_does_not_bind_as_a_plain_join_is_refused_over_a_numeric_duckdb_cannot_plan_over(worlds, shape):
-    """And answered where it names no table that has one, what the call sent before it kept."""
+def test_a_statement_that_does_not_bind_as_a_plain_join_is_refused(worlds, shape):
+    """By the numeric where it names a table with one DuckDB cannot plan over, and else before it is sent, since it does not
+    plan over the tables the call holds, where the join is a plain one too: what the call sent before it is undone."""
     world = _tables(worlds, DIGITS)
     over = {t: _over(BY_ITS_NAME.replace("{t}", t), shape) for t in ("{c}", "{b}")}
-    refused, answered, _ = _alone(world, shape, ("execute", over["{c}"]), ("execute", over["{b}"]), (_door(shape), _over(
+    named, other, later = _alone(world, shape, ("execute", over["{c}"]), ("execute", over["{b}"]), (_door(shape), _over(
         "UPDATE {w} SET v = 'first' WHERE id = 1; ", shape) + over["{b}"]))
-    assert refused[0] == 0 and '"public"."t_case" is not read through DuckDB' in refused[1], refused
-    assert answered == (1, [[True]])
-    assert world.run("SELECT v FROM public.t_w WHERE id = 1") == [("first",)]
+    assert named[0] == 0 and '"public"."t_case" is not read through DuckDB' in named[1], named
+    for planned, answer in (other, later):
+        assert planned and answer.startswith("StatementNotSent") and "the source has no such table as it names" in answer, answer
+    assert world.run("SELECT v FROM public.t_w WHERE id = 1") == [("was",)]
 
 
 def test_a_type_named_asof_before_a_join_is_read_as_one(worlds):
@@ -209,6 +211,10 @@ def test_a_type_named_asof_before_a_join_is_read_as_one(worlds):
     assert answered[0] == 1 and sorted(answered[1]) == [[1], [2]], answered
     for (planned, answer), column in ((refused, "a column of"), (read, 'column "c" of')):
         assert planned == 0 and f'{column} "src"."public"."t_case" is not read through DuckDB' in answer, answer
+    # and on a later statement of a call, where nothing it sent before is undone for that
+    (_, later), = _alone(world, "single writable", ("execute", "UPDATE t_w SET v = 'first' WHERE id = 1; "
+                                                   + sql.replace("{t}", "t_b") + " WHERE z.id = 1 AND w.id = 9"))
+    assert sorted(later) == [[1], [2]] and world.run("SELECT v FROM public.t_w WHERE id = 1") == [("first",)]
 
 
 @pytest.mark.parametrize("shape", WRITABLE)

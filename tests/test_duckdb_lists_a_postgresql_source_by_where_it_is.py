@@ -75,6 +75,9 @@ def _catalogs(shape: str) -> list[str]:
 
 # ---- what DuckDB is sent, without a server ---------------------------------------------------------------------------
 
+WAITS = "-c lock_timeout=500"  # what a source is attached again with, whatever else
+
+
 class _StandIn:
     """A DuckDB connection's stand-in: keeps each statement with its parameters and the secrets made and not dropped,
     and answers what an attach asks. `stop` is a statement's place in the order sent, and whether an interrupt comes
@@ -152,11 +155,12 @@ def stand_in(monkeypatch):
 
 
 @pytest.mark.parametrize("read_only", [True, False], ids=["read-only", "writable"])
-@pytest.mark.parametrize("limit", [None, 30], ids=["no limit", "attached again with the limit"])
+@pytest.mark.parametrize("limit", [None, 30], ids=["no limit", "a limit"])
 @pytest.mark.parametrize("shape", SHAPES)
 def test_no_statement_holds_a_value_that_is_not_of_the_place(stand_in, shape, limit, read_only):
     """Every value but the place's is a parameter of the statement that makes the secret its ATTACH names; and the two
-    together are the string mnemiq attaches by, no setting lost."""
+    together are the string mnemiq attaches by, no setting lost: first as it is configured, and then with the limit, where
+    there is one, and how long its connections wait for a lock."""
     values = {name: _made_up(name) for name in ("user", "password", "sslpassword", "application_name", "tenant")}
     place = {"host": "h.example", "hostaddr": "192.0.2.7", "port": "5433", "dbname": "claims"}
     rest = {"user": values["user"], "password": f"it's \"{values['password']}\" \\ %41", "sslmode": "require",
@@ -166,11 +170,11 @@ def test_no_statement_holds_a_value_that_is_not_of_the_place(stand_in, shape, li
     _build(shape, make_conninfo("", **place, **rest), limit=limit, read_only=read_only)
     assert {number: held for number, (sql, _) in enumerate(con.sent) if (held := _carried(sql, values))} == {}
     attached = con.attached()
-    assert len(attached) == len(_catalogs(shape)) * (1 if limit is None else 2)
+    assert len(attached) == len(_catalogs(shape)) * 2
     pin = "-c search_path=pg_catalog,\\ pg_temp,\\ public"
     bound, connects = ("", {}) if limit is None else ("-c statement_timeout=30000 ", {"connect_timeout": "30"})
     for number, (text, secret, _) in enumerate(attached):
-        options = f"{bound if number % 2 else ''}{rest['options']} {pin}"
+        options = f"{bound}{rest['options']} {pin} {WAITS}" if number % 2 else f"{rest['options']} {pin}"
         assert text == place
         assert (secret == {**rest, **connects, "options": options}) is True, "the secret is not the rest of the string"
     names = [name for *_, name in attached]
@@ -193,7 +197,7 @@ def test_every_setting_a_string_can_hold_reaches_duckdb(stand_in, shape, empty):
     assert len(attached) == 2 * len(_catalogs(shape))
     for number, (text, secret, _) in enumerate(attached):
         options = [*(["-c statement_timeout=30000"] if number % 2 else []), *([string["options"]] if not empty else []),
-                   "-c search_path=pg_catalog,\\ pg_temp,\\ public"]
+                   "-c search_path=pg_catalog,\\ pg_temp,\\ public", *([WAITS] if number % 2 else [])]
         expected = {**string, "options": " ".join(options), **({"connect_timeout": "30"} if empty else {})}
         assert set(text) == set(PLACE) and not set(text) & set(secret)
         assert [key for key, value in expected.items() if {**secret, **text}.get(key) != value] == []
@@ -379,10 +383,12 @@ def test_duckdb_lists_a_source_by_its_place_alone(world, relays, build, tmp_path
     assert {each["gave"] for each in relay.seen()} == {"ours"}
     values["user"] = world.reader
     con, written = adapter._con.cursor(), tmp_path / "listed.csv"
-    con.execute(f"COPY (SELECT * FROM duckdb_databases()) TO {attach_literal(str(written))}")
+    with pytest.raises(duckdb.PermissionException):  # no file is written on this connection
+        con.execute(f"COPY (SELECT * FROM duckdb_databases()) TO {attach_literal(str(written))}")
+    assert not written.exists()
     listed = {"the function": con.execute("SELECT * FROM duckdb_databases()").fetchall(),
               "the view": con.execute("SELECT * FROM duckdb_databases").fetchall(),
-              "the pragma": con.execute("PRAGMA database_list").fetchall(), "a file of it": written.read_text()}
+              "the pragma": con.execute("PRAGMA database_list").fetchall()}
     assert all(world.name in str(rows) for rows in listed.values()), "the source is listed in each"
     assert {name: held for name, rows in listed.items() if (held := _carried(str(rows), values))} == {}
     paths = con.execute("SELECT path FROM duckdb_databases() WHERE type = 'postgres'").fetchall()
@@ -393,12 +399,14 @@ def test_duckdb_lists_a_source_by_its_place_alone(world, relays, build, tmp_path
 @pytest.mark.parametrize("shape", SHAPES)
 def test_no_secret_can_be_named_while_the_source_is_attached(world, relays, build, monkeypatch, shape):
     """None of mnemiq's is there by the name it was made under, and a listener an ATTACH names one to receives nothing; a
-    secret the test makes on the same connection is found, and arrives."""
+    secret the test makes on the same connection is found, and arrives. Nothing can be attached at all once an adapter's
+    external access is off, so it is left on here."""
     names: list[str] = []
     for module in (duckdb_module, federated_module):
         def watched(*args, connect=module.connect_duckdb, **kw):
             return _Watched(connect(*args, **kw), names)
         monkeypatch.setattr(module, "connect_duckdb", watched)
+        monkeypatch.setattr(module, "external_access_off", lambda con: None)
     adapter = build(shape, world.as_reader)
     assert _rows(adapter, _catalogs(shape)[0]) == [("its own",)]
     listener = relays(mine="mine")

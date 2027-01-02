@@ -11,31 +11,43 @@ import threading
 import time
 import uuid
 import weakref
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext, suppress
+from types import SimpleNamespace
 from typing import NamedTuple
 
 import duckdb
 import pyarrow as pa
+from sqlglot import exp
 
-from mnemiq.adapters import pg_projection
+from mnemiq.adapters import pg_locks, pg_projection
 from mnemiq.adapters.base import (STRICTNESS, NoConnectionInTime, OutsideTheSource, QueryCancelled, QueryTimedOut,
                                   SourceNotReached, SourceStoppedAnswering, TableKind, TargetFacts)
+from mnemiq.adapters.call_locks import (ENDS_THE_CALLS, MAKES_A_QUERY, RUNS_WHAT_IT_EXPLAINS, _asked_alone, _BeginAgain, _CheckAgain,
+                                        _Locks, _own_lock_wait, _round_ms, _source_limits, _sources, _unanswered,
+                                        keep_functions, own_lock_waits)
 from mnemiq.adapters.duckdb_file import OUTSIDE_THE_FILE, PlainTables
 from mnemiq.adapters.pg_keys import DECLARED_KEYS, EQ, pg_catalog_operator, schema_literal
-from mnemiq.duckdb_extensions import (connect_duckdb, external_access_off, load_extension, lock_configuration,
-                                      statement_cursor)
+from mnemiq.adapters.pg_scanner import (_DOLLAR_TAG, _OPTIMISER, _QUOTED_NAME, _READ_CATALOGUE_AGAIN, _SHARED_TYPES, _as_the_calls,
+                                        _cancelled_by_request, _ended_by_statement_timeout, _lines, _not_read,
+                                        _postgres_execute, _postgres_query, _quoted, _recorded_types, _source_read,
+                                        _without_asof, _WORD, _words, attach_literal, unavailable_fault)
+from mnemiq.duckdb_extensions import (
+    connect_duckdb,
+    external_access_off,
+    load_extension,
+    lock_configuration,
+    statement_cursor,
+)
 from mnemiq.execute.runner import StatementWithheld
 from mnemiq.redact import SHOWN_KEYS, connection_strings_withheld, shown_as
 from mnemiq.sql.identifiers import ascii_lower
 from mnemiq.sql.marks import parse_one
-from mnemiq.sql.quoting import identifier
 from mnemiq.sql.scope import table_and_columns_written
+from mnemiq.sql.write_targets import check_write_target
 
 logger = logging.getLogger(__name__)
 
-# The tag of the dollar-quoted string a statement is given to `postgres_query` in.
-_DOLLAR_TAG = "$q$"
 
 # The columns `DECLARED_KEYS` selects its key's expressions as, in the key's order: the declared keys
 # are ordered by them on DuckDB's side too, so the order of a composite key's columns, and of the
@@ -74,12 +86,6 @@ def attach_type_allowed(attach_type: str) -> str:
             f"attach type {attach_type!r} is not one mnemiq attaches a source by; use one of "
             f"{', '.join(sorted(ATTACH_TYPES))}, spelled so")
     return attach_type
-
-
-def _quoted(name: str) -> str:
-    """`name`, a catalog, schema or table name mnemiq did not write, as a DuckDB quoted identifier
-    (`mnemiq.sql.quoting.identifier`): an embedded double quote doubled."""
-    return identifier(name, "duckdb")
 
 
 # Every schema name a Postgres database stores. The configured schema is matched against them on
@@ -238,13 +244,6 @@ def duckdb_reachable_user_functions(con, path: str | None = None) -> list[str]:
         "SELECT DISTINCT system.main.lower(database_name), system.main.lower(schema_name), "
         "system.main.lower(function_name) FROM system.main.duckdb_functions() WHERE NOT internal").fetchall()
         if f"{db}.{schema}" in entries or schema in entries]
-
-
-def attach_literal(target: str) -> str:
-    """`target` as the SQL string literal ATTACH takes: single quotes doubled. Interpolated bare, a
-    `'` anywhere in a DSN -- a quoted libpq value such as `options='-c x=y'` or a password -- ended
-    the literal and the ATTACH failed to parse (M152)."""
-    return "'" + target.replace("'", "''") + "'"
 
 
 def attached_connection_strings(con) -> list[str]:
@@ -622,6 +621,9 @@ class Admission:
         self.slots = slots
         self._slots = threading.BoundedSemaphore(slots)
         self._wait_s = wait_s or _ADMISSION_WAIT_S
+        # Whether a statement time limit is set: with none, a call without a limit of its own waits for a table on the
+        # source as long as the source lets it (`_Locks.begin_again`).
+        self.limited = bool(wait_s)
 
     @property
     def wait_s(self) -> float:
@@ -652,24 +654,44 @@ class _Unbounded:
 UNBOUNDED = _Unbounded()
 
 
-# The statement timeout each attached PostgreSQL catalog was attached under, as attaching it showed (`attach_postgres`):
-# the one its connections run under, or, where an operator's own later `-c statement_timeout` wins over the bound
-# mnemiq attached it with, that bound -- the tighter of the two where the source's own limit was read, and whatever the
-# operator's sets where it could not be; in milliseconds, 0 for none, None where the attach neither set one nor read
-# one; by catalog, for each DuckDB connection a source is attached on. The check's bound on each of its reads of a
-# catalog's catalogue is capped by it (`_Bounded.bounded`), so nothing is read on the source to find it.
-_SOURCE_LIMITS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
-_SOURCE_LIMITS_MADE = threading.Lock()
+class _InOneTransaction(_Unbounded):
+    """The same, each call one transaction, for an adapter of SQLite files alone: a file is then to the statement as it
+    was to the check of its views (`_Locks.files_alone`). DuckDB writes to one file in a transaction, so one string of
+    statements does."""
+
+    pooled = True
 
 
-def _source_limits(con) -> dict[str, int | None]:
-    """The statement timeout of each PostgreSQL catalog attached on the DuckDB connection `con` (`_SOURCE_LIMITS`), kept
-    while `con` is."""
-    with _SOURCE_LIMITS_MADE:
-        limits = _SOURCE_LIMITS.get(con)
-        if limits is None:
-            limits = _SOURCE_LIMITS[con] = {}
-        return limits
+IN_ONE_TRANSACTION = _InOneTransaction()
+
+
+def _waiting_a_round(dsn: str, own_ms: int) -> str:
+    """`dsn` with every connection made from it waiting for a lock no longer than a round (`_round_ms`). DuckDB reads a
+    large table's parts on connections of its own, which take no setting but their DSN's: one waits for a lock on a
+    table the call holds only behind a change that waits for the call itself, so it gives up and the call reads again
+    (`_Locks.gives_way`)."""
+    from psycopg.conninfo import make_conninfo
+
+    options = f"{parse_dsn(dsn).get('options', '')} -c lock_timeout={_round_ms(own_ms)}"
+    return make_conninfo(dsn, options=options.strip())
+
+
+def _attach_waiting_a_round(con, catalog: str, attach: Callable[[], None], own_ms: int) -> None:
+    """Attach `catalog` again by `attach`, its connections now waiting a round for a lock. By the version DuckDB asks a
+    source as it attaches it, it reads a large table in parts; without an answer it reads none so for as long as the
+    source is attached, and says nothing of it. So an ATTACH that took a round or more is made once more, once what the
+    question reads can be read, waited for as the source has it."""
+    con.execute(f"DETACH {catalog}")
+    started = time.monotonic()
+    attach()
+    if (time.monotonic() - started) * 1000 < _round_ms(own_ms):
+        return
+    con.execute("BEGIN")
+    con.execute(_own_lock_wait(catalog, own_ms))
+    con.execute(_postgres_execute(catalog, "LOCK TABLE pg_catalog.pg_settings IN ACCESS SHARE MODE"))
+    con.execute("COMMIT")
+    con.execute(f"DETACH {catalog}")
+    attach()
 
 
 class UnnamedSecretAdds(UnparseableDSN):
@@ -768,8 +790,12 @@ def attach_postgres(con, target: str, catalog: str, clause: str,
     The limit the catalog's connections then run under is kept for the check (`_source_limits`): the source's own,
     where it is kept, as read here; ours, where the source is re-attached with it -- the tighter of the two that can
     hold then, as an operator's own later `-c statement_timeout` wins over ours (`bounded_dsn`), where the source's
-    limit was read, and ours whatever an operator's own sets where it could not be; none known, where no bound is asked
-    for, or the limit was neither read nor replaced.
+    limit was read, and ours whatever an operator's own sets where it could not be; none known, where the limit was
+    neither read nor replaced.
+
+    The source is attached once more, last, with its connections waiting a round at a time for a lock
+    (`_attach_waiting_a_round`), whatever it is bounded by; the lock timeout it had as configured is kept
+    (`_Sources.lock_waits`), none where it cannot be read.
 
     Through `source_faults`, with every string made of `target` here: a connect that fails, or a statement DuckDB cannot
     parse (whose excerpt is a window of the ATTACH), raises with the string withheld.
@@ -792,46 +818,43 @@ def attach_postgres(con, target: str, catalog: str, clause: str,
         # fallback: a scanner that does not know the option fails the ATTACH, and the source is not attached without it.
         clause = f"{clause.removesuffix(')')}, SECRET_STORAGE_TABLE '')"
         _attach_by_its_place(con, attached, catalog, clause, known)
-        limits = _source_limits(con)
-        limits[catalog] = None
-        if not statement_timeout_s:
-            return
-        own = None
-        try:
-            (setting,) = con.execute(f"SELECT * FROM postgres_query({attach_literal(catalog)}, "
-                                     f"{attach_literal(_PG_STATEMENT_TIMEOUT)})").fetchone()
-            own = int(setting)
-            if 0 < own <= statement_timeout_s * 1000:
-                limits[catalog] = own
-                return  # the source's own limit is tighter; ours would only raise it
-        except Exception:  # noqa: BLE001 -- unreadable: the DSN alone decides
-            pass
-        bounded = bounded_dsn(attached, statement_timeout_s)
-        if bounded == attached:
-            limits[catalog] = own
-            return
+        bounded, _source_limits(con)[catalog] = _bounded_as_configured(con, catalog, attached, statement_timeout_s)
         known.append(bounded)
-        con.execute(f"DETACH {catalog}")
-        _attach_by_its_place(con, bounded, catalog, clause, known)
-        limits[catalog] = int(statement_timeout_s * 1000)
+        own_wait, in_english = None, False
+        try:
+            setting, language = con.execute(
+                f"SELECT * FROM {_postgres_query(catalog, pg_locks.LOCK_TIMEOUT)}").fetchone()
+            own_wait, in_english = pg_locks.lock_timeout_ms(setting), pg_locks.messages_in_english(language)
+        except Exception:  # noqa: BLE001 -- unreadable: as one with none, each statement then bounded by its own limit
+            pass
+        own_wait = own_wait or 0
+        bounded = _waiting_a_round(bounded, own_wait)
+        known.append(bounded)
+        _attach_waiting_a_round(
+            con, catalog, functools.partial(_attach_by_its_place, con, bounded, catalog, clause, known), own_wait)
+        _sources(con).lock_waits[catalog] = own_wait
+        if not in_english:
+            _sources(con).in_other_words.add(catalog)
 
 
-def _postgres_query(catalog: str, sql: str) -> str:
-    """`postgres_query` on the attached Postgres `catalog`, running `sql` there as written: `sql`
-    in a dollar-quoted string, which DuckDB reads with no escapes, so nothing in it is changed on
-    the way. A `sql` holding the quote's tag would end the string early and is refused instead
-    (`ValueError`), whatever put the tag there."""
-    if _DOLLAR_TAG in sql:
-        raise ValueError("the statement holds the tag of the dollar-quoted string it would be sent in")
-    return f"postgres_query({attach_literal(catalog)}, {_DOLLAR_TAG}{sql}{_DOLLAR_TAG})"
-
-
-def _postgres_execute(catalog: str, sql: str) -> str:
-    """The CALL of `postgres_execute` on the attached Postgres `catalog`, running `sql` there as written, in the call's
-    transaction on it: `sql` in a dollar-quoted string, as `_postgres_query` sends one."""
-    if _DOLLAR_TAG in sql:
-        raise ValueError("the statement holds the tag of the dollar-quoted string it would be sent in")
-    return f"CALL postgres_execute({attach_literal(catalog)}, {_DOLLAR_TAG}{sql}{_DOLLAR_TAG})"
+def _bounded_as_configured(con, catalog: str, attached: str,
+                           statement_timeout_s: float | None) -> tuple[str, int | None]:
+    """The DSN `catalog`, attached by `attached`, is bounded by, and the statement timeout its connections then run
+    under, as `attach_postgres` says: `attached` itself where the source's own limit is tighter, or no bound is asked
+    for or can be added."""
+    own = None
+    try:
+        (setting,) = con.execute(f"SELECT * FROM postgres_query({attach_literal(catalog)}, "
+                                 f"{attach_literal(_PG_STATEMENT_TIMEOUT)})").fetchone()
+        own = int(setting)
+        if statement_timeout_s and 0 < own <= statement_timeout_s * 1000:
+            return attached, own  # the source's own limit is tighter; ours would only raise it
+    except Exception:  # noqa: BLE001 -- unreadable: the DSN alone decides
+        pass
+    if not statement_timeout_s:
+        return attached, own
+    bounded = bounded_dsn(attached, statement_timeout_s)
+    return bounded, own if bounded == attached else int(statement_timeout_s * 1000)
 
 
 class _SchemaUnresolved(LookupError):
@@ -839,25 +862,13 @@ class _SchemaUnresolved(LookupError):
     case. Its message is written here from schema names alone, and quotes no DSN."""
 
 
-def _ended_by_statement_timeout(exc: Exception) -> bool:
-    return "canceling statement due to statement timeout" in str(exc)
-
-
-def _cancelled_by_request(exc: Exception) -> bool:
-    """A Postgres source's own cancel, which `pg_cancel_backend` from another session raises through
-    the attach as an IOException this classifier calls unavailable (measured, the review gate on
-    M188). The server's English message: a source whose `lc_messages` is another language says it
-    otherwise, and that cancel keeps the outage reading."""
-    return "canceling statement due to user request" in str(exc)
-
-
 # The scanner's words for a connection it could not open (`PostgresUtils::PGConnect`): the server refused it, its
 # connections used up among other causes, or the connect timed out.
 _CONNECT_REFUSED = "Unable to connect to Postgres"
 
-# The share of a call's own time limit that, spent waiting for a connection and for its database's catalogue lock
-# (`_Waiting`), makes the call's cut-off at that limit the source not answering rather than a statement too slow to
-# finish.
+# The share of a call's own time limit that, spent waiting for a connection, for its database's catalogue lock
+# (`_Waiting`) and for the tables it reads (`_Locks`), makes the call's cut-off at that limit the source not answering
+# rather than a statement too slow to finish.
 _WAITED_MOST = 0.5
 # How much sooner than a call's own limit the source's statement timeout may end it and still be ending it at that
 # limit (seconds): the bound on the check's reads is what is left of the call's time, rounded up to a millisecond, and
@@ -903,15 +914,17 @@ def execute_rows_bounded(con, sql: str, timeout_s: float | None, setup: Sequence
 
 
 # The node DuckDB's plan reads a table of an attached PostgreSQL source by (DuckDB 1.5.4), and the other nodes of the
-# scanner's a plan may hold: a write's, which reads what it changes by a scan beneath it; `postgres_query`'s, which sends
-# PostgreSQL a query as written, which no check of the columns it returns could make safe and both deciders refuse, as
-# they refuse every scanner function a statement calls; and `pg_clear_cache`'s, which reads nothing. A plan holding any
-# other node of the scanner's is not read: its statement is refused.
-_SCAN_NODE = "POSTGRES_SCAN"
-_OTHER_NODES = frozenset({"PG_INSERT", "PG_UPDATE", "PG_DELETE", "POSTGRES_QUERY", "PG_CLEAR_CACHE"})
+# scanner's a plan may hold: a write's, which reads what it changes by a scan beneath it; and `pg_clear_cache`'s, which
+# reads nothing. A plan holding any other node of the scanner's is not read: its statement is refused, `postgres_query`'s
+# among them, which sends PostgreSQL a query as written, and no check of the columns it returns could make that safe.
+_SCAN_NODE, _SQLITE_NODE = "POSTGRES_SCAN", "SQLITE_SCAN"  # and the one it reads a table of a SQLite file by
+_OTHER_NODES = frozenset({"PG_INSERT", "PG_UPDATE", "PG_DELETE", "PG_CLEAR_CACHE"})
 # Those that write a table's columns, by DuckDB's record of their types, and name the table; and the node an INSERT with
 # an ON CONFLICT is planned as, which names none: it scans the table it writes, so each table scanned is taken for it.
 _WRITE_NODES, _MERGE_NODE = frozenset({"PG_INSERT", "PG_UPDATE"}), "MERGE_INTO"
+# The nodes of a statement that makes a view or a macro of DuckDB's: what one reads shows in no later statement that uses
+# it, and an operator calls a macro of its name. mnemiq makes none, and sends no statement that does.
+_MADE_OF_A_QUERY = frozenset({"CREATE_VIEW", "CREATE_MACRO"})
 # The catalogs attached through DuckDB's PostgreSQL scanner. Named in DuckDB's `system` catalog, as each catalogue read
 # of the check's is: a name left bare is looked for first in the catalog a call uses, an attached source, and DuckDB
 # asks the source for each such name it does not hold -- `duckdb_columns()` asked PostgreSQL for one name of DuckDB's
@@ -923,11 +936,12 @@ _POSTGRES_CATALOGS = ("SELECT database_name FROM system.main.duckdb_databases() 
                       "ORDER BY database_name")
 # Where more than one is attached, which of them a statement's scans could read (`_catalogs_to_read`): each relation of
 # an attached PostgreSQL catalog that DuckDB's record holds under a name the scans read, and each whose name holds a
-# line break, which DuckDB's plan cannot give whole (`_lines`), by catalog and name. Read from DuckDB's record of their
-# columns, which sends a source nothing once DuckDB holds its record; its list of tables (`duckdb_tables()`) began a
-# transaction on every attached source on each call (measured, DuckDB 1.5.4). A relation of no column is no scan's.
+# line break, which DuckDB's plan cannot give whole (`_lines`), by catalog, name and schema. Read from DuckDB's record
+# of their columns, which sends a source nothing once DuckDB holds its record; its list of tables (`duckdb_tables()`)
+# began a transaction on every attached source on each call (measured, DuckDB 1.5.4). A relation of no column is no
+# scan's.
 _RECORDED_NAMES = (
-    "SELECT DISTINCT c.database_name, c.table_name FROM system.main.duckdb_columns() AS c "
+    "SELECT DISTINCT c.database_name, c.table_name, c.schema_name FROM system.main.duckdb_columns() AS c "
     "JOIN system.main.duckdb_databases() AS d ON d.database_name = c.database_name AND d.type = 'postgres' "
     "WHERE system.main.list_contains(?, c.table_name) "
     "OR system.main.contains(c.table_name, system.main.chr(10))")
@@ -936,23 +950,9 @@ _RECORDED_NAMES = (
 _RECORDED_DECIMALS = (
     f"SELECT c.* EXCLUDE (column_index) FROM {COLUMNS} AS c JOIN system.main.duckdb_databases() AS d "
     "ON d.database_name = c.database_name AND d.type = 'postgres' WHERE system.main.starts_with(c.data_type, 'DECIMAL(')")
-# Turns DuckDB's optimiser off, or on again, for the one connection it is sent on, a locked configuration or not; which
-# optimisers are off (`disabled_optimizers`) is a setting of the whole database's, and locked (DuckDB 1.5.4).
-_OPTIMISER = "PRAGMA {}_optimizer".format
-# What has DuckDB read an attached PostgreSQL source's catalogue again, on the statement after it: sent holding the
-# database's catalogue lock exclusive (`_Hold.read_again`).
-_READ_CATALOGUE_AGAIN = "CALL pg_clear_cache()"
-
-
-def _not_read(why: str) -> duckdb.PermissionException:
-    """The refusal of a statement on an attached PostgreSQL source, saying `why` in words naming no value and no
-    connection string: DuckDB's own type for a permission refused, which every reader of an adapter's error takes as
-    the source refusing the statement (the runner, the proof, a write), never as the source not answering."""
-    return duckdb.PermissionException(f"mnemiq does not send this statement to the PostgreSQL source: {why}")
-
 
 # What DuckDB 1.5.4 says of a function or a type it does not have and an extension it has not loaded does.
-_OF_AN_EXTENSION = re.compile(r'(Function )?with name "([^"]+)" is not in the catalog, but it exists in the ')
+_NAMED_IN_AN_EXTENSION = re.compile(r'(Function )?with name "([^"]+)" is not in the catalog, but it exists in the ')
 # The most names of a DuckDB file's views, tables and macros the log is told at once.
 _NAMED_AT_MOST = 20
 
@@ -961,20 +961,6 @@ _NAMED_AT_MOST = 20
 # the query it explains, not its options.
 _QUERY_WORDS = frozenset({"SELECT", "WITH", "TABLE", "FROM", "VALUES", "PIVOT", "PIVOT_LONGER", "PIVOT_WIDER", "UNPIVOT",
                           "DESC", "DESCRIBE", "SHOW", "SUMMARIZE"})
-_QUOTED_NAME = re.compile(r'"((?:[^"]|"")*)"')
-# A token without the blanks and comments after it; every character past ASCII is one of a name's to DuckDB.
-_WORD = re.compile(rf"{_QUOTED_NAME.pattern}|(?:[\w$]|[^\x00-\x7f])+|.?", re.DOTALL)
-
-
-def _words(text: str) -> tuple[list[tuple], list[str]]:
-    """DuckDB's tokens of `text`, and the text from the start of each to the next one's. The tokenizer gives where each
-    token starts as an offset in the text's UTF-8 bytes, so the words are read from those bytes: read as an index of the
-    text's characters, a character of more than one byte before a word moved the word read off it."""
-    tokens, data = duckdb.tokenize(text), text.encode("utf-8")
-    return tokens, [data[start:tokens[i + 1][0] if i + 1 < len(tokens) else len(data)].decode("utf-8", errors="replace")
-                    for i, (start, _) in enumerate(tokens)]
-
-
 def _options(tokens: list[tuple], words: list[str]) -> range:
     """The tokens of the parenthesized group of options right after EXPLAIN, the first token, where there is one."""
     if len(tokens) > 2 and tokens[1][1] == duckdb.token_type.operator and words[1].startswith("(") and not (
@@ -995,30 +981,6 @@ def _explained(text: str) -> str:
     return "".join(words[_options(tokens, words).stop + 1:])
 
 
-# The words one of which follows ASOF where it is a join's.
-_JOIN_WORDS = frozenset({"join", "inner", "left", "right", "full", "semi", "anti"})
-
-
-def _without_asof(statement: str) -> str:
-    """`statement` with each ASOF JOIN of it a plain JOIN of the same tables on the same condition, which names the same
-    columns: what is planned with DuckDB's optimiser off, and never run. DuckDB 1.5.4 cannot plan every ASOF JOIN so: its
-    `PhysicalPlanGenerator::PlanAsOfLoopJoin` estimates the join's rows once both sides are planned, their scans' data
-    moved away, where the optimiser has not estimated them before. Once a release can,
-    `test_duckdb_alone_cannot_plan_an_asof_join_with_its_optimiser_off` fails, and this may go.
-
-    Rather a word too many than one too few: a type's name goes too (`'q'::asof LEFT JOIN`), and what then does not bind is
-    not planned so (`_unplannable_columns`). After a dot, and no number's point, it is always a name."""
-    if "asof" not in ascii_lower(statement):
-        return statement
-    tokens, words = _words(statement)
-    bare = [ascii_lower(_WORD.match(word)[0]) for word in words]
-    for i, word in enumerate(bare[:-1]):
-        a_name = bare[i - 1] == "." and tokens[i - 1][1] == duckdb.token_type.operator
-        if word == "asof" and bare[i + 1] in _JOIN_WORDS and not a_name:
-            words[i] = " "
-    return "".join(words)
-
-
 def _explains_by_running(text: str) -> bool:
     """Whether an EXPLAIN statement `text` runs what it explains: any word DuckDB's tokenizer reads in it, a keyword or
     a name, being ANALYZE (or ANALYSE); and, in the parenthesized group of options right after EXPLAIN, a quoted name
@@ -1037,8 +999,8 @@ def _explains_by_running(text: str) -> bool:
     return False
 
 
-def projected_scans(cursor, statement: str, nodes: set[str] | None = None, written: set[str] | None = None
-                    ) -> list[tuple[str, tuple[str, ...]]]:
+def projected_scans(cursor, statement: str, nodes: list[tuple[str, dict]] | None = None,
+                    written: set[str] | None = None) -> list[tuple[str, tuple[str, ...]]]:
     """Each PostgreSQL scan DuckDB's own plan of `statement` (one statement) holds, as (the table it names, the columns
     it projects, in the plan's order; none for a scan that reads no column, whose projections the plan gives empty):
     the physical plan `EXPLAIN (FORMAT JSON)` gives on `cursor`, every node of it walked. The columns a scan projects
@@ -1051,8 +1013,9 @@ def projected_scans(cursor, statement: str, nodes: set[str] | None = None, writt
     than one line as a list of them, so a name holding a line break reaches the plan as more than one entry, and one
     ending in a line break, among several columns, loses it. The table and the columns here are as the plan gives them,
     a table's lines joined again; `_lines` is how they are matched to the names DuckDB recorded. Where `nodes` is given,
-    the name of every node of the plan is added to it; where `written` is, each table it writes values to, or may."""
-    nodes, written = set() if nodes is None else nodes, set() if written is None else written
+    every node of the plan is added to it, its name and what the plan says of it; where `written` is, each table it
+    writes values to, or may."""
+    nodes, written = [] if nodes is None else nodes, set() if written is None else written
     rows = cursor.execute(f"EXPLAIN (FORMAT JSON) {statement}").fetchall()
     plans = [plan for key, plan in rows if key == "physical_plan"]
     if len(plans) != 1:
@@ -1061,7 +1024,7 @@ def projected_scans(cursor, statement: str, nodes: set[str] | None = None, writt
 
     def walk(node: dict) -> None:
         name, info = node.get("name") or "", node.get("extra_info") or {}
-        nodes.add(name)
+        nodes.append((name, info))
         table = info.get("Table Name" if name in _WRITE_NODES else "Table")
         if isinstance(table, list) and table and all(isinstance(line, str) for line in table):
             table = "\n".join(table)
@@ -1080,19 +1043,16 @@ def projected_scans(cursor, statement: str, nodes: set[str] | None = None, writt
             scans.append((table, columns))
         elif name.startswith(("POSTGRES", "PG_")) and name not in _OTHER_NODES:
             raise _not_read(f"DuckDB's plan reads the source by {name}, whose columns are not checked")
+        elif name in _MADE_OF_A_QUERY:
+            raise _not_read(MAKES_A_QUERY)
         for child in node.get("children") or ():
             walk(child)
 
     for node in json.loads(plans[0]):
         walk(node)
-    if _MERGE_NODE in nodes:
+    if any(name == _MERGE_NODE for name, _ in nodes):
         written.update(table for table, _ in scans)
     return scans
-
-
-def _lines(name: str) -> tuple[str, ...]:
-    """`name` as DuckDB's plan can give it (`projected_scans`): its lines, empty ones left out."""
-    return tuple(line for line in name.split("\n") if line)
 
 
 def _projected(kinds: dict[str, str], columns: Sequence[str]) -> list[str] | None:
@@ -1146,8 +1106,8 @@ class _Stale(NamedTuple):
 
 class _TargetUnread(Exception):
     """The source of the catalog named, of which the statement reads no column, did not answer the check about the table
-    written: the call, whose transaction that ended and which had sent nothing yet, starts again and compares no table
-    there (`_bounded`)."""
+    written: the call, whose transaction that ended and which had sent nothing yet, begins again and compares no table
+    there (`_send`)."""
 
 
 @contextmanager
@@ -1158,45 +1118,83 @@ def _asking(cursor, catalog: str, reads: Sequence[str]) -> Iterator[None]:
     try:
         yield
     except duckdb.Error as exc:
-        if catalog not in reads and (isinstance(exc, duckdb.PermissionException) or _ended_by_statement_timeout(exc)):
-            cursor.in_time()
+        if catalog not in reads and _unanswered(cursor, exc):
             raise _TargetUnread(catalog) from exc
         raise
 
 
-def _unreadable_columns(cursor, statement: str, hold, targets: Sequence[str], told: Callable[[], tuple]) -> list[_Stale]:
-    """Check what `statement`'s scans project, once (`check_projections`): raise the refusal of a column that may not
-    be read, and return each column whose reading turns on DuckDB's record of it being the source's
-    (`pg_projection.STALE`, `pg_projection.made_reason`, `pg_projection.recorded_as_text`), but one whose record is known
-    to be so from fresh readings (`_CatalogueLock.as_new`): that is refused, or let by, at once. Empty where every column
-    may be read. A plan holding `pg_clear_cache`'s node has `hold` taken exclusive, the check then starting again
+def _still_written_so(cursor, statement: str, relations: Mapping[str, Mapping], locks: _Locks) -> None:
+    """Refuse the write `statement` where the table it writes is none it may write through DuckDB, by the rule it was decided
+    by (`check_write_target`): a migration can have made it a parent of other tables since, or given it a rule. Asked once
+    more under the call's lock, and only where the facts of a table of the statement's (`relations`) say it may be such. The
+    table an INSERT writes is among them only where it is compared: not in a string of several statements, nor where its
+    source did not answer about it (`_TargetUnread`)."""
+    for catalog, of in relations.items() if locks.kind.name in ("INSERT", "UPDATE", "DELETE", "MERGE_INTO") else ():
+        for (schema, name), facts in of.items():
+            if facts.kind == "r" and not facts.has_children and not facts.has_rules:
+                continue
+            ast = parse_one(statement, read="duckdb")
+            if not locks.is_written((ast.this or ast).find(exp.Table), catalog, schema, name):  # a TRUNCATE has no `this`
+                continue
+            with _as_the_calls("the table it writes"), cursor.bounded(catalog):
+                now = postgres_target_facts(cursor, catalog, schema, [name])
+            if refused := check_write_target(ast, name, SimpleNamespace(target_facts=lambda _, now=now: now)):
+                raise _not_read(refused.message)
+
+
+def _unreadable_columns(cursor, statement: str, hold, targets: Sequence[str], told: Callable[[], tuple],
+                        call: _Locks | None) -> tuple[list[_Stale], dict[str, tuple[list, list]], Callable[[], None]]:
+    """Check what `statement`'s scans project, once (`check_projections`): raise the refusal of a column that may not be
+    read, and return each column whose reading turns on DuckDB's record of it being the source's (`pg_projection.STALE`,
+    `pg_projection.made_reason`, `pg_projection.recorded_as_text`), but one whose record is known to be so from fresh
+    readings (`_CatalogueLock.as_new`): that is refused, or let by, at once. None of them where every column may be
+    read. With them, for a call that holds locks, what each source says of the tables of those names, by catalog: the
+    facts, and the versions of its catalogue's rows (`pg_locks.versions_statement`), to be compared with the next time
+    (`_Locks.reads_record_again`); and what is left to do before the statement is sent, once every such column is let by
+    (`_Locks.account`). A plan holding `pg_clear_cache`'s node has `hold` taken exclusive, the check then starting again
     (`_Hold.exclusive_now`).
 
     The columns of each table the statement writes values to are compared too, since DuckDB makes a value of the type
     it recorded before it sends it: every column, of every table of that name DuckDB has a record of in the catalogs
     `targets`, as the plan gives the name alone. No other source is asked of a table that is only written, so the write
     waits for none on its account. A column that is only written is refused where the statement gives it a value and
-    DuckDB holds no decimal of its digits (`_gives_a_value`, of what `told` answers, `_told` of the statement), and for
-    nothing else."""
-    nodes: set[str] = set()
+    DuckDB holds no decimal of its digits (`_gives_a_value`, of what `told` answers, `_told` of the statement), where
+    DuckDB's record of it stays behind (`_refuse`), and for nothing else."""
+    nodes: list[tuple[str, dict]] = []
     written: set[str] = set()
-    scans: list[tuple[str, tuple[str, ...] | None]] = [
-        (table, columns) for table, columns in projected_scans(cursor, statement, nodes, written) if columns]
-    if _READ_AGAIN_NODE in nodes:
-        hold.exclusive_now()
+    every = projected_scans(cursor, statement, nodes, written)
+    scans: list[tuple[str, tuple[str, ...] | None]] = [(table, columns) for table, columns in every if columns]
+    locks = cursor.locks
+    if any(name == _READ_AGAIN_NODE for name, _ in nodes):
+        hold.exclusive_now(wait=locks is None or not locks.later)
+        if len(nodes) == 1 and locks is not None and locks.kind == duckdb.StatementType.CALL:  # it is the whole of it
+            return [], {}, lambda: None
+    read_of = {_lines(table) for table, _ in scans}  # the tables it reads a column of
     # one of a name no statement of the check can hold (`pg_keys.quoted`, `_postgres_query`) is not compared
     written = {table for table in written if "\\" not in table and _DOLLAR_TAG not in table}
     targets = targets if written else ()
     if targets:
         scans += [(table, None) for table in sorted(written)]  # None: all its columns
-    if not scans:
-        return []
-    tables = {table for table, columns in scans if columns}
-    catalogs = _catalogs_to_read(cursor, sorted(tables)) if tables else []
-    live = {}
-    for catalog in dict.fromkeys((*catalogs, *targets)):
-        with _asking(cursor, catalog, catalogs):
-            live[catalog] = _column_facts(cursor, catalog, sorted(tables.union(written if catalog in targets else ())))
+    if locks is None and not scans:
+        return [], {}, lambda: None
+    tables = sorted({table for table, columns in scans if columns} if locks is None else
+                    {*(table for table, _ in every), *locks.unscanned})
+    recorded: dict[str, set[pg_locks.Name]] = {}
+    if call is not None and tables:  # DuckDB makes its record of every source next, in the check made without locks too
+        call.ready_all(cursor)
+    catalogs = _catalogs_to_read(cursor, tables, recorded) if tables else []
+    if locks is not None:
+        naming = locks.naming(cursor, statement, listed=bool(tables))
+        locks.lock_first(cursor, naming, catalogs, tables, recorded, dict.fromkeys(targets, sorted(written)))
+    # The sources it may read a column of: they have to answer, where one asked of the table written alone need not.
+    reads = [catalog for catalog in catalogs if read_of and (
+        not recorded or any(_lines(name) in read_of for _, name in recorded.get(catalog, ())))]
+    rows: dict[str, list[tuple]] = {}
+    for catalog in dict.fromkeys((*reads, *targets)):
+        named = {*(tables if read_of else ()), *(written if catalog in targets else ())}
+        with _asking(cursor, catalog, reads):
+            rows[catalog] = _column_facts(cursor, catalog, sorted(named))
+    live = {catalog: pg_projection.facts_from_rows(read) for catalog, read in rows.items()}
     # Every relation of those catalogs the plan's scan could read, by its name and the columns it projects as DuckDB
     # recorded them: the plan names a scan's table alone, so a table of that name in two schemas, or two catalogs, is
     # read in both. One the source holds and DuckDB cannot describe -- its record holds no such relation, or held none
@@ -1204,9 +1202,20 @@ def _unreadable_columns(cursor, statement: str, hold, targets: Sequence[str], to
     asked: dict[str, dict[tuple[str, str, str], str]] = {}  # catalog -> (schema, table, column) -> DuckDB's type
     read: set[tuple[str, str, str, str]] = set()  # those of them the statement reads
     stale: list[_Stale] = []
+    # Whichever of them the statement could read is locked before anything is decided by these facts. A catalog whose
+    # facts may be older than its locks is in `older`, and is compared with the source before they decide.
+    older: frozenset[str] = frozenset()
+    if locks is not None:
+        of_tables = {catalog: rows[catalog] if read_of and catalog in rows else _relation_facts(cursor, catalog, tables)
+                     for catalog in catalogs}
+        relations = {catalog: pg_projection.relations_of((*of_tables.get(catalog, ()), *rows.get(catalog, ())))
+                     for catalog in (*catalogs, *targets)}
+        older, gone = locks.lock_rest(cursor, naming, catalogs, tables, recorded, relations,
+                                      dict.fromkeys(targets, sorted(written)))
+        stale += [_Stale(where, (), None, True) for where in gone]
     for table, columns in scans:
         candidates = []
-        for catalog in targets if columns is None else catalogs:
+        for catalog in targets if columns is None else reads:
             for schema, name in sorted({(s, t) for s, t, _ in live[catalog] if _lines(t) == _lines(table)}):
                 kinds = _recorded_types(cursor, catalog, schema, name)
                 if kinds is None:
@@ -1215,6 +1224,11 @@ def _unreadable_columns(cursor, statement: str, hold, targets: Sequence[str], to
                         stale.append(_Stale(where, (catalog, schema, name), None, True))
                     continue
                 found = list(kinds) if columns is None else _projected(kinds, columns)
+                there = [pg_locks.folded(column) for *table_of, column in live[catalog] if table_of == [schema, name]]
+                # one added since, or renamed
+                if columns is not None and (len(there) > len(kinds) or not set(there) <= set(map(pg_locks.folded, kinds))):
+                    where = f"the source's table {_quoted(catalog)}.{_quoted(schema)}.{_quoted(name)}"
+                    stale.append(_Stale(where, (catalog, schema, name), None, True))
                 if found is not None:
                     candidates.append((catalog, schema, name, kinds, found))
         if not candidates and columns is not None:  # DuckDB's record of a table the source no longer holds so
@@ -1224,6 +1238,8 @@ def _unreadable_columns(cursor, statement: str, hold, targets: Sequence[str], to
                 asked.setdefault(catalog, {})[(schema, name, column)] = kinds[column]
                 if columns is not None:
                     read.add((catalog, schema, name, column))
+    if older:
+        locks.compare(cursor, older, rows, asked, targets)
     for catalog, columns in sorted(asked.items()):
         names = sorted(columns)
         facts = [live[catalog].get(key, pg_projection.ColumnFacts(found=False)) for key in names]
@@ -1263,11 +1279,11 @@ def _unreadable_columns(cursor, statement: str, hold, targets: Sequence[str], to
                 # the type it was before, or how DuckDB records this one: it is read once two new readings agree
                 stale.append(_Stale(where, (catalog, fact), columns[key], is_read, wrong=False, made=True))
         if made_of:
-            with _asking(cursor, catalog, catalogs):
+            with _asking(cursor, catalog, reads):
                 made = _made_of(cursor, catalog, {fact.made_as for _, fact in made_of})
             for key, fact in made_of:
-                recorded = cursor.recorded_type(catalog, *key)
-                reason = pg_projection.made_reason(recorded, fact, made)
+                kind = cursor.recorded_type(catalog, *key)
+                reason = pg_projection.made_reason(kind, fact, made)
                 if reason == pg_projection.TOO_DEEP:
                     if (catalog, *key) in read:
                         raise _not_read(f"{_where(catalog, *key)} is not read through DuckDB: its type holds types "
@@ -1276,11 +1292,29 @@ def _unreadable_columns(cursor, statement: str, hold, targets: Sequence[str], to
                 elif reason is not None:
                     stale.append(_Stale(
                         _where(catalog, *key), (catalog, fact, pg_projection.all_made_of(fact.made_as, made)),
-                        str(recorded), (catalog, *key) in read, reason == pg_projection.STALE, made=True))
+                        str(kind), (catalog, *key) in read, reason == pg_projection.STALE, made=True))
     known = [each for each in stale if each.pair in hold._lock.as_new]
     for each in known:
-        _refuse(each)
-    return [each for each in stale if each not in known]
+        _refuse(each, known=True)
+    stale = [each for each in stale if each not in known]
+    if locks is None:
+        return stale, {}, lambda: None
+
+    def account() -> None:
+        files = [(info.get("File"), info["Table"]) for name, info in nodes
+                 if name == _SQLITE_NODE and isinstance(info.get("Table"), str)]
+        read_there = {catalog: relations[catalog] for catalog in catalogs}
+        locks.account(cursor, statement, tables, read_there, recorded, files)
+        _still_written_so(cursor, statement, relations, locks)
+
+    said = {}
+    if stale:
+        versions = pg_locks.versions_statement(sorted({*tables, *(written if targets else ())}))
+        for catalog in dict.fromkeys((*rows, *of_tables)):
+            with _asking(cursor, catalog, catalogs):
+                said[catalog] = (sorted(map(repr, rows.get(catalog, of_tables.get(catalog)))),
+                                 sorted(map(repr, _source_read(cursor, catalog, versions, "the tables it reads"))))
+    return stale, said, account
 
 
 def _unheld(where: str, is_read: bool) -> duckdb.PermissionException:
@@ -1292,64 +1326,85 @@ def _unheld(where: str, is_read: bool) -> duckdb.PermissionException:
                      "INSERT by listing the columns it writes")
 
 
-def _unbound(cursor, statement: str, hold) -> duckdb.PermissionException | None:
+def _fact_now(cursor, call: _Locks | None, catalog: str, key: Sequence[str]) -> pg_projection.ColumnFacts:
+    """What the live catalogue of `catalog` says of the one column `key`, its schema, its table and its name."""
+    if call is not None:
+        call.asks(cursor, catalog)
+    facts = pg_projection.facts_from_rows(_column_facts(cursor, catalog, [key[1]]))
+    return facts.get(tuple(key), pg_projection.ColumnFacts(found=False))
+
+
+def _unbound(cursor, statement: str, hold, call: _Locks | None) -> duckdb.PermissionException | None:
     """The refusal of `statement`, of which DuckDB made no plan with its optimiser off, where its text names a table DuckDB
     records with a column of digits it cannot plan over, compared with another number, say: it names the column, or the
     table alone where the text does not spell the column. None where the text names no such table. Where the source has
-    other digits by now, DuckDB reads the catalogue again, for the statement sent next."""
+    other digits by now, DuckDB reads the catalogue again, for the statement sent next: this one is refused, but for a
+    check made with no lock on a source (`_read_anew`), after which it is checked again."""
     words = {_name(word) for word in map(_WORD.match, _words(statement)[1])}
     words |= {_lines(ascii_lower(part)) for part in re.split("['$]", statement)}  # DuckDB reads a string as a table's name
     found = sorted((_lines(ascii_lower(column)) not in words, catalog, schema, table, column)
-                   for catalog, schema, table, column, kind in cursor.recorded_decimals()
+                   for catalog, schema, table, column, kind in cursor.recorded_decimals(call)
                    if pg_projection.unplannable(kind) and _lines(ascii_lower(table)) in words)
     if not found or not _may_name_unplannable(cursor, statement, {_lines(each[3]) for each in found}):
         return None
     untold, catalog, *key = found[0]
     where = "a column of " + ".".join(map(_quoted, (catalog, *key[:2]))) if untold else _where(catalog, *key)
-    fact = _column_facts(cursor, catalog, [key[1]]).get(tuple(key), pg_projection.ColumnFacts(found=False))
-    if pg_projection.unplannable_now(fact):
+    if pg_projection.unplannable_now(_fact_now(cursor, call, catalog, key)):
         return _unheld(where, True)
+    if call is not None:  # nothing is held on a source while the catalogue lock is waited for
+        call.anew()
     hold.read_again(cursor)
     return _not_read(f"DuckDB's record of {where} was not the source's, and DuckDB has read the source's catalogue again "
                      "now. Send the statement again")
 
 
-def _unplannable_columns(cursor, statement: str, hold, told: Callable[[], tuple]) -> list[_Stale]:
+def _unplannable_columns(cursor, statement: str, hold, told: Callable[[], tuple], call: _Locks | None) -> list[_Stale]:
     """The columns `statement` names, or gives a value, that DuckDB records with digits it cannot plan over
     (`pg_projection.unplannable`), found before DuckDB plans it as it will run: by a plan made with DuckDB's optimiser
     off, which it can make over such a column too, and which holds every table of the other and each column of theirs the
     statement names, one the optimiser leaves out among them. Such a column the source holds with digits DuckDB has no
     decimal of is refused, as `_unreadable_columns` refuses it; one the source holds otherwise is returned, for DuckDB
-    to read the catalogue again (`check_projections`). The source is asked of such a column alone.
+    to read the catalogue again (`check_projections`). The source is asked of such a column alone, and no lock is taken
+    there for what this decides: where it finds one, the statement is not sent on this check. `call` is the call's locks,
+    those of a check made without them too, for how its own connection waits (`_Locks.asks`).
 
     It is planned on the call's own cursor: another would take a second connection of the source's, and see another
     transaction's catalogue. The optimiser is on again before anything else is planned on it; where the plan fails, the
-    call's time runs out or it is cancelled before that, this raises, and the cursor is closed with nothing sent. DuckDB
-    fails to plan some statements over such a column with its optimiser off too, by an internal error. That ends the
-    transaction, so what is asked of the source after it, and what of the call goes on, is asked in another, which the
-    call's time bounds (`_Bounded.bounded`); a cursor that is no call's is left as it is. An ASOF JOIN is planned here as a
-    plain one (`_without_asof`), which may not bind, where the statement reads a name DuckDB made of the join's text.
+    call's time runs out or it is cancelled before that, this raises, and the cursor is closed with nothing sent, or the
+    call begins again, the optimiser on (`_Locks`). An ASOF JOIN is planned here as a plain one (`_without_asof`), which may
+    not bind, where the statement reads a name DuckDB made of the join's text. DuckDB fails to plan some statements over such
+    a column with its optimiser off too, by an internal error. That ends the transaction, and with it every lock the call
+    held on a source: what is asked of the source after it is asked in another (`_Locks.anew`), which the call's time bounds
+    (`_Bounded.bounded`); a cursor that is no call's is left as it is.
 
     Where there is no plan, the text is asked instead: a statement that names a table with such a column is refused
     (`_unbound`). One that names none goes on to the plan it is run by where it does not bind as a plain JOIN, and DuckDB
-    then says of its own text what is wrong with it; and a MERGE where it is the call's first, since DuckDB 1.5.4 fails so
-    on every WHEN NOT MATCHED BY SOURCE. Any other internal error is raised as it is."""
+    then says of its own text what is wrong with it. So does a MERGE that is the call's first statement, since DuckDB 1.5.4
+    fails so on every WHEN NOT MATCHED BY SOURCE: the call begins again, to hold what it reads, and makes no such plan of it
+    (`_Locks.go_without_the_first_plan`). Any other internal error is raised as it is."""
+    if call is not None and call.no_first_plan:
+        if refused := _unbound(cursor, statement, hold, call):
+            raise refused
+        return []
     written: set[str] = set()
     planned = _without_asof(statement)
     cursor.execute(_OPTIMISER("disable"))
     try:
         scans = projected_scans(cursor, planned, None, written)
-    except (duckdb.InternalException, duckdb.BinderException, duckdb.CatalogException, duckdb.ParserException) as exc:
-        ended = isinstance(exc, duckdb.InternalException)  # the others end no transaction
-        if (cursor.first is None) if ended else (planned == statement):
+    except duckdb.InternalException:
+        if call is None:
             raise
-        if ended:
-            with suppress(duckdb.Error):  # a call over no pooled source has none open
-                cursor.execute("ROLLBACK")
-                cursor.execute("BEGIN")
-        refused = _unbound(cursor, statement, hold)
-        if refused or ended and not (cursor.first and cursor.is_a_merge(statement)):
-            raise (refused or exc) from None
+        call.anew()
+        if refused := _unbound(cursor, statement, hold, call):
+            raise refused from None
+        if call.later or not cursor.is_a_merge(statement):
+            raise
+        call.go_without_the_first_plan()
+    except (duckdb.BinderException, duckdb.CatalogException, duckdb.ParserException):  # which end no transaction
+        if planned == statement:
+            raise
+        if refused := _unbound(cursor, statement, hold, call):
+            raise refused from None
         scans = []
     except duckdb.Error as exc:  # without the line of the text it quotes, which is not the statement's
         raise exc if planned == statement else type(exc)(str(exc).split("\n\nLINE ")[0]) from None
@@ -1359,12 +1414,12 @@ def _unplannable_columns(cursor, statement: str, hold, told: Callable[[], tuple]
     if not _may_name_unplannable(cursor, statement, targets.union(table for table, _ in named)):
         return []
     found = []
-    for catalog, *key, kind in cursor.recorded_decimals():
+    for catalog, *key, kind in cursor.recorded_decimals(call):
         table, column = _lines(key[1]), set(_lines(key[2]))
         is_read = any(table == each and column <= lines for each, lines in named)
         if pg_projection.unplannable(kind) and (
                 is_read or table in targets and _gives_a_value(cursor, *told(), catalog, *key)):
-            fact = _column_facts(cursor, catalog, [key[1]]).get(tuple(key), pg_projection.ColumnFacts(found=False))
+            fact = _fact_now(cursor, call, catalog, key)
             if pg_projection.unplannable_now(fact):
                 raise _unheld(_where(catalog, *key), is_read)
             found.append(_Stale(_where(catalog, *key), (catalog, fact), kind, True))
@@ -1379,8 +1434,8 @@ def _name(word: re.Match) -> tuple[str, ...]:
 def _may_name_unplannable(cursor, statement: str, tables: set[tuple[str, ...]]) -> bool:
     """Whether a table `statement` names has a column DuckDB cannot plan over, by DuckDB's record of it, which asks the
     source nothing. `tables` are those of its plan, which gives each without its schema, as `_lines` reads a name: so
-    each is looked up under every name the statement's text spells it by, as DuckDB binds that name. True too where the
-    text spells one by no name DuckDB finds."""
+    each is looked up under every name the statement's text spells it by, as DuckDB binds that name, and DuckDB opens no
+    other source for one it does not find (`_asked_alone`). True too where the text spells one by no name DuckDB finds."""
     tables = {tuple(map(ascii_lower, table)) for table in tables}
     left, words = set(tables), [_WORD.match(word) for word in _words(statement)[1]] if tables else []
     spelled: dict[str, tuple[str, ...]] = {}  # each name the text gives one of them, and the table's, once however often
@@ -1391,12 +1446,14 @@ def _may_name_unplannable(cursor, statement: str, tables: set[tuple[str, ...]]) 
             while first > 1 and words[first - 1][0] == ".":
                 first -= 2
             spelled["".join(each[0] for each in words[first:i + 1])] = name
-    for each, name in spelled.items():
-        with suppress(duckdb.ProgrammingError):  # a column of the name, say
-            columns = cursor.execute(f"DESCRIBE SELECT * FROM {each}").fetchall()
-            if any(pg_projection.unplannable(kind) for _, kind, *_ in columns):
-                return True
-            left.discard(name)
+    with _asked_alone(cursor) if spelled else nullcontext():
+        for each, name in spelled.items():
+            # A column of the name, say; or one like a file's name, which DuckDB looks for where no table has it.
+            with suppress(duckdb.ProgrammingError, duckdb.PermissionException):
+                columns = cursor.execute(f"DESCRIBE SELECT * FROM {each}").fetchall()
+                if any(pg_projection.unplannable(kind) for _, kind, *_ in columns):
+                    return True
+                left.discard(name)
     return bool(left)
 
 
@@ -1423,71 +1480,56 @@ def _gives_a_value(cursor, target, names, catalog: str, schema: str, table: str,
             and (names is None or ascii_lower(column) in {ascii_lower(name.name) for name in names}))
 
 
-def _refuse(each: _Stale) -> None:
-    if each.read and each.wrong:
-        raise _not_read(f"{each.where} is not read through DuckDB: DuckDB's record of it is not the source's even once "
-                        "DuckDB has read the source's catalogue again. Send the statement again, as it may have been "
-                        "changing; where that stays so, read the column through a view that converts it")
+def _refuse(each: _Stale, known: bool = False) -> None:
+    """Refuse the statement for a column whose record is not the source's, whether it reads the column or only writes it, as
+    DuckDB goes by its record for both. Where the record is `known` to be how DuckDB records the type
+    (`_CatalogueLock.as_new`), it is refused for one it reads alone, and that the record reads as something else."""
+    if known and not (each.read and each.wrong):
+        return
+    if each.recorded is None:  # a table, not a column of one
+        raise _not_read(f"{each.where} is not read through DuckDB: once DuckDB has read the source's catalogue again its "
+                        "record still has the table otherwise than the source, or has one for the name whose own differs "
+                        "from it in the case of its letters. Where the table was being changed, send the statement again")
+    raise _not_read(f"{each.where} is not {'read' if each.read else 'written'} through DuckDB: DuckDB's record of it is not "
+                    "the source's even once DuckDB has read the source's catalogue again. Send the statement again, as it "
+                    "may have been changing" + (
+                        "; where that stays so, read the column through a view that converts it" if each.read else ""))
 
 
-def _catalogs_to_read(cursor, tables: Sequence[str]) -> list[str]:
+def _catalogs_to_read(cursor, tables: Sequence[str],
+                      recorded: dict[str, set[pg_locks.Name]] | None = None) -> list[str]:
     """The attached PostgreSQL catalogs a scan of one of `tables` (as DuckDB's plan names them) could read: each whose
     DuckDB record holds a relation of one of those names (`_RECORDED_NAMES`, matched as `_lines` reads a name) --
     DuckDB binds a scan from that record, so the catalog it reads holds the scan's table there. A catalog holding none
     is sent none of the check's catalogue statements for a scan. The one attached PostgreSQL catalog where there is no
-    other."""
+    other. Where there are more, `recorded` is given every relation of those names DuckDB's record holds, by catalog."""
     catalogs = [catalog for (catalog,) in cursor.execute(_POSTGRES_CATALOGS).fetchall()]
     if len(catalogs) < 2:
         return catalogs
     wanted = {_lines(table) for table in tables}
-    holding = {catalog for catalog, name in cursor.execute(_RECORDED_NAMES, [list(tables)]).fetchall()
-               if _lines(name) in wanted}
+    names = [row for row in cursor.execute(_RECORDED_NAMES, [list(tables)]).fetchall() if _lines(row[1]) in wanted]
+    holding = {row[0] for row in names}
+    if recorded is not None:
+        for catalog, name, *schema in names:
+            recorded.setdefault(catalog, set()).update((of, name) for of in schema)
     return [catalog for catalog in catalogs if catalog in holding]
 
 
-def _recorded_types(cursor, catalog: str, schema: str, table: str) -> dict[str, str] | None:
-    """Each column of the attached table and its type as DuckDB recorded them (`duckdb_columns().data_type`'s form);
-    None where DuckDB's catalog finds no such table, or none as it is asked."""
-    try:
-        return {column: kind for column, kind, *_ in cursor.execute(
-            f"DESCRIBE {_quoted(catalog)}.{_quoted(schema)}.{_quoted(table)}").fetchall()}
-    except duckdb.CatalogException:
-        return None
-
-
-@contextmanager
-def _as_the_calls(what: str) -> Iterator[None]:
-    """A statement the check sends the source, for `what`: the source not answering, its statement timeout or a cancel
-    ending it, the call's time running out, its turn withholding it and a lack of memory leave as they came, for the
-    call to read as it reads its statement's own (`_bounded`); any other failure, the statement unwritable among them,
-    refuses the statement being checked."""
-    try:
-        yield
-    except (duckdb.InterruptException, duckdb.OutOfMemoryException, MemoryError, StatementWithheld):
-        raise
-    except Exception as exc:
-        if unavailable_fault(exc) or _ended_by_statement_timeout(exc) or _cancelled_by_request(exc):
-            raise
-        raise _not_read(f"{what} could not be read from the source, and the statement is decided by them") from exc
-
-
-def _source_read(cursor, catalog: str, statement: str, what: str) -> list[tuple]:
-    """The rows of the catalogue `statement` on the attached PostgreSQL `catalog`, read on `cursor` (`_Bounded`), for
-    the check reading `what`: bounded on the source by what is left of the call's time while it runs
-    (`_Bounded.bounded`), and failing as `_as_the_calls` says."""
-    with _as_the_calls(what), cursor.bounded(catalog):
-        return cursor.execute(f"SELECT * FROM {_postgres_query(catalog, statement)}").fetchall()
-
-
-def _column_facts(cursor, catalog: str, tables: Sequence[str]) -> dict[tuple[str, str, str], pg_projection.ColumnFacts]:
+def _column_facts(cursor, catalog: str, tables: Sequence[str]) -> list[tuple]:
     """What the live catalogue of `catalog` says of each column of every relation a scan of one of `tables` could read
-    (`pg_projection.column_facts_statement`), by (schema, table, column)."""
+    (`pg_projection.column_facts_statement`)."""
     what = "the types of the columns it reads"
     try:
         statement = pg_projection.column_facts_statement(tables)
     except ValueError as exc:  # a name a literal cannot hold here
         raise _not_read(f"{what} could not be read from the source, and the statement is decided by them") from exc
-    return pg_projection.facts_from_rows(_source_read(cursor, catalog, statement, what))
+    return _source_read(cursor, catalog, statement, what)
+
+
+def _relation_facts(cursor, catalog: str, tables: Sequence[str]) -> list[tuple]:
+    """The same of each relation alone, where no scan reads a column (`pg_locks.relations_statement`)."""
+    statement = pg_locks.relations_statement(tables, pg_projection.SCANNED_KINDS)
+    return _source_read(cursor, catalog, statement, "the tables it reads")
 
 
 def _made_of(cursor, catalog: str, types: set[int]) -> dict[int, list[pg_projection.Part]]:
@@ -1507,19 +1549,21 @@ def _untrusted_functions(cursor, catalog: str, functions: set[int]) -> frozenset
     return frozenset(int(oid) for (oid,) in rows)
 
 
-def check_projections(cursor, statement, hold=None, targets: Sequence[str] = ()) -> None:
+def check_projections(cursor, statement, hold=None, targets: Sequence[str] = (), *, after: _Locks | None = None) -> None:
     """Refuse `statement` (one statement, as DuckDB's parser gives it, `extract_statements`) on `cursor`, before it is
     sent, where a PostgreSQL column it reads may not be read through DuckDB (`mnemiq.adapters.pg_projection`): the
     columns read from DuckDB's own plan of it (`projected_scans`), the facts from the source's live catalogue. A column
     whose reading turns on DuckDB's record of it -- its type, and a numeric's digits, an enum's labels and a composite's
     fields, asked of the source for a statement that reads one --, or a relation the scan could read that DuckDB's
     record does not describe, has DuckDB read the source's catalogue again, and the statement checked again from its plan
-    on; still not the source's, it is refused. Before each such plan, one made with DuckDB's optimiser off finds the
-    columns of digits DuckDB cannot plan over (`_unplannable_columns`). An EXPLAIN that plans alone is checked for those
-    alone, and refused where that plan cannot be read (`projected_scans`) or it runs what it explains; a part of a
-    statement DuckDB's parser gives no text of its own (a PIVOT's, which it runs while planning) is refused before
-    anything is planned. A table the statement writes values to is compared too, in the catalogs `targets`, and a column
-    of digits DuckDB holds no decimal of is written no more than it is read (`_unreadable_columns`).
+    on; still not the source's, it is refused, unless the source was changed since, or another call had the record read,
+    when a call that can begin again has it read once more (`_Locks.reads_record_again`). Before each such plan, one made
+    with DuckDB's optimiser off finds the columns of digits DuckDB cannot plan over (`_unplannable_columns`). An EXPLAIN
+    that plans alone is checked for those alone, and refused where that plan cannot be read (`projected_scans`) or it runs
+    what it explains; a part of a statement DuckDB's parser gives no text of its own (a PIVOT's, which it runs while
+    planning) is refused before anything is planned. A table the statement writes values to is compared too, in the
+    catalogs `targets`, and a column of digits DuckDB holds no decimal of is written no more than it is read
+    (`_unreadable_columns`).
 
     Of an enum or a composite DuckDB can record other than the source has from a new reading as well. Two readings that
     give the same record show it, both made for this call, whose transaction read the source's type too, and none is made
@@ -1527,6 +1571,8 @@ def check_projections(cursor, statement, hold=None, targets: Sequence[str] = ())
     that it has as text (`pg_projection.UNTOLD`). And where DuckDB knows a type it is taken to read through a cast by its
     name, and does not record it as text (`pg_projection.recorded_as_text`), the same two readings tell that from the
     record of a type the column was before; it is then read as any column read through a cast, by its owners and casts.
+    The first statement of a call that holds locks has the catalogue read again with none held, and is checked without them
+    first (`_read_anew`): that check goes on `after` the one with those locks, from the records it met.
 
     `hold` is the call's hold of its database's catalogue lock (`_Hold`), through which the catalogue is read again;
     without one, the check is made outside any call, and the catalogue read again on `cursor` (`_Unlocked`). On
@@ -1536,7 +1582,7 @@ def check_projections(cursor, statement, hold=None, targets: Sequence[str] = ())
     text = statement.query
     if statement.type == duckdb.StatementType.EXPLAIN:
         if _explains_by_running(text):
-            raise _not_read("EXPLAIN ANALYZE runs the statement it explains, which is not checked ahead")
+            raise _not_read(RUNS_WHAT_IT_EXPLAINS)
         text = _explained(text)
     if not text.strip():
         raise _not_read("DuckDB's parser gives a part of it no text of its own, so it cannot be planned ahead")
@@ -1544,12 +1590,23 @@ def check_projections(cursor, statement, hold=None, targets: Sequence[str] = ())
         cursor = _Bounded(cursor, None)
     hold = _Unlocked() if hold is None else hold
     told = functools.cache(lambda: _told(text))  # read once, and only where a column asks: it can list thousands of rows
-    met: dict[tuple, tuple] = {}  # a column, as it is on the source -> DuckDB's record of it at each check so far
-    for readings_left in (3, 2, 1, 0):
-        stale = _unplannable_columns(cursor, text, hold, told) or (
-            [] if statement.type == duckdb.StatementType.EXPLAIN else
-            _unreadable_columns(cursor, text, hold, targets, told))
+    locks = cursor.locks
+    if (call := locks or after) is not None:  # and once however often the call begins again
+        told = call.told = call.told or told
+    # A column, as it is on the source -> DuckDB's record of it at each check so far.
+    met: dict[tuple, tuple] = {} if after is None else after.met
+    for readings_left in (3, 2, 1, 0) if after is None else (2, 1, 0):  # one was made for the latter
+        # Found so, a column is refused below, or DuckDB's record read again: the statement is not sent on this check.
+        stale, found, account = _unplannable_columns(cursor, text, hold, told, call), {}, None
+        if not stale:
+            if statement.type == duckdb.StatementType.EXPLAIN:
+                return
+            stale, found, account = _unreadable_columns(cursor, text, hold, targets, told, call)
         met = {(each.where, each.live): (*met.get((each.where, each.live), ()), each.recorded) for each in stale}
+        if stale and locks is not None and not locks.later:
+            locks.reads_record_again(hold, found, met)  # or it returns: no reading would mend it
+            unsettled = stale
+            break
         unsettled = []
         for each in stale:
             # Known for the record DuckDB makes of the type only by two readings alike, the type being the same on the
@@ -1557,16 +1614,18 @@ def check_projections(cursor, statement, hold=None, targets: Sequence[str] = ())
             records = met[each.where, each.live]
             if each.made and len(records) > 2 and records[-1] == records[-2]:
                 hold._lock.remember(each.pair)
+                _refuse(each, known=True)
             elif each.made or len(records) < 2:
-                unsettled.append(each._replace(wrong=True))
-                continue
-            _refuse(each)
+                unsettled.append(each)
+            else:
+                _refuse(each)
         if not unsettled:
-            return
-        if readings_left and hold.read_again(cursor):
+            break
+        if readings_left and hold.read_again(cursor, at_once=locks is not None):
             met = {}  # another call's record: compared as the one held before is, and shows nothing of a new one
     for each in unsettled:
         _refuse(each)
+    account()
 
 
 def _within(deadline: float | None) -> None:
@@ -1577,11 +1636,6 @@ def _within(deadline: float | None) -> None:
         raise duckdb.InterruptException("INTERRUPT Error: the call's time ran out before its statement was sent")
 
 
-# The statement types checked and sent holding the catalogue lock shared (`_CatalogueLock`): a read, a write of rows,
-# and an EXPLAIN. Every other type -- a CALL, a DDL statement, a SET, a COPY among them -- is checked and sent holding
-# it exclusive, and so is a statement whose plan holds `pg_clear_cache`'s node (`_READ_AGAIN_NODE`).
-_SHARED_TYPES = frozenset({duckdb.StatementType.SELECT, duckdb.StatementType.INSERT, duckdb.StatementType.UPDATE,
-                           duckdb.StatementType.DELETE, duckdb.StatementType.EXPLAIN})
 _READ_AGAIN_NODE = "PG_CLEAR_CACHE"
 # How often a call waiting for the catalogue lock reads its turn's send check (`_Waiting`), in seconds.
 _PEEK_EVERY_S = 0.05
@@ -1602,9 +1656,15 @@ class _Waiting:
     call's whole time reads (`_bounded`)."""
 
     def __init__(self, deadline: float | None, peek: Callable[[], bool] | None = None,
-                 wait_s: float = _ADMISSION_WAIT_S, waited: list[float] | None = None) -> None:
+                 wait_s: float = _ADMISSION_WAIT_S, waited: list[float] | None = None, limited: bool = True) -> None:
         self.deadline, self.peek, self._wait_s = deadline, peek, wait_s
+        self.limited = deadline is not None or limited  # `Admission.limited`
         self.waited = [0.0] if waited is None else waited
+
+    @property
+    def wait_s(self) -> float:
+        """How long a call with no time limit of its own may wait, in all."""
+        return self._wait_s
 
     def ahead(self) -> None:
         """Raise where the call may go on no longer."""
@@ -1651,14 +1711,25 @@ class _CatalogueLock:
 
     Each statement of a call is checked and sent holding it shared, from the check's first read of the record (the
     plan) until DuckDB's `execute` of the statement returns, which binds it first: so no reading again that mnemiq asks
-    for comes between the two. A call's setup, and mnemiq's own reads of a catalogue, hold it shared too
-    (`admitted_cursor`): DuckDB makes its record for the first statement that asks it of a source, whichever that is.
-    `execute` returns once the statement's first rows are ready, which for an aggregate, a sort, a write or a read that
-    finds few rows is once it has run, so a read again can wait for statements to run to their end, and the calls held
-    back behind it with it. Any number of calls hold it shared at once. mnemiq's own reading of the record again
-    (`_READ_CATALOGUE_AGAIN`, `_Hold.read_again`), with the rest of the check it is made for, and a statement of another
-    type than `_SHARED_TYPES` or one that calls `pg_clear_cache`, hold it exclusive: alone, once every call holding it
-    shared has given it up.
+    for comes between the two. A string of several is one hold, to the last one's `execute`. A call's setup, and mnemiq's
+    own reads of a catalogue, hold it shared too (`admitted_cursor`): DuckDB makes its record for the first statement that
+    asks it of a source, whichever that is. `execute` returns once the statement's first rows are ready, which for an
+    aggregate, a sort, a write or a read that finds few rows is once it has run, so a read again can wait for statements to
+    run to their end, and the calls held back behind it with it. Any number of calls hold it shared at once. mnemiq's own
+    reading of the record again (`_READ_CATALOGUE_AGAIN`, `_Hold.read_again`), with the making of the new one, and a
+    statement of another type than `_SHARED_TYPES` or one that calls `pg_clear_cache`, hold it exclusive: alone, once every
+    call holding it shared has given it up.
+
+    THE ORDER OF A CALL'S LOCKS: this one, and then those on its sources (`_Locks`). A call that holds a lock on a
+    source never waits for this one: a change to that table would then wait for the call, the call for another that
+    holds this one, and that one, in its statement, for the change. So the hold is taken before the call's first lock on
+    a source and lasts until its last statement is sent; a call that begins again gives back every lock on its sources,
+    and its transaction, before it asks for this one (`_Locks.give_back`), and, holding it alone, has the record read
+    again and the new one made before it takes a lock there (`_Locks.begin_again`); and on a later statement of a string,
+    which cannot, this one is taken exclusive only where nothing has to be waited for (`_AtOnce`).
+    A call does wait for a source holding this one -- a round at a time in its check, but as long as its time
+    or the source lets it in its statement, and in the check of a later one of a string --, and whoever waits for this
+    one then holds nothing on a source.
 
     A call waiting for it exclusive goes before every call that asks for it shared after (writer preference), so calls
     that keep coming do not keep the record from being read again. A thread that holds it takes it again however it
@@ -1667,10 +1738,12 @@ class _CatalogueLock:
     waiting on its own hold. Every wait is bounded by how long the call may go on (`_Waiting`).
 
     `generation` counts mnemiq's readings of the record again, so a call that found the record stale has it read again
-    only where no call has since its hold began. `as_new` holds each type DuckDB records otherwise than the source has
-    it however often it reads the catalogue, as `_Stale.pair` gives it: all the source says of the type, and the record.
-    `set_up` holds the statements of calls' setups run since a call last held the lock exclusive, as each that drops the
-    record does: DuckDB holds the record of the catalog such a statement names (`admitted_cursor`)."""
+    only where no call has since its hold began. `record_held` is whether DuckDB is known to hold its record of every
+    attached PostgreSQL catalog, so that planning a statement has none read: whatever changes that is sent holding the
+    lock exclusive, so it is not known once a call has held it so. `as_new` holds each type DuckDB records otherwise than
+    the source has it however often it reads the catalogue, as `_Stale.pair` gives it: all the source says of the type,
+    and the record. `set_up` holds the statements of calls' setups run since a call last held the lock exclusive, as each
+    that drops the record does: DuckDB holds the record of the catalog such a statement names (`admitted_cursor`)."""
 
     def __init__(self) -> None:
         self._turn = threading.Condition()
@@ -1679,6 +1752,7 @@ class _CatalogueLock:
         self._depth = 0  # how many times the owner holds it exclusive
         self._writers = 0  # calls waiting for it exclusive
         self.generation = 0
+        self.record_held = False
         self.as_new: set[bytes] = set()
         self.set_up: set[str] = set()
 
@@ -1723,10 +1797,15 @@ class _CatalogueLock:
             self._owner, self._depth = me, 1
             self.set_up.clear()
 
+    def changed(self) -> None:
+        """A statement was sent holding it exclusive: `record_held` is not known any more."""
+        self.record_held = False
+
     def release(self, exclusive: bool) -> None:
         me = threading.get_ident()
         with self._turn:
             if exclusive:
+                self.changed()
                 self._depth -= 1
                 if self._depth == 0:
                     self._owner = None
@@ -1750,14 +1829,20 @@ def _catalogue_lock(con) -> _CatalogueLock:
         return lock
 
 
-class _CheckAgain(Exception):
-    """The statement's check starts again from its plan, the lock now held exclusive (`_Hold.exclusive_now`)."""
+class _AtOnce:
+    """In place of `_Waiting`, for a call that may not wait for the catalogue lock, holding locks on a source: where it
+    would have to, its statement is refused."""
+
+    @staticmethod
+    def wait(turn: threading.Condition) -> None:
+        raise _not_read("DuckDB has to read the source's catalogue again for a later statement of a string, and other "
+                        "calls on the source are under way; the string may be sent again")
 
 
 class _Hold:
-    """One statement's hold of its database's catalogue lock (`_CatalogueLock`): shared, or exclusive where
-    `exclusive`, taken and waited for within how long the call may go on (`waiting`). One held shared is exclusive from
-    the first time the check has the catalogue read again (`read_again`) until the check is done (`checked`)."""
+    """A call's hold of its database's catalogue lock (`_CatalogueLock`): shared, or exclusive where `exclusive`, taken
+    and waited for within how long the call may go on (`waiting`). One held shared is exclusive from the time the
+    catalogue is read again (`read_again`) until the check that is made for is done (`checked`)."""
 
     def __init__(self, lock: _CatalogueLock, waiting: _Waiting, exclusive: bool) -> None:
         self._lock, self._waiting, self.exclusive = lock, waiting, exclusive
@@ -1770,8 +1855,8 @@ class _Hold:
     def __exit__(self, *exc) -> None:
         self.give()
 
-    def _take(self) -> None:
-        self._lock.acquire(self.exclusive, self._waiting)
+    def _take(self, waiting: _Waiting | _AtOnce | None = None) -> None:
+        self._lock.acquire(self.exclusive, waiting or self._waiting)
         self._held, self.generation = True, self._lock.generation
 
     def give(self) -> None:
@@ -1780,22 +1865,28 @@ class _Hold:
             self._held = False
             self._lock.release(self.exclusive)
 
-    def read_again(self, cursor) -> bool:
+    def read_again(self, cursor, at_once: bool = False) -> bool:
         """Have DuckDB read the source's catalogue again (`_READ_CATALOGUE_AGAIN`) on `cursor`, holding the lock
         exclusive, the check then reading the statement again from its plan (`check_projections`). A hold of it shared
         is given up first, so the call never waits on its own hold, and is exclusive from then on: DuckDB drops its
         record here and makes the new one for the next statement planned, from what that one's transaction sees of the
         source, so no other call's may come between. Not sent, and True, where another call has had DuckDB read the
-        catalogue again since this hold was taken: the record is then the one made for that call."""
+        catalogue again since this hold was taken: the record is then the one made for that call.
+
+        It waits for the lock, so the call holds none on a source: each it held was given back before
+        (`_Locks.give_back`). With `at_once`, for a later statement of a string, whose call does hold some, it is refused
+        where it would have to wait (`_AtOnce`)."""
         if not self.exclusive:
             seen = self.generation
             self.give()
             self.exclusive = self._for_the_check = True
-            self._take()
+            self._take(_AtOnce() if at_once else None)
             if self.generation != seen:
                 return True
         cursor.execute(_READ_CATALOGUE_AGAIN)
+        self._lock.changed()
         self._lock.generation += 1
+        self.generation = self._lock.generation
         return False
 
     def checked(self) -> None:
@@ -1806,15 +1897,16 @@ class _Hold:
             self._lock.release(True)
             self.exclusive = self._for_the_check = False
 
-    def exclusive_now(self) -> None:
+    def exclusive_now(self, wait: bool = True) -> None:
         """Hold the lock exclusive from now on, the check starting again from the statement's plan (`_CheckAgain`): a
-        statement whose plan holds `pg_clear_cache`'s node. Where it is held exclusive already, it stays so."""
+        statement whose plan holds `pg_clear_cache`'s node. Where it is held exclusive already, it stays so. Without
+        `wait`, refused where another call holds it (`_AtOnce`)."""
         if self.exclusive:
             self._for_the_check = False
             return
         self.give()
         self.exclusive = True
-        self._take()
+        self._take(None if wait else _AtOnce())
         raise _CheckAgain()
 
 
@@ -1826,12 +1918,12 @@ class _Unlocked:
         self._lock = _CatalogueLock()
 
     @staticmethod
-    def read_again(cursor) -> bool:
+    def read_again(cursor, at_once: bool = False) -> bool:
         cursor.execute(_READ_CATALOGUE_AGAIN)
         return False
 
     @staticmethod
-    def exclusive_now() -> None:
+    def exclusive_now(wait: bool = True) -> None:
         pass
 
 
@@ -1839,14 +1931,15 @@ class _Bounded:
     """The call's cursor as the check reads the plan and the catalogue on it (`check_projections`): each statement it
     sends is sent only while the call may go on (`_Waiting`: its time left, and its turn not withholding its statement,
     read without recording a send), and each of its reads of a source's catalogue runs bounded on the source by the
-    call's time too (`bounded`), capped by each catalog's statement timeout in `limits` (`_source_limits`). `first` is
-    whether the call has sent no statement before the one checked, and None where the cursor is no call's (`_send`), so
-    that its transaction is not the check's to end."""
+    call's time too (`bounded`), capped by each catalog's statement timeout in `limits` (`_source_limits`)."""
 
     def __init__(self, cursor, deadline: float | None, peek: Callable[[], bool] | None = None,
-                 limits: dict[str, int | None] | None = None, first: bool | None = None) -> None:
-        self._cursor, self._waiting, self.first = cursor, _Waiting(deadline, peek), first
+                 limits: dict[str, int | None] | None = None, locks: _Locks | None = None) -> None:
+        self._cursor, self._waiting = cursor, _Waiting(deadline, peek)
         self._limits = {} if limits is None else limits
+        # The locks the call takes for its check (`_Locks`); None for a check made outside any call, which takes none.
+        self.locks = locks
+        self._sent_with: dict[str, float] = {}  # when each bound a statement of the call's locks left in force was sent
 
     def execute(self, *args):
         self._waiting.ahead()
@@ -1858,10 +1951,13 @@ class _Bounded:
     def is_a_merge(self, statement: str) -> bool:
         return self._cursor.extract_statements(statement)[0].type.name == "MERGE_INTO"  # DuckDB has the type from 1.4 on
 
-    def recorded_decimals(self) -> list[tuple[str, str, str, str, str]]:
+    def recorded_decimals(self, call: _Locks | None) -> list[tuple[str, str, str, str, str]]:
         """What `_RECORDED_DECIMALS` answers, read outside the source's schema, where DuckDB would ask the source for the
         names of its own it looks up: the call's search path is reset for it and set back after. On the call's cursor, so
-        within the call's time and on the one connection of the source the call has: one of its own opened another."""
+        within the call's time and on the one connection of the source the call has: one of its own opened another. DuckDB
+        makes its record of every source for it, where it holds none yet (`_Locks.ready_all`)."""
+        if call is not None:
+            call.ready_all(self)
         path = duckdb_search_path(self)
         self.execute(OUTSIDE_THE_SOURCE)
         recorded = self.execute(_RECORDED_DECIMALS).fetchall()
@@ -1893,14 +1989,39 @@ class _Bounded:
             return
         own = self._limits.get(catalog)
         self._waiting.ahead()
-        sent = time.monotonic()
-        self._cursor.execute(_postgres_execute(catalog, pg_projection.time_limit_statement(_ms_left(deadline), own)))
+        sent = self._sent_with.pop(catalog, None)
+        if sent is None:
+            sent = time.monotonic()
+            self._cursor.execute(_postgres_execute(catalog,
+                                                   pg_projection.time_limit_statement(_ms_left(deadline), own)))
         if time.monotonic() - sent > _BOUND_SENT_WITHIN_S:
             self._waiting.ahead()
             bound = pg_projection.time_limit_statement(_ms_left(deadline), own)  # from what is left now
             self._cursor.execute(_postgres_execute(catalog, bound))
         yield
         self.execute(_postgres_execute(catalog, pg_projection.TIME_LIMIT_RESTORED))
+
+    def lock(self, catalog: str, statement: str) -> None:
+        """Send `catalog`'s source `statement`, which takes the call's locks (`pg_locks`), in one string with the bound
+        on it, what is left of the call's time; the bound stays in force for the read of the check's that follows, and
+        `bounded` then sends none before it."""
+        self._waiting.ahead()
+        deadline = self._waiting.deadline
+        if deadline is not None:
+            bound = pg_projection.time_limit_statement(_ms_left(deadline), self._limits.get(catalog))
+            statement = f"{bound}; {statement}"
+        sent = time.monotonic()
+        self._cursor.execute(_postgres_execute(catalog, statement))
+        if deadline is not None:
+            self._sent_with[catalog] = sent
+
+    def end_with_the_call(self, catalog: str) -> None:
+        """Have `catalog`'s source end each later statement of the call's transaction on it once it has run what is now
+        left of the call's time; nothing without a time limit."""
+        deadline = self._waiting.deadline
+        if deadline is not None:
+            self.execute(_postgres_execute(catalog, pg_projection.time_limit_statement(
+                _ms_left(deadline), self._limits.get(catalog))))
 
 
 def _ms_left(deadline: float) -> int:
@@ -1909,58 +2030,154 @@ def _ms_left(deadline: float) -> int:
     return max(1, math.ceil((deadline - time.monotonic()) * 1000))
 
 
+# How DuckDB says that a function or a type it does not know is one of an extension's that is not loaded.
+_OF_AN_EXTENSION = re.compile(r"is not in the catalog, but it exists in the (\w+) extension")
+
+
 def _send(cursor, sql: str, checked: bool, before_send: Callable[[], None] | None, deadline: float | None = None,
           lock: _CatalogueLock | None = None, wait_s: float = _ADMISSION_WAIT_S, waited: list[float] | None = None,
-          limits: dict[str, int | None] | None = None, targets: Sequence[str] = ()):
+          limits: dict[str, int | None] | None = None, locks: _Locks | None = None, targets: Sequence[str] = ()):
     """Send `sql` on `cursor`, `before_send` run right before; where `checked`, each statement of it as DuckDB's
     parser splits it is checked first (`check_projections`), and sent before the next is checked, so each is planned
     as it will run, after those before it, and each statement of the check and each of `sql` is sent only while the
     call's time, which runs out at `deadline`, has not, and while `before_send`'s `peek`, where it has one, does not
     withhold it -- read before each statement of the check, recording nothing, as `before_send` itself is read once,
-    right before the statement. Each statement is checked and sent holding the catalogue lock of the call's database,
-    `lock` (`_CatalogueLock`), shared where its type reads or writes rows (`_SHARED_TYPES`) and exclusive otherwise,
-    from its check's first statement until DuckDB's `execute` of it returns, waiting for it no longer than `deadline`,
-    or, without one, `wait_s` in all, each wait added to `waited` (`_Waiting`). Each of the check's reads of a source's
+    right before the statement. The statements are checked and sent holding the catalogue lock of the call's database,
+    `lock` (`_CatalogueLock`), shared where each one's type reads or writes rows (`_SHARED_TYPES`) and exclusive
+    otherwise, from the first one's check until DuckDB's `execute` of the last returns -- one hold, so that no wait for
+    it comes once a statement of the string holds anything on a source --, waiting for it no longer than `deadline`, or,
+    without one, `wait_s` in all, each wait added to `waited` (`_Waiting`). Each of the check's reads of a source's
     catalogue is bounded on it by what is left of the call's time, capped by the catalog's statement timeout in
-    `limits` (`_Bounded`). A check that cannot reach the source raises `SourceNotReached`.
+    `limits` (`_Bounded`). A check that cannot reach the source raises `SourceNotReached`, or, for a read that was sent
+    once and gave way, `SourceStoppedAnswering`.
 
-    A table a statement writes is compared, in the catalogs `targets`, only where it is the call's one statement: the
-    call starts again where a source it reads no column of does not answer about it (`_TargetUnread`), which it may not
-    once a statement before it was sent."""
+    `locks` are the call's locks on what its statements read (`_Locks`), taken as each is checked and held until the
+    call ends; a check made without a call's transaction to hold them in takes none. Where they have the call begin
+    again, its statement not sent, the statement is checked from its start, the catalogue lock given up in between.
+
+    A table a statement writes is locked and compared, in the catalogs `targets`, only where it is the call's one
+    statement: where a source it reads no column of does not answer about it (`_TargetUnread`), the call begins again,
+    which it may not once a statement before it was sent, with what is left of its time and without that source: each
+    that does not answer loses its own comparison and no other, and with none left the statement is sent as one that is
+    not compared."""
     if not checked:
         if before_send is not None:
             before_send()
+        _within(deadline)
         return cursor.execute(sql)
     statements = cursor.extract_statements(sql)
+    if any(statement.type == duckdb.StatementType.TRANSACTION for statement in statements):
+        raise _not_read(ENDS_THE_CALLS)
     targets = targets if len(statements) == 1 else ()
     peek = getattr(before_send, "peek", None)
     lock = _CatalogueLock() if lock is None else lock
     waited = [0.0] if waited is None else waited
-    result = None
-    for i, statement in enumerate(statements):
-        with _Hold(lock, _Waiting(deadline, peek, wait_s, waited), statement.type not in _SHARED_TYPES) as hold:
-            while True:
-                try:
-                    check_projections(_Bounded(cursor, deadline, peek, limits, i == 0), statement, hold, targets)
+    exclusive = any(statement.type not in _SHARED_TYPES for statement in statements)
+    result, sent, again = None, 0, locks is not None and locks.gave_way
+    if locks is not None and statements:
+        locks.statement(statements[0].type, later=False)
+    while True:
+        try:
+            if again:  # before the hold is asked for, so that it is waited for with nothing held on a source
+                locks.give_back()
+            with _Hold(lock, _Waiting(deadline, peek, wait_s, waited), exclusive) as hold:
+                if again:
+                    locks.begin_again(hold, functools.partial(_read_anew, _Bounded(cursor, deadline, peek, limits),
+                                                              statements[0], hold, targets, locks))
                     hold.checked()
-                    break
-                except _CheckAgain:
-                    continue
-                except duckdb.IOException as exc:
-                    if _CONNECT_REFUSED not in str(exc):
-                        raise
-                    raise SourceNotReached(f"the call could not reach the source to check its statement, so the "
-                                           f"statement was not sent: {exc}") from exc
-            if i == 0 and before_send is not None:
-                before_send()
-            _within(deadline)
-            # One statement: sent as the caller wrote it, which is that statement.
-            result = cursor.execute(sql if len(statements) == 1 else statement.query)
+                for i, statement in enumerate(statements):
+                    if locks is not None and i > 0:
+                        locks.statement(statement.type, later=True)
+                    _checked(cursor, statement, hold, deadline, peek, limits, locks, targets)
+                    if i == 0 and before_send is not None:
+                        before_send()
+                    _within(deadline)
+                    sent += 1
+                    # One statement: sent as the caller wrote it, which is that statement.
+                    result = cursor.execute(sql if len(statements) == 1 else statement.query)
+                    if hold.exclusive:  # and the next of the string is checked in the same hold
+                        lock.changed()
+            break
+        except _BeginAgain:
+            again = True
+        except _TargetUnread as unread:
+            # Told each time: a role that may not read what the check asks never answers, and nothing else shows it.
+            logger.warning("the source of catalog %r did not say what its columns' types are (%s): a write that reads none "
+                           "of them goes on without the check of those it writes there", unread.args[0],
+                           "its statement timeout ended it" if _ended_by_statement_timeout(unread.__cause__)
+                           else "it refused, or its answer was not read")
+            targets, again = [catalog for catalog in targets if catalog != unread.args[0]], True
+            locks.start_over()
+        except duckdb.Error as exc:
+            # Of the check's plan, or of an EXPLAIN, which is how a statement is proved before it is sent (`prove`).
+            missing = _OF_AN_EXTENSION.search(str(exc)) if isinstance(exc, duckdb.CatalogException) else None
+            if missing is not None:
+                raise _not_read(
+                    f"it calls a function or casts to a type of DuckDB's extension {missing[1]}, and mnemiq "
+                    "loads no extension for a statement: write it without one. A PostgreSQL column of a type DuckDB has none of "
+                    "its own for is read as the text PostgreSQL casts it to, an inet's with its netmask ('10.0.0.1/32'): compare it "
+                    "with that text, with no cast") from None
+            held_up = None if sent or locks is None else locks.ran_out(exc)
+            if held_up is None:
+                raise
+            raise held_up from exc
     if result is None:  # nothing to check: DuckDB answers an empty statement as it does
         if before_send is not None:
             before_send()
         result = cursor.execute(sql)
     return result
+
+
+@contextmanager
+def _reaching_the_source(locks: _Locks | None) -> Iterator[None]:
+    """A check of a statement not sent yet, on a source that may refuse the connection it takes: the statement was then not
+    sent, or, of a read that gave way to a change, not again (`_Locks.lost`)."""
+    try:
+        yield
+    except duckdb.IOException as exc:
+        if _CONNECT_REFUSED not in str(exc):
+            raise
+        if locks is not None and locks.gave_way:  # its read was sent once, and gave way
+            raise locks.lost(f": {exc}") from exc
+        raise SourceNotReached(f"the call could not reach the source to check its statement, so the statement was "
+                               f"not sent: {exc}") from exc
+
+
+def _read_anew(cursor: _Bounded, statement, hold: _Hold, targets: Sequence[str], locks: _Locks) -> None:
+    """Check `statement` with no lock taken on a source, `hold` held alone since DuckDB was told to read its record again:
+    DuckDB makes the new one for this check's plan, and is told so again where two are needed to show how it records a
+    type (`check_projections`), each from what this call's transaction sees of the source. Nothing is decided here but
+    what that shows (`_CatalogueLock.as_new`): the statement is checked under its locks next, and what would refuse it here
+    does so there. What ends a call as its check asks a source something ends it here too: its time running out, a cancel,
+    the source not answering (`_as_the_calls`)."""
+    try:
+        with _reaching_the_source(locks):
+            locks.ready(cursor, statement.query)
+            locks.views(cursor, statement.query)
+            check_projections(cursor, statement, hold, targets, after=locks)
+    except duckdb.Error:
+        with suppress(duckdb.PermissionException), _as_the_calls("what the statement reads"):
+            raise
+
+
+def _checked(cursor, statement, hold: _Hold, deadline: float | None, peek: Callable[[], bool] | None,
+             limits: dict[str, int | None] | None, locks: _Locks | None, targets: Sequence[str] = ()) -> None:
+    """Check `statement`, the next to be sent of a call's string, holding the catalogue lock by `hold`: from its start
+    again where it is held exclusive only then, or a table it reads is to be locked first (`_CheckAgain`)."""
+    while True:
+        bounded = _Bounded(cursor, deadline, peek, limits, locks)
+        try:
+            with _reaching_the_source(locks):
+                if locks is not None:
+                    locks.ready(bounded, statement.query)
+                    locks.views(bounded, statement.query)
+                check_projections(bounded, statement, hold, targets)
+                hold.checked()
+            break
+        except _CheckAgain:
+            continue
+    if locks is not None:
+        locks.sending(bounded, statement.type)
 
 
 def _interrupt(cursor) -> None:
@@ -2025,8 +2242,7 @@ def admitted_cursor(con, setup: Sequence[str], admission, timeout_s: float | Non
 
 
 def _bounded(con, setup: Sequence[str], sql: str, timeout_s: float | None, fetch, admission,
-             before_send: Callable[[], None] | None = None, *, checked: bool = False, targets: Sequence[str] = (),
-             lock_waited: list[float] | None = None):
+             before_send: Callable[[], None] | None = None, *, checked: bool = False, targets: Sequence[str] = ()):
     """The call: let in by `admission`, then on a cursor of its own, the statement interrupted when what is left of
     `timeout_s` runs out -- one limit for the wait to be let in, the setup and the run, so a call that waited most of it
     has the rest to run, not its whole limit again. One that has no time left when its statement would start is
@@ -2036,12 +2252,12 @@ def _bounded(con, setup: Sequence[str], sql: str, timeout_s: float | None, fetch
     the setup's included, is read as one: the source's statement timeout as the interrupt it is, a cancel as the
     cancel; and a cut-off at the call's own limit, by its timer or by the source's statement timeout, after it waited
     at least half of it is answered as no connection in time either way. Where `checked`, each statement is checked
-    within the same limit before it is sent, a table it writes in the catalogs `targets` too (`_send`). Where one of them
-    of which it reads no column does not answer about that table, the call starts again, nothing of it sent before, with
-    what is left of its limit and without that one: each source that does not answer loses its own comparison and no
-    other, and with none left the call is sent as one that is not compared."""
+    within the same limit before it is sent (`_send`), the tables it reads, and one it writes in the catalogs `targets`,
+    locked until the call ends (`_Locks`), a wait for one of them counted as those are. A read that gives way to a change,
+    which waits for the call while a part of the read waits behind it, is sent once more within that limit too,
+    `before_send` run before it again (`_Locks`, `read_alone`)."""
     started = time.monotonic()
-    waited, lock_waited = 0.0, [0.0] if lock_waited is None else lock_waited
+    waited, lock_waited = 0.0, [0.0]
     waiting = _Waiting(None if timeout_s is None else started + timeout_s, getattr(before_send, "peek", None),
                        getattr(admission, "wait_s", _ADMISSION_WAIT_S),
                        lock_waited if timeout_s is None else None)  # with a limit, counted in `waited`
@@ -2059,11 +2275,32 @@ def _bounded(con, setup: Sequence[str], sql: str, timeout_s: float | None, fetch
                 # `before_send` after the wait to be let in, the setup and the check, the last thing before the
                 # statement is sent: raising there sends nothing, and a transaction the call began is rolled back
                 # before its cursor closes (`statement_cursor`).
-                return fetch(_send(cursor, sql, checked, before_send,
-                                   None if timeout_s is None else started + timeout_s,
-                                   _catalogue_lock(con) if checked else None,
-                                   getattr(admission, "wait_s", _ADMISSION_WAIT_S), lock_waited,
-                                   _source_limits(con) if checked else None, targets))
+                deadline = None if timeout_s is None else started + timeout_s
+                wait_s = getattr(admission, "wait_s", _ADMISSION_WAIT_S)
+                lock = _catalogue_lock(con) if checked else None
+                limits = _source_limits(con) if checked else None
+                locks = None
+                if checked and admission.pooled:
+                    waiting = _Waiting(deadline, getattr(before_send, "peek", None), wait_s, lock_waited,
+                                       getattr(admission, "limited", True))
+                    locks = _Locks(con, cursor, setup, lock, waiting)
+                    checked = admission is not IN_ONE_TRANSACTION or not locks.files_alone(cursor, sql)
+                while True:
+                    try:
+                        answer = fetch(_send(cursor, sql, checked, before_send, deadline, lock, wait_s, lock_waited,
+                                             limits, locks, targets))
+                        if locks is None or locks.read_whole(_Bounded(cursor, deadline, None, limits)):
+                            if locks is not None:
+                                locks.leave_nothing_to_the_commit(_Bounded(cursor, deadline, None, limits))
+                            return answer
+                        if not locks.may_read_again:
+                            raise SourceStoppedAnswering("a table the statement read was being rewritten on the source "
+                                                         "while it ran; its transaction was rolled back, so nothing it "
+                                                         "wrote was applied")
+                    except duckdb.Error as exc:
+                        if locks is None or not locks.gives_way(exc):
+                            raise
+                    locks.read_alone()
             except duckdb.IOException as exc:
                 # A connection a statement's scan asked for, refused: the statement failed whole and the call's
                 # transaction is rolled back, so nothing it wrote in it is applied (measured, a write failing
@@ -2077,53 +2314,28 @@ def _bounded(con, setup: Sequence[str], sql: str, timeout_s: float | None, fetch
                 # Only the call's own timer interrupts its cursor.
                 if timeout_s is not None and waited + lock_waited[0] >= _WAITED_MOST * timeout_s:
                     raise NoConnectionInTime(
-                        f"the call waited {waited + lock_waited[0]:.2f}s of its {timeout_s:g}s for a connection and "
-                        "for other calls on the source, and the rest was too little to run its statement") from exc
+                        f"the call waited {waited + lock_waited[0]:.2f}s of its {timeout_s:g}s for a connection, for "
+                        "other calls on the source and for its tables there, and the rest was too little to run its "
+                        "statement") from exc
                 raise
             finally:
                 if timer is not None:
                     timer.cancel()
-    except _TargetUnread as unread:
-        # Told each time: a role that may not read what the check asks never answers, and nothing else shows it.
-        logger.warning("the source of catalog %r did not say what its columns' types are (%s): a write that reads none of "
-                       "them goes on without the check of those it writes there", unread.args[0],
-                       "its statement timeout ended it" if _ended_by_statement_timeout(unread.__cause__)
-                       else "it refused, or its answer was not read")
-        others = [catalog for catalog in targets if catalog != unread.args[0]]
-        left = None if timeout_s is None else max(0.0, started + timeout_s - time.monotonic())
-        return _bounded(con, setup, sql, left, fetch, admission, before_send, checked=checked, targets=others,
-                        lock_waited=lock_waited if timeout_s is None else None)
     except Exception as exc:
         if timeout_s is not None and _ended_by_statement_timeout(exc):
             # At the call's own limit only: a source's own limit that came sooner ended a statement too slow for it.
             if (waited + lock_waited[0] >= _WAITED_MOST * timeout_s
                     and time.monotonic() >= started + timeout_s - _AT_THE_LIMIT_S):
                 raise NoConnectionInTime(
-                    f"the call waited {waited + lock_waited[0]:.2f}s of its {timeout_s:g}s for a connection and for "
-                    "other calls on the source, and the source ended it at its time limit: the rest was too little "
-                    "to run its statement") from exc
+                    f"the call waited {waited + lock_waited[0]:.2f}s of its {timeout_s:g}s for a connection, for "
+                    "other calls on the source and for its tables there, and the source ended it at its time limit: "
+                    "the rest was too little to run its statement") from exc
             raise duckdb.InterruptException(
                 f"query timed out after {timeout_s}s: the source ended it at its statement "
                 "timeout") from exc
         if _cancelled_by_request(exc):
             raise QueryCancelled(f"the source cancelled the query: {exc}") from exc
         raise
-
-
-def unavailable_fault(exc: BaseException) -> bool:
-    """Whether a DuckDB error says the source could not be asked, rather than that it answered
-    no: the proof seam's `source_unavailable` (Codex's review of #159). DuckDB types a closed or
-    locked connection, an I/O fault, a remote fetch and a transaction conflict `OperationalError`,
-    and its interrupt, which is what a timeout raises here, apart from everything. A statement's
-    own faults are `ProgrammingError` (binder, catalog, parser) and keep their reading, a refusal
-    the repair loop handles. An I/O fault at the proof is the attached source's own (a moved file,
-    a lock): a statement reading a file by name, `read_parquet` or a path, is refused as an
-    unknown table before any proof (measured). Python's own connection and timeout errors count
-    as well, so a wrapper raising them is read the same way. So does a call not let in in time
-    (`NoConnectionInTime`, a `ConnectionError`), which says nothing about the statement. A connect
-    the server refuses -- its connections used up among other causes -- is DuckDB's `IOException`,
-    an `OperationalError`."""
-    return isinstance(exc, (duckdb.OperationalError, duckdb.InterruptException, ConnectionError, TimeoutError))
 
 
 class DuckDBAdapter:
@@ -2143,8 +2355,8 @@ class DuckDBAdapter:
     _connection_state: tuple[str, ...] = ()
     # Who may run at once (`Admission`): `pg_pool_max` calls on an attached Postgres source; any number otherwise.
     _admission = UNBOUNDED
-    # Whether each statement's projected columns are checked before it is sent (`check_projections`): on an attached
-    # Postgres source.
+    # Whether each statement is checked before it is sent: on an attached Postgres source, its projected columns with it
+    # (`check_projections`); on a SQLite file, the views it reads (`_Locks.files_alone`).
     _checked = False
     # What a DuckDB file keeps besides its plain tables: not listed, and no statement that uses it is sent. None for any
     # other source, and for a file the operator trusts (`trust_views`), which is read whole and by DuckDB's own means.
@@ -2193,13 +2405,23 @@ class DuckDBAdapter:
                 self._admission = Admission(slots, statement_timeout_s)
                 self._checked = True
             else:
+                if attach_type == "SQLITE":
+                    keep_functions(self._con)
+                    self._admission, self._checked = IN_ONE_TRANSACTION, True
                 self._con.execute(f"ATTACH {attach_literal(attach_target)} AS {catalog} {clause}")
-            self._connection_state = (f"USE {catalog}.{table_schema}",)
+            own_wait = own_lock_waits(self._con, [catalog])
+            self._connection_state = (*own_wait, f"USE {catalog}.{table_schema}")
             with source_faults(self._con, clear_frames=True):  # a USE of a Postgres catalog can be the statement that connects
+                if own_wait:  # one transaction: what the first statement sets holds for the second
+                    self._con.execute("BEGIN")
                 for statement in self._connection_state:
                     self._con.execute(statement)
-            if self._attach_type == "DUCKDB" and trust_views is not True:  # no other value is trust
+                if own_wait:
+                    self._con.execute("COMMIT")
+            kept_out = attach_type == "DUCKDB" and trust_views is not True  # no other value is trust
+            if self._checked or kept_out:
                 external_access_off(self._con)
+            if kept_out:
                 self._read_what_is_kept()
             lock_configuration(self._con, local_only=local_only)
         except BaseException:
@@ -2662,7 +2884,7 @@ class DuckDBAdapter:
                         for each in cursor.extract_statements(sql))
             yield
         except (duckdb.PermissionException, duckdb.CatalogException) as exc:
-            missing = _OF_AN_EXTENSION.search(str(exc))
+            missing = _NAMED_IN_AN_EXTENSION.search(str(exc))
             tables = False
             if missing is not None:  # a function is named by a call of it: a table can give a column its name
                 named = re.escape(missing[2]) + (r'"?\s*\(' if missing[1] else r"\b")

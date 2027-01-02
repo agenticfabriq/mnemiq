@@ -34,27 +34,39 @@ class QueryCancelled(RuntimeError):
 class NoConnectionInTime(ConnectionError):
     """An adapter's own word that the call's statement was not sent within the time the call may wait: no connection to
     the source came free in it, or, through DuckDB, other calls on the source held the statement back
-    (`mnemiq.adapters.duckdb._CatalogueLock`), after its check may have read the source's catalogue. The statement was
+    (`mnemiq.adapters.duckdb._CatalogueLock`), or a table it reads was being changed or was locked there
+    (`mnemiq.adapters.call_locks._Locks`), after its check may have read the source's catalogue. The statement was
     not sent, so nothing of it ran and nothing was written. One exception: a call with a time limit of its own, cut off
     at that limit after waiting at least half of it (`mnemiq.adapters.duckdb._bounded`), may have had its statement sent
     and stopped, its transaction rolled back, so nothing it wrote in the transaction is applied, though what it set off
     outside the transaction may have happened; a write given no time limit, as the runtime sends every write, is never
-    answered so. A `ConnectionError`, which the proof seam and the runner read as the source not answering, never as a
-    fault of the statement."""
+    answered so. A read, too, may have been sent once, given up for a change to a table it reads, and not sent again
+    (`mnemiq.adapters.call_locks._Locks.read_alone`). A `ConnectionError`, which the proof seam and the runner read as the
+    source not answering, never as a fault of the statement."""
 
 
 class SourceNotReached(NoConnectionInTime):
     """An adapter's own word that a call's setup could not open a connection it needed to the source -- refused, the
-    server's connections used up among other causes, or not answered within the connect's time limit -- so none of
-    the call's statements was sent. A `NoConnectionInTime`: nothing ran and nothing was written."""
+    server's connections used up among other causes, or not answered within the connect's time limit --, or that the
+    source ended one while the call waited for a table there, before its statement
+    (`mnemiq.adapters.call_locks._Locks.lost`): so none of the call's statements was sent. A `NoConnectionInTime`:
+    nothing ran and nothing was written."""
 
 
 class SourceStoppedAnswering(ConnectionError):
     """An adapter's own word that a connection a running statement needed could not be opened -- refused, or not
     answered within the connect's time limit -- so the statement failed whole and the call's transaction was rolled
-    back: nothing it wrote in the transaction is applied. Unlike `SourceNotReached` the statement had been sent, so
-    anything it set off outside the transaction -- a trigger's call out, a sequence's advance -- may have happened. A
-    `ConnectionError`, read as the source not answering, never as a fault of the statement."""
+    back: nothing it wrote in the transaction is applied. Or that a table it read was rewritten on the source while it
+    ran, which its answer does not show, and its transaction rolled back for that (`mnemiq.adapters.call_locks._Locks`,
+    `read_whole`). Or that the source went before a read that gave way to a change was sent again (`_Locks.lost`).
+    Unlike `SourceNotReached` the statement had been sent, so anything it set off outside the transaction -- a trigger's
+    call out, a sequence's advance -- may have happened. A `ConnectionError`, read as the source not answering, never as
+    a fault of the statement."""
+
+
+class StatementRefused(Exception):
+    """An adapter's own word that it refused a statement itself: it was not sent, and nothing of it ran. Of a string of
+    several statements, those before it were. Its words say why, naming no value and no connection string."""
 
 
 class OutsideTheSource(RuntimeError):

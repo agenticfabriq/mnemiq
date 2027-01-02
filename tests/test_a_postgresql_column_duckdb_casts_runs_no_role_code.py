@@ -295,7 +295,7 @@ def test_a_cast_made_while_a_statement_runs_reaches_no_column_the_check_let_thro
     refused = []
     sent = _sent(adapter._con, lambda: refused.append(_outcome(lambda: adapter.execute(f"SELECT id, d FROM {table}"))))
     _refused_naming(refused[0][1], "d", "large")
-    assert not any(statement.startswith("COPY") and '"large"' in statement for statement in _statements(sent)), sent
+    assert not any('FROM "public"."large"' in statement for statement in _statements(sent)), sent
     rows, made = [], None
 
     def read() -> None:
@@ -646,7 +646,7 @@ def test_a_lock_on_pg_settings_holds_up_no_statement_bounding_the_checks_reads(w
     (answer, error), = outcome
     assert error is None and answer == [("a",)], error
     assert took < 2, took
-    assert sum(1 for statement in sent if _checks_own(statement)) >= 3, sent  # a bound, a read, the bound lifted
+    assert sum(1 for statement in sent if _checks_own(statement)) >= 3, sent  # the locks, a read, its bound lifted
 
 
 OTHER_TABLE = "CREATE TABLE public.t_b (id int PRIMARY KEY, t text); INSERT INTO public.t_b VALUES (2, 'b');"
@@ -666,7 +666,8 @@ def test_a_federated_statement_is_checked_on_the_catalogs_holding_a_table_of_a_n
         _outcome(lambda: adapter.execute("SELECT id, t FROM fa.public.t_case")))))
     (answer, error), = outcome
     assert error is None and answer == [(1, "a")], error
-    assert sum(1 for statement in sent if _checks_own(statement)) == 1, sent
+    assert sum(" asked(name) AS " in statement for statement in sent) == 1, sent
+    assert all(_checks_own(statement) for statement in sent if " asked(name) AS " in statement), sent
     answer, error = _outcome(lambda: adapter.execute("SELECT id, t FROM fb.public.t_b"))
     assert isinstance(error, duckdb.PermissionException) and "could not be read" in str(error), error
 
@@ -1952,8 +1953,9 @@ CAST_READ_BUILTINS = ["name", "inet", "money", "xml", "int4range", "tsvector", "
 RECORDED_AS_CAST_READ = ["json", "jsonb", "json[]", "jsonb[]", "text[]", "character(12)[]"]
 _AS_A_CAST_READ = "recorded as a cast read"
 # Listed types under type modifiers, from none to the extremes: (the type as written, its oid, whether an array). DuckDB
-# records each as its type's reading whatever the modifier, so a record of a listed type that is not its reading is
-# DuckDB's record not being the source's.
+# records each of these as its type's reading, a numeric's by its digits, but for the one of a scale below 0, which it
+# does not read right (`pg_projection._read_as`); so a record of any other of them that is not its reading is DuckDB's
+# record not being the source's.
 MODIFIED_NATIVES = [
     ("varchar(3)", 1043, False), ("character(12)", 1042, False), ("float(1)", 700, False), ("float(30)", 701, False),
     ("numeric(10,2)", 1700, False), ("numeric(50,2)", 1700, False), ("numeric(5,-2)", 1700, False),
@@ -1993,8 +1995,8 @@ def test_duckdb_reads_with_no_cast_exactly_the_built_in_types_the_check_reads_as
     """Through a DuckDB database of its own, the scanner loaded as an adapter loads it: a column of each built-in type
     `pg_projection.NATIVE_BUILTINS` lists, and an array of each `NATIVE_ARRAY_ELEMENTS` lists, is sent as it is, no cast
     in its COPY; DuckDB's record of it is the reading the check takes for its own (`reads_uncast`), under a type
-    modifier too (`MODIFIED_NATIVES`); and the facts mark it so. A column DuckDB reads through a cast is cast to the
-    type DuckDB records it as, the reading of a type the scanner casts to (`pg_projection.CAST_TARGETS`), each of which
+    modifier too (`MODIFIED_NATIVES`), but for a numeric of a scale below 0; and the facts mark it so.
+    A column DuckDB reads through a cast is cast to the type DuckDB records it as, the reading of a type the scanner casts to (`pg_projection.CAST_TARGETS`), each of which
     some such column is cast to; so where a listed type's reading is one of those, a column of it whose record DuckDB
     kept from a type it casts is sent that cast, and for every listed type and every listed array the two are one type,
     or PostgreSQL holds a cast between them made by initdb that DROP CAST refuses and CREATE CAST cannot make a second

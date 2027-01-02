@@ -131,18 +131,21 @@ _WHY = {
 }
 _WHY_RULED = {
     "insert": ("has an INSERT rule, and this deployment writes it through DuckDB, which adds rows by COPY, and COPY "
-               "applies no rule: an INSERT or an upsert can add other rows than PostgreSQL's own INSERT adds. An "
-               "UPDATE or a DELETE that its table's kind allows is accepted."),
-    "update": ("has an UPDATE rule, and PostgreSQL refuses an upsert on such a table, where through DuckDB one would "
-               "run: an upsert (ON CONFLICT, INSERT OR REPLACE, INSERT OR IGNORE) is refused. An UPDATE, a DELETE or "
-               "a plain INSERT that its table's kind allows is accepted."),
+               "applies no rule: an INSERT, an upsert or a MERGE can add other rows than PostgreSQL's own INSERT adds. "
+               "An UPDATE or a DELETE that its table's kind allows is accepted."),
+    "update": ("has an UPDATE rule, and PostgreSQL refuses an upsert or a MERGE on such a table, where through DuckDB one "
+               "would run: an upsert (ON CONFLICT, INSERT OR REPLACE, INSERT OR IGNORE) or a MERGE is refused. An UPDATE, "
+               "a DELETE or a plain INSERT that its table's kind allows is accepted."),
 }
 
 
 def how_it_meets_rows(ast: exp.Expression) -> Write:
-    """`Write.CHANGES` for an UPDATE or a DELETE; for an INSERT, `Write.ADDS` where it only adds rows, `Write.SKIPS`
-    where it is an upsert that only skips, and `Write.UPSERT` otherwise. Read as an allow-list, so an INSERT holding a
-    part this does not know reads as an upsert that updates."""
+    """`Write.CHANGES` for an UPDATE or a DELETE; `Write.UPSERT` for a MERGE, which the deciders approve none of; for an
+    INSERT, `Write.ADDS` where it only adds rows, `Write.SKIPS` where it is an upsert that only skips, and
+    `Write.UPSERT` otherwise. Read as an allow-list, so an INSERT holding a part this does not know reads as an upsert
+    that updates."""
+    if isinstance(ast, exp.Merge):
+        return Write.UPSERT
     if not isinstance(ast, exp.Insert):
         return Write.CHANGES  # an UPDATE or a DELETE: `check_write_shape` approves no other root
     if adds_rows_only(ast):

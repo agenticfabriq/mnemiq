@@ -215,12 +215,14 @@ def _attached(monkeypatch, build) -> list[str]:
 
 
 def test_every_attach_of_a_postgres_source_carries_the_pin_last(monkeypatch):
-    """The join: the first ATTACH, and the one bounded at the statement limit after it, each search pg_catalog first."""
+    """The join: the first ATTACH, and the one bounded at the statement limit after it, each search pg_catalog first;
+    after the pin only the wait for a lock, which sets no path."""
     dsns = _attached(monkeypatch, lambda: DuckDBAdapter.postgres("host=h dbname=d options='-c search_path=from_dsn'",
                                                                  statement_timeout_s=30))
     assert len(dsns) == 2, dsns
     for dsn in dsns:
-        assert _options(dsn).endswith("-c search_path=pg_catalog,\\ pg_temp,\\ from_dsn"), dsn
+        assert _options(dsn).removesuffix(" -c lock_timeout=500").endswith(
+            "-c search_path=pg_catalog,\\ pg_temp,\\ from_dsn"), dsn
 
 
 def test_every_postgres_catalog_of_a_federation_carries_the_pin(monkeypatch, tmp_path):
@@ -231,7 +233,8 @@ def test_every_postgres_catalog_of_a_federation_carries_the_pin(monkeypatch, tmp
              for name in ("a", "b")]
     dsns = _attached(monkeypatch, lambda: FederatedAdapter(specs, statement_timeout_s=30))
     assert {conninfo_to_dict(dsn)["dbname"] for dsn in dsns} == {"a", "b"}
-    assert all(_options(dsn).endswith("-c search_path=pg_catalog,\\ pg_temp,\\ from_dsn") for dsn in dsns), dsns
+    assert all(_options(dsn).removesuffix(" -c lock_timeout=500").endswith(
+        "-c search_path=pg_catalog,\\ pg_temp,\\ from_dsn") for dsn in dsns), dsns
 
 
 @pytest.mark.parametrize("statement_timeout_s", [None, 30], ids=["unbounded", "bounded"])
@@ -426,8 +429,13 @@ def test_an_attachment_searches_pg_catalog_first_whatever_path_the_database_sets
     if world.recording:
         assert _ran(world) == 0
     # The database's path, every schema of it kept, those whose names hold whitespace included, pg_catalog first.
-    assert reader.execute("SELECT * FROM postgres_query('src', 'SELECT pg_catalog.current_setting(''search_path'')')"
-                          ) == [(f"pg_catalog, pg_temp, {DATABASE_PATH}",)]
+    assert _asked(reader, "SELECT * FROM postgres_query('src', 'SELECT pg_catalog.current_setting(''search_path'')')"
+                  ) == [(f"pg_catalog, pg_temp, {DATABASE_PATH}",)]
+
+
+def _asked(adapter, sql: str) -> list[tuple]:
+    """The source asked as mnemiq asks it, on a connection of its own: no caller's statement may send it a query."""
+    return adapter._con.cursor().execute(sql).fetchall()
 
 
 def test_a_temporary_type_named_like_pg_catalogs_takes_no_name_on_a_pinned_connection():
@@ -473,7 +481,7 @@ def test_a_service_keeps_its_own_options_and_searches_pg_catalog_first(path_worl
     (tmp_path / "pg_service.conf").write_text("\n".join(lines) + "\n")
     monkeypatch.setenv("PGSERVICEFILE", str(tmp_path / "pg_service.conf"))
     adapter = DuckDBAdapter.postgres("service=live", statement_timeout_s=30)
-    assert adapter.execute(_SESSION) == [(f"pg_catalog, pg_temp, {path}", tenant, "30s")]
+    assert _asked(adapter, _SESSION) == [(f"pg_catalog, pg_temp, {path}", tenant, "30s")]
     assert ("t", "id", "INTEGER") in adapter.list_columns()
     assert adapter.execute("SELECT id FROM t WHERE id = 1") == [(1,)]
     assert _ran(world) == 0

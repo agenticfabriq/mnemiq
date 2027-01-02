@@ -464,7 +464,7 @@ QUOTING_HELPERS = {
     ("sql/quoting.py", "identifier"):
         "the name helper: a quoted name in DuckDB, PostgreSQL, SQLite, Oracle and MySQL with ANSI_QUOTES reads no "
         "escape but the doubled quote; NUL, an empty name and Oracle's double quote are refused before",
-    ("adapters/duckdb.py", "attach_literal"):
+    ("adapters/pg_scanner.py", "attach_literal"):
         "a DuckDB string literal, which reads no backslash escape: the doubled quote is its whole escape",
     ("adapters/pg_keys.py", "quoted"):
         "a PostgreSQL string literal: it refuses a backslash itself, the one character a server reads as an escape "

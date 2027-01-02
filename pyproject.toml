@@ -7,8 +7,9 @@ license = "Apache-2.0"
 dependencies = [
   # Capped below 2 (2026-11-03): the deciders model how DuckDB binds names and converts values, measured on
   # 1.5, and on 2.0.0 the suite fails 130 tests, 113 of them its deprecated lambda arrow. Raise it when the
-  # deps canary passes past it.
-  "duckdb>=1.2,<2",
+  # deps canary passes past it. Floored at the release the lock pins, the oldest the suite has run on: how its
+  # PostgreSQL scanner reads and plans is measured there alone, and before 1.5.3 no PostgreSQL source opens through it.
+  "duckdb>=1.5.4,<2",
   "psycopg[binary]>=3.2",
   "openai>=1.40",
   # Imported directly by mnemiq.llm (the client, the embedder and the window check build their own httpx.Client),

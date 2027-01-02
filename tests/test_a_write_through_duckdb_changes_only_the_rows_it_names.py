@@ -27,6 +27,7 @@ import pytest
 
 from mnemiq.adapters.duckdb import DuckDBAdapter
 from mnemiq.adapters.federated import FederatedAdapter
+from mnemiq.adapters.pg_scanner import StatementNotSent
 from mnemiq.authz.grants import GrantSet
 from mnemiq.config import SourceSpec
 from mnemiq.contract import Column, IdentityContext, Snapshot
@@ -632,15 +633,21 @@ def test_a_write_through_duckdb_changes_only_the_rows_postgresql_changes_or_is_r
 
 
 def test_the_scanner_changes_a_row_of_every_partition_or_child_at_the_place_named(postgres, paths):
-    """What the refusal stands in front of, on the scanner this release installs: the write sent to the adapter
-    without a decision changes the row it names and the row a sibling stores at the same place, through a view that
-    shows the place too. Were the scanner to change only the row named, this would fail, and the refusals could be
-    narrowed."""
+    """What the refusal stands in front of, on the scanner this release installs: the write DuckDB is sent with nothing
+    asked changes the row it names and the row a sibling stores at the same place, through a view that shows the place
+    too. Were the scanner to change only the row named, this would fail, and the refusals could be narrowed. Sent to the
+    adapter without a decision, it is refused by the same rule."""
     adapter, _runtime_, _prefix = paths["single"]
     for table in ("range_p", "inh_parent", "v_part_ctid"):
         _refill(postgres)
         before = _now(postgres)
-        adapter.execute(f"UPDATE {table} SET amount = amount + 1000 WHERE id = 2")
+        write = f"UPDATE {table} SET amount = amount + 1000 WHERE id = 2"
+        with pytest.raises(StatementNotSent, match=f"{table}.* this deployment writes it through DuckDB"):
+            adapter.execute(write)
+        assert _changes(before, _now(postgres)) == {}
+        with adapter._con.cursor() as duckdbs_own:
+            duckdbs_own.execute("USE src.public")
+            duckdbs_own.execute(write)
         changed = _changes(before, _now(postgres))
         # Two rows, each in a table of its own, each replaced by its updated self.
         assert len(changed) == 2 and all(len(gone) == len(new) == 1 for gone, new in changed.values()), (table,

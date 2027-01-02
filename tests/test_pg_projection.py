@@ -17,7 +17,7 @@ import duckdb
 import pytest
 
 import mnemiq.adapters.duckdb as duckdb_module
-from mnemiq.adapters import pg_projection
+from mnemiq.adapters import call_locks, pg_projection
 from mnemiq.adapters.pg_projection import (STALE, TOO_DEEP, UNHELD_DIGITS, UNTOLD, UNTRUSTED_CAST, UNTRUSTED_OWNER,
                                            ColumnFacts, Part)
 from mnemiq.adapters.base import NoConnectionInTime, QueryTimedOut, SourceNotReached
@@ -71,7 +71,8 @@ def test_a_record_is_text_only_where_it_says_so_for_as_many_levels_as_the_type_h
     ((1000, 1000), "DOUBLE"), ((1000, -1000), "DOUBLE"), ((1, 2), None), ((2, 5), None), ((5, 6), None),
     ((19, 38), None), ((37, 38), None), ((38, -254), None), ((18, 19), None), ((10, 38), None), ((38, 39), None),
     ((38, 256), None), ((3, 1000), None), ((38, -1), None), ((18, -1), None), ((3, -1000), None),
-    ((38, -1000), None), (None, "DOUBLE")])
+    ((38, 2), "DECIMAL(38,2)"), ((39, 2), "DOUBLE"), ((300, 256), "DOUBLE"), ((3, -2), None), ((4, 18), None),
+    ((4, 19), None), ((18, 38), None), ((19, 39), None), ((38, -1000), None), (None, "DOUBLE")])
 def test_a_numeric_is_recorded_by_the_digits_its_type_modifier_holds(digits, recorded):
     """Read by that record alone, a column and an array; and one of digits DuckDB has no decimal for by none, which no
     reading of the catalogue again would mend."""
@@ -522,9 +523,15 @@ def test_the_plans_scans_are_read_with_every_projected_column_from_any_depth():
     assert cursor.sql == ["EXPLAIN (FORMAT JSON) SELECT 1"]
     write = _plan(_node("PG_UPDATE", [_node("POSTGRES_SCAN", Table="tv", Projections=["vc", "id"])]))
     assert duckdb_module.projected_scans(_Planned(write), "UPDATE") == [("tv", ("vc", "id"))]
-    # A query `postgres_query` sends as written, which both deciders refuse, and the cache's reset read no table.
-    for node in ("POSTGRES_QUERY", "PG_CLEAR_CACHE", "PG_INSERT", "PG_DELETE"):
+    for node in ("PG_CLEAR_CACHE", "PG_INSERT", "PG_DELETE"):  # none reads a table itself
         assert duckdb_module.projected_scans(_Planned(_plan(_node(node, Projections="one"))), "SELECT 1") == []
+
+
+@pytest.mark.parametrize("node", ["POSTGRES_QUERY", "CREATE_VIEW", "CREATE_MACRO"])
+def test_a_plan_that_reads_the_source_where_its_scans_do_not_show_it_is_refused(node):
+    """A query `postgres_query` sends as written, and one kept in a view or a macro of DuckDB's for a later statement."""
+    with pytest.raises(duckdb.PermissionException):
+        duckdb_module.projected_scans(_Planned(_plan(_node("FILTER", [_node(node, Projections="one")]))), "SELECT 1")
 
 
 @pytest.mark.parametrize("rows", [
@@ -613,7 +620,7 @@ class _Timed:
         elif sql == duckdb_module._POSTGRES_CATALOGS:
             self.rows = [(catalog,) for catalog in self.catalogs]
         elif sql == duckdb_module._RECORDED_NAMES:
-            self.rows = [(self.catalogs[0], "t")]
+            self.rows = [(self.catalogs[0], "t", "public")]
         elif sql.startswith("SELECT * FROM postgres_query("):
             self.rows = [("public", "t", "c", None, self.live, -1, self.live or 869, False,
                           "int4" if self.live else "inet", None, True, None, None)]
@@ -1061,6 +1068,99 @@ def test_a_read_whose_plan_calls_pg_clear_cache_is_checked_again_from_its_start_
     assert _sent_as(cursor, sql) == ["exclusive"]
 
 
+def test_what_is_known_of_the_record_is_forgotten_after_each_statement_of_a_string_that_may_have_changed_it():
+    """The string is one hold of the lock, so what it is known by does not wait for the hold's end."""
+    lock, known = duckdb_module._CatalogueLock(), []
+
+    class _Asked(_Locked):
+        def execute(self, sql, *args):
+            if sql.startswith("EXPLAIN (FORMAT JSON) "):  # the check of a statement begins; it learns it
+                known.append(lock.record_held)
+                lock.record_held = True
+            return super().execute(sql, *args)
+
+    duckdb_module._send(_Asked(lock, plan=()), "SELECT 1; CALL pg_clear_cache(); SELECT 2", True, None, lock=lock)
+    # of the two plans of each check, the first begins it; each held exclusive: any of them may have changed it
+    assert known == [False, True] * 3, known
+    assert lock.record_held is False
+    cursor = _Locked(lock)
+    with duckdb_module._Hold(lock, duckdb_module._Waiting(None, None), exclusive=True) as hold:
+        lock.record_held = True
+        hold.read_again(cursor)
+        assert lock.record_held is False
+
+
+def test_a_later_statement_whose_plan_calls_pg_clear_cache_waits_for_no_other_call():
+    """Its call holds what the statements before it read (`_Locks`): it holds the lock alone where no other call holds it,
+    and is refused at once where one does."""
+    lock = duckdb_module._CatalogueLock()
+    cursor = _Locked(lock, plan=("POSTGRES_SCAN", "PG_CLEAR_CACHE"))
+    locks = call_locks._Locks(duckdb.connect(), cursor, (), lock, duckdb_module._Waiting(None, None))
+    locks.statement(duckdb.StatementType.SELECT, later=True)
+    (statement,) = duckdb.connect().extract_statements("SELECT c FROM t, pg_clear_cache()")
+
+    def check() -> None:
+        with duckdb_module._Hold(lock, duckdb_module._Waiting(None, None), exclusive=False) as hold:
+            duckdb_module.check_projections(duckdb_module._Bounded(cursor, None, None, {}, locks), statement, hold)
+
+    with pytest.raises(duckdb_module._CheckAgain):
+        check()
+    holder, held, gives, _ = _holding(lock, exclusive=False)
+    assert held.wait(5)
+    started = time.monotonic()
+    with pytest.raises(duckdb.PermissionException, match="may be sent again"):
+        check()
+    assert time.monotonic() - started < 1
+    gives.set()
+    holder.join(5)
+    assert lock._owner is None and not lock._shared
+
+
+def test_a_call_that_runs_out_of_time_as_it_begins_again_is_answered_as_the_source_not_answering():
+    class _NeverGiven:
+        """A call's locks that are not to be had, its time running out as its transaction begins again."""
+
+        gave_way = False
+
+        def statement(self, kind, later) -> None:
+            pass
+
+        def ready(self, cursor, text) -> None:
+            raise call_locks._BeginAgain()
+
+        def give_back(self) -> None:
+            raise duckdb.InterruptException("INTERRUPT Error: Interrupted!")
+
+        def ran_out(self, exc) -> NoConnectionInTime:
+            return NoConnectionInTime("until its time ran out")
+
+    lock = duckdb_module._CatalogueLock()
+    with pytest.raises(NoConnectionInTime, match="until its time ran out"):
+        duckdb_module._send(_Locked(lock), "SELECT c FROM t", True, None, lock=lock, locks=_NeverGiven())
+
+
+@pytest.mark.parametrize("sql", ["CREATE VIEW made AS SELECT 1 AS id", "CREATE TEMP VIEW made AS SELECT 1 AS id",
+                                 "CREATE OR REPLACE MACRO made(x) AS x + 1", "CREATE MACRO made() AS TABLE SELECT 1 AS id"])
+def test_no_view_or_macro_is_made_that_a_later_statement_could_read_by(sql):
+    con, admission = duckdb.connect(), duckdb_module.Admission(1, 5)
+    with pytest.raises(duckdb.PermissionException):
+        duckdb_module.execute_rows_bounded(con, sql, 5, (), admission, checked=True)
+    assert con.execute("SELECT count(*) FROM duckdb_functions() WHERE NOT internal").fetchone() == (0,)
+    assert con.execute("SELECT count(*) FROM duckdb_views() WHERE NOT internal").fetchone() == (0,)
+
+
+def test_a_string_of_statements_is_one_hold_of_the_lock_exclusive_where_one_of_them_has_to_be():
+    for sql, held in (("SELECT c FROM t; SELECT c FROM t", "shared"),
+                      ("SELECT c FROM t; CALL pg_clear_cache(); SELECT c FROM t", "exclusive")):
+        lock, taken = duckdb_module._CatalogueLock(), []
+        acquire = lock.acquire
+        lock.acquire = lambda exclusive, waiting, take=acquire, to=taken: (to.append(exclusive), take(exclusive, waiting))
+        cursor = _Locked(lock, plan=())
+        duckdb_module._send(cursor, sql, True, None, lock=lock)
+        assert taken == [held == "exclusive"] and all(how == held for _, how in cursor.sql), (taken, cursor.sql)
+        assert lock._owner is None and not lock._shared
+
+
 def test_a_call_that_must_have_the_record_read_again_gives_up_its_hold_and_checks_again_from_the_start():
     """The call holds the lock shared through its check; DuckDB's record stale, it gives up its hold -- never waiting
     on its own --, has the record read again holding the lock alone, and holds it alone until it has checked the
@@ -1382,22 +1482,18 @@ def test_a_call_with_no_limit_of_its_own_waits_for_the_lock_no_longer_than_the_s
 
 def test_a_call_that_starts_again_has_what_is_left_of_its_time_limit(monkeypatch):
     """Not the whole of it again: the source took its time not to answer about the table the call writes."""
-    limits, bounded = [], duckdb_module._bounded
-
-    def called(con, setup, sql, timeout_s, *rest, **more):
-        limits.append(timeout_s)
-        return bounded(con, setup, sql, timeout_s, *rest, **more)
+    limits: list[float] = []
 
     def unanswered(cursor, statement, hold, targets) -> None:
+        limits.append(cursor._waiting.deadline - time.monotonic())
         if targets:
             time.sleep(0.2)
             raise duckdb_module._TargetUnread("src")
 
-    monkeypatch.setattr(duckdb_module, "_bounded", called)
     monkeypatch.setattr(duckdb_module, "check_projections", unanswered)
     assert duckdb_module.execute_rows_bounded(duckdb.connect(), "SELECT 1", 30, (), duckdb_module.Admission(1, 30),
                                               checked=True, targets=("src",)) == [(1,)]
-    assert len(limits) == 2 and limits[0] == 30 and 0 < limits[1] <= 29.8
+    assert len(limits) == 2 and limits[0] <= 30 and 0 < limits[1] <= limits[0] - 0.2
 
 
 def test_a_turn_whose_budget_is_spent_sends_none_of_the_checks_reads_and_the_check_records_no_send():

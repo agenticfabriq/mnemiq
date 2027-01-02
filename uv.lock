@@ -816,7 +816,7 @@ requires-dist = [
     { name = "databricks-sdk", marker = "extra == 'warehouse'", specifier = ">=0.30" },
     { name = "databricks-sql-connector", marker = "extra == 'databricks'", specifier = ">=3" },
     { name = "databricks-sql-connector", marker = "extra == 'warehouse'", specifier = ">=3" },
-    { name = "duckdb", specifier = ">=1.2,<2" },
+    { name = "duckdb", specifier = ">=1.5.4,<2" },
     { name = "fastapi", marker = "extra == 'dev'", specifier = ">=0.115" },
     { name = "fastapi", marker = "extra == 'server'", specifier = ">=0.115" },
     { name = "filelock", marker = "extra == 'snowflake'", specifier = ">=4.3.0" },

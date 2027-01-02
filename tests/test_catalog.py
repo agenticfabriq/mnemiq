@@ -27,10 +27,10 @@ def test_introspect_returns_tables_with_columns():
     # Against the SOURCE, not a frozen number. `== 29` broke when the catalogue reached 32,
     # and a count that has to be edited whenever the schema changes fails on the one event
     # that is not a defect. This still catches introspection dropping a table.
-    assert len(tables) == source_table_count(adapter)
+    assert len(tables) == source_table_count()
     # And the fixture is really seeded -- the equality above would pass on a half-seeded ACME
     # agreeing with itself.
-    assert_acme_seeded(adapter)
+    assert_acme_seeded()
     party = next(t for t in tables if t.name == "party")
     colnames = {c.name for c in party.columns}
     assert "party_type_code" in colnames  # from Party.csv header

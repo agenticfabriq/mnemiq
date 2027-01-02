@@ -1205,8 +1205,9 @@ FIELD_READERS = {
         "semantic/cards.py", "semantic/fit.py",  # a column's, from the request's snapshot
         "semantic/withheld.py",  # the scoping
         # another object's: a cursor's (`adapters`), a setting's (`config.py`), a Superset measure's
-        "adapters/oracle.py", "adapters/pg.py", "adapters/sqlite.py", "config.py", "server/superset_build.py",
-        "superset/build_store.py", "superset/measure_actions.py", "superset/measures.py", "superset/planner.py",
+        "adapters/oracle.py", "adapters/pg.py", "adapters/pg_scanner.py", "adapters/sqlite.py", "config.py",
+        "server/superset_build.py", "superset/build_store.py", "superset/measure_actions.py", "superset/measures.py",
+        "superset/planner.py",
         "metrics/step.py",  # a governed metric's own meaning, in the metric step's prompt; never a column's
     },
     "table_facts": {
