@@ -565,6 +565,8 @@ ORDINARY = [
     "SELECT c.id, holder.n FROM claim c WHERE holder.id = 7", "SELECT claim.id, memo.id AS m FROM claim JOIN memo ON memo.id = claim.id",
     "SELECT id FROM claim WHERE EXISTS (SELECT 1 FROM memo WHERE holder.n = 'z-7' AND memo.id = claim.id)",
     "UPDATE claim SET n = claim.holder.n WHERE main.claim.id = 1", "DELETE FROM claim WHERE claim.holder.id = 7",
+    "SELECT holder.n AS holder FROM claim", "SELECT lower(holder.n) AS holder FROM claim",
+    "SELECT main.id FROM (SELECT main.claim.id FROM claim) main",
 ]
 
 
@@ -588,6 +590,60 @@ def test_ordinary_dotted_names_answer_as_the_engine_reads_them(sql, full, types)
         assert not isinstance(words, str) and _rows(con, verdict.target_sql, state) == words
     finally:
         con.close()
+
+
+def test_the_policy_s_types_are_read_where_the_caller_gives_none():
+    sql = "SELECT id, (SELECT holder.n FROM claim c LIMIT 1) AS holder FROM claim"
+    for types, answers in ((ONE_TYPES, True), ({}, False)):
+        verdict = decide(sql, ONE, policy=AccessPolicy(policy_schema=ONE, policy_types=types), dialect="duckdb", target="duckdb")
+        assert isinstance(verdict, Approved) is answers, verdict
+
+
+def test_an_insert_s_own_query_does_not_see_the_table_it_writes():
+    """The table written has a column `main` with fields, and the name is read from the query's own table."""
+    verdict = _one("INSERT INTO s (id) SELECT main.claim.id FROM claim WHERE main.claim.id = 2")
+    assert isinstance(verdict, ApprovedWrite), verdict
+    con = _one_file(7)
+    con.execute(verdict.target_sql)
+    assert con.execute("SELECT id FROM s ORDER BY id").fetchall() == [(1,), (2,)]
+    con.close()
+
+
+@pytest.mark.parametrize("sql", ["SELECT own.main.claim AS v FROM claim", "DELETE FROM claim WHERE own.main.claim IS NULL",
+                                 "SELECT n.holder.id AS n FROM claim"])
+def test_a_field_that_may_be_a_whole_row_or_an_output_s_name_is_refused(sql):
+    assert isinstance(_one(sql), Refusal)
+
+
+def test_a_source_s_registered_schema_settles_a_name_beside_an_output_of_it():
+    """`main` is the schema of the table, and the name of the output too."""
+    for sql in ("SELECT main.o.id AS main FROM fa.o", "SELECT concat(main.o.n, '') AS main FROM fa.o"):
+        assert isinstance(_federated(sql), Approved), sql
+
+
+@pytest.mark.parametrize("variant", ["ungranted", "denied", "masked"])
+@pytest.mark.parametrize("sql", [
+    "SELECT id FROM claim WHERE EXISTS (SELECT 1 FROM note WHERE holder.n = 'z-7')",
+    "SELECT id FROM claim WHERE EXISTS (SELECT 1 FROM note k WHERE k.id = 1 AND holder.n = 'z-7')",
+    "DELETE FROM claim WHERE EXISTS (SELECT 1 FROM note WHERE holder.n = 'z-7')"])
+def test_a_column_known_to_hold_no_fields_is_one_reading_of_a_nearer_name(sql, variant):
+    """A table's own column of the name, of a type that has no fields, in the query the name stands in."""
+    schema = {**ONE, "note": {"id", "holder"}}
+    types = {**ONE_TYPES, "note": {"id": "INTEGER", "holder": "VARCHAR"}}
+    state, pair = "SELECT 1" if sql.startswith("SELECT") else "SELECT id FROM claim ORDER BY id", (_one_file(7), _one_file(8))
+    try:
+        for con in pair:
+            con.execute("CREATE TABLE note (id INTEGER, holder VARCHAR); INSERT INTO note VALUES (1, 'x')")
+        assert _rows(pair[0], sql, state) != _rows(pair[1], sql, state), "the case proves nothing"
+    finally:
+        for con in pair:
+            con.close()
+    visible = {**schema, "claim": ONE["claim"] - {"holder"}} if variant == "ungranted" else schema
+    policy = AccessPolicy(policy_schema=schema, policy_types=types, **({} if variant == "ungranted" else {variant: ONE_RULED}))
+    verdict = (decide(sql, visible, policy=policy, dialect="duckdb", target="duckdb", types=types) if state == "SELECT 1" else
+               decide_write(sql, visible, GrantSet(frozenset(schema), writable=frozenset(schema)), policy=policy,
+                            dialect="duckdb", target="duckdb", writes_enabled=True, types=types))
+    assert isinstance(verdict, Refusal), verdict
 
 
 @pytest.mark.parametrize("sql", [

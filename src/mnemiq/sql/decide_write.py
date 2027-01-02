@@ -694,7 +694,7 @@ def decide_write(
     shaped = check_write_shape(sql, dialect=dialect, executes_as=target, columns=visible)
     if isinstance(shaped, Refusal):
         return shaped
-    known = known_columns(visible, policy, registry, types)  # one map for each check, as in `decide`
+    known = known_columns(visible, policy, registry, types)  # one map, which the checks below share
     if target.lower() == "oracle":
         # Each date truncation another dialect writes is made Oracle's TRUNC by the format meaning its unit, or the
         # write refused (`date_trunc`), as a read is where it is rendered for Oracle (`decide._as_oracle_receives`):
