@@ -18,6 +18,9 @@ from __future__ import annotations
 from mnemiq.authz.grants import GrantSet
 from mnemiq.contract import Snapshot
 from mnemiq.contract.semantic import Column
+from mnemiq.semantic.measures import read_raw
+from mnemiq.semantic.retrieval import _reads_only_raw, examples_shown
+from mnemiq.semantic.withheld import reads
 from mnemiq.sql.policy import AccessPolicy
 
 # One coded value groups every row into a single bucket; hundreds is an identifier wearing a
@@ -67,12 +70,16 @@ def compose_starters(
     out: list[str] = []
 
     # The snapshot's own examples first: a question written for this source, by enrichment or a certified record, beats
-    # anything composed. Scoped by the tables it reads, not by its own name. A correction's question (`corrections`) is never
-    # offered: it is somebody's own words, which can name a person, and only its tables are checked here.
-    for example in snapshot.examples:
+    # anything composed. Each as the prompt may carry it: by the words of one the model wrote (`examples_shown`), by every
+    # table it reads, and by the columns its SQL reads. A correction's question (`corrections`) is never offered: it is
+    # somebody's own words, which can name a person.
+    hidden = frozenset((c.object_id, c.name) for c in snapshot.columns if not read_raw(c, grants))
+    for example in examples_shown(snapshot, grants):
+        if len(set(out)) >= limit:
+            break  # its SQL is parsed to be checked, so no more are than can be offered
         question = (example.question or "").strip()
-        reads = example.tables or ([example.object_id] if example.object_id else [])
-        if question and reads and all(grants.allows(t) for t in reads):
+        tables = reads(example)
+        if question and tables and all(grants.allows(t) for t in tables) and _reads_only_raw(example.sql, hidden):
             out.append(question)
 
     readable = [c for c in snapshot.columns if _readable(c, grants, policy)]

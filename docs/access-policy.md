@@ -52,6 +52,12 @@ An identity holding several roles may read every table any of them grants. Two r
 
 **Enrich again after upgrading.** A snapshot made before mnemiq had this rule does not record which columns the model gave no level for, so they are read as not personal until their tables are enriched again. `mnemiq enrich --add` enriches only the tables listed and keeps every other as it was.
 
+**An example question is shown only to someone who may read what it could name.** A snapshot can hold questions with the SQL that answers each, certified in Verity or written by the model (`MNEMIQ_ENRICH_EXAMPLES`). The opening screen offers a few, and the model is shown those most like the question asked. In both places:
+
+- A question whose SQL reads a column someone may not read raw is not shown to them.
+- One the model wrote can name anything it was shown about its table. So it is shown only to someone who reads every column of that table and of each table its SQL reads, and who is granted every table joined to it and reads the columns of those joins. Where its table carries a database comment, the joins could not be read, or several sources are served as one, it is shown only to someone from whom nothing is withheld.
+- One a person certified, and a correction a person approved, is held to its SQL. Whoever certifies a question chooses its words for everyone who may read what it reads.
+
 In Superset mode no column is hidden by its level, since Superset decides who reads what. There `--add` needs `--for-superset` for an Oracle source, and is not available for one enriched through Superset: run `mnemiq enrich` again.
 
 ## Row filters
@@ -63,6 +69,8 @@ In Superset mode no column is hidden by its level, since Superset decides who re
 **A filter is written in the source's own SQL.** It is applied only to a statement decided as the engine that runs it, which is how every mnemiq entry point decides. Translated between dialects, a filter can keep a row it means to remove: DuckDB's `greatest` and `concat` skip a NULL argument, and SQLite's and MySQL's give NULL. So a statement decided in one dialect for another engine is refused on a table with a filter. That applies when you call `decide` directly with a `dialect` and `target` that differ, and its defaults (DuckDB for Postgres) are such a pair. Masks are not translated text and still apply.
 
 **A filter runs as you wrote it.** mnemiq parses a filter to check what it reads, and puts your text into the statement, in parentheses and closed on a line of its own, never its parser's reprint of it: a reprint can drop what the parser has no place for, such as the null ordering of DuckDB's `list_reverse_sort`. A closing semicolon is left off, and a trailing `--` comment ends at that line. Under federation, a table the filter reads as `catalog.table` is written `catalog.schema.table`, as the statement's own tables are.
+
+**The tables a filter names are the source's own,** whatever a statement calls its `WITH` queries: where a filter is applied, they are sent under names of mnemiq's own, which begin with `mnemiq_with`, so give no table of the source such a name. On Oracle, a `WITH` query that reads its own name, or a later one's, is refused there, with a request to rename it, but for the recursive part of a query written `WITH RECURSIVE`.
 
 **Write every name so its parser reads it as one.** The engine runs your text and the checks read its parse, so a filter holding a word the parse drops or reads as a date part, where the engine could read a column, is refused as not a valid predicate: in `date_diff(day, a, b)` DuckDB reads `day` as a column the checks never saw. Write a date part or a constant quoted, `date_diff('day', a, b)`. A word the engine reserves, and a keyword where no name can stand, are fine. The caller is told only that the policy is not valid; the server's log names the words.
 

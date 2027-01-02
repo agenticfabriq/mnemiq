@@ -456,9 +456,10 @@ def _missed_reads(ast: exp.Expression, walked: list[exp.Table], dialect: str | N
 # binding of a name in a WITH unless told another engine's: earlier siblings in scope, the CTE itself only under RECURSIVE, a
 # later sibling never. Postgres binds a later sibling under RECURSIVE and SQLite always, so there
 # the policy rewrite would wrap a CTE's output as if it were the table -- measured on Postgres 16,
-# `[40]` for `[1, 40]`. Oracle is on the list by measurement, not by modelling: it refuses a
-# forward reference (ORA-32031) and rejects a rewritten self-reference (ORA-32042), so a mismatch
-# there errors rather than answers (mnemiq-internal, 2026-10-14-m150-oracle-forward-cte-binding).
+# `[40]` for `[1, 40]`. Oracle is on the list by measurement, not by modelling: it takes a CTE's own name inside it, and a
+# later sibling's, for that CTE. Under a row filter such a statement is refused (`rls._taken_by_oracle`). Under a mask
+# alone Oracle refuses a forward reference (ORA-32031) and a self-reference the mask's rewrite changed (ORA-32042), and
+# answers, as it was written, one the rewrite left alone (mnemiq-internal, 2026-10-14-m150-oracle-forward-cte-binding).
 POLICY_TARGETS = frozenset({"duckdb", "oracle"})
 
 
@@ -753,7 +754,7 @@ def _by_name_outputs(source: exp.Expression | None) -> list[exp.Identifier] | No
 
 
 def fields_as_members(ast: exp.Expression, dialect: str | None = None,
-                      columns: dict[str, set[str]] | None = None):
+                      columns: dict[str, set[str]] | None = None, settled: set[int] | frozenset[int] = frozenset()):
     """Rewrite, in place, every column reference that reads a FIELD of another column into a
     field access over that column, so each column rule reads the column (M165).
 
@@ -806,6 +807,8 @@ def fields_as_members(ast: exp.Expression, dialect: str | None = None,
     (DuckDB folds their names too, measured), and a set operation through each branch. A scope
     whose sources share a name is refused on every engine: sqlglot cannot say which one a
     qualifier there names, and DuckDB runs one (`FROM claim c, (SELECT 1) c`).
+
+    `settled`, where given, holds the `id` of each column whose whole name has been read already (`dotted.settle`).
     """
     # Each name a source can be known by, as written -> as the engine resolves it. A scope keys
     # its sources by the written text, so this is how a key is resolved.
@@ -884,7 +887,7 @@ def fields_as_members(ast: exp.Expression, dialect: str | None = None,
         return found
 
     binds_nearer = (dialect or "").lower() != "oracle"
-    seen: set[int] = set()
+    seen: set[int] = set(settled)
     root = _bound_root(ast, dialect)
     if root is not None and not _unscoped_ctes(ast, root):
         scopes = list(root.traverse())
@@ -1010,11 +1013,14 @@ class KnownColumns(dict):
 
     complete: frozenset[str] = frozenset()
     stored: dict[str, set[str]] | None = None
+    schemas: dict[str, str] = {}  # a federation's registry: the schema each catalog's tables are in
+    types: dict[str, dict[str, str]] = {}  # each column's declared type, by table, as the snapshot has them
 
 
-def known_columns(visible, policy=None) -> KnownColumns:
+def known_columns(visible, policy=None, registry: dict[str, str] | None = None, types=None) -> KnownColumns:
     """Every column the decider is told a table has: the grant's, and the policy's (M167)."""
     known = KnownColumns({table: set(names) for table, names in (visible or {}).items()})
+    known.schemas, known.types = registry or {}, types or (policy.policy_types if policy is not None else {})
     if policy is not None:
         for table, names in (policy.policy_schema or {}).items():
             known.setdefault(table, set()).update(names)
@@ -1176,6 +1182,58 @@ def _named_by(scope, source: str, qualifier: str | None, dialect: str | None) ->
     own name exactly (`_source_name`), so on PostgreSQL `o` names `claim o` and not `other "O"`,
     and on DuckDB, which folds quoted names, both."""
     return qualifier is not None and _source_name(scope, source, dialect) == qualifier
+
+
+def goes_by(entry: exp.Expression, qualifier: list[exp.Expression], dialect: str | None, columns,
+            base: bool = True) -> bool | None:
+    """Whether the FROM entry `entry` goes by the `qualifier` of a name, its parts in order: yes, no, or None where that
+    cannot be told. By no part, every one does; by one, the one of that name. More parts are those of a table's own
+    name, so only a table read under it has them (`base`: no derived table and no WITH query), never one given an alias
+    (measured on DuckDB 1.5 and PostgreSQL 16, which pass over each of these to the table further out; SQLite reads
+    `main.t.x` from `claim AS t`). Every part is compared: a federation's table, written `fa.o`, has the schema its
+    catalog is registered with (`KnownColumns.schemas`); a map made without them answers None where a name's schema would
+    decide, so every check of the statement is given the one map that has them. What nothing says of a table's name cannot
+    be told, a part that is a catalog the schema lists tables of aside."""
+    if not qualifier:
+        return True
+    if resolve_identifier(qualifier[-1], dialect) != entry_name(entry, dialect):
+        return False
+    asked = [resolve_identifier(part, dialect) for part in qualifier[:-1]]
+    if not asked:
+        return True
+    if not base or not isinstance(entry, exp.Table) or (
+            entry.args.get("alias") is not None and (dialect or "").lower() != "sqlite"):
+        return False
+    held = [resolve_identifier(part, dialect) for part in entry.parts[:-1]]
+    schemas = {resolve(catalog, quoted=True, dialect=dialect): resolve(schema, quoted=True, dialect=dialect)
+               for catalog, schema in getattr(columns, "schemas", {}).items()}
+    if len(held) == 1 and held[0] in schemas:
+        held.append(schemas[held[0]])
+    if len(held) == 2:
+        return asked in (held, held[:1], held[1:])
+    if asked == held:
+        return True
+    catalogs = {resolve(key.partition(".")[0], quoted=True, dialect=dialect) for key in columns or () if "." in key}
+    told = held and held not in (asked[:1], asked[1:]) and (len(asked) > 1 or asked[0] in catalogs)
+    return False if told else None
+
+
+# The qualifier `_qualifier_in` gives a name written in full that no item of a scope's FROM has: no item goes by it.
+_ELSEWHERE = "\0elsewhere"
+
+
+def _qualifier_in(scope, column: exp.Column, dialect: str | None, columns) -> str | None:
+    """The qualifier of `column` as `scope` reads it, resolved; `_ELSEWHERE` where what goes by it in `scope`'s FROM is
+    not the table that the name written with a catalog or a schema names (`goes_by`): every engine measured passes
+    over such an item, to the table of that name further out."""
+    name = resolve_identifier(column.args.get("table"), dialect)
+    if column.args.get("db") is None:
+        return name
+    named = [entry for held, entry, _ in level_sources(scope, dialect) if held == name]
+    if not named or any(goes_by(entry, column.parts[:-1], dialect, columns, base_key(scope, entry, dialect) is not None)
+                        is not False for entry in named):
+        return name
+    return _ELSEWHERE
 
 
 def shared_names(scope, dialect: str | None) -> set[str]:
@@ -2022,9 +2080,8 @@ def _unseen_qualifier(scope, seen, qualifier: str, dialect: str | None) -> bool:
                                     for key in _from_items(scope) if key not in seen)
 
 
-def _bound_outward(scope, qualifier: str, column: exp.Column, columns, dialect: str | None,
-                   where: list | None = None):
-    """Where the engine binds a qualifier its own scope names but whose source exposes nothing
+def _bound_outward(scope, column: exp.Column, columns, dialect: str | None, where: list | None = None):
+    """Where the engine binds a `column` whose qualifier its own scope names but whose source exposes nothing
     under the column's name, or that no source of its own scope goes by: the nearest enclosing scope
     naming it, among the scopes the engine reads names from (`_scopes_read`). sqlglot lists such a
     column in no enclosing scope, since the qualifier IS a source of its own, so the walk up is
@@ -2041,6 +2098,7 @@ def _bound_outward(scope, qualifier: str, column: exp.Column, columns, dialect: 
         if not isinstance(ancestor.expression, exp.Query):
             return None  # a write's own scope: its target is bound by `_target_reads`, below
         local, by_alias, _, _, shared = _scope_names(ancestor, dialect)
+        qualifier = _qualifier_in(ancestor, column, dialect, columns)
         if qualifier in shared:
             return ("table", AMBIGUOUS_SOURCE)
         if _unseen_qualifier(ancestor, seen, qualifier, dialect):
@@ -3093,7 +3151,7 @@ def column_tables(ast: exp.Expression, dialect: str | None = None,
                 if not (isinstance(star.this, exp.Star) and star.table
                         and star.find_ancestor(exp.Select) is scope.expression):
                     continue
-                qualifier = resolve_identifier(star.args.get("table"), dialect)
+                qualifier = _qualifier_in(scope, star, dialect, columns)
                 if qualifier in shared:
                     out[id(star)] = AMBIGUOUS_SOURCE
                 elif _unseen_qualifier(scope, _seen_from(star, scope.expression, sight), qualifier, dialect):
@@ -3114,7 +3172,7 @@ def column_tables(ast: exp.Expression, dialect: str | None = None,
             # read of claim's, deny and mask included (Codex's review of #167).
             if id(column) in settled:
                 continue
-            qualifier = resolve_identifier(column.args.get("table"), dialect)
+            qualifier = _qualifier_in(scope, column, dialect, columns)
             if not qualifier:
                 # An unqualified column in a scope whose only source is a derived table or CTE
                 # reads it as a qualified one would, so both spellings resolve the same way:
@@ -3332,7 +3390,7 @@ def column_tables(ast: exp.Expression, dialect: str | None = None,
                 if found is None and own_query and _may_be_engine_named(by_alias[qualifier], column, columns, dialect):
                     found = ("table", UNTOLD_OUTPUT)  # the engine may read it there: not past that source
                 if found is None:
-                    found = _bound_outward(scope, qualifier, column, columns, dialect, where)
+                    found = _bound_outward(scope, column, columns, dialect, where)
                 if found is None:
                     continue  # no scope exposes it: unbound, and `check_access` refuses it
                 settled.add(id(column))
@@ -3350,7 +3408,7 @@ def column_tables(ast: exp.Expression, dialect: str | None = None,
                 # the walk is made here, by the engine's names; a qualifier no scope names is left
                 # unbound, and `check_access` refuses it.
                 where = []
-                found = _bound_outward(scope, qualifier, column, columns, dialect, where)
+                found = _bound_outward(scope, column, columns, dialect, where)
                 if found is None:
                     continue
                 settled.add(id(column))
@@ -3371,7 +3429,8 @@ def column_tables(ast: exp.Expression, dialect: str | None = None,
         known_as = resolve_identifier(target.args.get("alias") or target.this, dialect)
         for column in ast.find_all(exp.Column):
             if (known_as is not None and id(column) not in settled
-                    and resolve_identifier(column.args.get("table"), dialect) == known_as):
+                    and resolve_identifier(column.args.get("table"), dialect) == known_as
+                    and goes_by(target, column.parts[:-1], dialect, columns) is not False):
                 out[id(column)] = key
                 record_item(column, None, target)
     return out
@@ -3544,7 +3603,7 @@ def another_reading(scope, column: exp.Column, dialect: str | None, columns, typ
         return None
     qualifier = resolve_identifier(column.args.get("table"), dialect)
     duck = (dialect or "").lower() == "duckdb"
-    name = column.args["table"]
+    name = column.parts[0]  # DuckDB reads `fa.o.x` as a field of a column `fa`
     levels = sources_seen(scope, dialect)
     for depth, (level, entries) in enumerate(levels):
         found = [(node, source) for named, node, source in entries if named == qualifier]
@@ -3675,6 +3734,8 @@ class _WriteSources:
             matches = [item for item in pool if self._name_of(item) == qualifier]
             if len(matches) > 1:
                 return ("table", AMBIGUOUS_SOURCE)
+            if matches and goes_by(matches[0], column.parts[:-1], self.dialect, self.columns) is False:
+                return None  # not the table the name written in full names
             if matches and isinstance(matches[0], exp.Table):
                 return ("table", object_key(matches[0]))
             if matches and self._holds(matches[0], column) == "named":

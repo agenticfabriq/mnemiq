@@ -96,8 +96,14 @@ def withhold(snapshot: Snapshot, keeps: Callable[[str], bool], *, harvested: boo
     if (all(new is old for new, old in zip(columns, snapshot.columns)) and len(facts) == len(snapshot.table_facts)
             and len(examples) == len(snapshot.examples) and len(corrections) == len(snapshot.corrections)):
         return snapshot
-    return snapshot.model_copy(update={"columns": columns, "table_facts": facts, "examples": examples,
-                                       "corrections": corrections})
+    update = {"columns": columns, "table_facts": facts, "examples": examples, "corrections": corrections}
+    if (any(one.source == _CERTIFIED for one in snapshot.examples)
+            and not any(one.source == _CERTIFIED for one in examples)):
+        # Every certified example went, so the references to them go too: references with no example marked would say
+        # that these were laid before any was marked, and that none left can be told from one of them
+        # (`feedback.lay.unmarked_certified`).
+        update["certified_refs"] = [ref for ref in snapshot.certified_refs if ref.object_type != "example"]
+    return snapshot.model_copy(update=update)
 
 
 def _withheld(column, *, harvested: bool, shown: bool, certified: bool):

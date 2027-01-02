@@ -11,6 +11,7 @@ from mnemiq.enrichment.proposals import _clean_text, _extract_json
 from mnemiq.execute.runner import ExecutionError, run
 from mnemiq.semantic.cards import build_cards
 from mnemiq.sql.decide import decide
+from mnemiq.sql.policy import AccessPolicy
 from mnemiq.sql.fanout_check import key_facts
 from mnemiq.sql.schema import column_types
 from mnemiq.sql.verdict import Approved
@@ -126,8 +127,9 @@ def enrich_examples(
         for p in proposals:
             if n >= per_table:
                 break
+            # Each table it may read is listed whole, which the decider is told by a policy that rules nothing.
             verdict = decide(p.sql, visible, adapter=adapter, dialect=dialect, target=dialect,
-                             keys=keys, types=types)
+                             policy=AccessPolicy(policy_schema=visible), keys=keys, types=types)
             if not isinstance(verdict, Approved):
                 continue
             try:

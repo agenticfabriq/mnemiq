@@ -2298,7 +2298,7 @@ def check_opaque_columns(ast: exp.Expression, opaque, dialect: str | None = None
     # What the caller's schema lists in full stays so (M215): read as listed from the grant alone,
     # `plain` before `vc_t` would settle `leaked` on plain, which computes nothing.
     schema = KnownColumns({table: set(names) for table, names in (columns or {}).items()})
-    schema.complete = getattr(columns, "complete", frozenset())
+    schema.complete, schema.schemas = getattr(columns, "complete", frozenset()), getattr(columns, "schemas", {})
     for table, name in opaque:
         schema.setdefault(table, set()).add(name)
     named: set[int] = set()  # columns bound to a CTE's or derived table's own named projection

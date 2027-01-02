@@ -1289,13 +1289,18 @@ def test_a_name_read_through_a_shadowed_cte_is_held_to_the_cte_its_scope_names()
         assert isinstance(_decide(sql, SELFED, policy), Approved), sql
 
 
-@pytest.mark.parametrize("sql", ["WITH ORDERS AS (SELECT ID FROM ORDERS) SELECT ID FROM ORDERS",
-                                 "WITH a AS (SELECT * FROM ORDERS), b AS (SELECT * FROM a) "
-                                 "SELECT d.ID FROM (SELECT b.* FROM b) d"],
-                         ids=["a-cte-named-as-the-table-it-reads", "a-cte-reading-an-earlier-one"])
-def test_a_cte_reads_the_ctes_defined_before_it_and_the_table_its_own_name_names(sql):
-    """Inside a CTE's own query its name is the table's, and only the CTEs defined before it are read."""
-    assert isinstance(_decide(sql, SELFED, SELFED_FILTERED), Approved), sql
+def test_a_cte_reads_the_ctes_defined_before_it():
+    sql = "WITH a AS (SELECT * FROM ORDERS), b AS (SELECT * FROM a) SELECT d.ID FROM (SELECT b.* FROM b) d"
+    assert isinstance(_decide(sql, SELFED, SELFED_FILTERED), Approved)
+
+
+def test_a_cte_s_own_name_inside_it_is_decided_as_the_table_s_and_refused_under_a_row_filter():
+    """The checks read the table there, and Oracle the CTE: as written it is reported to refuse the statement (ORA-32039,
+    a recursive WITH needs a column list; reported, not run here). Under a row filter the CTEs are sent under names of
+    their own (`rls._withs_apart`), so Oracle would answer the checks' reading where it took the other."""
+    sql = "WITH ORDERS AS (SELECT ID FROM ORDERS) SELECT ID FROM ORDERS"
+    assert isinstance(_decide(sql, SELFED, AccessPolicy(policy_schema=SELFED)), Approved)
+    _refused(_decide(sql, SELFED, SELFED_FILTERED), RefusalCode.UNMODELLED_SOURCE)
 
 
 # --- a name two occurrences at one level hold ----------------------------------------------------------------------------
@@ -1345,7 +1350,7 @@ def _after_rewrite(monkeypatch, change):
 def test_a_rewrite_that_swaps_the_aliases_of_two_references_to_one_cte_is_refused(monkeypatch):
     """x.ID reads the CTE through x; with the two references' aliases traded it would read it through the other."""
     def change(rewritten):
-        x, y = [table for table in rewritten.find_all(exp.Table) if table.name == "w"]
+        x, y = [table for table in rewritten.find_all(exp.Table) if table.name == "MNEMIQ_WITH"]
         x_alias, y_alias = x.args["alias"].copy(), y.args["alias"].copy()
         x.set("alias", y_alias)
         y.set("alias", x_alias)
